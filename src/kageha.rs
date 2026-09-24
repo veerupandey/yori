@@ -1,0 +1,344 @@
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::path::PathBuf;
+use std::time::Duration;
+use tokio::process::{Child, Command};
+
+#[derive(Debug, Clone)]
+pub struct KagehaClient {
+    base_url: String,
+    token: String,
+    http: reqwest::Client,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DecideResponse {
+    pub status: String,
+    pub value: Option<Value>,
+}
+
+impl KagehaClient {
+    pub fn new(base_url: impl Into<String>, token: impl Into<String>) -> Self {
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(45))
+            .build()
+            .expect("reqwest client");
+        Self {
+            base_url: base_url.into().trim_end_matches('/').to_string(),
+            token: token.into(),
+            http,
+        }
+    }
+
+    fn auth(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        if self.token.is_empty() {
+            req
+        } else {
+            req.bearer_auth(&self.token)
+        }
+    }
+
+    pub async fn health_check(&self) -> Result<Value, String> {
+        let res = self
+            .auth(self.http.get(format!("{}/api/meta", self.base_url)))
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+            .map_err(|e| format!("Kageha unreachable: {e}"))?;
+        if !res.status().is_success() {
+            return Err(format!("Kageha status {}", res.status()));
+        }
+        res.json::<Value>().await.map_err(|e| e.to_string())
+    }
+
+    pub async fn create_session(&self, persona_id: Option<&str>) -> Result<String, String> {
+        let body = json!({ "persona_id": persona_id.unwrap_or("main") });
+        let res = self
+            .auth(self.http.post(format!("{}/api/sessions", self.base_url)))
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| format!("create_session failed: {e}"))?;
+        if !res.status().is_success() {
+            return Err(format!("create_session HTTP {}", res.status()));
+        }
+        let v: Value = res.json().await.map_err(|e| e.to_string())?;
+        v["session_id"]
+            .as_str()
+            .map(str::to_string)
+            .ok_or_else(|| "Missing session_id in Kageha response".into())
+    }
+
+    pub async fn send_chat(
+        &self,
+        session_id: &str,
+        message: &str,
+        channel_models: &[String],
+        media_model: Option<&str>,
+        attachments: &[Value],
+        personal_context: Option<Value>,
+    ) -> Result<Value, String> {
+        let mut payload = json!({
+            "session_id": session_id,
+            "message": message,
+            "permission_profile": "auto_review",
+        });
+        if let Some(first) = media_model.filter(|_| !attachments.is_empty()).or_else(|| channel_models.first().map(String::as_str)) {
+            payload["model"] = json!(first);
+        }
+        if let Some(mm) = media_model {
+            payload["media_model"] = json!(mm);
+        }
+        if !attachments.is_empty() {
+            payload["attachments"] = Value::Array(attachments.to_vec());
+        }
+        if let Some(ctx) = personal_context {
+            payload["personal_context"] = ctx;
+        }
+        let res = self
+            .auth(self.http.post(format!("{}/api/chat/send", self.base_url)))
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|e| format!("send_chat failed: {e}"))?;
+        let status = res.status();
+        let v: Value = res.json().await.unwrap_or_else(|_| json!({}));
+        if !status.is_success() {
+            let err = v["error"].as_str().unwrap_or("Kageha chat request failed");
+            return Err(format!("send_chat HTTP {status}: {err}"));
+        }
+        Ok(v)
+    }
+
+    pub async fn poll_events(
+        &self,
+        session_id: &str,
+        turn_id: Option<&str>,
+        after: i64,
+        limit: usize,
+    ) -> Result<Value, String> {
+        let mut url = format!(
+            "{}/api/sessions/{}/events?after={}&limit={}&include_live=decisions",
+            self.base_url, session_id, after, limit
+        );
+        if let Some(turn) = turn_id {
+            url.push_str("&turn_id=");
+            url.push_str(turn);
+        }
+        let res = self
+            .auth(self.http.get(url))
+            .send()
+            .await
+            .map_err(|e| format!("poll_events failed: {e}"))?;
+        if !res.status().is_success() {
+            return Err(format!("poll_events HTTP {}", res.status()));
+        }
+        res.json::<Value>().await.map_err(|e| e.to_string())
+    }
+
+    pub async fn cancel_chat(&self, session_id: &str) -> Result<(), String> {
+        let res = self
+            .auth(self.http.post(format!("{}/api/chat/cancel", self.base_url)))
+            .json(&json!({ "session_id": session_id }))
+            .send()
+            .await
+            .map_err(|e| format!("cancel_chat failed: {e}"))?;
+        if !res.status().is_success() {
+            return Err(format!("cancel_chat HTTP {}", res.status()));
+        }
+        Ok(())
+    }
+
+    pub async fn submit_approval(
+        &self,
+        approval_id: &str,
+        decision: &str,
+        session_id: Option<&str>,
+    ) -> Result<Value, String> {
+        let mut payload = json!({ "id": approval_id, "decision": decision });
+        if let Some(sid) = session_id {
+            payload["session_id"] = json!(sid);
+        }
+        let res = self
+            .auth(self.http.post(format!("{}/api/approvals", self.base_url)))
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|e| format!("submit_approval failed: {e}"))?;
+        if !res.status().is_success() {
+            return Err(format!("submit_approval HTTP {}", res.status()));
+        }
+        res.json::<Value>().await.map_err(|e| e.to_string())
+    }
+
+    pub async fn decide(
+        &self,
+        purpose: &str,
+        instructions: &str,
+        input: Value,
+        schema: Value,
+        models: &[String],
+        timeout_ms: u64,
+    ) -> Result<DecideResponse, String> {
+        let mut payload = json!({
+            "purpose": purpose,
+            "instructions": instructions,
+            "input": input,
+            "schema": schema,
+            "timeout_ms": timeout_ms.clamp(200, 15_000),
+        });
+        if !models.is_empty() {
+            payload["models"] = json!(models);
+        }
+        let res = self
+            .auth(self.http.post(format!("{}/api/decide", self.base_url)))
+            .timeout(Duration::from_millis(timeout_ms.clamp(200, 15_000) + 2000))
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|e| format!("decide failed: {e}"))?;
+        if !res.status().is_success() {
+            return Err(format!("decide HTTP {}", res.status()));
+        }
+        res.json::<DecideResponse>().await.map_err(|e| e.to_string())
+    }
+
+    pub async fn get_owner_profile(&self) -> Result<Value, String> {
+        let res = self
+            .auth(self.http.get(format!("{}/api/owner-profile", self.base_url)))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        if !res.status().is_success() {
+            return Err(format!("get_owner_profile HTTP {}", res.status()));
+        }
+        res.json::<Value>().await.map_err(|e| e.to_string())
+    }
+
+    pub async fn put_owner_profile(&self, profile: &Value) -> Result<Value, String> {
+        let res = self
+            .auth(self.http.put(format!("{}/api/owner-profile", self.base_url)))
+            .json(profile)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        let status = res.status();
+        let body: Value = res.json().await.unwrap_or_else(|_| json!({}));
+        if !status.is_success() {
+            return Err(body["error"].as_str().unwrap_or("Failed to save profile").into());
+        }
+        Ok(body)
+    }
+
+    pub async fn delete_owner_profile(&self) -> Result<(), String> {
+        let res = self
+            .auth(self.http.delete(format!("{}/api/owner-profile", self.base_url)))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        if !res.status().is_success() {
+            return Err(format!("delete_owner_profile HTTP {}", res.status()));
+        }
+        Ok(())
+    }
+
+    pub async fn list_schedules(&self) -> Result<Value, String> {
+        let res = self
+            .auth(self.http.get(format!("{}/api/schedules", self.base_url)))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        if !res.status().is_success() {
+            return Err(format!("list_schedules HTTP {}", res.status()));
+        }
+        res.json::<Value>().await.map_err(|e| e.to_string())
+    }
+
+    pub async fn create_schedule(&self, spec: &Value) -> Result<Value, String> {
+        let res = self
+            .auth(self.http.post(format!("{}/api/schedules", self.base_url)))
+            .json(spec)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        let status = res.status();
+        let body: Value = res.json().await.unwrap_or_else(|_| json!({}));
+        if !status.is_success() {
+            return Err(body["error"].as_str().unwrap_or("Failed to create schedule").into());
+        }
+        Ok(body)
+    }
+
+    pub async fn delete_schedule(&self, id: &str) -> Result<(), String> {
+        let res = self
+            .auth(self.http.delete(format!("{}/api/schedules?id={}", self.base_url, id)))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        if !res.status().is_success() {
+            return Err(format!("delete_schedule HTTP {}", res.status()));
+        }
+        Ok(())
+    }
+}
+
+/// Optional local child-process supervisor for `kageha-loop` when running in single-owner local mode.
+pub struct KagehaSupervisor {
+    child: Child,
+    pub url: String,
+    pub token: String,
+}
+
+impl KagehaSupervisor {
+    pub async fn spawn(
+        bin: PathBuf,
+        workspace: PathBuf,
+        data_dir: PathBuf,
+        resource_dir: Option<PathBuf>,
+    ) -> Result<Self, String> {
+        std::fs::create_dir_all(&workspace).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(&data_dir).map_err(|e| e.to_string())?;
+        let token = crate::auth::random_token(24);
+        let ready_file = data_dir.join(format!("kageha-ready-{}.txt", std::process::id()));
+        let _ = std::fs::remove_file(&ready_file);
+
+        let state_dir = data_dir.join("kageha-state");
+        std::fs::create_dir_all(&state_dir).map_err(|e| e.to_string())?;
+        let mut cmd = Command::new(&bin);
+        cmd.arg("serve")
+            .arg(&workspace)
+            .arg(&state_dir)
+            .arg("127.0.0.1:0")
+            .env("KAGEHA_SERVER_TOKEN", &token)
+            .env("KAGEHA_LOCAL_READY_FILE", &ready_file)
+            .kill_on_drop(true);
+        if let Some(res_dir) = resource_dir {
+            cmd.env("KAGEHA_RESOURCE_DIR", res_dir);
+        }
+        let child = cmd
+            .spawn()
+            .map_err(|e| format!("Failed to spawn kageha-loop ({}): {e}", bin.display()))?;
+
+        // Wait up to 15s for KAGEHA_LOCAL_READY_FILE to report the bound address
+        for _ in 0..150 {
+            if let Ok(addr) = std::fs::read_to_string(&ready_file) {
+                let addr = addr.trim();
+                if !addr.is_empty() {
+                    let _ = std::fs::remove_file(&ready_file);
+                    let url = if addr.starts_with("http://") || addr.starts_with("https://") {
+                        addr.to_string()
+                    } else {
+                        format!("http://{addr}")
+                    };
+                    return Ok(Self { child, url, token });
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        Err("Timed out waiting for local kageha-loop to become ready".into())
+    }
+
+    pub async fn shutdown(mut self) {
+        let _ = self.child.kill().await;
+    }
+}
