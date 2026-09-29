@@ -1,0 +1,617 @@
+use crate::channels::InboundMessage;
+use crate::config::Config;
+use crate::db::{self, Db, Tenant, ThreadRow};
+use crate::kageha::KagehaClient;
+use crate::outbound_gate::{self, MessageCategory, OutboundRequest};
+use crate::renderer;
+use crate::turn_runner;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use tokio::sync::Mutex as AsyncMutex;
+
+/// Per-(tenant, channel, peer) serialized FIFO queue preventing concurrent routing races.
+#[derive(Default)]
+pub struct ChannelQueues {
+    locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
+}
+
+impl ChannelQueues {
+    pub fn lock_for(&self, tenant_id: &str, channel_id: &str, peer_id: &str) -> Arc<AsyncMutex<()>> {
+        let key = format!("{tenant_id}:{channel_id}:{peer_id}");
+        let mut map = self.locks.lock().unwrap();
+        map.entry(key)
+            .or_insert_with(|| Arc::new(AsyncMutex::new(())))
+            .clone()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ControlCommand {
+    Stop,
+    Pause,
+    Resume,
+    Status,
+    NewTopic(Option<String>),
+    More,
+    ListReminders,
+    CancelReminder(String),
+    ListSchedules,
+    Approve(Option<String>),
+    Deny(Option<String>),
+}
+
+pub fn parse_control(text: &str) -> Option<ControlCommand> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_lowercase();
+    match lower.as_str() {
+        "stop" | "cancel" | "abort" | "/stop" => return Some(ControlCommand::Stop),
+        "pause" | "hold on" | "/pause" => return Some(ControlCommand::Pause),
+        "resume" | "unpause" | "/resume" => return Some(ControlCommand::Resume),
+        "status" | "/status" | "what's running" | "whats running" | "what is running" => {
+            return Some(ControlCommand::Status)
+        }
+        "more" | "continue" | "rest" | "yes more" => return Some(ControlCommand::More),
+        "/new" | "new topic" | "fresh topic" | "start fresh" => {
+            return Some(ControlCommand::NewTopic(None))
+        }
+        "reminders" | "list reminders" | "/reminders" => {
+            return Some(ControlCommand::ListReminders)
+        }
+        "schedules" | "list schedules" | "/schedules" => {
+            return Some(ControlCommand::ListSchedules)
+        }
+        "approve" | "yes approve" => return Some(ControlCommand::Approve(None)),
+        "deny" | "reject" => return Some(ControlCommand::Deny(None)),
+        _ => {}
+    }
+
+    for prefix in ["/new ", "new topic:", "new topic "] {
+        if lower.starts_with(prefix) {
+            let rest = trimmed[prefix.len()..].trim();
+            return Some(ControlCommand::NewTopic(
+                (!rest.is_empty()).then(|| rest.to_string()),
+            ));
+        }
+    }
+    for prefix in ["cancel reminder ", "delete reminder ", "remove reminder "] {
+        if lower.starts_with(prefix) {
+            let query = trimmed[prefix.len()..].trim();
+            if !query.is_empty() {
+                return Some(ControlCommand::CancelReminder(query.to_string()));
+            }
+        }
+    }
+    if let Some(id) = trimmed.strip_prefix("approve ").or_else(|| trimmed.strip_prefix("Approve ")) {
+        let id = id.trim();
+        if !id.is_empty() && !id.contains(' ') {
+            return Some(ControlCommand::Approve(Some(id.to_string())));
+        }
+    }
+    if let Some(id) = trimmed.strip_prefix("deny ").or_else(|| trimmed.strip_prefix("Deny ")) {
+        let id = id.trim();
+        if !id.is_empty() && !id.contains(' ') {
+            return Some(ControlCommand::Deny(Some(id.to_string())));
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone)]
+pub enum RouteChoice {
+    Existing(ThreadRow),
+    New { title: String, message: String },
+}
+
+pub async fn handle_inbound(
+    db: Db,
+    cfg: Arc<Config>,
+    queues: Arc<ChannelQueues>,
+    msg: InboundMessage,
+) -> Result<String, String> {
+    let lock = queues.lock_for(&msg.tenant_id, &msg.channel_id, &msg.peer_id);
+    let _guard = lock.lock().await;
+
+    let tenant = {
+        let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
+        db::get_tenant(&conn, &msg.tenant_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("Unknown tenant {}", msg.tenant_id))?
+    };
+
+    let kageha = KagehaClient::new(&tenant.kageha_url, &tenant.kageha_token);
+    let threads = {
+        let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
+        db::list_threads_for_peer(&conn, &tenant.id, &msg.channel_id, &msg.peer_id, 12)
+            .map_err(|e| e.to_string())?
+    };
+
+    // 1. Deterministic controls (no model call needed)
+    if let Some(cmd) = parse_control(&msg.text) {
+        if let Some(reply) = execute_control(&db, &cfg, &tenant, &kageha, &msg, &threads, cmd).await? {
+            enqueue_reply(&db, &cfg, &tenant, &msg, None, &reply)?;
+            return Ok(reply);
+        }
+    }
+
+    // 2. Choose thread: quoted reply -> active approval/question -> single active or `/api/decide`
+    let (thread, prompt_text) = match choose_thread(&db, &cfg, &tenant, &kageha, &msg, &threads).await? {
+        RouteChoice::Existing(t) => (t, msg.text.clone()),
+        RouteChoice::New { title, message } => {
+            let session_id = kageha.create_session(None).await?;
+            let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
+            let created = db::create_thread(
+                &conn,
+                &tenant.id,
+                &msg.channel_id,
+                &msg.peer_id,
+                &session_id,
+                &title,
+            )
+            .map_err(|e| e.to_string())?;
+            (created, message)
+        }
+    };
+
+    {
+        let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
+        db::record_message(
+            &conn,
+            &tenant.id,
+            &thread.id,
+            &msg.channel_id,
+            msg.external_msg_id.as_deref(),
+            "in",
+            &prompt_text,
+            &msg.media,
+            msg.reply_to_external_id.as_deref(),
+        )
+        .map_err(|e| e.to_string())?;
+        db::update_thread_state(&conn, &thread.id, "working", None, None)
+            .map_err(|e| e.to_string())?;
+    }
+
+    // 3. Dispatch turn on Kageha and deliver outcome cleanly
+    let outcome = turn_runner::run_turn(
+        db.clone(),
+        cfg.clone(),
+        tenant.clone(),
+        kageha,
+        thread.clone(),
+        prompt_text,
+        msg.media.clone(),
+    )
+    .await?;
+
+    Ok(outcome)
+}
+
+async fn execute_control(
+    db: &Db,
+    cfg: &Config,
+    tenant: &Tenant,
+    kageha: &KagehaClient,
+    msg: &InboundMessage,
+    threads: &[ThreadRow],
+    cmd: ControlCommand,
+) -> Result<Option<String>, String> {
+    let focused = threads.first();
+    match cmd {
+        ControlCommand::Stop => {
+            let Some(t) = focused else {
+                return Ok(Some("Nothing is running right now.".into()));
+            };
+            let _ = kageha.cancel_chat(&t.kageha_session_id).await;
+            let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
+            db::update_thread_state(&conn, &t.id, "done", None, None).map_err(|e| e.to_string())?;
+            Ok(Some(format!("Stopped \"{}\".", display_title(t))))
+        }
+        ControlCommand::Pause => {
+            let Some(t) = focused else {
+                return Ok(Some("Nothing active to pause.".into()));
+            };
+            let _ = kageha.cancel_chat(&t.kageha_session_id).await;
+            let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
+            db::update_thread_state(&conn, &t.id, "paused", None, None).map_err(|e| e.to_string())?;
+            Ok(Some(format!("Paused \"{}\". Say \"resume\" whenever you want to continue.", display_title(t))))
+        }
+        ControlCommand::Resume => {
+            let target = threads.iter().find(|t| t.state == "paused").or(focused);
+            let Some(t) = target else {
+                return Ok(Some("No paused topic to resume.".into()));
+            };
+            {
+                let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
+                db::update_thread_state(&conn, &t.id, "active", None, None).map_err(|e| e.to_string())?;
+            }
+            Ok(Some(format!("Resumed \"{}\". Send your next instruction or ask me to pick up where we left off.", display_title(t))))
+        }
+        ControlCommand::Status => {
+            let active: Vec<&ThreadRow> = threads
+                .iter()
+                .filter(|t| matches!(t.state.as_str(), "working" | "waiting" | "paused"))
+                .collect();
+            if active.is_empty() {
+                return Ok(Some("All clear — nothing is running or waiting right now.".into()));
+            }
+            let lines: Vec<String> = active
+                .iter()
+                .map(|t| match t.waiting_for.as_deref() {
+                    Some(w) if !w.is_empty() => format!("• {} ({}, waiting: {})", display_title(t), t.state, w),
+                    _ => format!("• {} ({})", display_title(t), t.state),
+                })
+                .collect();
+            Ok(Some(format!("Active topics:\n{}", lines.join("\n"))))
+        }
+        ControlCommand::More => {
+            let Some(t) = focused else {
+                return Ok(Some("No additional text queued.".into()));
+            };
+            let rest = t.pending_rest.clone();
+            let Some(remainder) = rest.filter(|s| !s.is_empty()) else {
+                return Ok(Some("That was everything — no more text pending.".into()));
+            };
+            let rendered = renderer::render_for_phone(&remainder);
+            {
+                let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
+                conn.execute(
+                    "UPDATE threads SET pending_rest=?1, updated_at=?2 WHERE id=?3",
+                    rusqlite::params![rendered.remainder, db::now_ms(), t.id],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            Ok(Some(rendered.chunks.join("\n\n")))
+        }
+        ControlCommand::NewTopic(None) => {
+            let session_id = kageha.create_session(None).await?;
+            let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
+            db::create_thread(&conn, &tenant.id, &msg.channel_id, &msg.peer_id, &session_id, "New topic")
+                .map_err(|e| e.to_string())?;
+            Ok(Some("Started a fresh topic. What would you like to work on?".into()))
+        }
+        ControlCommand::NewTopic(Some(_)) => {
+            // Let choose_thread create the fresh topic and forward the message to Kageha
+            Ok(None)
+        }
+        ControlCommand::ListReminders => {
+            let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, title, due_at FROM reminders
+                     WHERE tenant_id=?1 AND status='pending'
+                     ORDER BY due_at ASC LIMIT 20",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows: Vec<(String, String, i64)> = stmt
+                .query_map([&tenant.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .map_err(|e| e.to_string())?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(|e| e.to_string())?;
+            if rows.is_empty() {
+                return Ok(Some("You have no pending reminders.".into()));
+            }
+            let lines: Vec<String> = rows
+                .iter()
+                .map(|(_, title, due)| format!("• {} — {}", title, format_local_time(*due, &tenant.timezone)))
+                .collect();
+            Ok(Some(format!("Pending reminders:\n{}", lines.join("\n"))))
+        }
+        ControlCommand::CancelReminder(query) => {
+            let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
+            let pattern = format!("%{}%", query.to_lowercase());
+            let changed = conn
+                .execute(
+                    "UPDATE reminders SET status='cancelled'
+                     WHERE tenant_id=?1 AND status='pending' AND lower(title) LIKE ?2",
+                    rusqlite::params![tenant.id, pattern],
+                )
+                .map_err(|e| e.to_string())?;
+            if changed == 0 {
+                Ok(Some(format!("No pending reminder matched \"{query}\".")))
+            } else {
+                Ok(Some(format!("Cancelled {changed} reminder(s) matching \"{query}\".")))
+            }
+        }
+        ControlCommand::ListSchedules => {
+            match kageha.list_schedules().await {
+                Ok(v) => {
+                    let items = v["schedules"]
+                        .as_array()
+                        .or_else(|| v.as_array())
+                        .cloned()
+                        .unwrap_or_default();
+                    if items.is_empty() {
+                        Ok(Some("No recurring Kageha schedules are active.".into()))
+                    } else {
+                        let lines: Vec<String> = items
+                            .iter()
+                            .take(15)
+                            .map(|s| {
+                                let name = s["name"].as_str().or_else(|| s["id"].as_str()).unwrap_or("schedule");
+                                let active = s["active"].as_bool().unwrap_or(true);
+                                format!("• {} ({})", name, if active { "active" } else { "paused" })
+                            })
+                            .collect();
+                        Ok(Some(format!("Schedules:\n{}", lines.join("\n"))))
+                    }
+                }
+                Err(e) => Ok(Some(format!("Couldn't fetch schedules from Kageha: {e}"))),
+            }
+        }
+        ControlCommand::Approve(explicit_id) => {
+            handle_approval_control(db, cfg, threads, kageha, true, explicit_id).await
+        }
+        ControlCommand::Deny(explicit_id) => {
+            handle_approval_control(db, cfg, threads, kageha, false, explicit_id).await
+        }
+    }
+}
+
+async fn handle_approval_control(
+    db: &Db,
+    _cfg: &Config,
+    threads: &[ThreadRow],
+    kageha: &KagehaClient,
+    is_approve: bool,
+    explicit_id: Option<String>,
+) -> Result<Option<String>, String> {
+    let focused = threads.first();
+    let Some(t) = threads
+        .iter()
+        .find(|t| t.waiting_for.as_deref().map(|w| w.starts_with("approval:")).unwrap_or(false))
+        .or(focused)
+    else {
+        return Ok(Some("There is no pending approval right now.".into()));
+    };
+    let approval_id = explicit_id.or_else(|| {
+        t.waiting_for
+            .as_deref()
+            .and_then(|w| w.strip_prefix("approval:"))
+            .map(str::to_string)
+    });
+    let Some(id) = approval_id else {
+        return Ok(Some("No pending approval ID found on the current topic.".into()));
+    };
+    let decision = if is_approve { "approve" } else { "deny" };
+    kageha.submit_approval(&id, decision, Some(&t.kageha_session_id)).await?;
+    {
+        let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
+        db::update_thread_state(&conn, &t.id, "working", None, None)
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(Some(if is_approve {
+        "Approved — continuing the task.".into()
+    } else {
+        "Denied — letting the assistant know not to proceed.".into()
+    }))
+}
+
+async fn choose_thread(
+    db: &Db,
+    cfg: &Config,
+    tenant: &Tenant,
+    kageha: &KagehaClient,
+    msg: &InboundMessage,
+    threads: &[ThreadRow],
+) -> Result<RouteChoice, String> {
+    // Explicit "new topic: ..." prefix
+    if let Some(ControlCommand::NewTopic(Some(prompt))) = parse_control(&msg.text) {
+        return Ok(RouteChoice::New {
+            title: summarize_title(&prompt),
+            message: prompt,
+        });
+    }
+
+    // 1. Quoted reply always binds directly to the quoted message's thread
+    if let Some(ref reply_to) = msg.reply_to_external_id {
+        let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
+        if let Some(found) =
+            db::find_thread_by_external_msg(&conn, &tenant.id, &msg.channel_id, reply_to)
+                .map_err(|e| e.to_string())?
+        {
+            return Ok(RouteChoice::Existing(found));
+        }
+    }
+
+    // 2. No prior threads -> open a new one cleanly
+    if threads.is_empty() {
+        return Ok(RouteChoice::New {
+            title: summarize_title(&msg.text),
+            message: msg.text.clone(),
+        });
+    }
+
+    // 3. Focused waiting question/approval binding (only when no unquoted attachment tries to hijack it)
+    let waiting: Vec<&ThreadRow> = threads
+        .iter()
+        .filter(|t| t.state == "waiting" && t.waiting_for.is_some())
+        .collect();
+    if waiting.len() == 1 && msg.media.is_empty() {
+        let target = waiting[0];
+        // 5-second clock-skew tolerance so a message sent before the question arrived isn't misbound
+        if msg.received_at + 5_000 >= target.updated_at {
+            return Ok(RouteChoice::Existing(target.clone()));
+        }
+    }
+
+    // 4. Single active/recent thread -> keep it simple unless classifier is useful
+    let candidates: Vec<&ThreadRow> = threads
+        .iter()
+        .filter(|t| matches!(t.state.as_str(), "active" | "working" | "waiting" | "paused"))
+        .take(6)
+        .collect();
+
+    if candidates.is_empty() {
+        return Ok(RouteChoice::New {
+            title: summarize_title(&msg.text),
+            message: msg.text.clone(),
+        });
+    }
+
+    // 5. Model-assisted `/api/decide` topic routing with configured `channel_models` fallback
+    let topic_rows: Vec<Value> = candidates
+        .iter()
+        .map(|t| {
+            json!({
+                "id": t.id,
+                "title": display_title(t),
+                "state": t.state,
+                "waiting_for": t.waiting_for,
+            })
+        })
+        .collect();
+
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "action": { "type": "string", "enum": ["continue", "new"] },
+            "thread_id": { "type": ["string", "null"] },
+            "title": { "type": ["string", "null"] }
+        },
+        "required": ["action"],
+        "additionalProperties": false
+    });
+    let instructions = "Decide if the owner's new message continues one of the existing topics or starts a new unrelated topic. Prefer continuing an active/waiting topic when the message is a follow-up, answer, or refinement. Start a new topic when the subject clearly shifts.";
+    let input = json!({
+        "message": msg.text,
+        "has_attachments": !msg.media.is_empty(),
+        "topics": topic_rows,
+    });
+
+    if let Ok(resp) = kageha
+        .decide("route", instructions, input, schema, &cfg.channel_models, 3000)
+        .await
+    {
+        if resp.status == "ok" {
+            if let Some(val) = resp.value {
+                match val["action"].as_str() {
+                    Some("new") => {
+                        let title = val["title"]
+                            .as_str()
+                            .filter(|s| !s.trim().is_empty())
+                            .map(str::to_string)
+                            .unwrap_or_else(|| summarize_title(&msg.text));
+                        return Ok(RouteChoice::New {
+                            title,
+                            message: msg.text.clone(),
+                        });
+                    }
+                    Some("continue") => {
+                        if let Some(tid) = val["thread_id"].as_str() {
+                            if let Some(found) = candidates.iter().find(|t| t.id == tid) {
+                                return Ok(RouteChoice::Existing((*found).clone()));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    // Safe fallback if classifier is unavailable: continue most recent active topic
+    Ok(RouteChoice::Existing(candidates[0].clone()))
+}
+
+pub fn enqueue_reply(
+    db: &Db,
+    cfg: &Config,
+    tenant: &Tenant,
+    msg: &InboundMessage,
+    thread_id: Option<&str>,
+    text: &str,
+) -> Result<(), String> {
+    let rendered = renderer::render_for_phone(text);
+    let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
+    if let Some(tid) = thread_id {
+        conn.execute(
+            "UPDATE threads SET pending_rest=?1, updated_at=?2 WHERE id=?3",
+            rusqlite::params![rendered.remainder, db::now_ms(), tid],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    let now = db::now_ms();
+    for chunk in &rendered.chunks {
+        outbound_gate::enqueue_gated(
+            &conn,
+            &OutboundRequest {
+                tenant,
+                channel_id: &msg.channel_id,
+                peer_id: &msg.peer_id,
+                thread_id,
+                category: MessageCategory::Reply,
+                dedupe_key: None,
+                body: chunk,
+                media: &[],
+                source_due_at: None,
+                proactive_cap_per_hour: cfg.proactive_cap_per_hour,
+            },
+            now,
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+pub fn summarize_title(text: &str) -> String {
+    let cleaned: String = text
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let title: String = cleaned.chars().take(48).collect();
+    if title.is_empty() {
+        "Conversation".into()
+    } else {
+        title
+    }
+}
+
+fn display_title(t: &ThreadRow) -> &str {
+    if t.title.trim().is_empty() {
+        "current topic"
+    } else {
+        t.title.trim()
+    }
+}
+
+pub fn format_local_time(millis: i64, timezone: &str) -> String {
+    let ts = jiff::Timestamp::from_millisecond(millis).unwrap_or_else(|_| jiff::Timestamp::now());
+    let tz = jiff::tz::TimeZone::get(timezone).unwrap_or(jiff::tz::TimeZone::UTC);
+    let z = tz.to_datetime(ts);
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02} ({})",
+        z.year(),
+        z.month(),
+        z.day(),
+        z.hour(),
+        z.minute(),
+        timezone
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_deterministic_controls_cleanly() {
+        assert_eq!(parse_control("stop"), Some(ControlCommand::Stop));
+        assert_eq!(parse_control("Pause"), Some(ControlCommand::Pause));
+        assert_eq!(parse_control("resume"), Some(ControlCommand::Resume));
+        assert_eq!(parse_control("what's running"), Some(ControlCommand::Status));
+        assert_eq!(parse_control("more"), Some(ControlCommand::More));
+        assert_eq!(
+            parse_control("new topic: plan Tokyo trip"),
+            Some(ControlCommand::NewTopic(Some("plan Tokyo trip".into())))
+        );
+        assert_eq!(
+            parse_control("cancel reminder dentist"),
+            Some(ControlCommand::CancelReminder("dentist".into()))
+        );
+        assert_eq!(parse_control("approve"), Some(ControlCommand::Approve(None)));
+        assert_eq!(parse_control("book dinner at 7pm"), None);
+    }
+}
