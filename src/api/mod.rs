@@ -1,0 +1,460 @@
+pub mod desk;
+pub mod hub;
+
+use crate::auth;
+use crate::channels::{linq, telegram, twilio, whatsapp_qr};
+use crate::config::Config;
+use crate::db::{self, Db};
+use crate::kageha::KagehaClient;
+use crate::router::{self, ChannelQueues};
+use axum::body::Bytes;
+use axum::extract::{Path, Query, State};
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::{Html, IntoResponse, Response};
+use axum::routing::{delete, get, post, put};
+use axum::{Json, Router};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+include!(concat!(env!("OUT_DIR"), "/web_assets.rs"));
+
+#[derive(Clone)]
+pub struct AppState {
+    pub db: Db,
+    pub cfg: Arc<Config>,
+    pub queues: Arc<ChannelQueues>,
+    pub http: reqwest::Client,
+    pub local_bootstrap_token: String,
+}
+
+pub fn build_router(state: AppState) -> Router {
+    Router::new()
+        // Health & public auth
+        .route("/health", get(health))
+        .route("/api/auth/magic", post(auth_magic_exchange))
+        .route("/api/auth/invite", post(auth_invite_redeem))
+        .route("/api/auth/local", post(auth_local_login))
+        .route("/api/auth/me", get(auth_me))
+        // Owner Desk API
+        .route("/api/desk/overview", get(desk::overview))
+        .route("/api/desk/send", post(desk::send_message))
+        .route("/api/desk/approvals", post(desk::decide_approval))
+        .route("/api/desk/threads/{id}/control", post(desk::thread_control))
+        .route("/api/desk/profile", get(desk::get_profile))
+        .route("/api/desk/profile", put(desk::put_profile))
+        .route("/api/desk/profile", delete(desk::delete_profile))
+        .route("/api/desk/reminders", get(desk::list_reminders))
+        .route("/api/desk/reminders", post(desk::create_reminder))
+        .route("/api/desk/reminders/{id}", delete(desk::cancel_reminder))
+        .route("/api/desk/events/ics", post(desk::import_ics))
+        .route("/api/desk/schedules", get(desk::list_schedules))
+        .route("/api/desk/schedules", post(desk::create_schedule))
+        .route("/api/desk/schedules/{id}", delete(desk::delete_schedule))
+        .route("/api/desk/channels", get(desk::channels_status))
+        .route("/api/desk/settings", put(desk::update_tenant_settings))
+        .route("/api/desk/files", get(desk::list_files))
+        // Hub & Mac Bridge API
+        .route("/api/hub/tenants", get(hub::list_tenants))
+        .route("/api/hub/tenants", post(hub::create_tenant))
+        .route("/api/hub/invites", post(hub::create_invite))
+        .route("/api/hub/bridge/token", post(hub::issue_bridge_token))
+        .route("/api/hub/bridge/inbound", post(hub::bridge_inbound))
+        .route("/api/hub/bridge/outbox", get(hub::bridge_outbox))
+        .route("/api/hub/bridge/ack", post(hub::bridge_ack))
+        // Channel Webhooks
+        .route("/hooks/telegram", post(hook_telegram))
+        .route("/hooks/linq", post(hook_linq))
+        .route("/hooks/twilio/sms", post(hook_twilio_sms))
+        .route("/hooks/twilio/whatsapp", post(hook_twilio_whatsapp))
+        .route("/hooks/twilio/voice", post(hook_twilio_voice))
+        .route("/hooks/whatsapp-qr", post(hook_whatsapp_qr))
+        // Embedded Owner Desk PWA
+        .route("/", get(serve_desk_index))
+        .route("/desk", get(serve_desk_index))
+        .route("/desk/", get(serve_desk_index))
+        .route("/desk/{*path}", get(serve_desk_asset))
+        .route("/assets/{*path}", get(serve_root_asset))
+        .with_state(state)
+}
+
+async fn health(State(st): State<AppState>) -> Json<Value> {
+    let (kageha_ok, tenant_count) = {
+        let conn = st.db.lock().ok();
+        let tenants = conn
+            .as_ref()
+            .and_then(|c| db::list_tenants(c).ok())
+            .unwrap_or_default();
+        let default = tenants.iter().find(|t| t.id == db::DEFAULT_TENANT).cloned();
+        (default, tenants.len())
+    };
+    let kageha_status = if let Some(t) = kageha_ok {
+        KagehaClient::new(&t.kageha_url, &t.kageha_token)
+            .health_check()
+            .await
+            .is_ok()
+    } else {
+        false
+    };
+    Json(json!({
+        "ok": true,
+        "service": "yori",
+        "version": env!("CARGO_PKG_VERSION"),
+        "git_sha": env!("YORI_GIT_SHA"),
+        "mode": st.cfg.mode,
+        "tenants": tenant_count,
+        "kageha_reachable": kageha_status,
+    }))
+}
+
+pub fn extract_session(st: &AppState, headers: &HeaderMap) -> Result<auth::SessionAuth, StatusCode> {
+    if let Some(cookie) = headers.get(header::COOKIE).and_then(|v| v.to_str().ok()) {
+        if let Some(raw) = auth::parse_cookie(cookie, auth::SESSION_COOKIE_NAME) {
+            let conn = st.db.lock().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            if let Ok(Some(sess)) = auth::verify_and_slide_session(&conn, raw) {
+                return Ok(sess);
+            }
+        }
+    }
+    if let Some(auth_hdr) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) {
+        if let Some(token) = auth_hdr.strip_prefix("Bearer ").map(str::trim) {
+            if st.cfg.mode == crate::config::Mode::Local
+                && auth::ct_eq(token.as_bytes(), st.local_bootstrap_token.as_bytes())
+            {
+                return Ok(auth::SessionAuth {
+                    tenant_id: db::DEFAULT_TENANT.into(),
+                    role: "owner".into(),
+                });
+            }
+            let conn = st.db.lock().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            if let Ok(Some(sess)) = auth::verify_and_slide_session(&conn, token) {
+                return Ok(sess);
+            }
+        }
+    }
+    Err(StatusCode::UNAUTHORIZED)
+}
+
+fn session_cookie_header(raw_token: &str, secure: bool) -> String {
+    let sec = if secure { "; Secure" } else { "" };
+    format!(
+        "{}={}; Path=/; HttpOnly; SameSite=Lax; Max-Age=1209600{}",
+        auth::SESSION_COOKIE_NAME,
+        raw_token,
+        sec
+    )
+}
+
+async fn auth_local_login(State(st): State<AppState>, Json(body): Json<Value>) -> Response {
+    if st.cfg.mode != crate::config::Mode::Local {
+        return (StatusCode::FORBIDDEN, Json(json!({"error": "Local login disabled in hub mode"}))).into_response();
+    }
+    let token = body["token"].as_str().unwrap_or("");
+    if !token.is_empty() && !auth::ct_eq(token.as_bytes(), st.local_bootstrap_token.as_bytes()) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "Invalid local token"}))).into_response();
+    }
+    let raw = match st.db.lock() {
+        Ok(conn) => match auth::create_session(&conn, db::DEFAULT_TENANT, "owner") {
+            Ok(r) => r,
+            Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
+        },
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    };
+    let secure = st.cfg.public_url.starts_with("https://");
+    (
+        StatusCode::OK,
+        [(header::SET_COOKIE, session_cookie_header(&raw, secure))],
+        Json(json!({ "ok": true, "tenant_id": db::DEFAULT_TENANT, "token": raw })),
+    )
+        .into_response()
+}
+
+async fn auth_magic_exchange(State(st): State<AppState>, Json(body): Json<Value>) -> Response {
+    let token = body["token"].as_str().unwrap_or("");
+    let Some(tenant_id) = auth::verify_magic_token(&st.cfg.auth_secret, token, db::now_ms()) else {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "Invalid or expired sign-in link"}))).into_response();
+    };
+    let raw = match st.db.lock() {
+        Ok(conn) => match auth::create_session(&conn, &tenant_id, "owner") {
+            Ok(r) => r,
+            Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
+        },
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    };
+    let secure = st.cfg.public_url.starts_with("https://");
+    (
+        StatusCode::OK,
+        [(header::SET_COOKIE, session_cookie_header(&raw, secure))],
+        Json(json!({ "ok": true, "tenant_id": tenant_id })),
+    )
+        .into_response()
+}
+
+async fn auth_invite_redeem(State(st): State<AppState>, Json(body): Json<Value>) -> Response {
+    let code = body["code"].as_str().unwrap_or("");
+    let tenant_id = match st.db.lock() {
+        Ok(conn) => match auth::redeem_invite(&conn, code) {
+            Ok(Some(t)) => t,
+            Ok(None) => return (StatusCode::UNAUTHORIZED, Json(json!({"error": "Invalid or expired invite"}))).into_response(),
+            Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
+        },
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    };
+    let raw = match st.db.lock() {
+        Ok(conn) => match auth::create_session(&conn, &tenant_id, "owner") {
+            Ok(r) => r,
+            Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
+        },
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    };
+    let secure = st.cfg.public_url.starts_with("https://");
+    (
+        StatusCode::OK,
+        [(header::SET_COOKIE, session_cookie_header(&raw, secure))],
+        Json(json!({ "ok": true, "tenant_id": tenant_id })),
+    )
+        .into_response()
+}
+
+async fn auth_me(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    match extract_session(&st, &headers) {
+        Ok(sess) => Json(json!({
+            "authenticated": true,
+            "tenant_id": sess.tenant_id,
+            "role": sess.role,
+            "mode": st.cfg.mode,
+        }))
+        .into_response(),
+        Err(_) => (
+            StatusCode::OK,
+            Json(json!({
+                "authenticated": false,
+                "mode": st.cfg.mode,
+            })),
+        )
+            .into_response(),
+    }
+}
+
+async fn hook_telegram(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+    Json(payload): Json<Value>,
+) -> StatusCode {
+    if let Some(secret) = st.cfg.telegram.webhook_secret.as_deref() {
+        let provided = headers
+            .get("x-telegram-bot-api-secret-token")
+            .and_then(|v| v.to_str().ok());
+        if !auth::verify_telegram_secret(secret, provided) {
+            return StatusCode::UNAUTHORIZED;
+        }
+    }
+    let tenant_id = q.get("tenant").map(String::as_str).unwrap_or(db::DEFAULT_TENANT);
+    if let Some(msg) = telegram::parse_update(&payload, tenant_id, &st.cfg.telegram.allowed_chat_ids) {
+        let db = st.db.clone();
+        let cfg = st.cfg.clone();
+        let queues = st.queues.clone();
+        tokio::spawn(async move {
+            if let Err(e) = router::handle_inbound(db, cfg, queues, msg).await {
+                eprintln!("Telegram hook error: {e}");
+            }
+        });
+    }
+    StatusCode::OK
+}
+
+async fn hook_linq(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+    body: Bytes,
+) -> StatusCode {
+    if let Some(secret) = st.cfg.linq.webhook_secret.as_deref() {
+        let sig = headers
+            .get("x-webhook-signature")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        let ts = headers
+            .get("x-webhook-timestamp")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if !auth::verify_linq_signature(secret, ts, &body, sig) {
+            return StatusCode::UNAUTHORIZED;
+        }
+    }
+    let Ok(payload) = serde_json::from_slice::<Value>(&body) else {
+        return StatusCode::BAD_REQUEST;
+    };
+    let tenant_id = q.get("tenant").map(String::as_str).unwrap_or(db::DEFAULT_TENANT);
+    if let Some(msg) = linq::parse_webhook(&payload, tenant_id) {
+        let db = st.db.clone();
+        let cfg = st.cfg.clone();
+        let queues = st.queues.clone();
+        tokio::spawn(async move {
+            if let Err(e) = router::handle_inbound(db, cfg, queues, msg).await {
+                eprintln!("Linq hook error: {e}");
+            }
+        });
+    }
+    StatusCode::OK
+}
+
+fn parse_form_urlencoded(bytes: &[u8]) -> HashMap<String, String> {
+    let mut url = reqwest::Url::parse("http://localhost/").unwrap();
+    url.set_query(std::str::from_utf8(bytes).ok());
+    url.query_pairs()
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect()
+}
+
+fn verify_twilio_req(st: &AppState, headers: &HeaderMap, path: &str, form: &HashMap<String, String>) -> bool {
+    let Some(token) = st.cfg.twilio.auth_token.as_deref() else {
+        return true;
+    };
+    let sig = headers
+        .get("x-twilio-signature")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let mut pairs: Vec<(String, String)> = form.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+    pairs.sort_by(|a, b| a.0.cmp(&b.0));
+    let full_url = format!("{}{}", st.cfg.public_url, path);
+    auth::verify_twilio_signature(token, &full_url, &pairs, sig)
+}
+
+async fn hook_twilio_sms(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+    body: Bytes,
+) -> Response {
+    let form = parse_form_urlencoded(&body);
+    if !verify_twilio_req(&st, &headers, "/hooks/twilio/sms", &form) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let tenant_id = q.get("tenant").map(String::as_str).unwrap_or(db::DEFAULT_TENANT);
+    if let Some(msg) = twilio::parse_inbound_form(&form, tenant_id, false) {
+        let db = st.db.clone();
+        let cfg = st.cfg.clone();
+        let queues = st.queues.clone();
+        tokio::spawn(async move {
+            if let Err(e) = router::handle_inbound(db, cfg, queues, msg).await {
+                eprintln!("Twilio SMS error: {e}");
+            }
+        });
+    }
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/xml")],
+        "<Response></Response>",
+    )
+        .into_response()
+}
+
+async fn hook_twilio_whatsapp(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+    body: Bytes,
+) -> Response {
+    let form = parse_form_urlencoded(&body);
+    if !verify_twilio_req(&st, &headers, "/hooks/twilio/whatsapp", &form) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let tenant_id = q.get("tenant").map(String::as_str).unwrap_or(db::DEFAULT_TENANT);
+    if let Some(msg) = twilio::parse_inbound_form(&form, tenant_id, true) {
+        let db = st.db.clone();
+        let cfg = st.cfg.clone();
+        let queues = st.queues.clone();
+        tokio::spawn(async move {
+            if let Err(e) = router::handle_inbound(db, cfg, queues, msg).await {
+                eprintln!("Twilio WhatsApp error: {e}");
+            }
+        });
+    }
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/xml")],
+        "<Response></Response>",
+    )
+        .into_response()
+}
+
+async fn hook_twilio_voice(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+    body: Bytes,
+) -> Response {
+    let form = parse_form_urlencoded(&body);
+    if !verify_twilio_req(&st, &headers, "/hooks/twilio/voice", &form) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let tenant_id = q.get("tenant").map(String::as_str).unwrap_or(db::DEFAULT_TENANT);
+    let twiml = if let Some(msg) = twilio::parse_inbound_form(&form, tenant_id, false) {
+        match router::handle_inbound(st.db.clone(), st.cfg.clone(), st.queues.clone(), msg).await {
+            Ok(reply) => twilio::voice_twiml(&reply, Some("/hooks/twilio/voice")),
+            Err(_) => twilio::voice_twiml("Sorry, I ran into an issue. Please try again.", None),
+        }
+    } else {
+        twilio::voice_twiml("Hi, this is Yori. How can I help?", Some("/hooks/twilio/voice"))
+    };
+    (StatusCode::OK, [(header::CONTENT_TYPE, "application/xml")], twiml).into_response()
+}
+
+async fn hook_whatsapp_qr(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+    Json(payload): Json<Value>,
+) -> StatusCode {
+    if let Some(secret) = st.cfg.whatsapp_qr.shared_secret.as_deref() {
+        let provided = headers
+            .get("x-yori-sidecar-secret")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if !auth::ct_eq(secret.as_bytes(), provided.as_bytes()) {
+            return StatusCode::UNAUTHORIZED;
+        }
+    }
+    let tenant_id = q.get("tenant").map(String::as_str).unwrap_or(db::DEFAULT_TENANT);
+    if let Some(msg) = whatsapp_qr::parse_webhook(&payload, tenant_id) {
+        let db = st.db.clone();
+        let cfg = st.cfg.clone();
+        let queues = st.queues.clone();
+        tokio::spawn(async move {
+            if let Err(e) = router::handle_inbound(db, cfg, queues, msg).await {
+                eprintln!("WhatsApp QR error: {e}");
+            }
+        });
+    }
+    StatusCode::OK
+}
+
+async fn serve_desk_index() -> Response {
+    if let Some((mime, bytes)) = embedded_asset("index.html") {
+        return (StatusCode::OK, [(header::CONTENT_TYPE, mime)], bytes).into_response();
+    }
+    Html(
+        "<!doctype html><html><body style='font-family:system-ui;padding:2rem'>\
+         <h1>Yori</h1><p>Owner Desk assets not bundled yet. Run <code>npm --prefix web run build</code> and rebuild Yori.</p>\
+         </body></html>",
+    )
+    .into_response()
+}
+
+async fn serve_desk_asset(Path(path): Path<String>) -> Response {
+    let clean = path.trim_start_matches('/');
+    if let Some((mime, bytes)) = embedded_asset(clean) {
+        return (StatusCode::OK, [(header::CONTENT_TYPE, mime)], bytes).into_response();
+    }
+    serve_desk_index().await
+}
+
+async fn serve_root_asset(Path(path): Path<String>) -> Response {
+    let key = format!("assets/{}", path.trim_start_matches('/'));
+    if let Some((mime, bytes)) = embedded_asset(&key) {
+        return (StatusCode::OK, [(header::CONTENT_TYPE, mime)], bytes).into_response();
+    }
+    StatusCode::NOT_FOUND.into_response()
+}

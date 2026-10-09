@@ -1,0 +1,10 @@
+# Example Caddyfile for hosted Yori Hub
+{$YORI_DOMAIN} {
+    encode gzip zstd
+
+    # Block internal WhatsApp sidecar hooks from public internet
+    @blocked path /hooks/whatsapp-qr*
+    respond @blocked 403
+
+    reverse_proxy 127.0.0.1:4141
+}
