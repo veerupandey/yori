@@ -1,0 +1,8 @@
+{
+  "name": "Yori — Owner Desk",
+  "short_name": "Yori",
+  "start_url": "/desk/",
+  "display": "standalone",
+  "background_color": "#f7f5f0",
+  "theme_color": "#1c1917"
+}
