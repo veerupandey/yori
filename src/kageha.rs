@@ -78,25 +78,37 @@ impl KagehaClient {
         attachments: &[Value],
         personal_context: Option<Value>,
     ) -> Result<Value, String> {
+        let client_request_id = format!("personal-{}", uuid::Uuid::new_v4().simple());
         let mut payload = json!({
             "session_id": session_id,
+            "client_request_id": client_request_id,
             "message": message,
+            "event_stream": "session",
             "permission_profile": "auto_review",
         });
-        if let Some(first) = media_model.filter(|_| !attachments.is_empty()).or_else(|| channel_models.first().map(String::as_str)) {
+        if let Some(first) = media_model
+            .filter(|_| !attachments.is_empty())
+            .or_else(|| channel_models.first().map(String::as_str))
+        {
             payload["model"] = json!(first);
         }
         if let Some(mm) = media_model {
             payload["media_model"] = json!(mm);
         }
         if !attachments.is_empty() {
-            payload["attachments"] = Value::Array(attachments.to_vec());
+            let paths: Vec<Value> = attachments
+                .iter()
+                .filter_map(|a| a.as_str().or_else(|| a["path"].as_str()).map(|s| json!(s)))
+                .collect();
+            if !paths.is_empty() {
+                payload["attachments"] = Value::Array(paths);
+            }
         }
         if let Some(ctx) = personal_context {
             payload["personal_context"] = ctx;
         }
         let res = self
-            .auth(self.http.post(format!("{}/api/chat/send", self.base_url)))
+            .auth(self.http.post(format!("{}/api/chat/stream", self.base_url)))
             .json(&payload)
             .send()
             .await

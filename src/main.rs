@@ -139,9 +139,7 @@ async fn run_serve() -> Result<(), String> {
     }
 
     axum::serve(listener, app)
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
+        .with_graceful_shutdown(shutdown_signal())
         .await
         .map_err(|e| e.to_string())?;
 
@@ -149,6 +147,26 @@ async fn run_serve() -> Result<(), String> {
         sup.shutdown().await;
     }
     Ok(())
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            sig.recv().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
 }
 
 async fn run_doctor() {
@@ -187,11 +205,13 @@ mod integration_tests {
             .route("/api/meta", get(|| async { axum::Json(json!({"brand": "Kageha"})) }))
             .route("/api/sessions", post(|| async { axum::Json(json!({"session_id": "sess_test_1"})) }))
             .route(
-                "/api/chat/send",
+                "/api/chat/stream",
                 post(|axum::Json(body): axum::Json<Value>| async move {
                     let msg = body["message"].as_str().unwrap_or("");
+                    assert!(body["client_request_id"].as_str().is_some_and(|s| s.starts_with("personal-")));
+                    assert_eq!(body["event_stream"], "session");
                     if msg.contains("need approval") {
-                        axum::Json(json!({"turn_id": "turn_approve_1"}))
+                        axum::Json(json!({"turn_id": "turn_approve_1", "status": "accepted", "after_sequence": 0}))
                     } else {
                         axum::Json(json!({"turn_id": "turn_1", "answer": format!("Echo from Kageha: {msg}")}))
                     }

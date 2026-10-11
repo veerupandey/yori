@@ -58,38 +58,70 @@ pub async fn run_turn(
     }
 
     // Poll Kageha session events with `include_live=decisions` until terminal or waiting
-    let mut after = thread.last_event_seq;
+    let mut after = send_resp["after_sequence"]
+        .as_i64()
+        .unwrap_or(thread.last_event_seq);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(MAX_POLL_DURATION_SECS);
     let mut final_text = String::new();
+    let mut narrative_chunks: Vec<String> = Vec::new();
+    let mut error_text: Option<String> = None;
     let mut attachments: Vec<Value> = Vec::new();
+    let mut saw_done_event = false;
 
     while tokio::time::Instant::now() < deadline {
         let page = kageha
             .poll_events(&thread.kageha_session_id, turn_id.as_deref(), after, 100)
             .await?;
 
+        if let Some(next_after) = page["next_after"].as_i64() {
+            after = after.max(next_after);
+        }
+
         if let Some(events) = page["events"].as_array() {
             for ev in events {
-                if let Some(seq) = ev["seq"].as_i64().or_else(|| ev["sequence"].as_i64()) {
+                if let Some(seq) = ev["sequence"].as_i64().or_else(|| ev["seq"].as_i64()) {
                     after = after.max(seq);
                 }
-                let kind = ev["type"].as_str().or_else(|| ev["kind"].as_str()).unwrap_or("");
+                let kind = ev["kind"].as_str().or_else(|| ev["type"].as_str()).unwrap_or("");
+                let payload = ev.get("payload").unwrap_or(ev);
                 match kind {
-                    "assistant_message" | "answer" | "final" | "turn_completed" => {
-                        if let Some(text) = ev["content"]
+                    "done" | "assistant_message" | "answer" | "final" | "turn_completed" => {
+                        if kind == "done" {
+                            saw_done_event = true;
+                        }
+                        if let Some(text) = payload["answer"]
                             .as_str()
-                            .or_else(|| ev["text"].as_str())
+                            .or_else(|| payload["content"].as_str())
+                            .or_else(|| payload["text"].as_str())
                             .or_else(|| ev["answer"].as_str())
+                            .or_else(|| ev["content"].as_str())
+                            .or_else(|| ev["text"].as_str())
                         {
                             if !text.trim().is_empty() {
                                 final_text = text.to_string();
                             }
                         }
                     }
-                    "ask_human" | "question" => {
-                        let q = ev["question"]
+                    "assistant_narrative" => {
+                        if let Some(text) = payload["text"].as_str().filter(|s| !s.trim().is_empty()) {
+                            narrative_chunks.push(text.to_string());
+                        }
+                    }
+                    "error" => {
+                        if let Some(msg) = payload["error"]
                             .as_str()
-                            .or_else(|| ev["content"].as_str())
+                            .or_else(|| payload["message"].as_str())
+                            .or_else(|| ev["error"].as_str())
+                        {
+                            error_text = Some(msg.to_string());
+                        }
+                    }
+                    "ask_human" | "question" => {
+                        let q = payload["question"]
+                            .as_str()
+                            .or_else(|| payload["prompt"].as_str())
+                            .or_else(|| payload["content"].as_str())
+                            .or_else(|| ev["question"].as_str())
                             .unwrap_or("I need a quick answer to continue.");
                         let link = desk_link(&cfg.public_url, &thread.kageha_session_id, turn_id.as_deref(), "question", None);
                         let body = format!("{q}\n\nReply here or open Owner Desk: {link}");
@@ -117,8 +149,16 @@ pub async fn run_turn(
                         return Ok(body);
                     }
                     "deliverable" | "attachment" => {
-                        if let Some(path) = ev["path"].as_str().or_else(|| ev["url"].as_str()) {
-                            attachments.push(json!({ "url": path, "name": ev["name"].as_str().unwrap_or("file") }));
+                        if let Some(path) = payload["path"]
+                            .as_str()
+                            .or_else(|| payload["url"].as_str())
+                            .or_else(|| ev["path"].as_str())
+                            .or_else(|| ev["url"].as_str())
+                        {
+                            attachments.push(json!({
+                                "url": path,
+                                "name": payload["name"].as_str().or_else(|| ev["name"].as_str()).unwrap_or("file")
+                            }));
                         }
                     }
                     _ => {}
@@ -209,28 +249,71 @@ pub async fn run_turn(
             }
         }
 
-        // Detect clean terminal state (prevents worker slot leaks)
-        let running = page["running"].as_bool().unwrap_or(false);
+        // Check if turn entered `input_wait` (ask_human question on `native_status == "unverified"`)
+        if let Some(wait) = page["turn"].get("input_wait").filter(|v| v.is_object()) {
+            let q = wait["question"]
+                .as_str()
+                .or_else(|| wait["prompt"].as_str())
+                .unwrap_or("I need a quick answer to continue.");
+            let link = desk_link(&cfg.public_url, &thread.kageha_session_id, turn_id.as_deref(), "question", None);
+            let body = format!("{q}\n\nReply here or open Owner Desk: {link}");
+            let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
+            db::update_thread_state(&conn, &thread.id, "waiting", Some("question"), turn_id.as_deref())
+                .map_err(|e| e.to_string())?;
+            let _ = outbound_gate::enqueue_gated(
+                &conn,
+                &OutboundRequest {
+                    tenant: &tenant,
+                    channel_id: &thread.channel_id,
+                    peer_id: &thread.peer_id,
+                    thread_id: Some(&thread.id),
+                    category: MessageCategory::Question,
+                    dedupe_key: Some(&format!("wait:{}:{}", thread.id, after)),
+                    body: &body,
+                    media: &[],
+                    source_due_at: None,
+                    proactive_cap_per_hour: cfg.proactive_cap_per_hour,
+                },
+                db::now_ms(),
+            );
+            return Ok(body);
+        }
+
+        // Detect clean terminal state (supports both `page["turn"]["running"]` and `page["running"]`)
+        let running = page["turn"]["running"]
+            .as_bool()
+            .or_else(|| page["running"].as_bool())
+            .unwrap_or(false);
+        let native_status = page["turn"]["native_status"].as_str().unwrap_or("");
         let status = page["turn"]["status"]
             .as_str()
             .or_else(|| page["status"].as_str())
             .unwrap_or("");
-        let terminal_status = matches!(
-            status,
-            "completed" | "done" | "interrupted" | "cancelled" | "failed" | "waiting_for_unlock"
-        );
+        let terminal_status = saw_done_event
+            || matches!(
+                native_status,
+                "done" | "completed" | "interrupted" | "cancelled" | "failed" | "error" | "waiting_for_unlock" | "unverified"
+            )
+            || matches!(
+                status,
+                "completed" | "done" | "interrupted" | "cancelled" | "failed" | "error" | "waiting_for_unlock"
+            );
         let has_more = page["has_more"].as_bool().unwrap_or(false);
 
         if (!running || terminal_status) && !has_more {
+            if final_text.is_empty() && !narrative_chunks.is_empty() {
+                final_text = narrative_chunks.join("\n\n");
+            }
             if final_text.is_empty() {
                 final_text = page["turn"]["answer"]
                     .as_str()
                     .or_else(|| page["answer"].as_str())
                     .map(str::to_string)
-                    .unwrap_or_else(|| match status {
+                    .or_else(|| error_text.clone())
+                    .unwrap_or_else(|| match native_status {
                         "cancelled" | "interrupted" => "Stopped as requested.".into(),
                         "waiting_for_unlock" => "Kageha is waiting for credential vault unlock in Owner Desk.".into(),
-                        "failed" => "That run hit an error. Check Owner Desk for details.".into(),
+                        "failed" | "error" => "That run hit an error. Check Owner Desk for details.".into(),
                         _ => "Done.".into(),
                     });
             }
