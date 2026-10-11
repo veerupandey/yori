@@ -38,7 +38,10 @@ fn require_bridge(st: &AppState, headers: &HeaderMap) -> Result<String, StatusCo
         .and_then(|s| s.strip_prefix("Bearer "))
         .map(str::trim)
         .ok_or(StatusCode::UNAUTHORIZED)?;
-    let conn = st.db.lock().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let conn = st
+        .db
+        .lock()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     auth::verify_bridge_token(&conn, bearer)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         .ok_or(StatusCode::UNAUTHORIZED)
@@ -53,7 +56,11 @@ pub async fn list_tenants(State(st): State<AppState>, headers: HeaderMap) -> Res
     };
     match db::list_tenants(&conn) {
         Ok(tenants) => Json(json!({ "tenants": tenants })).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response(),
     }
 }
 
@@ -119,7 +126,11 @@ pub async fn create_invite(
             "invite_url": format!("{}/desk/#invite={code}", st.cfg.public_url),
         }))
         .into_response(),
-        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e.to_string() }))).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response(),
     }
 }
 
@@ -138,7 +149,11 @@ pub async fn issue_bridge_token(State(st): State<AppState>, headers: HeaderMap) 
             "hub_url": st.cfg.public_url,
         }))
         .into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response(),
     }
 }
 
@@ -154,7 +169,11 @@ pub async fn bridge_inbound(
     let peer_id = body["peer_id"].as_str().unwrap_or("").trim().to_string();
     let text = body["text"].as_str().unwrap_or("").trim().to_string();
     if peer_id.is_empty() || text.is_empty() {
-        return (StatusCode::BAD_REQUEST, Json(json!({"error": "peer_id and text required"}))).into_response();
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "peer_id and text required"})),
+        )
+            .into_response();
     }
     let msg = InboundMessage {
         tenant_id,
@@ -214,7 +233,9 @@ pub async fn bridge_ack(
     };
     let id = body["id"].as_str().unwrap_or("");
     let ok = body["ok"].as_bool().unwrap_or(false);
-    let err = body["error"].as_str().unwrap_or("Mac bridge delivery failed");
+    let err = body["error"]
+        .as_str()
+        .unwrap_or("Mac bridge delivery failed");
     let Ok(conn) = st.db.lock() else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };

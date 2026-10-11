@@ -86,28 +86,26 @@ pub async fn run_mac_bridge(
 
     // Start cursor at current max ROWID so we never replay historical messages on startup
     let mut last_rowid = read_max_rowid(&chat_db_path).unwrap_or(0);
-    eprintln!(
-        "yori mac-bridge connected to {hub} (starting at Messages ROWID {last_rowid})"
-    );
+    eprintln!("yori mac-bridge connected to {hub} (starting at Messages ROWID {last_rowid})");
 
     loop {
         // 1. Poll Messages.app chat.db for new inbound messages
         if let Ok(rows) = read_new_messages(&chat_db_path, last_rowid) {
-            for (rowid, guid, handle, text, reply_guid) in rows {
-                last_rowid = last_rowid.max(rowid);
+            for row in rows {
+                last_rowid = last_rowid.max(row.rowid);
                 if let Some(ref allowed) = allowed_handle {
-                    if handle != *allowed {
+                    if row.handle != *allowed {
                         continue;
                     }
                 }
-                if text.trim().is_empty() {
+                if row.text.trim().is_empty() {
                     continue;
                 }
                 let payload = json!({
-                    "peer_id": handle,
-                    "text": text,
-                    "external_msg_id": guid,
-                    "reply_to_external_id": reply_guid,
+                    "peer_id": row.handle,
+                    "text": row.text,
+                    "external_msg_id": row.guid,
+                    "reply_to_external_id": row.reply_guid,
                     "media": [],
                 });
                 let _ = http
@@ -133,10 +131,8 @@ pub async fn run_mac_bridge(
                             let id = item["id"].as_str().unwrap_or("");
                             let peer = item["peer_id"].as_str().unwrap_or("");
                             let body = item["body"].as_str().unwrap_or("");
-                            let media: Vec<Value> = item["media"]
-                                .as_array()
-                                .cloned()
-                                .unwrap_or_default();
+                            let media: Vec<Value> =
+                                item["media"].as_array().cloned().unwrap_or_default();
                             if id.is_empty() || peer.is_empty() {
                                 continue;
                             }
@@ -166,13 +162,20 @@ fn read_max_rowid(path: &PathBuf) -> rusqlite::Result<i64> {
         path,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
-    conn.query_row("SELECT COALESCE(MAX(ROWID), 0) FROM message", [], |r| r.get(0))
+    conn.query_row("SELECT COALESCE(MAX(ROWID), 0) FROM message", [], |r| {
+        r.get(0)
+    })
 }
 
-fn read_new_messages(
-    path: &PathBuf,
-    after_rowid: i64,
-) -> rusqlite::Result<Vec<(i64, String, String, String, Option<String>)>> {
+struct MacChatRow {
+    rowid: i64,
+    guid: String,
+    handle: String,
+    text: String,
+    reply_guid: Option<String>,
+}
+
+fn read_new_messages(path: &PathBuf, after_rowid: i64) -> rusqlite::Result<Vec<MacChatRow>> {
     let conn = rusqlite::Connection::open_with_flags(
         path,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -186,7 +189,13 @@ fn read_new_messages(
          LIMIT 50",
     )?;
     let rows = stmt.query_map([after_rowid], |r| {
-        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        Ok(MacChatRow {
+            rowid: r.get(0)?,
+            guid: r.get(1)?,
+            handle: r.get(2)?,
+            text: r.get(3)?,
+            reply_guid: r.get(4)?,
+        })
     })?;
     rows.collect()
 }

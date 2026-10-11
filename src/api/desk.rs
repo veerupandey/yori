@@ -127,7 +127,11 @@ pub async fn send_message(
     };
     let text = body["text"].as_str().unwrap_or("").trim().to_string();
     if text.is_empty() {
-        return (StatusCode::BAD_REQUEST, Json(json!({"error": "text is required"}))).into_response();
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "text is required"})),
+        )
+            .into_response();
     }
     let msg = InboundMessage {
         tenant_id: tenant.id,
@@ -166,7 +170,10 @@ pub async fn decide_approval(
             .into_response();
     }
     let kageha = KagehaClient::new(&tenant.kageha_url, &tenant.kageha_token);
-    match kageha.submit_approval(approval_id, decision, session_id).await {
+    match kageha
+        .submit_approval(approval_id, decision, session_id)
+        .await
+    {
         Ok(val) => {
             if let Some(tid) = thread_id {
                 if let Ok(conn) = st.db.lock() {
@@ -277,7 +284,13 @@ pub async fn list_reminders(State(st): State<AppState>, headers: HeaderMap) -> R
          FROM reminders WHERE tenant_id=?1 ORDER BY due_at ASC LIMIT 100",
     ) {
         Ok(s) => s,
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": e.to_string()})),
+            )
+                .into_response()
+        }
     };
     let items: Vec<Value> = stmt
         .query_map([&tenant.id], |r| {
@@ -322,7 +335,11 @@ pub async fn create_reminder(
     };
     match proactive::create_reminder(&conn, &tenant.id, channel_id, peer_id, None, title, due_at) {
         Ok(rem) => Json(json!({ "reminder": rem })).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response(),
     }
 }
 
@@ -445,8 +462,14 @@ pub async fn update_tenant_settings(
         Err(r) => return r,
     };
     let tz = body["timezone"].as_str().unwrap_or(&tenant.timezone);
-    let qs = body["quiet_start"].as_u64().map(|v| v.min(23) as i64).unwrap_or(tenant.quiet_start as i64);
-    let qe = body["quiet_end"].as_u64().map(|v| v.min(23) as i64).unwrap_or(tenant.quiet_end as i64);
+    let qs = body["quiet_start"]
+        .as_u64()
+        .map(|v| v.min(23) as i64)
+        .unwrap_or(tenant.quiet_start as i64);
+    let qe = body["quiet_end"]
+        .as_u64()
+        .map(|v| v.min(23) as i64)
+        .unwrap_or(tenant.quiet_end as i64);
     let digest_hour: Option<i64> = if body.get("digest_hour").is_some() {
         body["digest_hour"].as_u64().map(|v| v.min(23) as i64)
     } else {
@@ -459,7 +482,11 @@ pub async fn update_tenant_settings(
         "UPDATE tenants SET timezone=?1, quiet_start=?2, quiet_end=?3, digest_hour=?4 WHERE id=?5",
         params![tz, qs, qe, digest_hour, tenant.id],
     ) {
-        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response();
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response();
     }
     Json(json!({
         "ok": true,
@@ -484,7 +511,13 @@ pub async fn list_files(State(st): State<AppState>, headers: HeaderMap) -> Respo
          FROM media_blobs WHERE tenant_id=?1 ORDER BY expires_at DESC LIMIT 50",
     ) {
         Ok(s) => s,
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response(),
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": e.to_string() })),
+            )
+                .into_response()
+        }
     };
     let files: Vec<Value> = stmt
         .query_map([&tenant.id], |r| {

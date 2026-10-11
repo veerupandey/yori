@@ -40,8 +40,13 @@ impl MessageCategory {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GateDecision {
     Allow,
-    Defer { next_attempt_at: i64, reason: &'static str },
-    Suppress { reason: &'static str },
+    Defer {
+        next_attempt_at: i64,
+        reason: &'static str,
+    },
+    Suppress {
+        reason: &'static str,
+    },
 }
 
 pub fn local_hour(now_millis: i64, timezone: &str) -> u8 {
@@ -101,7 +106,12 @@ pub fn evaluate_policy(
         }
     }
 
-    if in_quiet_hours(now_millis, &tenant.timezone, tenant.quiet_start, tenant.quiet_end) {
+    if in_quiet_hours(
+        now_millis,
+        &tenant.timezone,
+        tenant.quiet_start,
+        tenant.quiet_end,
+    ) {
         return Ok(GateDecision::Defer {
             next_attempt_at: now_millis + 15 * 60 * 1000,
             reason: "quiet_hours",
@@ -271,11 +281,22 @@ pub fn claim_due_outbox(
 
 pub fn mark_sent(conn: &Connection, row: &OutboxRow) -> rusqlite::Result<()> {
     conn.execute("UPDATE outbox SET status='sent' WHERE id=?1", [&row.id])?;
-    record_proactive_dispatch(conn, &row.tenant_id, &row.channel_id, &row.category, now_ms())?;
+    record_proactive_dispatch(
+        conn,
+        &row.tenant_id,
+        &row.channel_id,
+        &row.category,
+        now_ms(),
+    )?;
     Ok(())
 }
 
-pub fn mark_retry_or_fail(conn: &Connection, id: &str, attempts: i64, reason: &str) -> rusqlite::Result<()> {
+pub fn mark_retry_or_fail(
+    conn: &Connection,
+    id: &str,
+    attempts: i64,
+    reason: &str,
+) -> rusqlite::Result<()> {
     if attempts >= 5 {
         conn.execute(
             "UPDATE outbox SET status='failed', suppression_reason=?1 WHERE id=?2",
@@ -304,15 +325,9 @@ mod tests {
     fn quiet_hours_respect_owner_timezone_and_allow_interactive_replies() {
         let db = db::open_memory().unwrap();
         let conn = db.lock().unwrap();
-        let tenant = db::ensure_default_tenant(
-            &conn,
-            "http://127.0.0.1:8787",
-            "",
-            "America/Toronto",
-            22,
-            8,
-        )
-        .unwrap();
+        let tenant =
+            db::ensure_default_tenant(&conn, "http://127.0.0.1:8787", "", "America/Toronto", 22, 8)
+                .unwrap();
 
         // 2026-07-01T03:30:00Z is 23:30 EDT in Toronto (inside 22..08 quiet hours)
         let night_ms = utc_ms("2026-07-01T03:30:00Z");
@@ -328,7 +343,13 @@ mod tests {
             night_ms,
         )
         .unwrap();
-        assert!(matches!(proactive, GateDecision::Defer { reason: "quiet_hours", .. }));
+        assert!(matches!(
+            proactive,
+            GateDecision::Defer {
+                reason: "quiet_hours",
+                ..
+            }
+        ));
 
         let reply = evaluate_policy(
             &conn,
@@ -347,25 +368,43 @@ mod tests {
     fn enforces_rolling_hourly_proactive_cap_and_24h_expiry() {
         let db = db::open_memory().unwrap();
         let conn = db.lock().unwrap();
-        let tenant = db::ensure_default_tenant(
-            &conn,
-            "http://127.0.0.1:8787",
-            "",
-            "UTC",
-            22,
-            8,
-        )
-        .unwrap();
+        let tenant =
+            db::ensure_default_tenant(&conn, "http://127.0.0.1:8787", "", "UTC", 22, 8).unwrap();
         let noon = utc_ms("2026-07-01T12:00:00Z");
 
         for i in 0..3 {
-            record_proactive_dispatch(&conn, &tenant.id, "telegram", "reminder", noon - i * 60_000).unwrap();
+            record_proactive_dispatch(&conn, &tenant.id, "telegram", "reminder", noon - i * 60_000)
+                .unwrap();
         }
-        let fourth = evaluate_policy(&conn, &tenant, "telegram", MessageCategory::Event, Some(noon), 3, noon).unwrap();
-        assert!(matches!(fourth, GateDecision::Defer { reason: "proactive_hourly_cap", .. }));
+        let fourth = evaluate_policy(
+            &conn,
+            &tenant,
+            "telegram",
+            MessageCategory::Event,
+            Some(noon),
+            3,
+            noon,
+        )
+        .unwrap();
+        assert!(matches!(
+            fourth,
+            GateDecision::Defer {
+                reason: "proactive_hourly_cap",
+                ..
+            }
+        ));
 
         // Different channel is independent
-        let other = evaluate_policy(&conn, &tenant, "imessage", MessageCategory::Event, Some(noon), 3, noon).unwrap();
+        let other = evaluate_policy(
+            &conn,
+            &tenant,
+            "imessage",
+            MessageCategory::Event,
+            Some(noon),
+            3,
+            noon,
+        )
+        .unwrap();
         assert_eq!(other, GateDecision::Allow);
 
         // Over 24h stale is suppressed
@@ -379,6 +418,11 @@ mod tests {
             noon,
         )
         .unwrap();
-        assert_eq!(stale, GateDecision::Suppress { reason: "expired_over_24h" });
+        assert_eq!(
+            stale,
+            GateDecision::Suppress {
+                reason: "expired_over_24h"
+            }
+        );
     }
 }

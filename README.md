@@ -1,31 +1,159 @@
-# Yori (*powered by Kageha*)
+<p align="center">
+  <img src="assets/banner.svg" alt="Yori — Personal Assistant Runtime powered by Kageha" width="100%" />
+</p>
 
-**Yori** (寄り — *close by, someone you lean on*) is a lean, all-Rust personal assistant runtime, multi-channel gateway, proactive engine, and embedded Owner Desk PWA built on top of Kageha's public HTTP API.
+<p align="center">
+  <a href="#quickstart"><img src="https://img.shields.io/badge/Rust-Single%20Binary-1c1917?style=flat-square&logo=rust" alt="Rust Single Binary" /></a>
+  <a href="#channels"><img src="https://img.shields.io/badge/Channels-iMessage%20%7C%20WhatsApp%20%7C%20Telegram%20%7C%20SMS-2f5d50?style=flat-square" alt="5 Channels" /></a>
+  <a href="docs/ARCHITECTURE.md"><img src="https://img.shields.io/badge/SQLite-12%20Tables-4d9a84?style=flat-square" alt="12 SQLite Tables" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-d6c5a3?style=flat-square" alt="MIT License" /></a>
+</p>
 
-## Architecture Highlights
-- **Single Rust binary (`yori`)**: Axum HTTP server + 12-table SQLite store + optional local `kageha-loop` supervisor + embedded React/Vite Owner Desk PWA.
-- **Hybrid tenancy**: Zero-ceremony single-owner local mode (`tenant_id = "default"`) out of the box, plus `--mode hub` multi-user tenant isolation and invite onboarding.
-- **5 Messaging Channels**:
-  1. Mac Messages.app iMessage bridge (`yori mac-bridge` + local watcher)
-  2. Linq iMessage (tapbacks + retryable media)
-  3. Telegram Bot (pure Rust, zero sidecar)
-  4. Twilio SMS / WhatsApp / Voice
-  5. Linked WhatsApp QR (thin optional Node/Baileys sidecar in `sidecars/whatsapp-qr`)
-- **Lean Routing**: Serialized per-channel FIFO queue, deterministic control words, quoted-reply & active approval/question binding, and Kageha `/api/decide` fallback.
-- **Unified Outbound Policy Gate**: Timezone-aware quiet hours, rolling 3/hr per-channel proactive cap, and honest missed-reminder reporting.
+<p align="center">
+  <strong>Yori</strong> (寄り — <em>close by, someone you lean on</em>) is a lean, all-Rust personal assistant runtime, multi-channel gateway, proactive engine, and embedded Owner Desk PWA built on top of Kageha's HTTP API.
+</p>
+
+---
+
+## Why Yori?
+
+Most personal-assistant projects turn into fragile piles of webhook scripts, brittle regex routers, and spammy cron jobs. Yori takes the opposite approach:
+
+- **One binary, zero clutter.** The Axum HTTP server, 12-table WAL SQLite store, proactive scheduler, channel adapters, and compiled React + Vite Owner Desk PWA all ship inside a single `yori` binary.
+- **Real execution, not just chat.** Text Yori from iMessage, WhatsApp, Telegram, or SMS to run workspace audits, manage files, browse websites with live CAPTCHA/2FA handoffs, and trigger durable Kageha schedules.
+- **Uncompromising Outbound Policy Gate.** Every proactive ping passes through one safety gate enforcing owner-timezone quiet hours, a rolling 3/hr per-channel proactive cap, strict deduplication, and honest `"Missed reminder..."` notices after downtime.
+- **Instant deterministic controls.** Commands like `stop`, `pause`, `resume`, `status`, `reminders`, `more`, `approve`, and `deny` resolve locally in milliseconds without waiting on a language model.
+- **Hybrid by design.** Zero-ceremony single-owner local mode out of the box (including optional auto-spawn/supervision of local `kageha-loop`), plus `--mode hub` multi-tenant isolation with single-use invite links and per-tenant bridge tokens.
+- **Learns over time without leaking secrets.** Combines a bounded Owner Profile digest, revision-checked durable memory, and Kageha's vault-redacted Run Journal & background reflection.
+
+---
+
+## Architecture
+
+<p align="center">
+  <img src="assets/architecture.svg" alt="Yori Architecture Diagram" width="100%" />
+</p>
+
+Yori speaks to Kageha **exclusively over HTTP** — it never touches Kageha's internal database or credential vault. Read the full breakdown in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
+---
 
 ## Quickstart
 
-```bash
-# Build embedded Owner Desk PWA
-npm --prefix web install && npm --prefix web run build
+### Prerequisites
+- Rust 1.80+ (`cargo`)
+- Node.js 20+ (only to build the embedded Owner Desk PWA in `web/`)
+- A running Kageha HTTP server (`KAGEHA_URL`) **or** a local `kageha-loop` binary (`KAGEHA_BIN`)
 
-# Build and test Yori
+### 1. Build the embedded Owner Desk PWA & Yori binary
+
+```bash
+npm --prefix web install && npm --prefix web run build
+cargo build --release
+```
+
+### 2. Run locally (single-owner mode)
+
+Point Yori at an existing Kageha server — or pass `KAGEHA_BIN` and let Yori spawn and supervise `kageha-loop` automatically:
+
+```bash
+cp .env.example .env
+YORI_BIND=127.0.0.1:4141 \
+KAGEHA_BIN=/path/to/kageha-loop \
+KAGEHA_RESOURCE_DIR=/path/to/kageha/resources \
+./target/release/yori serve
+```
+
+Yori prints a one-click Owner Desk sign-in URL (`http://127.0.0.1:4141/desk/#magic=...`). Open it on your desktop or add it to your iPhone home screen as a PWA.
+
+### 3. Link macOS Messages.app (optional)
+
+Generate a bridge command in **Owner Desk → Channels → Mac Messages Bridge**, or run:
+
+```bash
+YORI_HUB_URL=http://127.0.0.1:4141 \
+YORI_BRIDGE_TOKEN=yori_br_... \
+./target/release/yori mac-bridge
+```
+
+### 4. Verify health & diagnostics
+
+```bash
+./target/release/yori doctor
+curl -s http://127.0.0.1:4141/health
+```
+
+---
+
+## Channels
+
+| Channel | Transport | Native Media | Tapbacks / Quotes | Extra Runtime |
+| :--- | :--- | :---: | :---: | :--- |
+| **Mac Messages.app** | `yori mac-bridge` (`chat.db` + AppleScript) | Yes | Quoted replies | macOS only |
+| **Linq iMessage** | Signed HTTPS webhook + REST | Yes (3x retry) | Tapbacks & quotes | None (pure Rust) |
+| **Telegram Bot** | Secret-verified webhook or long-poll | Yes | Quoted replies | None (pure Rust) |
+| **Twilio SMS / WA / Voice** | HMAC-SHA1 webhook + REST + TwiML | Yes | — | None (pure Rust) |
+| **Linked WhatsApp QR** | Local bridge to `sidecars/whatsapp-qr` | Yes | Quoted replies | Optional Node sidecar |
+| **Owner Desk PWA** | Embedded `/desk/` React + Vite app | Files shelf | Inline Approve/Deny | Bundled in binary |
+
+See [docs/CHANNELS.md](docs/CHANNELS.md) for webhook setup, signature headers, and QR pairing instructions.
+
+---
+
+## Everyday Controls
+
+Send these from any connected channel (or inside Owner Desk):
+
+| Command | Behavior |
+| :--- | :--- |
+| `status` / `what's running` | Lists active, waiting, or paused topics |
+| `stop` / `cancel` | Cancels the active Kageha turn on the focused topic |
+| `pause` / `resume` | Pauses or resumes the focused topic cleanly |
+| `/new` or `new topic: <text>` | Starts a fresh isolated Kageha session immediately |
+| `more` | Sends the next phone-sized chunk when a long reply was split |
+| `approve` / `deny` | Resolves a pending Kageha approval directly from chat |
+| `reminders` / `cancel reminder <text>` | Lists or cancels pending one-time reminders |
+| `schedules` | Lists active recurring Kageha schedules |
+
+---
+
+## Proactive Engine & Safety Guarantees
+
+- **Owner-timezone quiet hours:** Proactive reminders, calendar alerts, and daily digests are automatically deferred during quiet hours (e.g. `22:00–08:00` local time). Interactive replies, approvals, and clarifying questions are never blocked.
+- **Rolling hourly cap:** At most `3` proactive dispatches per channel per rolling hour (configurable via `YORI_PROACTIVE_CAP_PER_HOUR`).
+- **Honest downtime recovery:** If a reminder is overdue by more than `2 hours` (and under `24 hours`), Yori sends an explicit `"Missed reminder (was due ...)"` notice instead of pretending it fired on time. Anything over `24 hours` stale is suppressed cleanly.
+- **Exact timezone & DST calendar follows:** RFC 5545 `.ics` parsing via `jiff` preserves `TZID`, skips `EXDATE` exclusions, and respects `STATUS:CANCELLED` updates.
+
+---
+
+## Deployment (Hosted Hub Mode)
+
+Run Yori on a Linux VPS with `YORI_MODE=hub` to serve multiple isolated tenants behind Caddy:
+
+- [deploy/Caddyfile.example](deploy/Caddyfile.example) — Reverse proxy blocking internal sidecar hooks
+- [deploy/yori.service.example](deploy/yori.service.example) — Hardened `systemd` unit
+- [deploy/deploy.sh](deploy/deploy.sh) — Safe SHA-pinned deploy script that builds `web/`, compiles `--release --locked`, restarts the service, and verifies `/health` reports the exact built `git_sha`
+
+---
+
+## Development
+
+```bash
+# Run all Rust unit & end-to-end HTTP integration tests
 cargo test
 
-# Run locally (auto-spawns kageha-loop if KAGEHA_URL is unset and KAGEHA_BIN is set)
-YORI_BIND=127.0.0.1:4141 cargo run -- serve
+# Run formatting & lint checks
+cargo fmt --check
+cargo clippy --all-targets
 
-# Run Mac Messages bridge (relays Messages.app to local or hosted Yori)
-YORI_HUB_URL=http://127.0.0.1:4141 YORI_BRIDGE_TOKEN=... cargo run -- mac-bridge
+# Develop the Owner Desk PWA with hot reload
+npm --prefix web run dev
 ```
+
+Contributions are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md).
+
+---
+
+## License
+
+MIT © Yori Contributors — see [LICENSE](LICENSE).

@@ -39,13 +39,11 @@ pub async fn send(
     if !cfg.enabled {
         return Err("WhatsApp QR sidecar is disabled".into());
     }
-    let mut req = http
-        .post(format!("{}/send", cfg.sidecar_url))
-        .json(&json!({
-            "to": peer_id,
-            "text": body,
-            "media": media,
-        }));
+    let mut req = http.post(format!("{}/send", cfg.sidecar_url)).json(&json!({
+        "to": peer_id,
+        "text": body,
+        "media": media,
+    }));
     if let Some(secret) = cfg.shared_secret.as_deref() {
         req = req.header("x-yori-sidecar-secret", secret);
     }

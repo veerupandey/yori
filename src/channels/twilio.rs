@@ -48,7 +48,10 @@ pub fn parse_inbound_form(
         },
         peer_id,
         text,
-        external_msg_id: form.get("MessageSid").or_else(|| form.get("CallSid")).cloned(),
+        external_msg_id: form
+            .get("MessageSid")
+            .or_else(|| form.get("CallSid"))
+            .cloned(),
         reply_to_external_id: None,
         media,
         received_at: now_ms(),
@@ -92,11 +95,8 @@ pub async fn send(
         from.to_string()
     };
 
-    let mut form: Vec<(&str, String)> = vec![
-        ("To", to),
-        ("From", from_fmt),
-        ("Body", body.to_string()),
-    ];
+    let mut form: Vec<(&str, String)> =
+        vec![("To", to), ("From", from_fmt), ("Body", body.to_string())];
     for item in media.iter().take(5) {
         if let Some(url) = item["url"].as_str() {
             form.push(("MediaUrl", url.to_string()));

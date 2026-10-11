@@ -212,12 +212,17 @@ impl KagehaClient {
         if !res.status().is_success() {
             return Err(format!("decide HTTP {}", res.status()));
         }
-        res.json::<DecideResponse>().await.map_err(|e| e.to_string())
+        res.json::<DecideResponse>()
+            .await
+            .map_err(|e| e.to_string())
     }
 
     pub async fn get_owner_profile(&self) -> Result<Value, String> {
         let res = self
-            .auth(self.http.get(format!("{}/api/owner-profile", self.base_url)))
+            .auth(
+                self.http
+                    .get(format!("{}/api/owner-profile", self.base_url)),
+            )
             .send()
             .await
             .map_err(|e| e.to_string())?;
@@ -229,7 +234,10 @@ impl KagehaClient {
 
     pub async fn put_owner_profile(&self, profile: &Value) -> Result<Value, String> {
         let res = self
-            .auth(self.http.put(format!("{}/api/owner-profile", self.base_url)))
+            .auth(
+                self.http
+                    .put(format!("{}/api/owner-profile", self.base_url)),
+            )
             .json(profile)
             .send()
             .await
@@ -237,14 +245,20 @@ impl KagehaClient {
         let status = res.status();
         let body: Value = res.json().await.unwrap_or_else(|_| json!({}));
         if !status.is_success() {
-            return Err(body["error"].as_str().unwrap_or("Failed to save profile").into());
+            return Err(body["error"]
+                .as_str()
+                .unwrap_or("Failed to save profile")
+                .into());
         }
         Ok(body)
     }
 
     pub async fn delete_owner_profile(&self) -> Result<(), String> {
         let res = self
-            .auth(self.http.delete(format!("{}/api/owner-profile", self.base_url)))
+            .auth(
+                self.http
+                    .delete(format!("{}/api/owner-profile", self.base_url)),
+            )
             .send()
             .await
             .map_err(|e| e.to_string())?;
@@ -276,14 +290,20 @@ impl KagehaClient {
         let status = res.status();
         let body: Value = res.json().await.unwrap_or_else(|_| json!({}));
         if !status.is_success() {
-            return Err(body["error"].as_str().unwrap_or("Failed to create schedule").into());
+            return Err(body["error"]
+                .as_str()
+                .unwrap_or("Failed to create schedule")
+                .into());
         }
         Ok(body)
     }
 
     pub async fn delete_schedule(&self, id: &str) -> Result<(), String> {
         let res = self
-            .auth(self.http.delete(format!("{}/api/schedules?id={}", self.base_url, id)))
+            .auth(
+                self.http
+                    .delete(format!("{}/api/schedules?id={}", self.base_url, id)),
+            )
             .send()
             .await
             .map_err(|e| e.to_string())?;

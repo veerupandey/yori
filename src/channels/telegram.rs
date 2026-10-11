@@ -7,7 +7,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub fn parse_update(update: &Value, tenant_id: &str, allowed: &[String]) -> Option<InboundMessage> {
-    let msg = update.get("message").or_else(|| update.get("edited_message"))?;
+    let msg = update
+        .get("message")
+        .or_else(|| update.get("edited_message"))?;
     let chat_id = msg["chat"]["id"]
         .as_i64()
         .map(|n| n.to_string())
@@ -146,7 +148,9 @@ pub fn spawn_poller(db: Db, cfg: Arc<Config>, queues: Arc<ChannelQueues>) {
                                     let cfg_c = cfg.clone();
                                     let q_c = queues.clone();
                                     tokio::spawn(async move {
-                                        if let Err(e) = router::handle_inbound(db_c, cfg_c, q_c, msg).await {
+                                        if let Err(e) =
+                                            router::handle_inbound(db_c, cfg_c, q_c, msg).await
+                                        {
                                             eprintln!("Telegram inbound error: {e}");
                                         }
                                     });

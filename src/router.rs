@@ -17,7 +17,12 @@ pub struct ChannelQueues {
 }
 
 impl ChannelQueues {
-    pub fn lock_for(&self, tenant_id: &str, channel_id: &str, peer_id: &str) -> Arc<AsyncMutex<()>> {
+    pub fn lock_for(
+        &self,
+        tenant_id: &str,
+        channel_id: &str,
+        peer_id: &str,
+    ) -> Arc<AsyncMutex<()>> {
         let key = format!("{tenant_id}:{channel_id}:{peer_id}");
         let mut map = self.locks.lock().unwrap();
         map.entry(key)
@@ -85,13 +90,19 @@ pub fn parse_control(text: &str) -> Option<ControlCommand> {
             }
         }
     }
-    if let Some(id) = trimmed.strip_prefix("approve ").or_else(|| trimmed.strip_prefix("Approve ")) {
+    if let Some(id) = trimmed
+        .strip_prefix("approve ")
+        .or_else(|| trimmed.strip_prefix("Approve "))
+    {
         let id = id.trim();
         if !id.is_empty() && !id.contains(' ') {
             return Some(ControlCommand::Approve(Some(id.to_string())));
         }
     }
-    if let Some(id) = trimmed.strip_prefix("deny ").or_else(|| trimmed.strip_prefix("Deny ")) {
+    if let Some(id) = trimmed
+        .strip_prefix("deny ")
+        .or_else(|| trimmed.strip_prefix("Deny "))
+    {
         let id = id.trim();
         if !id.is_empty() && !id.contains(' ') {
             return Some(ControlCommand::Deny(Some(id.to_string())));
@@ -102,7 +113,7 @@ pub fn parse_control(text: &str) -> Option<ControlCommand> {
 
 #[derive(Debug, Clone)]
 pub enum RouteChoice {
-    Existing(ThreadRow),
+    Existing(Box<ThreadRow>),
     New { title: String, message: String },
 }
 
@@ -131,30 +142,33 @@ pub async fn handle_inbound(
 
     // 1. Deterministic controls (no model call needed)
     if let Some(cmd) = parse_control(&msg.text) {
-        if let Some(reply) = execute_control(&db, &cfg, &tenant, &kageha, &msg, &threads, cmd).await? {
+        if let Some(reply) =
+            execute_control(&db, &cfg, &tenant, &kageha, &msg, &threads, cmd).await?
+        {
             enqueue_reply(&db, &cfg, &tenant, &msg, None, &reply)?;
             return Ok(reply);
         }
     }
 
     // 2. Choose thread: quoted reply -> active approval/question -> single active or `/api/decide`
-    let (thread, prompt_text) = match choose_thread(&db, &cfg, &tenant, &kageha, &msg, &threads).await? {
-        RouteChoice::Existing(t) => (t, msg.text.clone()),
-        RouteChoice::New { title, message } => {
-            let session_id = kageha.create_session(None).await?;
-            let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
-            let created = db::create_thread(
-                &conn,
-                &tenant.id,
-                &msg.channel_id,
-                &msg.peer_id,
-                &session_id,
-                &title,
-            )
-            .map_err(|e| e.to_string())?;
-            (created, message)
-        }
-    };
+    let (thread, prompt_text) =
+        match choose_thread(&db, &cfg, &tenant, &kageha, &msg, &threads).await? {
+            RouteChoice::Existing(t) => (*t, msg.text.clone()),
+            RouteChoice::New { title, message } => {
+                let session_id = kageha.create_session(None).await?;
+                let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
+                let created = db::create_thread(
+                    &conn,
+                    &tenant.id,
+                    &msg.channel_id,
+                    &msg.peer_id,
+                    &session_id,
+                    &title,
+                )
+                .map_err(|e| e.to_string())?;
+                (created, message)
+            }
+        };
 
     {
         let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
@@ -215,8 +229,12 @@ async fn execute_control(
             };
             let _ = kageha.cancel_chat(&t.kageha_session_id).await;
             let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
-            db::update_thread_state(&conn, &t.id, "paused", None, None).map_err(|e| e.to_string())?;
-            Ok(Some(format!("Paused \"{}\". Say \"resume\" whenever you want to continue.", display_title(t))))
+            db::update_thread_state(&conn, &t.id, "paused", None, None)
+                .map_err(|e| e.to_string())?;
+            Ok(Some(format!(
+                "Paused \"{}\". Say \"resume\" whenever you want to continue.",
+                display_title(t)
+            )))
         }
         ControlCommand::Resume => {
             let target = threads.iter().find(|t| t.state == "paused").or(focused);
@@ -225,7 +243,8 @@ async fn execute_control(
             };
             {
                 let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
-                db::update_thread_state(&conn, &t.id, "active", None, None).map_err(|e| e.to_string())?;
+                db::update_thread_state(&conn, &t.id, "active", None, None)
+                    .map_err(|e| e.to_string())?;
             }
             Ok(Some(format!("Resumed \"{}\". Send your next instruction or ask me to pick up where we left off.", display_title(t))))
         }
@@ -235,12 +254,16 @@ async fn execute_control(
                 .filter(|t| matches!(t.state.as_str(), "working" | "waiting" | "paused"))
                 .collect();
             if active.is_empty() {
-                return Ok(Some("All clear — nothing is running or waiting right now.".into()));
+                return Ok(Some(
+                    "All clear — nothing is running or waiting right now.".into(),
+                ));
             }
             let lines: Vec<String> = active
                 .iter()
                 .map(|t| match t.waiting_for.as_deref() {
-                    Some(w) if !w.is_empty() => format!("• {} ({}, waiting: {})", display_title(t), t.state, w),
+                    Some(w) if !w.is_empty() => {
+                        format!("• {} ({}, waiting: {})", display_title(t), t.state, w)
+                    }
                     _ => format!("• {} ({})", display_title(t), t.state),
                 })
                 .collect();
@@ -268,9 +291,18 @@ async fn execute_control(
         ControlCommand::NewTopic(None) => {
             let session_id = kageha.create_session(None).await?;
             let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
-            db::create_thread(&conn, &tenant.id, &msg.channel_id, &msg.peer_id, &session_id, "New topic")
-                .map_err(|e| e.to_string())?;
-            Ok(Some("Started a fresh topic. What would you like to work on?".into()))
+            db::create_thread(
+                &conn,
+                &tenant.id,
+                &msg.channel_id,
+                &msg.peer_id,
+                &session_id,
+                "New topic",
+            )
+            .map_err(|e| e.to_string())?;
+            Ok(Some(
+                "Started a fresh topic. What would you like to work on?".into(),
+            ))
         }
         ControlCommand::NewTopic(Some(_)) => {
             // Let choose_thread create the fresh topic and forward the message to Kageha
@@ -295,7 +327,13 @@ async fn execute_control(
             }
             let lines: Vec<String> = rows
                 .iter()
-                .map(|(_, title, due)| format!("• {} — {}", title, format_local_time(*due, &tenant.timezone)))
+                .map(|(_, title, due)| {
+                    format!(
+                        "• {} — {}",
+                        title,
+                        format_local_time(*due, &tenant.timezone)
+                    )
+                })
                 .collect();
             Ok(Some(format!("Pending reminders:\n{}", lines.join("\n"))))
         }
@@ -312,35 +350,38 @@ async fn execute_control(
             if changed == 0 {
                 Ok(Some(format!("No pending reminder matched \"{query}\".")))
             } else {
-                Ok(Some(format!("Cancelled {changed} reminder(s) matching \"{query}\".")))
+                Ok(Some(format!(
+                    "Cancelled {changed} reminder(s) matching \"{query}\"."
+                )))
             }
         }
-        ControlCommand::ListSchedules => {
-            match kageha.list_schedules().await {
-                Ok(v) => {
-                    let items = v["schedules"]
-                        .as_array()
-                        .or_else(|| v.as_array())
-                        .cloned()
-                        .unwrap_or_default();
-                    if items.is_empty() {
-                        Ok(Some("No recurring Kageha schedules are active.".into()))
-                    } else {
-                        let lines: Vec<String> = items
-                            .iter()
-                            .take(15)
-                            .map(|s| {
-                                let name = s["name"].as_str().or_else(|| s["id"].as_str()).unwrap_or("schedule");
-                                let active = s["active"].as_bool().unwrap_or(true);
-                                format!("• {} ({})", name, if active { "active" } else { "paused" })
-                            })
-                            .collect();
-                        Ok(Some(format!("Schedules:\n{}", lines.join("\n"))))
-                    }
+        ControlCommand::ListSchedules => match kageha.list_schedules().await {
+            Ok(v) => {
+                let items = v["schedules"]
+                    .as_array()
+                    .or_else(|| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                if items.is_empty() {
+                    Ok(Some("No recurring Kageha schedules are active.".into()))
+                } else {
+                    let lines: Vec<String> = items
+                        .iter()
+                        .take(15)
+                        .map(|s| {
+                            let name = s["name"]
+                                .as_str()
+                                .or_else(|| s["id"].as_str())
+                                .unwrap_or("schedule");
+                            let active = s["active"].as_bool().unwrap_or(true);
+                            format!("• {} ({})", name, if active { "active" } else { "paused" })
+                        })
+                        .collect();
+                    Ok(Some(format!("Schedules:\n{}", lines.join("\n"))))
                 }
-                Err(e) => Ok(Some(format!("Couldn't fetch schedules from Kageha: {e}"))),
             }
-        }
+            Err(e) => Ok(Some(format!("Couldn't fetch schedules from Kageha: {e}"))),
+        },
         ControlCommand::Approve(explicit_id) => {
             handle_approval_control(db, cfg, threads, kageha, true, explicit_id).await
         }
@@ -361,7 +402,12 @@ async fn handle_approval_control(
     let focused = threads.first();
     let Some(t) = threads
         .iter()
-        .find(|t| t.waiting_for.as_deref().map(|w| w.starts_with("approval:")).unwrap_or(false))
+        .find(|t| {
+            t.waiting_for
+                .as_deref()
+                .map(|w| w.starts_with("approval:"))
+                .unwrap_or(false)
+        })
         .or(focused)
     else {
         return Ok(Some("There is no pending approval right now.".into()));
@@ -373,14 +419,17 @@ async fn handle_approval_control(
             .map(str::to_string)
     });
     let Some(id) = approval_id else {
-        return Ok(Some("No pending approval ID found on the current topic.".into()));
+        return Ok(Some(
+            "No pending approval ID found on the current topic.".into(),
+        ));
     };
     let decision = if is_approve { "approve" } else { "deny" };
-    kageha.submit_approval(&id, decision, Some(&t.kageha_session_id)).await?;
+    kageha
+        .submit_approval(&id, decision, Some(&t.kageha_session_id))
+        .await?;
     {
         let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
-        db::update_thread_state(&conn, &t.id, "working", None, None)
-            .map_err(|e| e.to_string())?;
+        db::update_thread_state(&conn, &t.id, "working", None, None).map_err(|e| e.to_string())?;
     }
     Ok(Some(if is_approve {
         "Approved — continuing the task.".into()
@@ -412,7 +461,7 @@ async fn choose_thread(
             db::find_thread_by_external_msg(&conn, &tenant.id, &msg.channel_id, reply_to)
                 .map_err(|e| e.to_string())?
         {
-            return Ok(RouteChoice::Existing(found));
+            return Ok(RouteChoice::Existing(Box::new(found)));
         }
     }
 
@@ -433,14 +482,19 @@ async fn choose_thread(
         let target = waiting[0];
         // 5-second clock-skew tolerance so a message sent before the question arrived isn't misbound
         if msg.received_at + 5_000 >= target.updated_at {
-            return Ok(RouteChoice::Existing(target.clone()));
+            return Ok(RouteChoice::Existing(Box::new(target.clone())));
         }
     }
 
     // 4. Single active/recent thread -> keep it simple unless classifier is useful
     let candidates: Vec<&ThreadRow> = threads
         .iter()
-        .filter(|t| matches!(t.state.as_str(), "active" | "working" | "waiting" | "paused"))
+        .filter(|t| {
+            matches!(
+                t.state.as_str(),
+                "active" | "working" | "waiting" | "paused"
+            )
+        })
         .take(6)
         .collect();
 
@@ -482,7 +536,14 @@ async fn choose_thread(
     });
 
     if let Ok(resp) = kageha
-        .decide("route", instructions, input, schema, &cfg.channel_models, 3000)
+        .decide(
+            "route",
+            instructions,
+            input,
+            schema,
+            &cfg.channel_models,
+            3000,
+        )
         .await
     {
         if resp.status == "ok" {
@@ -502,7 +563,7 @@ async fn choose_thread(
                     Some("continue") => {
                         if let Some(tid) = val["thread_id"].as_str() {
                             if let Some(found) = candidates.iter().find(|t| t.id == tid) {
-                                return Ok(RouteChoice::Existing((*found).clone()));
+                                return Ok(RouteChoice::Existing(Box::new((*found).clone())));
                             }
                         }
                     }
@@ -513,7 +574,7 @@ async fn choose_thread(
     }
 
     // Safe fallback if classifier is unavailable: continue most recent active topic
-    Ok(RouteChoice::Existing(candidates[0].clone()))
+    Ok(RouteChoice::Existing(Box::new(candidates[0].clone())))
 }
 
 pub fn enqueue_reply(
@@ -557,10 +618,7 @@ pub fn enqueue_reply(
 }
 
 pub fn summarize_title(text: &str) -> String {
-    let cleaned: String = text
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
+    let cleaned: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let title: String = cleaned.chars().take(48).collect();
     if title.is_empty() {
         "Conversation".into()
@@ -601,7 +659,10 @@ mod tests {
         assert_eq!(parse_control("stop"), Some(ControlCommand::Stop));
         assert_eq!(parse_control("Pause"), Some(ControlCommand::Pause));
         assert_eq!(parse_control("resume"), Some(ControlCommand::Resume));
-        assert_eq!(parse_control("what's running"), Some(ControlCommand::Status));
+        assert_eq!(
+            parse_control("what's running"),
+            Some(ControlCommand::Status)
+        );
         assert_eq!(parse_control("more"), Some(ControlCommand::More));
         assert_eq!(
             parse_control("new topic: plan Tokyo trip"),
@@ -611,7 +672,10 @@ mod tests {
             parse_control("cancel reminder dentist"),
             Some(ControlCommand::CancelReminder("dentist".into()))
         );
-        assert_eq!(parse_control("approve"), Some(ControlCommand::Approve(None)));
+        assert_eq!(
+            parse_control("approve"),
+            Some(ControlCommand::Approve(None))
+        );
         assert_eq!(parse_control("book dinner at 7pm"), None);
     }
 }

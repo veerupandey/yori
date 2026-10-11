@@ -39,7 +39,8 @@ pub fn spawn_outbox_dispatcher(db: Db, cfg: Arc<Config>) {
         loop {
             let batch = {
                 if let Ok(conn) = db.lock() {
-                    let rows = outbound_gate::claim_due_outbox(&conn, None, None, 20).unwrap_or_default();
+                    let rows =
+                        outbound_gate::claim_due_outbox(&conn, None, None, 20).unwrap_or_default();
                     let mut active = Vec::new();
                     for row in rows {
                         if row.channel_id == "mac_imessage" && !local_mac_send {
@@ -65,8 +66,16 @@ pub fn spawn_outbox_dispatcher(db: Db, cfg: Arc<Config>) {
                             let _ = outbound_gate::mark_sent(&conn, &row);
                         }
                         Err(err) => {
-                            eprintln!("Outbox dispatch failed ({} / {}): {}", row.channel_id, row.id, err);
-                            let _ = outbound_gate::mark_retry_or_fail(&conn, &row.id, row.attempts, &err);
+                            eprintln!(
+                                "Outbox dispatch failed ({} / {}): {}",
+                                row.channel_id, row.id, err
+                            );
+                            let _ = outbound_gate::mark_retry_or_fail(
+                                &conn,
+                                &row.id,
+                                row.attempts,
+                                &err,
+                            );
                         }
                     }
                 }
@@ -82,10 +91,18 @@ async fn dispatch_one(http: &reqwest::Client, cfg: &Config, row: &OutboxRow) -> 
     match row.channel_id.as_str() {
         "telegram" => telegram::send(http, &cfg.telegram, &row.peer_id, &row.body, &media).await,
         "linq" => linq::send(http, &cfg.linq, &row.peer_id, &row.body, &media).await,
-        "twilio_sms" => twilio::send(http, &cfg.twilio, false, &row.peer_id, &row.body, &media).await,
-        "twilio_whatsapp" => twilio::send(http, &cfg.twilio, true, &row.peer_id, &row.body, &media).await,
-        "whatsapp_qr" => whatsapp_qr::send(http, &cfg.whatsapp_qr, &row.peer_id, &row.body, &media).await,
-        "mac_imessage" => mac_messages::send_local_applescript(&row.peer_id, &row.body, &media).await,
+        "twilio_sms" => {
+            twilio::send(http, &cfg.twilio, false, &row.peer_id, &row.body, &media).await
+        }
+        "twilio_whatsapp" => {
+            twilio::send(http, &cfg.twilio, true, &row.peer_id, &row.body, &media).await
+        }
+        "whatsapp_qr" => {
+            whatsapp_qr::send(http, &cfg.whatsapp_qr, &row.peer_id, &row.body, &media).await
+        }
+        "mac_imessage" => {
+            mac_messages::send_local_applescript(&row.peer_id, &row.body, &media).await
+        }
         "desk" => Ok(()), // Owner Desk reads directly from messages/outbox
         other => Err(format!("Unsupported channel adapter: {other}")),
     }

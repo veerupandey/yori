@@ -30,12 +30,14 @@ async fn main() {
             }
         }
         "mac-bridge" => {
-            let hub_url = std::env::var("YORI_HUB_URL")
-                .unwrap_or_else(|_| "http://127.0.0.1:4141".into());
+            let hub_url =
+                std::env::var("YORI_HUB_URL").unwrap_or_else(|_| "http://127.0.0.1:4141".into());
             let token = match std::env::var("YORI_BRIDGE_TOKEN") {
                 Ok(t) if !t.trim().is_empty() => t,
                 _ => {
-                    eprintln!("YORI_BRIDGE_TOKEN is required (issue one via POST /api/hub/bridge/token)");
+                    eprintln!(
+                        "YORI_BRIDGE_TOKEN is required (issue one via POST /api/hub/bridge/token)"
+                    );
                     std::process::exit(1);
                 }
             };
@@ -49,10 +51,16 @@ async fn main() {
         }
         "doctor" => run_doctor().await,
         "version" | "--version" | "-V" => {
-            println!("yori {} ({})", env!("CARGO_PKG_VERSION"), env!("YORI_GIT_SHA"));
+            println!(
+                "yori {} ({})",
+                env!("CARGO_PKG_VERSION"),
+                env!("YORI_GIT_SHA")
+            );
         }
         other => {
-            eprintln!("Usage: yori [serve | mac-bridge | doctor | version]\nUnknown command: {other}");
+            eprintln!(
+                "Usage: yori [serve | mac-bridge | doctor | version]\nUnknown command: {other}"
+            );
             std::process::exit(2);
         }
     }
@@ -81,10 +89,16 @@ async fn run_serve() -> Result<(), String> {
             supervisor = Some(sup);
             pair
         } else {
-            ("http://127.0.0.1:8787".to_string(), cfg.kageha_token.clone().unwrap_or_default())
+            (
+                "http://127.0.0.1:8787".to_string(),
+                cfg.kageha_token.clone().unwrap_or_default(),
+            )
         }
     } else {
-        ("http://127.0.0.1:8787".to_string(), cfg.kageha_token.clone().unwrap_or_default())
+        (
+            "http://127.0.0.1:8787".to_string(),
+            cfg.kageha_token.clone().unwrap_or_default(),
+        )
     };
 
     let db = db::open(&cfg.db_path()).map_err(|e| e.to_string())?;
@@ -155,7 +169,9 @@ async fn shutdown_signal() {
     };
     #[cfg(unix)]
     let terminate = async {
-        if let Ok(mut sig) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
             sig.recv().await;
         } else {
             std::future::pending::<()>().await;
@@ -171,13 +187,20 @@ async fn shutdown_signal() {
 
 async fn run_doctor() {
     let cfg = Config::from_env();
-    println!("Yori Doctor ({} / {})", env!("CARGO_PKG_VERSION"), env!("YORI_GIT_SHA"));
+    println!(
+        "Yori Doctor ({} / {})",
+        env!("CARGO_PKG_VERSION"),
+        env!("YORI_GIT_SHA")
+    );
     println!("  Mode:          {:?}", cfg.mode);
     println!("  Bind:          {}", cfg.bind);
     println!("  Public URL:    {}", cfg.public_url);
     println!("  Data Dir:      {}", cfg.data_dir.display());
     println!("  Timezone:      {}", cfg.timezone);
-    println!("  Quiet Hours:   {:02}:00 - {:02}:00", cfg.quiet_start_hour, cfg.quiet_end_hour);
+    println!(
+        "  Quiet Hours:   {:02}:00 - {:02}:00",
+        cfg.quiet_start_hour, cfg.quiet_end_hour
+    );
     let url = cfg.kageha_url.as_deref().unwrap_or("http://127.0.0.1:8787");
     let client = KagehaClient::new(url, cfg.kageha_token.as_deref().unwrap_or(""));
     match client.health_check().await {
@@ -186,10 +209,38 @@ async fn run_doctor() {
     }
     println!("  Channels:");
     println!("    - Mac Messages:    ready (via `yori mac-bridge`)");
-    println!("    - Linq iMessage:   {}", if cfg.linq.api_token.is_some() { "configured" } else { "unconfigured" });
-    println!("    - Telegram:        {}", if cfg.telegram.bot_token.is_some() { "configured" } else { "unconfigured" });
-    println!("    - Twilio SMS/WA:   {}", if cfg.twilio.account_sid.is_some() { "configured" } else { "unconfigured" });
-    println!("    - WhatsApp QR:     {}", if cfg.whatsapp_qr.enabled { "enabled" } else { "disabled" });
+    println!(
+        "    - Linq iMessage:   {}",
+        if cfg.linq.api_token.is_some() {
+            "configured"
+        } else {
+            "unconfigured"
+        }
+    );
+    println!(
+        "    - Telegram:        {}",
+        if cfg.telegram.bot_token.is_some() {
+            "configured"
+        } else {
+            "unconfigured"
+        }
+    );
+    println!(
+        "    - Twilio SMS/WA:   {}",
+        if cfg.twilio.account_sid.is_some() {
+            "configured"
+        } else {
+            "unconfigured"
+        }
+    );
+    println!(
+        "    - WhatsApp QR:     {}",
+        if cfg.whatsapp_qr.enabled {
+            "enabled"
+        } else {
+            "disabled"
+        }
+    );
 }
 
 #[cfg(test)]
@@ -247,7 +298,7 @@ mod integration_tests {
             )
             .route(
                 "/api/owner-profile",
-                get(|| async { axum::Json(json!({"profile": {"name": "Rakesh"}})) }),
+                get(|| async { axum::Json(json!({"profile": {"name": "Alex"}})) }),
             );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -279,7 +330,9 @@ mod integration_tests {
             media: vec![],
             received_at: db::now_ms(),
         };
-        let reply = router::handle_inbound(db.clone(), cfg.clone(), queues.clone(), msg).await.unwrap();
+        let reply = router::handle_inbound(db.clone(), cfg.clone(), queues.clone(), msg)
+            .await
+            .unwrap();
         assert_eq!(reply, "Echo from Kageha: Hello Yori");
 
         // 2. Approval surfacing and deterministic "approve" control command
@@ -293,7 +346,9 @@ mod integration_tests {
             media: vec![],
             received_at: db::now_ms(),
         };
-        let approval_prompt = router::handle_inbound(db.clone(), cfg.clone(), queues.clone(), msg2).await.unwrap();
+        let approval_prompt = router::handle_inbound(db.clone(), cfg.clone(), queues.clone(), msg2)
+            .await
+            .unwrap();
         assert!(approval_prompt.contains("Approval needed: Send email to Alex?"));
         assert!(approval_prompt.contains("focus=approval"));
 
@@ -307,7 +362,9 @@ mod integration_tests {
             media: vec![],
             received_at: db::now_ms(),
         };
-        let approved = router::handle_inbound(db.clone(), cfg.clone(), queues.clone(), approve_msg).await.unwrap();
+        let approved = router::handle_inbound(db.clone(), cfg.clone(), queues.clone(), approve_msg)
+            .await
+            .unwrap();
         assert!(approved.contains("Approved"));
 
         // 3. HTTP health & authenticated Owner Desk overview + profile proxy
@@ -325,7 +382,14 @@ mod integration_tests {
             axum::serve(listener, app).await.unwrap();
         });
         let client = reqwest::Client::new();
-        let health: Value = client.get(format!("http://{addr}/health")).send().await.unwrap().json().await.unwrap();
+        let health: Value = client
+            .get(format!("http://{addr}/health"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
         assert_eq!(health["ok"], true);
         assert_eq!(health["service"], "yori");
         assert_eq!(health["kageha_reachable"], true);
@@ -339,7 +403,7 @@ mod integration_tests {
             .json()
             .await
             .unwrap();
-        assert_eq!(profile["profile"]["name"], "Rakesh");
+        assert_eq!(profile["profile"]["name"], "Alex");
 
         // 4. Embedded Owner Desk PWA HTML is served cleanly
         let desk_html = client
@@ -458,7 +522,10 @@ mod integration_tests {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        assert!(!pulled_id.is_empty(), "Mac bridge outbox should receive reply");
+        assert!(
+            !pulled_id.is_empty(),
+            "Mac bridge outbox should receive reply"
+        );
 
         let ack = client
             .post(format!("http://{addr}/api/hub/bridge/ack"))

@@ -1,7 +1,9 @@
 use crate::config::Config;
 use crate::db::{self, Db, EventFollowRow, ReminderRow, Tenant};
 use crate::kageha::KagehaClient;
-use crate::outbound_gate::{self, MessageCategory, OutboundRequest, EXPIRED_PROACTIVE_MS, STALE_REMINDER_MS};
+use crate::outbound_gate::{
+    self, MessageCategory, OutboundRequest, EXPIRED_PROACTIVE_MS, STALE_REMINDER_MS,
+};
 use crate::router::format_local_time;
 use jiff::civil::DateTime;
 use jiff::tz::TimeZone;
@@ -67,7 +69,11 @@ pub fn parse_ics_events(ics: &str, fallback_tz: &str) -> Vec<ParsedIcsEvent> {
                     if !excluded {
                         out.push(ParsedIcsEvent {
                             uid: uid.clone(),
-                            title: if title.is_empty() { "Calendar event".into() } else { title.clone() },
+                            title: if title.is_empty() {
+                                "Calendar event".into()
+                            } else {
+                                title.clone()
+                            },
                             start_at,
                             timezone: effective_tz,
                             location: location.clone(),
@@ -103,7 +109,10 @@ pub fn parse_ics_events(ics: &str, fallback_tz: &str) -> Vec<ParsedIcsEvent> {
             "DTSTART" => {
                 dtstart_raw = val.trim().to_string();
                 for param in key_segments {
-                    if let Some(z) = param.strip_prefix("TZID=").or_else(|| param.strip_prefix("tzid=")) {
+                    if let Some(z) = param
+                        .strip_prefix("TZID=")
+                        .or_else(|| param.strip_prefix("tzid="))
+                    {
                         tzid = Some(z.trim().to_string());
                     }
                 }
@@ -252,7 +261,10 @@ pub fn process_due_reminders(
         };
         let overdue = now_millis - rem.due_at;
         if overdue > EXPIRED_PROACTIVE_MS {
-            conn.execute("UPDATE reminders SET status='missed' WHERE id=?1", [&rem.id])?;
+            conn.execute(
+                "UPDATE reminders SET status='missed' WHERE id=?1",
+                [&rem.id],
+            )?;
             continue;
         }
         let (next_status, body, dedupe) = if overdue > STALE_REMINDER_MS {
@@ -351,7 +363,10 @@ pub fn process_due_events(
         let when = format_local_time(ev.start_at, &ev.timezone);
         let (body, dedupe) = if overdue > 0 {
             (
-                format!("Missed event alert: {}{} (started {})", ev.title, loc_suffix, when),
+                format!(
+                    "Missed event alert: {}{} (started {})",
+                    ev.title, loc_suffix, when
+                ),
                 format!("event:{}:missed:{}", ev.id, ev.start_at),
             )
         } else {
@@ -403,7 +418,12 @@ pub fn process_daily_digests(
         if zoned.hour() as u8 != target_hour {
             continue;
         }
-        let date_key = format!("{:04}-{:02}-{:02}", zoned.year(), zoned.month(), zoned.day());
+        let date_key = format!(
+            "{:04}-{:02}-{:02}",
+            zoned.year(),
+            zoned.month(),
+            zoned.day()
+        );
         let dedupe = format!("digest:{}:{}", tenant.id, date_key);
 
         let pending_reminders: i64 = conn.query_row(
@@ -483,8 +503,12 @@ async fn poll_kageha_schedules(db: &Db, cfg: &Config) {
         let now = db::now_ms();
         for item in items {
             let sid = item["id"].as_str().unwrap_or("");
-            let last_run = item["last_run_at"].as_i64().or_else(|| item["due_ms"].as_i64());
-            let summary = item["last_result"].as_str().or_else(|| item["last_summary"].as_str());
+            let last_run = item["last_run_at"]
+                .as_i64()
+                .or_else(|| item["due_ms"].as_i64());
+            let summary = item["last_result"]
+                .as_str()
+                .or_else(|| item["last_summary"].as_str());
             let (Some(due_at), Some(text)) = (last_run, summary) else {
                 continue;
             };
@@ -539,7 +563,7 @@ pub fn spawn_proactive_loop(db: Db, cfg: Arc<Config>) {
                 let _ = process_due_events(&conn, &cfg, now);
                 let _ = process_daily_digests(&conn, &cfg, now);
             }
-            if tick % 4 == 0 {
+            if tick.is_multiple_of(4) {
                 poll_kageha_schedules(&db, &cfg).await;
             }
             tick = tick.wrapping_add(1);
@@ -575,7 +599,10 @@ END:VCALENDAR";
         assert_eq!(events[0].title, "Dentist checkup");
         assert_eq!(events[0].location.as_deref(), Some("Queen St Dental"));
         // 2026-07-15 14:30 EDT == 18:30 UTC
-        let expected = "2026-07-15T18:30:00Z".parse::<Timestamp>().unwrap().as_millisecond();
+        let expected = "2026-07-15T18:30:00Z"
+            .parse::<Timestamp>()
+            .unwrap()
+            .as_millisecond();
         assert_eq!(events[0].start_at, expected);
     }
 
@@ -586,9 +613,21 @@ END:VCALENDAR";
         let cfg = Config::from_env();
         db::ensure_default_tenant(&conn, "http://127.0.0.1:8787", "", "UTC", 22, 8).unwrap();
 
-        let noon = "2026-07-01T14:00:00Z".parse::<Timestamp>().unwrap().as_millisecond();
+        let noon = "2026-07-01T14:00:00Z"
+            .parse::<Timestamp>()
+            .unwrap()
+            .as_millisecond();
         let due_3h_ago = noon - 3 * 60 * 60 * 1000;
-        create_reminder(&conn, "default", "telegram", "42", None, "Take vitamins", due_3h_ago).unwrap();
+        create_reminder(
+            &conn,
+            "default",
+            "telegram",
+            "42",
+            None,
+            "Take vitamins",
+            due_3h_ago,
+        )
+        .unwrap();
 
         let count = process_due_reminders(&conn, &cfg, noon).unwrap();
         assert_eq!(count, 1);

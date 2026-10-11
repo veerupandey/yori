@@ -1,5 +1,5 @@
-/// Phone-friendly message renderer: clean markdown stripping, char-boundary safe chunking,
-/// and bounded delivery with `"Want the rest?"` continuation.
+//! Phone-friendly message renderer: clean markdown stripping, char-boundary safe chunking,
+//! and bounded delivery with `"Want the rest?"` continuation.
 
 pub const DEFAULT_CHUNK_CHARS: usize = 900;
 pub const MAX_IMMEDIATE_CHUNKS: usize = 3;
@@ -137,7 +137,12 @@ mod tests {
     #[test]
     fn chunks_unicode_safely_and_offers_remainder() {
         let long = (0..12)
-            .map(|i| format!("Section {i}: café résumé 日本語 ✨ {}", "detail ".repeat(25)))
+            .map(|i| {
+                format!(
+                    "Section {i}: café résumé 日本語 ✨ {}",
+                    "detail ".repeat(25)
+                )
+            })
             .collect::<Vec<_>>()
             .join("\n\n");
         let rendered = render_with_limits(&long, 200, 2);

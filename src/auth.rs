@@ -78,10 +78,7 @@ pub fn verify_and_slide_session(
         "UPDATE auth_sessions SET last_seen_at=?1, expires_at=?2 WHERE token_hash=?3",
         params![now, now + SESSION_TTL_MS, &hash],
     );
-    Ok(Some(SessionAuth {
-        tenant_id,
-        role,
-    }))
+    Ok(Some(SessionAuth { tenant_id, role }))
 }
 
 pub fn sign_magic_token(secret: &str, tenant_id: &str, now: i64) -> String {
@@ -179,7 +176,12 @@ pub fn parse_cookie<'a>(cookie_header: &'a str, name: &str) -> Option<&'a str> {
     None
 }
 
-pub fn verify_linq_signature(secret: &str, timestamp: &str, body: &[u8], signature_hex: &str) -> bool {
+pub fn verify_linq_signature(
+    secret: &str,
+    timestamp: &str,
+    body: &[u8],
+    signature_hex: &str,
+) -> bool {
     let mut mac = match HmacSha256::new_from_slice(secret.as_bytes()) {
         Ok(m) => m,
         Err(_) => return false,
@@ -237,7 +239,10 @@ mod tests {
 
         let now = now_ms();
         let magic = sign_magic_token("super-secret", "default", now);
-        assert_eq!(verify_magic_token("super-secret", &magic, now + 1000).as_deref(), Some("default"));
+        assert_eq!(
+            verify_magic_token("super-secret", &magic, now + 1000).as_deref(),
+            Some("default")
+        );
         assert!(verify_magic_token("wrong", &magic, now + 1000).is_none());
         assert!(verify_magic_token("super-secret", &magic, now + MAGIC_LINK_TTL_MS + 1).is_none());
 
@@ -254,23 +259,49 @@ mod tests {
         db::ensure_default_tenant(&conn, "http://127.0.0.1:8787", "", "UTC", 22, 8).unwrap();
 
         let code = create_invite(&conn, "default", 60_000).unwrap();
-        assert_eq!(redeem_invite(&conn, &code).unwrap().as_deref(), Some("default"));
+        assert_eq!(
+            redeem_invite(&conn, &code).unwrap().as_deref(),
+            Some("default")
+        );
         assert!(redeem_invite(&conn, &code).unwrap().is_none());
 
         // Linq HMAC-SHA256
         let mut mac = HmacSha256::new_from_slice(b"linq-sec").unwrap();
         mac.update(b"1700000000.{\"hello\":1}");
         let sig = hex::encode(mac.finalize().into_bytes());
-        assert!(verify_linq_signature("linq-sec", "1700000000", br#"{"hello":1}"#, &sig));
-        assert!(!verify_linq_signature("linq-sec", "1700000000", br#"{"hello":2}"#, &sig));
+        assert!(verify_linq_signature(
+            "linq-sec",
+            "1700000000",
+            br#"{"hello":1}"#,
+            &sig
+        ));
+        assert!(!verify_linq_signature(
+            "linq-sec",
+            "1700000000",
+            br#"{"hello":2}"#,
+            &sig
+        ));
 
         // Twilio HMAC-SHA1
-        let params = vec![("Body".to_string(), "Hi".to_string()), ("From".to_string(), "+1555".to_string())];
+        let params = vec![
+            ("Body".to_string(), "Hi".to_string()),
+            ("From".to_string(), "+1555".to_string()),
+        ];
         let mut tmac = HmacSha1::new_from_slice(b"tw-auth").unwrap();
         tmac.update(b"https://yori.example/hooks/twilio/smsBodyHiFrom+1555");
         let tsig = base64::engine::general_purpose::STANDARD.encode(tmac.finalize().into_bytes());
-        assert!(verify_twilio_signature("tw-auth", "https://yori.example/hooks/twilio/sms", &params, &tsig));
-        assert!(!verify_twilio_signature("tw-auth", "https://yori.example/hooks/twilio/sms", &params, "bad"));
+        assert!(verify_twilio_signature(
+            "tw-auth",
+            "https://yori.example/hooks/twilio/sms",
+            &params,
+            &tsig
+        ));
+        assert!(!verify_twilio_signature(
+            "tw-auth",
+            "https://yori.example/hooks/twilio/sms",
+            &params,
+            "bad"
+        ));
 
         // Telegram secret token
         assert!(verify_telegram_secret("tg-sec", Some("tg-sec")));

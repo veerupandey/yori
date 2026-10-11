@@ -363,7 +363,10 @@ pub fn list_threads_for_peer(
          ORDER BY updated_at DESC
          LIMIT ?4",
     )?;
-    let rows = stmt.query_map(params![tenant_id, channel_id, peer_id, limit as i64], map_thread)?;
+    let rows = stmt.query_map(
+        params![tenant_id, channel_id, peer_id, limit as i64],
+        map_thread,
+    )?;
     rows.collect()
 }
 
@@ -450,6 +453,7 @@ pub fn update_thread_state(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn record_message(
     conn: &Connection,
     tenant_id: &str,

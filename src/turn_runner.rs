@@ -82,7 +82,10 @@ pub async fn run_turn(
                 if let Some(seq) = ev["sequence"].as_i64().or_else(|| ev["seq"].as_i64()) {
                     after = after.max(seq);
                 }
-                let kind = ev["kind"].as_str().or_else(|| ev["type"].as_str()).unwrap_or("");
+                let kind = ev["kind"]
+                    .as_str()
+                    .or_else(|| ev["type"].as_str())
+                    .unwrap_or("");
                 let payload = ev.get("payload").unwrap_or(ev);
                 match kind {
                     "done" | "assistant_message" | "answer" | "final" | "turn_completed" => {
@@ -103,7 +106,9 @@ pub async fn run_turn(
                         }
                     }
                     "assistant_narrative" => {
-                        if let Some(text) = payload["text"].as_str().filter(|s| !s.trim().is_empty()) {
+                        if let Some(text) =
+                            payload["text"].as_str().filter(|s| !s.trim().is_empty())
+                        {
                             narrative_chunks.push(text.to_string());
                         }
                     }
@@ -123,12 +128,24 @@ pub async fn run_turn(
                             .or_else(|| payload["content"].as_str())
                             .or_else(|| ev["question"].as_str())
                             .unwrap_or("I need a quick answer to continue.");
-                        let link = desk_link(&cfg.public_url, &thread.kageha_session_id, turn_id.as_deref(), "question", None);
+                        let link = desk_link(
+                            &cfg.public_url,
+                            &thread.kageha_session_id,
+                            turn_id.as_deref(),
+                            "question",
+                            None,
+                        );
                         let body = format!("{q}\n\nReply here or open Owner Desk: {link}");
                         {
                             let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
-                            db::update_thread_state(&conn, &thread.id, "waiting", Some("question"), turn_id.as_deref())
-                                .map_err(|e| e.to_string())?;
+                            db::update_thread_state(
+                                &conn,
+                                &thread.id,
+                                "waiting",
+                                Some("question"),
+                                turn_id.as_deref(),
+                            )
+                            .map_err(|e| e.to_string())?;
                             let _ = outbound_gate::enqueue_gated(
                                 &conn,
                                 &OutboundRequest {
@@ -227,8 +244,14 @@ pub async fn run_turn(
                 );
                 let body = format!("Browser handoff needed: {reason}\nOpen Owner Desk: {link}");
                 let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
-                db::update_thread_state(&conn, &thread.id, "waiting", Some("browser_handoff"), turn_id.as_deref())
-                    .map_err(|e| e.to_string())?;
+                db::update_thread_state(
+                    &conn,
+                    &thread.id,
+                    "waiting",
+                    Some("browser_handoff"),
+                    turn_id.as_deref(),
+                )
+                .map_err(|e| e.to_string())?;
                 let _ = outbound_gate::enqueue_gated(
                     &conn,
                     &OutboundRequest {
@@ -255,11 +278,23 @@ pub async fn run_turn(
                 .as_str()
                 .or_else(|| wait["prompt"].as_str())
                 .unwrap_or("I need a quick answer to continue.");
-            let link = desk_link(&cfg.public_url, &thread.kageha_session_id, turn_id.as_deref(), "question", None);
+            let link = desk_link(
+                &cfg.public_url,
+                &thread.kageha_session_id,
+                turn_id.as_deref(),
+                "question",
+                None,
+            );
             let body = format!("{q}\n\nReply here or open Owner Desk: {link}");
             let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
-            db::update_thread_state(&conn, &thread.id, "waiting", Some("question"), turn_id.as_deref())
-                .map_err(|e| e.to_string())?;
+            db::update_thread_state(
+                &conn,
+                &thread.id,
+                "waiting",
+                Some("question"),
+                turn_id.as_deref(),
+            )
+            .map_err(|e| e.to_string())?;
             let _ = outbound_gate::enqueue_gated(
                 &conn,
                 &OutboundRequest {
@@ -292,11 +327,24 @@ pub async fn run_turn(
         let terminal_status = saw_done_event
             || matches!(
                 native_status,
-                "done" | "completed" | "interrupted" | "cancelled" | "failed" | "error" | "waiting_for_unlock" | "unverified"
+                "done"
+                    | "completed"
+                    | "interrupted"
+                    | "cancelled"
+                    | "failed"
+                    | "error"
+                    | "waiting_for_unlock"
+                    | "unverified"
             )
             || matches!(
                 status,
-                "completed" | "done" | "interrupted" | "cancelled" | "failed" | "error" | "waiting_for_unlock"
+                "completed"
+                    | "done"
+                    | "interrupted"
+                    | "cancelled"
+                    | "failed"
+                    | "error"
+                    | "waiting_for_unlock"
             );
         let has_more = page["has_more"].as_bool().unwrap_or(false);
 
@@ -312,8 +360,12 @@ pub async fn run_turn(
                     .or_else(|| error_text.clone())
                     .unwrap_or_else(|| match native_status {
                         "cancelled" | "interrupted" => "Stopped as requested.".into(),
-                        "waiting_for_unlock" => "Kageha is waiting for credential vault unlock in Owner Desk.".into(),
-                        "failed" | "error" => "That run hit an error. Check Owner Desk for details.".into(),
+                        "waiting_for_unlock" => {
+                            "Kageha is waiting for credential vault unlock in Owner Desk.".into()
+                        }
+                        "failed" | "error" => {
+                            "That run hit an error. Check Owner Desk for details.".into()
+                        }
                         _ => "Done.".into(),
                     });
             }
@@ -382,7 +434,11 @@ async fn finish_turn(
 
     let now = db::now_ms();
     for (idx, chunk) in rendered.chunks.iter().enumerate() {
-        let chunk_media = if idx == rendered.chunks.len() - 1 { media } else { &[] };
+        let chunk_media = if idx == rendered.chunks.len() - 1 {
+            media
+        } else {
+            &[]
+        };
         outbound_gate::enqueue_gated(
             &conn,
             &OutboundRequest {

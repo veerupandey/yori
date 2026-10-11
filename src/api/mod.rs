@@ -107,16 +107,25 @@ async fn health(State(st): State<AppState>) -> Json<Value> {
     }))
 }
 
-pub fn extract_session(st: &AppState, headers: &HeaderMap) -> Result<auth::SessionAuth, StatusCode> {
+pub fn extract_session(
+    st: &AppState,
+    headers: &HeaderMap,
+) -> Result<auth::SessionAuth, StatusCode> {
     if let Some(cookie) = headers.get(header::COOKIE).and_then(|v| v.to_str().ok()) {
         if let Some(raw) = auth::parse_cookie(cookie, auth::SESSION_COOKIE_NAME) {
-            let conn = st.db.lock().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            let conn = st
+                .db
+                .lock()
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
             if let Ok(Some(sess)) = auth::verify_and_slide_session(&conn, raw) {
                 return Ok(sess);
             }
         }
     }
-    if let Some(auth_hdr) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) {
+    if let Some(auth_hdr) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    {
         if let Some(token) = auth_hdr.strip_prefix("Bearer ").map(str::trim) {
             if st.cfg.mode == crate::config::Mode::Local
                 && auth::ct_eq(token.as_bytes(), st.local_bootstrap_token.as_bytes())
@@ -126,7 +135,10 @@ pub fn extract_session(st: &AppState, headers: &HeaderMap) -> Result<auth::Sessi
                     role: "owner".into(),
                 });
             }
-            let conn = st.db.lock().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            let conn = st
+                .db
+                .lock()
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
             if let Ok(Some(sess)) = auth::verify_and_slide_session(&conn, token) {
                 return Ok(sess);
             }
@@ -147,16 +159,30 @@ fn session_cookie_header(raw_token: &str, secure: bool) -> String {
 
 async fn auth_local_login(State(st): State<AppState>, Json(body): Json<Value>) -> Response {
     if st.cfg.mode != crate::config::Mode::Local {
-        return (StatusCode::FORBIDDEN, Json(json!({"error": "Local login disabled in hub mode"}))).into_response();
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"error": "Local login disabled in hub mode"})),
+        )
+            .into_response();
     }
     let token = body["token"].as_str().unwrap_or("");
     if !token.is_empty() && !auth::ct_eq(token.as_bytes(), st.local_bootstrap_token.as_bytes()) {
-        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "Invalid local token"}))).into_response();
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error": "Invalid local token"})),
+        )
+            .into_response();
     }
     let raw = match st.db.lock() {
         Ok(conn) => match auth::create_session(&conn, db::DEFAULT_TENANT, "owner") {
             Ok(r) => r,
-            Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"error": e.to_string()})),
+                )
+                    .into_response()
+            }
         },
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
@@ -172,12 +198,22 @@ async fn auth_local_login(State(st): State<AppState>, Json(body): Json<Value>) -
 async fn auth_magic_exchange(State(st): State<AppState>, Json(body): Json<Value>) -> Response {
     let token = body["token"].as_str().unwrap_or("");
     let Some(tenant_id) = auth::verify_magic_token(&st.cfg.auth_secret, token, db::now_ms()) else {
-        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "Invalid or expired sign-in link"}))).into_response();
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error": "Invalid or expired sign-in link"})),
+        )
+            .into_response();
     };
     let raw = match st.db.lock() {
         Ok(conn) => match auth::create_session(&conn, &tenant_id, "owner") {
             Ok(r) => r,
-            Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"error": e.to_string()})),
+                )
+                    .into_response()
+            }
         },
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
@@ -195,15 +231,33 @@ async fn auth_invite_redeem(State(st): State<AppState>, Json(body): Json<Value>)
     let tenant_id = match st.db.lock() {
         Ok(conn) => match auth::redeem_invite(&conn, code) {
             Ok(Some(t)) => t,
-            Ok(None) => return (StatusCode::UNAUTHORIZED, Json(json!({"error": "Invalid or expired invite"}))).into_response(),
-            Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
+            Ok(None) => {
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    Json(json!({"error": "Invalid or expired invite"})),
+                )
+                    .into_response()
+            }
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"error": e.to_string()})),
+                )
+                    .into_response()
+            }
         },
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
     let raw = match st.db.lock() {
         Ok(conn) => match auth::create_session(&conn, &tenant_id, "owner") {
             Ok(r) => r,
-            Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"error": e.to_string()})),
+                )
+                    .into_response()
+            }
         },
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
@@ -250,8 +304,13 @@ async fn hook_telegram(
             return StatusCode::UNAUTHORIZED;
         }
     }
-    let tenant_id = q.get("tenant").map(String::as_str).unwrap_or(db::DEFAULT_TENANT);
-    if let Some(msg) = telegram::parse_update(&payload, tenant_id, &st.cfg.telegram.allowed_chat_ids) {
+    let tenant_id = q
+        .get("tenant")
+        .map(String::as_str)
+        .unwrap_or(db::DEFAULT_TENANT);
+    if let Some(msg) =
+        telegram::parse_update(&payload, tenant_id, &st.cfg.telegram.allowed_chat_ids)
+    {
         let db = st.db.clone();
         let cfg = st.cfg.clone();
         let queues = st.queues.clone();
@@ -286,7 +345,10 @@ async fn hook_linq(
     let Ok(payload) = serde_json::from_slice::<Value>(&body) else {
         return StatusCode::BAD_REQUEST;
     };
-    let tenant_id = q.get("tenant").map(String::as_str).unwrap_or(db::DEFAULT_TENANT);
+    let tenant_id = q
+        .get("tenant")
+        .map(String::as_str)
+        .unwrap_or(db::DEFAULT_TENANT);
     if let Some(msg) = linq::parse_webhook(&payload, tenant_id) {
         let db = st.db.clone();
         let cfg = st.cfg.clone();
@@ -308,7 +370,12 @@ fn parse_form_urlencoded(bytes: &[u8]) -> HashMap<String, String> {
         .collect()
 }
 
-fn verify_twilio_req(st: &AppState, headers: &HeaderMap, path: &str, form: &HashMap<String, String>) -> bool {
+fn verify_twilio_req(
+    st: &AppState,
+    headers: &HeaderMap,
+    path: &str,
+    form: &HashMap<String, String>,
+) -> bool {
     let Some(token) = st.cfg.twilio.auth_token.as_deref() else {
         return true;
     };
@@ -316,7 +383,8 @@ fn verify_twilio_req(st: &AppState, headers: &HeaderMap, path: &str, form: &Hash
         .get("x-twilio-signature")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    let mut pairs: Vec<(String, String)> = form.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+    let mut pairs: Vec<(String, String)> =
+        form.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
     pairs.sort_by(|a, b| a.0.cmp(&b.0));
     let full_url = format!("{}{}", st.cfg.public_url, path);
     auth::verify_twilio_signature(token, &full_url, &pairs, sig)
@@ -332,7 +400,10 @@ async fn hook_twilio_sms(
     if !verify_twilio_req(&st, &headers, "/hooks/twilio/sms", &form) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    let tenant_id = q.get("tenant").map(String::as_str).unwrap_or(db::DEFAULT_TENANT);
+    let tenant_id = q
+        .get("tenant")
+        .map(String::as_str)
+        .unwrap_or(db::DEFAULT_TENANT);
     if let Some(msg) = twilio::parse_inbound_form(&form, tenant_id, false) {
         let db = st.db.clone();
         let cfg = st.cfg.clone();
@@ -361,7 +432,10 @@ async fn hook_twilio_whatsapp(
     if !verify_twilio_req(&st, &headers, "/hooks/twilio/whatsapp", &form) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    let tenant_id = q.get("tenant").map(String::as_str).unwrap_or(db::DEFAULT_TENANT);
+    let tenant_id = q
+        .get("tenant")
+        .map(String::as_str)
+        .unwrap_or(db::DEFAULT_TENANT);
     if let Some(msg) = twilio::parse_inbound_form(&form, tenant_id, true) {
         let db = st.db.clone();
         let cfg = st.cfg.clone();
@@ -390,16 +464,27 @@ async fn hook_twilio_voice(
     if !verify_twilio_req(&st, &headers, "/hooks/twilio/voice", &form) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    let tenant_id = q.get("tenant").map(String::as_str).unwrap_or(db::DEFAULT_TENANT);
+    let tenant_id = q
+        .get("tenant")
+        .map(String::as_str)
+        .unwrap_or(db::DEFAULT_TENANT);
     let twiml = if let Some(msg) = twilio::parse_inbound_form(&form, tenant_id, false) {
         match router::handle_inbound(st.db.clone(), st.cfg.clone(), st.queues.clone(), msg).await {
             Ok(reply) => twilio::voice_twiml(&reply, Some("/hooks/twilio/voice")),
             Err(_) => twilio::voice_twiml("Sorry, I ran into an issue. Please try again.", None),
         }
     } else {
-        twilio::voice_twiml("Hi, this is Yori. How can I help?", Some("/hooks/twilio/voice"))
+        twilio::voice_twiml(
+            "Hi, this is Yori. How can I help?",
+            Some("/hooks/twilio/voice"),
+        )
     };
-    (StatusCode::OK, [(header::CONTENT_TYPE, "application/xml")], twiml).into_response()
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/xml")],
+        twiml,
+    )
+        .into_response()
 }
 
 async fn hook_whatsapp_qr(
@@ -417,7 +502,10 @@ async fn hook_whatsapp_qr(
             return StatusCode::UNAUTHORIZED;
         }
     }
-    let tenant_id = q.get("tenant").map(String::as_str).unwrap_or(db::DEFAULT_TENANT);
+    let tenant_id = q
+        .get("tenant")
+        .map(String::as_str)
+        .unwrap_or(db::DEFAULT_TENANT);
     if let Some(msg) = whatsapp_qr::parse_webhook(&payload, tenant_id) {
         let db = st.db.clone();
         let cfg = st.cfg.clone();
