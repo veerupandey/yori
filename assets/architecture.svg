@@ -1,92 +1,127 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 370" width="1200" height="370" role="img" aria-label="Yori System Architecture">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 410" width="1200" height="410" role="img" aria-label="Yori System Architecture">
   <defs>
-    <linearGradient id="cardBg" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#171614"/>
-      <stop offset="100%" stop-color="#1e1c19"/>
+    <linearGradient id="canvasBg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#131210"/>
+      <stop offset="55%" stop-color="#181715"/>
+      <stop offset="100%" stop-color="#121d19"/>
     </linearGradient>
-    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+    <radialGradient id="pineGlow" cx="50%" cy="18%" r="48%">
+      <stop offset="0%" stop-color="#4d9a84" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#131210" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="coreStroke" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#4d9a84" stop-opacity="0.8"/>
+      <stop offset="100%" stop-color="#d6c5a3" stop-opacity="0.45"/>
+    </linearGradient>
+    <marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
       <path d="M 0 1 L 10 5 L 0 9 z" fill="#4d9a84"/>
+    </marker>
+    <marker id="arrGold" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#d6c5a3"/>
     </marker>
   </defs>
 
-  <rect x="6" y="6" width="1188" height="358" rx="18" fill="url(#cardBg)" stroke="#322e29" stroke-width="1.5"/>
+  <!-- Canvas -->
+  <rect x="6" y="6" width="1188" height="398" rx="20" fill="url(#canvasBg)" stroke="#2f2c27" stroke-width="1.5"/>
+  <rect x="6" y="6" width="1188" height="398" rx="20" fill="url(#pineGlow)"/>
 
-  <text x="40" y="42" font-family="-apple-system, BlinkMacSystemFont, 'Inter', system-ui, sans-serif"
-        font-size="13" font-weight="700" fill="#a8a298" letter-spacing="1.8">ARCHITECTURE · CLEAN HTTP BOUNDARY</text>
+  <!-- Header -->
+  <g font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', system-ui, sans-serif">
+    <text x="38" y="42" font-size="11.5" font-weight="700" fill="#4d9a84" letter-spacing="2.2">SYSTEM ARCHITECTURE</text>
+    <text x="38" y="64" font-size="16" font-weight="600" fill="#f5f2eb">One 8 MB Rust binary bridging your messaging channels to Kageha over a pure HTTP boundary</text>
+  </g>
 
-  <!-- Column 1: Channels & Owner Desk -->
-  <g transform="translate(40, 68)">
-    <rect x="0" y="0" width="285" height="262" rx="14" fill="#22201c" stroke="#39342e" stroke-width="1.2"/>
-    <text x="20" y="30" font-family="system-ui, sans-serif" font-size="13" font-weight="700" fill="#f5f2eb">YOUR SURFACES</text>
+  <!-- Column 1: Surfaces -->
+  <g transform="translate(38, 88)" font-family="-apple-system, BlinkMacSystemFont, 'Inter', system-ui, sans-serif">
+    <rect x="0" y="0" width="292" height="284" rx="14" fill="#1c1a17" stroke="#322e29" stroke-width="1.2"/>
+    <text x="20" y="30" font-size="11.5" font-weight="700" fill="#a8a298" letter-spacing="1.6">1 · YOUR SURFACES</text>
 
-    <g font-family="system-ui, sans-serif" font-size="12.5" fill="#d6d1c7">
-      <rect x="18" y="46" width="249" height="34" rx="8" fill="#181714" stroke="#332f29"/>
-      <text x="32" y="67">Mac Messages.app (yori mac-bridge)</text>
+    <g font-size="12.5" fill="#e6e1d7">
+      <rect x="16" y="46" width="260" height="38" rx="9" fill="#141311" stroke="#2c2924"/>
+      <circle cx="32" cy="65" r="4" fill="#4d9a84"/>
+      <text x="45" y="69" font-weight="500">Mac Messages.app</text>
+      <text x="262" y="69" text-anchor="end" font-size="10.5" fill="#8b857b">local / bridge</text>
 
-      <rect x="18" y="88" width="249" height="34" rx="8" fill="#181714" stroke="#332f29"/>
-      <text x="32" y="109">Linq iMessage (tapbacks &amp; media)</text>
+      <rect x="16" y="92" width="260" height="38" rx="9" fill="#141311" stroke="#2c2924"/>
+      <circle cx="32" cy="111" r="4" fill="#4d9a84"/>
+      <text x="45" y="115" font-weight="500">Linq iMessage</text>
+      <text x="262" y="115" text-anchor="end" font-size="10.5" fill="#8b857b">tapbacks</text>
 
-      <rect x="18" y="130" width="249" height="34" rx="8" fill="#181714" stroke="#332f29"/>
-      <text x="32" y="151">Telegram · Twilio SMS / WA / Voice</text>
+      <rect x="16" y="138" width="260" height="38" rx="9" fill="#141311" stroke="#2c2924"/>
+      <circle cx="32" cy="157" r="4" fill="#4d9a84"/>
+      <text x="45" y="161" font-weight="500">Telegram · Twilio</text>
+      <text x="262" y="161" text-anchor="end" font-size="10.5" fill="#8b857b">SMS/WA/Voice</text>
 
-      <rect x="18" y="172" width="249" height="34" rx="8" fill="#181714" stroke="#332f29"/>
-      <text x="32" y="193">Linked WhatsApp QR (opt. sidecar)</text>
+      <rect x="16" y="184" width="260" height="38" rx="9" fill="#141311" stroke="#2c2924"/>
+      <circle cx="32" cy="203" r="4" fill="#d6c5a3"/>
+      <text x="45" y="207" font-weight="500">WhatsApp QR</text>
+      <text x="262" y="207" text-anchor="end" font-size="10.5" fill="#8b857b">opt. sidecar</text>
 
-      <rect x="18" y="214" width="249" height="34" rx="8" fill="#2f5d50" fill-opacity="0.28" stroke="#4d9a84" stroke-opacity="0.6"/>
-      <text x="32" y="235" fill="#d7efe7" font-weight="600">Embedded Owner Desk PWA (/desk)</text>
+      <rect x="16" y="230" width="260" height="38" rx="9" fill="#20332c" stroke="#4d9a84" stroke-opacity="0.6"/>
+      <circle cx="32" cy="249" r="4" fill="#6ee7b7"/>
+      <text x="45" y="253" fill="#e6f7f1" font-weight="600">Owner Desk PWA</text>
+      <text x="262" y="253" text-anchor="end" font-size="10.5" fill="#9cd8c5">live SSE</text>
     </g>
   </g>
 
-  <!-- Arrow 1 -> 2 -->
-  <line x1="333" y1="199" x2="387" y2="199" stroke="#4d9a84" stroke-width="2" marker-end="url(#arrow)" marker-start="url(#arrow)"/>
-
-  <!-- Column 2: Yori Binary -->
-  <g transform="translate(396, 68)">
-    <rect x="0" y="0" width="388" height="262" rx="14" fill="#1b2622" stroke="#4d9a84" stroke-opacity="0.55" stroke-width="1.5"/>
-    <text x="20" y="30" font-family="system-ui, sans-serif" font-size="13" font-weight="700" fill="#d7efe7">YORI RUNTIME (SINGLE RUST BINARY)</text>
-
-    <g font-family="system-ui, sans-serif" font-size="12.5">
-      <rect x="18" y="46" width="352" height="44" rx="8" fill="#151b18" stroke="#35554a"/>
-      <text x="32" y="65" fill="#f5f2eb" font-weight="600">Serialized FIFO Router &amp; Controls</text>
-      <text x="32" y="81" fill="#a8a298" font-size="11">stop · pause · resume · /new · quoted-reply · /api/decide</text>
-
-      <rect x="18" y="98" width="352" height="44" rx="8" fill="#151b18" stroke="#35554a"/>
-      <text x="32" y="117" fill="#f5f2eb" font-weight="600">Unified Outbound Policy Gate</text>
-      <text x="32" y="133" fill="#a8a298" font-size="11">TZ quiet hours · 3/hr proactive cap · dedupe · missed honesty</text>
-
-      <rect x="18" y="150" width="352" height="44" rx="8" fill="#151b18" stroke="#35554a"/>
-      <text x="32" y="169" fill="#f5f2eb" font-weight="600">Proactive Engine &amp; Phone Renderer</text>
-      <text x="32" y="185" fill="#a8a298" font-size="11">Reminders · ICS/DST events · schedules bridge · daily brief</text>
-
-      <rect x="18" y="202" width="352" height="44" rx="8" fill="#151b18" stroke="#35554a"/>
-      <text x="32" y="221" fill="#f5f2eb" font-weight="600">11-Table SQLite + Hybrid Auth</text>
-      <text x="32" y="237" fill="#a8a298" font-size="11">Single-owner local default · optional Hub multi-tenant invites</text>
-    </g>
+  <!-- Connector 1 <-> 2 -->
+  <g>
+    <line x1="336" y1="226" x2="392" y2="226" stroke="#4d9a84" stroke-width="1.8" marker-start="url(#arr)" marker-end="url(#arr)"/>
+    <text x="364" y="213" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, monospace" font-size="10" fill="#9cd8c5">HMAC</text>
+    <text x="364" y="245" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, monospace" font-size="10" fill="#8b857b">SSE</text>
   </g>
 
-  <!-- Arrow 2 -> 3 -->
-  <line x1="792" y1="199" x2="846" y2="199" stroke="#4d9a84" stroke-width="2" marker-end="url(#arrow)" marker-start="url(#arrow)"/>
-  <text x="819" y="186" text-anchor="middle" font-family="monospace" font-size="10.5" fill="#d6c5a3">HTTP</text>
+  <!-- Column 2: Yori Core -->
+  <g transform="translate(400, 88)" font-family="-apple-system, BlinkMacSystemFont, 'Inter', system-ui, sans-serif">
+    <rect x="0" y="0" width="394" height="284" rx="14" fill="#17221e" stroke="url(#coreStroke)" stroke-width="1.6"/>
+    <text x="20" y="30" font-size="11.5" font-weight="700" fill="#9cd8c5" letter-spacing="1.6">2 · YORI RUNTIME (8 MB RUST BINARY)</text>
+
+    <rect x="16" y="46" width="362" height="48" rx="9" fill="#121815" stroke="#2d493f"/>
+    <text x="30" y="66" font-size="13" font-weight="600" fill="#f5f2eb">Serialized FIFO Router &amp; Instant Controls</text>
+    <text x="30" y="83" font-size="11" fill="#a8a298">stop · pause · /new · NL reminders · quoted-reply · /api/decide</text>
+
+    <rect x="16" y="102" width="362" height="48" rx="9" fill="#121815" stroke="#2d493f"/>
+    <text x="30" y="122" font-size="13" font-weight="600" fill="#f5f2eb">Unified Outbound Policy Gate</text>
+    <text x="30" y="139" font-size="11" fill="#a8a298">IANA quiet hours · 3/hr cap · dedupe · retry backoff · missed honesty</text>
+
+    <rect x="16" y="158" width="362" height="48" rx="9" fill="#121815" stroke="#2d493f"/>
+    <text x="30" y="178" font-size="13" font-weight="600" fill="#f5f2eb">Proactive Engine &amp; Phone Renderer</text>
+    <text x="30" y="195" font-size="11" fill="#a8a298">Reminders · ICS/DST/EXDATE · Kageha schedules · daily brief · chunking</text>
+
+    <rect x="16" y="214" width="362" height="54" rx="9" fill="#121815" stroke="#2d493f"/>
+    <text x="30" y="235" font-size="13" font-weight="600" fill="#f5f2eb">11-Table WAL SQLite · Files · Hybrid Auth</text>
+    <text x="30" y="253" font-size="11" fill="#d6c5a3">Single-owner local default · Hub multi-tenant invites · Files shelf</text>
+  </g>
+
+  <!-- Connector 2 <-> 3 -->
+  <g>
+    <line x1="800" y1="226" x2="856" y2="226" stroke="#d6c5a3" stroke-width="1.8" marker-start="url(#arrGold)" marker-end="url(#arrGold)"/>
+    <text x="828" y="213" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, monospace" font-size="10" fill="#d6c5a3">HTTP</text>
+    <text x="828" y="245" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, monospace" font-size="10" fill="#8b857b">ONLY</text>
+  </g>
 
   <!-- Column 3: Kageha Engine -->
-  <g transform="translate(856, 68)">
-    <rect x="0" y="0" width="304" height="262" rx="14" fill="#22201c" stroke="#39342e" stroke-width="1.2"/>
-    <text x="20" y="30" font-family="system-ui, sans-serif" font-size="13" font-weight="700" fill="#f5f2eb">KAGEHA ENGINE</text>
-    <text x="20" y="47" font-family="system-ui, sans-serif" font-size="11" fill="#a8a298">Remote URL or auto-spawned locally</text>
+  <g transform="translate(864, 88)" font-family="-apple-system, BlinkMacSystemFont, 'Inter', system-ui, sans-serif">
+    <rect x="0" y="0" width="298" height="284" rx="14" fill="#1c1a17" stroke="#322e29" stroke-width="1.2"/>
+    <text x="20" y="30" font-size="11.5" font-weight="700" fill="#d6c5a3" letter-spacing="1.6">3 · KAGEHA ENGINE</text>
+    <text x="20" y="48" font-size="11" fill="#8b857b">Auto-spawned locally or remote URL</text>
 
-    <g font-family="system-ui, sans-serif" font-size="12.5" fill="#d6d1c7">
-      <rect x="18" y="60" width="268" height="36" rx="8" fill="#181714" stroke="#332f29"/>
-      <text x="32" y="82">Frontier Models &amp; Tool Execution</text>
+    <g font-size="12.5" fill="#e6e1d7">
+      <rect x="16" y="62" width="266" height="42" rx="9" fill="#141311" stroke="#2c2924"/>
+      <text x="30" y="81" font-weight="600">Frontier Models &amp; Shell / Files</text>
+      <text x="30" y="96" font-size="10.5" fill="#8b857b">/api/chat/stream · /api/models · /api/decide</text>
 
-      <rect x="18" y="104" width="268" height="36" rx="8" fill="#181714" stroke="#332f29"/>
-      <text x="32" y="126">Browser Automation &amp; Live Handoffs</text>
+      <rect x="16" y="112" width="266" height="42" rx="9" fill="#141311" stroke="#2c2924"/>
+      <text x="30" y="131" font-weight="600">Browser &amp; Live CAPTCHA Handoffs</text>
+      <text x="30" y="146" font-size="10.5" fill="#8b857b">/api/sessions/:id/events?include_live=decisions</text>
 
-      <rect x="18" y="148" width="268" height="36" rx="8" fill="#181714" stroke="#332f29"/>
-      <text x="32" y="170">Owner Profile &amp; Durable Memory</text>
+      <rect x="16" y="162" width="266" height="42" rx="9" fill="#141311" stroke="#2c2924"/>
+      <text x="30" y="181" font-weight="600">Gmail · Calendar · Drive · MCP</text>
+      <text x="30" y="196" font-size="10.5" fill="#8b857b">Proxied cleanly via /api/desk/kageha/*</text>
 
-      <rect x="18" y="192" width="268" height="54" rx="8" fill="#181714" stroke="#332f29"/>
-      <text x="32" y="214" fill="#d6c5a3" font-weight="600">Run Journal &amp; Reflection</text>
-      <text x="32" y="233" fill="#a8a298" font-size="11">Vault-redacted fixes · skill promotion</text>
+      <rect x="16" y="212" width="266" height="56" rx="9" fill="#1f1c16" stroke="#473f31"/>
+      <text x="30" y="233" font-weight="600" fill="#d6c5a3">Profile · Memory · Run Journal</text>
+      <text x="30" y="250" font-size="10.5" fill="#a8a298">Vault-redacted fixes &amp; reflection lessons</text>
     </g>
   </g>
 </svg>

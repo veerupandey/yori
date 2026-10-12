@@ -1,0 +1,71 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 310" width="1200" height="310" role="img" aria-label="Yori Message Lifecycle, Outbound Policy Gate, and 4-Layer Learning">
+  <defs>
+    <linearGradient id="lcBg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#141311"/>
+      <stop offset="100%" stop-color="#1a1815"/>
+    </linearGradient>
+    <marker id="stepArr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#4d9a84"/>
+    </marker>
+  </defs>
+
+  <rect x="6" y="6" width="1188" height="298" rx="20" fill="url(#lcBg)" stroke="#2f2c27" stroke-width="1.5"/>
+
+  <g font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', system-ui, sans-serif">
+    <text x="38" y="40" font-size="11.5" font-weight="700" fill="#d6c5a3" letter-spacing="2.2">TRUST, SAFETY &amp; LEARNING LIFECYCLE</text>
+    <text x="38" y="62" font-size="15.5" font-weight="600" fill="#f5f2eb">How every message stays fast, respectful of your time, and smarter on the next run</text>
+  </g>
+
+  <!-- 4 Pipeline Steps -->
+  <g transform="translate(38, 86)" font-family="-apple-system, BlinkMacSystemFont, 'Inter', system-ui, sans-serif">
+    <!-- Step 1 -->
+    <rect x="0" y="0" width="254" height="190" rx="14" fill="#1d1b18" stroke="#332f29" stroke-width="1.2"/>
+    <rect x="16" y="16" width="64" height="22" rx="6" fill="#2f5d50" fill-opacity="0.35"/>
+    <text x="48" y="31" text-anchor="middle" font-size="10.5" font-weight="700" fill="#9cd8c5">STEP 01</text>
+    <text x="16" y="62" font-size="14" font-weight="700" fill="#f5f2eb">Fast Ingress &amp; Routing</text>
+    <text x="16" y="84" font-size="11.5" fill="#a8a298">• Verified webhook / Mac bridge</text>
+    <text x="16" y="104" font-size="11.5" fill="#a8a298">• Per-peer serialized FIFO lock</text>
+    <text x="16" y="124" font-size="11.5" fill="#a8a298">• Instant controls &amp; NL reminders</text>
+    <text x="16" y="144" font-size="11.5" fill="#a8a298">• Quoted-reply &amp; waiting binding</text>
+    <text x="16" y="168" font-size="11" fill="#4d9a84" font-weight="600">Zero model wait for controls</text>
+
+    <line x1="260" y1="95" x2="286" y2="95" stroke="#4d9a84" stroke-width="1.8" marker-end="url(#stepArr)"/>
+
+    <!-- Step 2 -->
+    <rect x="292" y="0" width="254" height="190" rx="14" fill="#1d1b18" stroke="#332f29" stroke-width="1.2"/>
+    <rect x="308" y="16" width="64" height="22" rx="6" fill="#2f5d50" fill-opacity="0.35"/>
+    <text x="340" y="31" text-anchor="middle" font-size="10.5" font-weight="700" fill="#9cd8c5">STEP 02</text>
+    <text x="308" y="62" font-size="14" font-weight="700" fill="#f5f2eb">Grounded Execution</text>
+    <text x="308" y="84" font-size="11.5" fill="#a8a298">• Injects bounded Owner Profile</text>
+    <text x="308" y="104" font-size="11.5" fill="#a8a298">• Files, shell, browser, Gmail/Cal</text>
+    <text x="308" y="124" font-size="11.5" fill="#a8a298">• Pauses for Approve / Deny</text>
+    <text x="308" y="144" font-size="11.5" fill="#a8a298">• Live CAPTCHA/2FA handoffs</text>
+    <text x="308" y="168" font-size="11" fill="#4d9a84" font-weight="600">Evidence-first completion</text>
+
+    <line x1="552" y1="95" x2="578" y2="95" stroke="#4d9a84" stroke-width="1.8" marker-end="url(#stepArr)"/>
+
+    <!-- Step 3 -->
+    <rect x="584" y="0" width="254" height="190" rx="14" fill="#182420" stroke="#4d9a84" stroke-opacity="0.65" stroke-width="1.4"/>
+    <rect x="600" y="16" width="64" height="22" rx="6" fill="#4d9a84" fill-opacity="0.25"/>
+    <text x="632" y="31" text-anchor="middle" font-size="10.5" font-weight="700" fill="#d7efe7">STEP 03</text>
+    <text x="600" y="62" font-size="14" font-weight="700" fill="#f5f2eb">Outbound Policy Gate</text>
+    <text x="600" y="84" font-size="11.5" fill="#c7d8d2">• Respects owner quiet hours</text>
+    <text x="600" y="104" font-size="11.5" fill="#c7d8d2">• Rolling 3/hr proactive cap</text>
+    <text x="600" y="124" font-size="11.5" fill="#c7d8d2">• Honest "Missed reminder" (&gt;2h)</text>
+    <text x="600" y="144" font-size="11.5" fill="#c7d8d2">• Unicode phone chunks + "more"</text>
+    <text x="600" y="168" font-size="11" fill="#6ee7b7" font-weight="600">Never spams at 2:00 AM</text>
+
+    <line x1="844" y1="95" x2="870" y2="95" stroke="#4d9a84" stroke-width="1.8" marker-end="url(#stepArr)"/>
+
+    <!-- Step 4 -->
+    <rect x="876" y="0" width="248" height="190" rx="14" fill="#1f1c16" stroke="#d6c5a3" stroke-opacity="0.45" stroke-width="1.2"/>
+    <rect x="892" y="16" width="64" height="22" rx="6" fill="#d6c5a3" fill-opacity="0.2"/>
+    <text x="924" y="31" text-anchor="middle" font-size="10.5" font-weight="700" fill="#e9dcc0">STEP 04</text>
+    <text x="892" y="62" font-size="14" font-weight="700" fill="#f5f2eb">4-Layer Learning</text>
+    <text x="892" y="84" font-size="11.5" fill="#bdb5a6">1. Owner Profile digest</text>
+    <text x="892" y="104" font-size="11.5" fill="#bdb5a6">2. Versioned durable memory</text>
+    <text x="892" y="124" font-size="11.5" fill="#bdb5a6">3. Failure-to-fix Run Journal</text>
+    <text x="892" y="144" font-size="11.5" fill="#bdb5a6">4. Background lesson reflection</text>
+    <text x="892" y="168" font-size="11" fill="#d6c5a3" font-weight="600">Secrets redacted at boundary</text>
+  </g>
+</svg>
