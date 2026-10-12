@@ -25,10 +25,31 @@ export default function App() {
   const [kagehaReachable, setKagehaReachable] = useState<boolean>(true);
   const [kagehaUrlInput, setKagehaUrlInput] = useState("http://127.0.0.1:8787");
   const [kagehaTokenInput, setKagehaTokenInput] = useState("");
+  const [integrations, setIntegrations] = useState<{
+    providers?: Record<string, any>;
+    mcp?: { servers?: any[] };
+    models?: { default?: string; ready?: any[] };
+  }>({});
+  const [liveConnected, setLiveConnected] = useState(false);
+  const [uploading, setUploading] = useState(false);
+  const [testTarget, setTestTarget] = useState<Record<string, string>>({});
 
   useEffect(() => {
     bootstrap();
   }, []);
+
+  useEffect(() => {
+    if (!auth?.authenticated) return;
+    const es = new EventSource("/api/desk/stream", { withCredentials: true });
+    es.addEventListener("ready", () => setLiveConnected(true));
+    es.addEventListener("inbound", () => refreshAll());
+    es.addEventListener("update", () => refreshAll());
+    es.onerror = () => setLiveConnected(false);
+    return () => {
+      es.close();
+      setLiveConnected(false);
+    };
+  }, [auth?.authenticated]);
 
   async function bootstrap() {
     setError(null);
@@ -64,11 +85,12 @@ export default function App() {
       setOverview(ov);
       setKagehaReachable(Boolean(health.kageha_reachable));
       if (ov.tenant?.kageha_url) setKagehaUrlInput(ov.tenant.kageha_url);
-      const [prof, ch, fl, sc] = await Promise.allSettled([
+      const [prof, ch, fl, sc, intg] = await Promise.allSettled([
         api<{ profile: OwnerProfile | null }>("/api/desk/profile"),
         api<{ channels: Record<string, any> }>("/api/desk/channels"),
         api<{ files: any[] }>("/api/desk/files"),
         api<{ schedules?: any[] }>("/api/desk/schedules"),
+        api<any>("/api/desk/integrations"),
       ]);
       if (prof.status === "fulfilled" && prof.value.profile) setProfile(prof.value.profile);
       if (ch.status === "fulfilled") setChannels(ch.value.channels || {});
@@ -77,6 +99,7 @@ export default function App() {
         const list = Array.isArray(sc.value) ? sc.value : sc.value.schedules || [];
         setSchedules(list);
       }
+      if (intg.status === "fulfilled") setIntegrations(intg.value || {});
     } catch (e: any) {
       setError(e.message);
     }
@@ -251,6 +274,69 @@ export default function App() {
     }
   }
 
+  async function handleFileUpload(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setUploading(true);
+    setError(null);
+    try {
+      const form = new FormData();
+      form.append("file", file);
+      const res = await fetch("/api/desk/files", {
+        method: "POST",
+        credentials: "include",
+        body: form,
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || "Upload failed");
+      setNotice(`Uploaded ${file.name}.`);
+      await refreshAll();
+    } catch (err: any) {
+      setError(err.message);
+    } finally {
+      setUploading(false);
+      e.target.value = "";
+    }
+  }
+
+  async function removeFile(token: string) {
+    setError(null);
+    try {
+      await api(`/api/desk/files/${token}`, { method: "DELETE" });
+      await refreshAll();
+    } catch (err: any) {
+      setError(err.message);
+    }
+  }
+
+  async function disconnectIntegration(provider: string) {
+    setError(null);
+    try {
+      await api(`/api/desk/kageha/integrations/${provider}/disconnect`, {
+        method: "POST",
+        body: JSON.stringify({}),
+      });
+      setNotice(`Disconnected ${provider}.`);
+      await refreshAll();
+    } catch (err: any) {
+      setError(err.message);
+    }
+  }
+
+  async function pingChannel(channel: string) {
+    setError(null);
+    setNotice(null);
+    try {
+      await api("/api/desk/channels/test", {
+        method: "POST",
+        body: JSON.stringify({ channel, to: testTarget[channel] || "" }),
+      });
+      setNotice(`Test ping sent via ${channel}.`);
+    } catch (err: any) {
+      setError(err.message);
+    }
+  }
+
   async function generateBridgeToken() {
     try {
       const res = await api<{ bridge_token: string; hub_url: string }>("/api/hub/bridge/token", {
@@ -301,8 +387,15 @@ export default function App() {
   return (
     <div className="app">
       <div className="topbar">
-        <div className="brand">Yori <span>powered by Kageha</span></div>
-        <button onClick={refreshAll}>Refresh</button>
+        <div className="brand">
+          Yori <span>powered by Kageha</span>
+        </div>
+        <div className="row">
+          <span className={`badge ${liveConnected ? "working" : ""}`}>
+            {liveConnected ? "Live" : "Syncing"}
+          </span>
+          <button onClick={refreshAll}>Refresh</button>
+        </div>
       </div>
 
       {error && <div className="error">{error}</div>}
@@ -604,13 +697,24 @@ export default function App() {
       {tab === "channels" && (
         <>
           <div className="card">
-            <h2>Connected Channels</h2>
+            <h2>Connected Channels &amp; Test Ping</h2>
             {Object.entries(channels).map(([name, info]) => (
-              <div className="item between" key={name}>
-                <strong>{name}</strong>
-                <span className="badge">
-                  {info.connected ? "connected" : info.configured ? "configured" : "not configured"}
-                </span>
+              <div className="item" key={name}>
+                <div className="between" style={{ marginBottom: 6 }}>
+                  <strong>{name}</strong>
+                  <span className="badge">
+                    {info.connected ? "connected" : info.configured ? "configured" : "not configured"}
+                  </span>
+                </div>
+                <div className="row">
+                  <input
+                    style={{ flex: 1 }}
+                    value={testTarget[name] || ""}
+                    onChange={(e) => setTestTarget({ ...testTarget, [name]: e.target.value })}
+                    placeholder={name === "telegram" ? "Chat ID (optional if allowlisted)" : "Phone / handle / chat ID"}
+                  />
+                  <button type="button" onClick={() => pingChannel(name)}>Send Test Ping</button>
+                </div>
               </div>
             ))}
             {channels.whatsapp_qr?.qrDataUrl && (
@@ -622,8 +726,48 @@ export default function App() {
           </div>
 
           <div className="card">
+            <h2>Kageha Integrations &amp; Models</h2>
+            {integrations.providers &&
+              Object.entries(integrations.providers).map(([provider, status]) => (
+                <div className="item between" key={provider}>
+                  <div>
+                    <strong>{provider}</strong>
+                    <div className="muted">
+                      {status?.connected ? "Connected in Kageha" : "Not connected"}
+                    </div>
+                  </div>
+                  <div className="row">
+                    {status?.connected ? (
+                      <button type="button" onClick={() => disconnectIntegration(provider)}>Disconnect</button>
+                    ) : (
+                      <a href={`/api/desk/kageha/integrations/${provider}/sign-in`}>
+                        <button className="primary" type="button">Connect</button>
+                      </a>
+                    )}
+                  </div>
+                </div>
+              ))}
+            <div className="item">
+              <strong>Ready AI Models ({integrations.models?.ready?.length || 0})</strong>
+              <div className="muted">
+                {integrations.models?.default
+                  ? `Default: ${integrations.models.default}`
+                  : "Configure an LLM provider key (OPENAI_API_KEY, ANTHROPIC_API_KEY, or GOOGLE_API_KEY) on your Kageha host."}
+              </div>
+            </div>
+            <div className="item">
+              <strong>MCP Servers ({integrations.mcp?.servers?.length || 0})</strong>
+              <div className="muted">
+                {integrations.mcp?.servers?.length
+                  ? integrations.mcp.servers.map((s: any) => s.name || s.id).join(", ")
+                  : "No external MCP servers configured in Kageha."}
+              </div>
+            </div>
+          </div>
+
+          <div className="card">
             <h2>Mac Messages Bridge</h2>
-            <p className="muted">Connect Messages.app on your Mac to this Yori instance.</p>
+            <p className="muted">Connect Messages.app on your Mac to a remote Yori Hub (for local Mac, set YORI_MAC_MESSAGES=1).</p>
             <button className="primary" onClick={generateBridgeToken}>Generate Bridge Command</button>
             {bridgeToken && (
               <pre style={{ overflowX: "auto", background: "var(--surface-alt)", padding: 10, borderRadius: 8, fontSize: 12 }}>
@@ -636,15 +780,29 @@ export default function App() {
 
       {tab === "files" && (
         <div className="card">
-          <h2>Files Shelf</h2>
+          <div className="between" style={{ marginBottom: 12 }}>
+            <h2 style={{ margin: 0 }}>Files Shelf</h2>
+            <label style={{ cursor: "pointer" }}>
+              <span className="badge working" style={{ padding: "6px 12px" }}>
+                {uploading ? "Uploading…" : "+ Upload File"}
+              </span>
+              <input type="file" onChange={handleFileUpload} disabled={uploading} style={{ display: "none" }} />
+            </label>
+          </div>
           {!files.length ? (
-            <p className="muted">No shared files or deliverables yet.</p>
+            <p className="muted">No shared files or deliverables yet. Upload a file above (up to 10 MB).</p>
           ) : (
             files.map((f) => (
               <div className="item between" key={f.token}>
                 <div>
                   <strong>{f.filename}</strong>
                   <div className="muted">{f.mime_type} · {(f.size_bytes / 1024).toFixed(1)} KB</div>
+                </div>
+                <div className="row">
+                  <a href={f.url || `/api/desk/files/${f.token}`} download={f.filename}>
+                    <button type="button">Download</button>
+                  </a>
+                  <button type="button" onClick={() => removeFile(f.token)}>Delete</button>
                 </div>
               </div>
             ))

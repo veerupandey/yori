@@ -66,16 +66,6 @@ fn init(conn: &Connection) -> rusqlite::Result<()> {
              used_at INTEGER
          );
 
-         CREATE TABLE IF NOT EXISTS channel_accounts (
-             id TEXT PRIMARY KEY,
-             tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
-             kind TEXT NOT NULL,
-             external_id TEXT NOT NULL,
-             config_json TEXT NOT NULL DEFAULT '{}',
-             enabled INTEGER NOT NULL DEFAULT 1,
-             UNIQUE(tenant_id, kind, external_id)
-         );
-
          CREATE TABLE IF NOT EXISTS threads (
              id TEXT PRIMARY KEY,
              tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,

@@ -73,8 +73,16 @@ if curl -fsSL "$BASE_URL/$ARCHIVE" -o "$TMPDIR/$ARCHIVE"; then
   tar -xzf "$TMPDIR/$ARCHIVE" -C "$TMPDIR"
   install -m 0755 "$TMPDIR/yori" "$INSTALL_DIR/yori"
   say "    Installed yori -> $INSTALL_DIR/yori"
+elif command -v git >/dev/null 2>&1 && command -v cargo >/dev/null 2>&1 && command -v npm >/dev/null 2>&1; then
+  say "    No prebuilt release tarball found for $TARGET yet; building from source..."
+  git clone --depth 1 "https://github.com/$YORI_REPO.git" "$TMPDIR/yori-src"
+  npm --prefix "$TMPDIR/yori-src/web" ci --no-audit --no-fund
+  npm --prefix "$TMPDIR/yori-src/web" run build
+  cargo build --manifest-path "$TMPDIR/yori-src/Cargo.toml" --release --locked
+  install -m 0755 "$TMPDIR/yori-src/target/release/yori" "$INSTALL_DIR/yori"
+  say "    Built and installed yori -> $INSTALL_DIR/yori"
 else
-  err "Could not download $BASE_URL/$ARCHIVE. Check releases at https://github.com/$YORI_REPO/releases or build from source with cargo."
+  err "Could not download $BASE_URL/$ARCHIVE, and git/cargo/npm are unavailable for source fallback. See https://github.com/$YORI_REPO"
 fi
 
 # Optional: check for kageha-loop and install from veerupandey/kageha releases if available

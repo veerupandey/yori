@@ -1,15 +1,81 @@
 use crate::api::{extract_session, AppState};
-use crate::channels::{whatsapp_qr, InboundMessage};
+use crate::auth;
+use crate::channels::{linq, mac_messages, telegram, twilio, whatsapp_qr, InboundMessage};
 use crate::db::{self, Tenant};
 use crate::kageha::KagehaClient;
+use crate::outbound_gate::{self, MessageCategory, OutboundRequest};
 use crate::proactive;
 use crate::router;
-use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::body::Bytes;
+use axum::extract::{Multipart, Path, State};
+use axum::http::{header, HeaderMap, Method, StatusCode, Uri};
+use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use rusqlite::params;
 use serde_json::{json, Value};
+use std::convert::Infallible;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+const MAX_UPLOAD_BYTES: usize = 10 * 1024 * 1024;
+const MEDIA_TTL_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+
+struct SseStream(tokio::sync::mpsc::Receiver<Result<Event, Infallible>>);
+
+impl futures_core::Stream for SseStream {
+    type Item = Result<Event, Infallible>;
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.0.poll_recv(cx)
+    }
+}
+
+pub async fn event_stream(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    let sess = match extract_session(&st, &headers) {
+        Ok(s) => s,
+        Err(code) => return code.into_response(),
+    };
+    let mut rx = st.events.subscribe();
+    let (tx, mpsc_rx) = tokio::sync::mpsc::channel(32);
+    let tenant_id = sess.tenant_id;
+    tokio::spawn(async move {
+        let _ = tx
+            .send(Ok(Event::default().event("ready").data("connected")))
+            .await;
+        loop {
+            match rx.recv().await {
+                Ok(ev) if ev.tenant_id == tenant_id => {
+                    if tx
+                        .send(Ok(Event::default().event(ev.kind).data(ev.kind)))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                Ok(_) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    if tx
+                        .send(Ok(Event::default().event("update").data("sync")))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
+    Sse::new(SseStream(mpsc_rx))
+        .keep_alive(
+            KeepAlive::new()
+                .interval(Duration::from_secs(15))
+                .text("ping"),
+        )
+        .into_response()
+}
 
 fn tenant_for(st: &AppState, headers: &HeaderMap) -> Result<Tenant, Response> {
     let sess = extract_session(st, headers).map_err(|s| s.into_response())?;
@@ -133,6 +199,7 @@ pub async fn send_message(
         )
             .into_response();
     }
+    let tid = tenant.id.clone();
     let msg = InboundMessage {
         tenant_id: tenant.id,
         channel_id: "desk".into(),
@@ -144,7 +211,10 @@ pub async fn send_message(
         received_at: db::now_ms(),
     };
     match router::handle_inbound(st.db.clone(), st.cfg.clone(), st.queues.clone(), msg).await {
-        Ok(reply) => Json(json!({ "ok": true, "reply": reply })).into_response(),
+        Ok(reply) => {
+            st.notify(tid, "update");
+            Json(json!({ "ok": true, "reply": reply })).into_response()
+        }
         Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": e }))).into_response(),
     }
 }
@@ -569,8 +639,10 @@ pub async fn list_files(State(st): State<AppState>, headers: HeaderMap) -> Respo
     };
     let files: Vec<Value> = stmt
         .query_map([&tenant.id], |r| {
+            let token = r.get::<_, String>(0)?;
             Ok(json!({
-                "token": r.get::<_, String>(0)?,
+                "token": token,
+                "url": format!("/api/desk/files/{token}"),
                 "filename": r.get::<_, String>(1)?,
                 "mime_type": r.get::<_, String>(2)?,
                 "size_bytes": r.get::<_, i64>(3)?,
@@ -581,4 +653,392 @@ pub async fn list_files(State(st): State<AppState>, headers: HeaderMap) -> Respo
         .map(|rows| rows.flatten().collect())
         .unwrap_or_default();
     Json(json!({ "files": files })).into_response()
+}
+
+pub async fn upload_file(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    mut multipart: Multipart,
+) -> Response {
+    let tenant = match tenant_for(&st, &headers) {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    let mut uploaded = Vec::new();
+    let media_dir = st.cfg.media_dir();
+    let _ = std::fs::create_dir_all(&media_dir);
+
+    while let Ok(Some(field)) = multipart.next_field().await {
+        let raw_name = field.file_name().unwrap_or("upload.bin").to_string();
+        let filename: String = raw_name
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ' '))
+            .take(120)
+            .collect();
+        let filename = if filename.trim().is_empty() {
+            "upload.bin".to_string()
+        } else {
+            filename.trim().to_string()
+        };
+        let mime_type = field
+            .content_type()
+            .unwrap_or("application/octet-stream")
+            .to_string();
+        let bytes = match field.bytes().await {
+            Ok(b) if b.len() <= MAX_UPLOAD_BYTES => b,
+            Ok(_) => {
+                return (
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    Json(json!({ "error": "File exceeds 10 MB limit" })),
+                )
+                    .into_response()
+            }
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": e.to_string() })),
+                )
+                    .into_response()
+            }
+        };
+        if bytes.is_empty() {
+            continue;
+        }
+        let token = format!("fil_{}", auth::random_token(16));
+        let disk_path = media_dir.join(&token);
+        if let Err(e) = tokio::fs::write(&disk_path, &bytes).await {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": e.to_string() })),
+            )
+                .into_response();
+        }
+        let expires_at = db::now_ms() + MEDIA_TTL_MS;
+        let size_bytes = bytes.len() as i64;
+        if let Ok(conn) = st.db.lock() {
+            let _ = conn.execute(
+                "INSERT INTO media_blobs(token, tenant_id, filename, mime_type, path, size_bytes, expires_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    token,
+                    tenant.id,
+                    filename,
+                    mime_type,
+                    disk_path.to_string_lossy().to_string(),
+                    size_bytes,
+                    expires_at
+                ],
+            );
+        }
+        uploaded.push(json!({
+            "token": token,
+            "url": format!("/api/desk/files/{token}"),
+            "filename": filename,
+            "mime_type": mime_type,
+            "size_bytes": size_bytes,
+            "expires_at": expires_at,
+        }));
+    }
+    if uploaded.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "No file uploaded" })),
+        )
+            .into_response();
+    }
+    st.notify(&tenant.id, "update");
+    Json(json!({ "files": uploaded })).into_response()
+}
+
+pub async fn download_file(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(token): Path<String>,
+) -> Response {
+    let tenant = match tenant_for(&st, &headers) {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    let row: Option<(String, String, String)> = {
+        let Ok(conn) = st.db.lock() else {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        };
+        conn.query_row(
+            "SELECT filename, mime_type, path FROM media_blobs WHERE token=?1 AND tenant_id=?2",
+            params![token, tenant.id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .ok()
+    };
+    let Some((filename, mime_type, path)) = row else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Ok(bytes) = tokio::fs::read(&path).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let disp = format!("attachment; filename=\"{}\"", filename.replace('"', ""));
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, mime_type),
+            (header::CONTENT_DISPOSITION, disp),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
+        ],
+        bytes,
+    )
+        .into_response()
+}
+
+pub async fn delete_file(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(token): Path<String>,
+) -> Response {
+    let tenant = match tenant_for(&st, &headers) {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    let path: Option<String> = {
+        let Ok(conn) = st.db.lock() else {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        };
+        let p = conn
+            .query_row(
+                "SELECT path FROM media_blobs WHERE token=?1 AND tenant_id=?2",
+                params![token, tenant.id],
+                |r| r.get(0),
+            )
+            .ok();
+        if p.is_some() {
+            let _ = conn.execute(
+                "DELETE FROM media_blobs WHERE token=?1 AND tenant_id=?2",
+                params![token, tenant.id],
+            );
+        }
+        p
+    };
+    if let Some(p) = path {
+        let _ = tokio::fs::remove_file(p).await;
+        st.notify(&tenant.id, "update");
+        Json(json!({ "deleted": true })).into_response()
+    } else {
+        StatusCode::NOT_FOUND.into_response()
+    }
+}
+
+pub async fn list_integrations(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    let tenant = match tenant_for(&st, &headers) {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    let kageha = KagehaClient::new(&tenant.kageha_url, &tenant.kageha_token);
+    let (gmail, cal, drive, github, mcp, models) = tokio::join!(
+        kageha.integration_status("gmail"),
+        kageha.integration_status("google-calendar"),
+        kageha.integration_status("google-drive"),
+        kageha.integration_status("github"),
+        kageha.list_mcp(),
+        kageha.list_models(),
+    );
+    let summarize = |res: Result<Value, String>| match res {
+        Ok(v) => v,
+        Err(_) => json!({ "connected": false, "available": false }),
+    };
+    let models_json = models.unwrap_or_else(|_| json!({ "all": [] }));
+    let ready_models: Vec<Value> = models_json["all"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter(|m| m["ready"] == true)
+                .map(|m| {
+                    json!({
+                        "id": m["id"],
+                        "display_name": m["display_name"],
+                        "provider": m["provider"],
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    Json(json!({
+        "providers": {
+            "gmail": summarize(gmail),
+            "google-calendar": summarize(cal),
+            "google-drive": summarize(drive),
+            "github": summarize(github),
+        },
+        "mcp": mcp.unwrap_or_else(|_| json!({ "servers": [] })),
+        "models": {
+            "default": models_json["default"],
+            "ready": ready_models,
+        }
+    }))
+    .into_response()
+}
+
+pub fn allowed_kageha_proxy_path(subpath: &str) -> bool {
+    let clean = subpath.trim_start_matches('/');
+    if clean.contains("..") || clean.contains('\\') {
+        return false;
+    }
+    clean == "mcp"
+        || clean.starts_with("mcp/")
+        || clean == "models"
+        || clean.starts_with("models/")
+        || clean == "provider-setup"
+        || clean.starts_with("provider-setup/")
+        || clean.starts_with("integrations/")
+}
+
+pub async fn proxy_kageha(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    method: Method,
+    uri: Uri,
+    Path(subpath): Path<String>,
+    body: Bytes,
+) -> Response {
+    let tenant = match tenant_for(&st, &headers) {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    if !allowed_kageha_proxy_path(&subpath) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "Kageha proxy path is not allowlisted" })),
+        )
+            .into_response();
+    }
+    let req_method = match reqwest::Method::from_bytes(method.as_str().as_bytes()) {
+        Ok(m) => m,
+        Err(_) => return StatusCode::METHOD_NOT_ALLOWED.into_response(),
+    };
+    let ct = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok());
+    let kageha = KagehaClient::new(&tenant.kageha_url, &tenant.kageha_token);
+    match kageha
+        .proxy_raw(req_method, &subpath, uri.query(), body.to_vec(), ct)
+        .await
+    {
+        Ok((status, content_type, location, bytes)) => {
+            let code = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
+            let mut builder = Response::builder().status(code);
+            if let Some(c) = content_type {
+                builder = builder.header(header::CONTENT_TYPE, c);
+            }
+            if let Some(loc) = location {
+                builder = builder.header(header::LOCATION, loc);
+            }
+            builder
+                .body(axum::body::Body::from(bytes))
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+        }
+        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+pub async fn test_channel(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    let tenant = match tenant_for(&st, &headers) {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    let channel = body["channel"].as_str().unwrap_or("");
+    let target = body["to"].as_str().unwrap_or("").trim();
+    let ping = "Yori test ping — your channel is connected and working.";
+    let res = match channel {
+        "telegram" => {
+            let chat = if !target.is_empty() {
+                target.to_string()
+            } else {
+                st.cfg
+                    .telegram
+                    .allowed_chat_ids
+                    .first()
+                    .cloned()
+                    .unwrap_or_default()
+            };
+            if chat.is_empty() {
+                Err("Specify a Telegram chat ID or set TELEGRAM_ALLOWED_CHAT_IDS".into())
+            } else {
+                telegram::send(&st.http, &st.cfg.telegram, &chat, ping, &[]).await
+            }
+        }
+        "linq" => {
+            if target.is_empty() {
+                Err("Specify a phone number or Linq chat_id in `to`".into())
+            } else {
+                linq::send(&st.http, &st.cfg.linq, target, ping, &[]).await
+            }
+        }
+        "twilio_sms" => {
+            if target.is_empty() {
+                Err("Specify a destination phone number in `to`".into())
+            } else {
+                twilio::send(&st.http, &st.cfg.twilio, false, target, ping, &[]).await
+            }
+        }
+        "twilio_whatsapp" => {
+            if target.is_empty() {
+                Err("Specify a destination WhatsApp number in `to`".into())
+            } else {
+                twilio::send(&st.http, &st.cfg.twilio, true, target, ping, &[]).await
+            }
+        }
+        "whatsapp_qr" => {
+            if target.is_empty() {
+                Err("Specify a WhatsApp phone/JID in `to`".into())
+            } else {
+                whatsapp_qr::send(&st.http, &st.cfg.whatsapp_qr, target, ping, &[]).await
+            }
+        }
+        "mac_imessage" => {
+            let handle = if !target.is_empty() {
+                target.to_string()
+            } else {
+                st.cfg.mac_allowed_handle.clone().unwrap_or_default()
+            };
+            if handle.is_empty() {
+                Err("Specify an iMessage handle in `to` or set YORI_MAC_ALLOWED_HANDLE".into())
+            } else if st.cfg.mac_messages_local {
+                mac_messages::send_local_applescript(&handle, ping, &[]).await
+            } else {
+                let Ok(conn) = st.db.lock() else {
+                    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                };
+                outbound_gate::enqueue_gated(
+                    &conn,
+                    &OutboundRequest {
+                        tenant: &tenant,
+                        channel_id: "mac_imessage",
+                        peer_id: &handle,
+                        thread_id: None,
+                        category: MessageCategory::Reply,
+                        dedupe_key: None,
+                        body: ping,
+                        media: &[],
+                        source_due_at: None,
+                        proactive_cap_per_hour: st.cfg.proactive_cap_per_hour,
+                    },
+                    db::now_ms(),
+                )
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+            }
+        }
+        _ => Err("Unsupported channel (use telegram, linq, twilio_sms, twilio_whatsapp, whatsapp_qr, or mac_imessage)".into()),
+    };
+    match res {
+        Ok(()) => Json(json!({ "ok": true, "channel": channel })).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": e })),
+        )
+            .into_response(),
+    }
 }

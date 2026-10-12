@@ -8,6 +8,7 @@ description = "Yori — lean, personal assistant runtime powered by Kageha"
 [dependencies]
 axum = { version = "0.8", features = ["ws", "multipart"] }
 base64 = "0.22"
+futures-core = "0.3"
 hex = "0.4"
 hmac = "0.12"
 jiff = "1.0"

@@ -312,6 +312,98 @@ impl KagehaClient {
         }
         Ok(())
     }
+
+    pub async fn list_models(&self) -> Result<Value, String> {
+        let res = self
+            .auth(self.http.get(format!("{}/api/models", self.base_url)))
+            .timeout(Duration::from_secs(8))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        if !res.status().is_success() {
+            return Err(format!("list_models HTTP {}", res.status()));
+        }
+        res.json::<Value>().await.map_err(|e| e.to_string())
+    }
+
+    pub async fn list_mcp(&self) -> Result<Value, String> {
+        let res = self
+            .auth(self.http.get(format!("{}/api/mcp", self.base_url)))
+            .timeout(Duration::from_secs(8))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        if !res.status().is_success() {
+            return Err(format!("list_mcp HTTP {}", res.status()));
+        }
+        res.json::<Value>().await.map_err(|e| e.to_string())
+    }
+
+    pub async fn integration_status(&self, provider: &str) -> Result<Value, String> {
+        let res = self
+            .auth(
+                self.http
+                    .get(format!("{}/api/integrations/{}", self.base_url, provider)),
+            )
+            .timeout(Duration::from_secs(8))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        if !res.status().is_success() {
+            return Err(format!(
+                "integration_status({provider}) HTTP {}",
+                res.status()
+            ));
+        }
+        res.json::<Value>().await.map_err(|e| e.to_string())
+    }
+
+    pub async fn proxy_raw(
+        &self,
+        method: reqwest::Method,
+        subpath: &str,
+        query: Option<&str>,
+        body: Vec<u8>,
+        content_type: Option<&str>,
+    ) -> Result<(u16, Option<String>, Option<String>, Vec<u8>), String> {
+        let no_redirect = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(30))
+            .build()
+            .map_err(|e| e.to_string())?;
+        let mut url = format!("{}/api/{}", self.base_url, subpath.trim_start_matches('/'));
+        if let Some(q) = query.filter(|s| !s.is_empty()) {
+            url.push('?');
+            url.push_str(q);
+        }
+        let mut req = no_redirect.request(method, url);
+        if !self.token.is_empty() {
+            req = req.bearer_auth(&self.token);
+        }
+        if let Some(ct) = content_type {
+            req = req.header(reqwest::header::CONTENT_TYPE, ct);
+        }
+        if !body.is_empty() {
+            req = req.body(body);
+        }
+        let res = req
+            .send()
+            .await
+            .map_err(|e| format!("Kageha proxy failed: {e}"))?;
+        let status = res.status().as_u16();
+        let ct = res
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let location = res
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let bytes = res.bytes().await.map_err(|e| e.to_string())?.to_vec();
+        Ok((status, ct, location, bytes))
+    }
 }
 
 /// Optional local child-process supervisor for `kageha-loop` when running in single-owner local mode.

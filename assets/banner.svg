@@ -82,7 +82,7 @@
       <text x="357" y="17" text-anchor="middle" fill="#e6e1d7">Embedded Desk PWA</text>
 
       <rect x="442" y="0" width="130" height="26" rx="8" fill="#24211d" stroke="#3b3630"/>
-      <text x="507" y="17" text-anchor="middle" fill="#4d9a84">12 SQLite Tables</text>
+      <text x="507" y="17" text-anchor="middle" fill="#4d9a84">11 SQLite Tables</text>
     </g>
   </g>
 </svg>

@@ -425,4 +425,43 @@ mod tests {
             }
         );
     }
+
+    #[test]
+    fn deduplicates_and_backs_off_retries_then_fails_at_5() {
+        let db = db::open_memory().unwrap();
+        let conn = db.lock().unwrap();
+        let tenant =
+            db::ensure_default_tenant(&conn, "http://127.0.0.1:8787", "", "UTC", 22, 8).unwrap();
+        let now = utc_ms("2026-07-01T12:00:00Z");
+
+        let req = OutboundRequest {
+            tenant: &tenant,
+            channel_id: "telegram",
+            peer_id: "99",
+            thread_id: None,
+            category: MessageCategory::Reminder,
+            dedupe_key: Some("rem:1:due"),
+            body: "Call Alex",
+            media: &[],
+            source_due_at: Some(now),
+            proactive_cap_per_hour: 3,
+        };
+        let first = enqueue_gated(&conn, &req, now).unwrap();
+        assert!(first.is_some());
+        let dup = enqueue_gated(&conn, &req, now).unwrap();
+        assert!(dup.is_none());
+
+        let id = first.unwrap().id;
+        mark_retry_or_fail(&conn, &id, 1, "temp error").unwrap();
+        let status_after_1: String = conn
+            .query_row("SELECT status FROM outbox WHERE id=?1", [&id], |r| r.get(0))
+            .unwrap();
+        assert_eq!(status_after_1, "queued");
+
+        mark_retry_or_fail(&conn, &id, 5, "permanent error").unwrap();
+        let status_after_5: String = conn
+            .query_row("SELECT status FROM outbox WHERE id=?1", [&id], |r| r.get(0))
+            .unwrap();
+        assert_eq!(status_after_5, "failed");
+    }
 }

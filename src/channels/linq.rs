@@ -143,7 +143,6 @@ pub async fn send(
     Err(last_err)
 }
 
-#[allow(dead_code)]
 pub async fn send_tapback(
     http: &reqwest::Client,
     cfg: &LinqConfig,

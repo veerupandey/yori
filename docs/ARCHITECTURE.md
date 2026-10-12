@@ -14,7 +14,7 @@ Yori is intentionally small: a single Rust binary (`yori`) with an embedded mobi
 | Module | Responsibility |
 | :--- | :--- |
 | `src/config.rs` | Environment configuration (`local` vs `hub`, quiet hours, channels, model lists) |
-| `src/db.rs` | 12-table WAL SQLite schema (`tenants`, `auth_sessions`, `invites`, `channel_accounts`, `threads`, `messages`, `outbox`, `outbound_policy_log`, `reminders`, `event_follows`, `schedule_deliveries`, `media_blobs`) |
+| `src/db.rs` | 11-table WAL SQLite schema (`tenants`, `auth_sessions`, `invites`, `threads`, `messages`, `outbox`, `outbound_policy_log`, `reminders`, `event_follows`, `schedule_deliveries`, `media_blobs`) |
 | `src/auth.rs` | Sliding `HttpOnly` cookies, HMAC-SHA256 magic links, single-use invites, bridge bearer tokens, and constant-time Linq/Twilio/Telegram webhook verification |
 | `src/kageha.rs` | Pure HTTP client for Kageha + optional `KagehaSupervisor` child process manager |
 | `src/router.rs` | Per-peer FIFO queues, deterministic controls, quoted-reply & waiting-prompt binding, `/api/decide` topic routing fallback |

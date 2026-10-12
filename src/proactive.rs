@@ -643,4 +643,38 @@ END:VCALENDAR";
         assert!(body.starts_with("Missed reminder"));
         assert!(body.contains("Take vitamins"));
     }
+
+    #[test]
+    fn daily_digest_fires_once_per_local_date_when_pending_work_exists() {
+        let db = db::open_memory().unwrap();
+        let conn = db.lock().unwrap();
+        let cfg = Config::from_env();
+        db::ensure_default_tenant(&conn, "http://127.0.0.1:8787", "", "America/Toronto", 22, 8)
+            .unwrap();
+        conn.execute("UPDATE tenants SET digest_hour=9 WHERE id='default'", [])
+            .unwrap();
+        db::create_thread(&conn, "default", "telegram", "42", "sess_1", "Topic").unwrap();
+        // 2026-07-01T13:15:00Z is 09:15 EDT in Toronto
+        let morning = "2026-07-01T13:15:00Z"
+            .parse::<Timestamp>()
+            .unwrap()
+            .as_millisecond();
+        create_reminder(
+            &conn,
+            "default",
+            "telegram",
+            "42",
+            None,
+            "Prep board deck",
+            morning + 3_600_000,
+        )
+        .unwrap();
+
+        assert_eq!(process_daily_digests(&conn, &cfg, morning).unwrap(), 1);
+        // Same day second tick deduplicates cleanly
+        assert_eq!(
+            process_daily_digests(&conn, &cfg, morning + 60_000).unwrap(),
+            0
+        );
+    }
 }

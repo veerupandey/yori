@@ -11,13 +11,20 @@ use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
-use axum::routing::{delete, get, post, put};
+use axum::routing::{any, delete, get, post, put};
 use axum::{Json, Router};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::Arc;
+use tokio::sync::broadcast;
 
 include!(concat!(env!("OUT_DIR"), "/web_assets.rs"));
+
+#[derive(Debug, Clone)]
+pub struct DeskEvent {
+    pub tenant_id: String,
+    pub kind: &'static str,
+}
 
 #[derive(Clone)]
 pub struct AppState {
@@ -26,6 +33,16 @@ pub struct AppState {
     pub queues: Arc<ChannelQueues>,
     pub http: reqwest::Client,
     pub local_bootstrap_token: String,
+    pub events: broadcast::Sender<DeskEvent>,
+}
+
+impl AppState {
+    pub fn notify(&self, tenant_id: impl Into<String>, kind: &'static str) {
+        let _ = self.events.send(DeskEvent {
+            tenant_id: tenant_id.into(),
+            kind,
+        });
+    }
 }
 
 pub fn build_router(state: AppState) -> Router {
@@ -38,6 +55,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/auth/me", get(auth_me))
         // Owner Desk API
         .route("/api/desk/overview", get(desk::overview))
+        .route("/api/desk/stream", get(desk::event_stream))
         .route("/api/desk/send", post(desk::send_message))
         .route("/api/desk/approvals", post(desk::decide_approval))
         .route("/api/desk/threads/{id}/control", post(desk::thread_control))
@@ -52,9 +70,15 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/desk/schedules", post(desk::create_schedule))
         .route("/api/desk/schedules/{id}", delete(desk::delete_schedule))
         .route("/api/desk/channels", get(desk::channels_status))
+        .route("/api/desk/channels/test", post(desk::test_channel))
         .route("/api/desk/settings", put(desk::update_tenant_settings))
         .route("/api/desk/kageha", put(desk::update_kageha_connection))
+        .route("/api/desk/integrations", get(desk::list_integrations))
+        .route("/api/desk/kageha/{*path}", any(desk::proxy_kageha))
         .route("/api/desk/files", get(desk::list_files))
+        .route("/api/desk/files", post(desk::upload_file))
+        .route("/api/desk/files/{token}", get(desk::download_file))
+        .route("/api/desk/files/{token}", delete(desk::delete_file))
         // Hub & Mac Bridge API
         .route("/api/hub/tenants", get(hub::list_tenants))
         .route("/api/hub/tenants", post(hub::create_tenant))
@@ -315,10 +339,20 @@ async fn hook_telegram(
         let db = st.db.clone();
         let cfg = st.cfg.clone();
         let queues = st.queues.clone();
+        let events = st.events.clone();
+        let tid = msg.tenant_id.clone();
         tokio::spawn(async move {
+            let _ = events.send(DeskEvent {
+                tenant_id: tid.clone(),
+                kind: "inbound",
+            });
             if let Err(e) = router::handle_inbound(db, cfg, queues, msg).await {
                 eprintln!("Telegram hook error: {e}");
             }
+            let _ = events.send(DeskEvent {
+                tenant_id: tid,
+                kind: "update",
+            });
         });
     }
     StatusCode::OK
@@ -351,13 +385,33 @@ async fn hook_linq(
         .map(String::as_str)
         .unwrap_or(db::DEFAULT_TENANT);
     if let Some(msg) = linq::parse_webhook(&payload, tenant_id) {
+        // Best-effort subtle tapback ack on receipt when Linq API token is configured
+        if st.cfg.linq.api_token.is_some() {
+            if let Some(ext_id) = msg.external_msg_id.clone() {
+                let http = st.http.clone();
+                let linq_cfg = st.cfg.linq.clone();
+                tokio::spawn(async move {
+                    let _ = linq::send_tapback(&http, &linq_cfg, &ext_id, "like").await;
+                });
+            }
+        }
         let db = st.db.clone();
         let cfg = st.cfg.clone();
         let queues = st.queues.clone();
+        let events = st.events.clone();
+        let tid = msg.tenant_id.clone();
         tokio::spawn(async move {
+            let _ = events.send(DeskEvent {
+                tenant_id: tid.clone(),
+                kind: "inbound",
+            });
             if let Err(e) = router::handle_inbound(db, cfg, queues, msg).await {
                 eprintln!("Linq hook error: {e}");
             }
+            let _ = events.send(DeskEvent {
+                tenant_id: tid,
+                kind: "update",
+            });
         });
     }
     StatusCode::OK
@@ -409,10 +463,20 @@ async fn hook_twilio_sms(
         let db = st.db.clone();
         let cfg = st.cfg.clone();
         let queues = st.queues.clone();
+        let events = st.events.clone();
+        let tid = msg.tenant_id.clone();
         tokio::spawn(async move {
+            let _ = events.send(DeskEvent {
+                tenant_id: tid.clone(),
+                kind: "inbound",
+            });
             if let Err(e) = router::handle_inbound(db, cfg, queues, msg).await {
                 eprintln!("Twilio SMS error: {e}");
             }
+            let _ = events.send(DeskEvent {
+                tenant_id: tid,
+                kind: "update",
+            });
         });
     }
     (
@@ -441,10 +505,20 @@ async fn hook_twilio_whatsapp(
         let db = st.db.clone();
         let cfg = st.cfg.clone();
         let queues = st.queues.clone();
+        let events = st.events.clone();
+        let tid = msg.tenant_id.clone();
         tokio::spawn(async move {
+            let _ = events.send(DeskEvent {
+                tenant_id: tid.clone(),
+                kind: "inbound",
+            });
             if let Err(e) = router::handle_inbound(db, cfg, queues, msg).await {
                 eprintln!("Twilio WhatsApp error: {e}");
             }
+            let _ = events.send(DeskEvent {
+                tenant_id: tid,
+                kind: "update",
+            });
         });
     }
     (
@@ -511,10 +585,20 @@ async fn hook_whatsapp_qr(
         let db = st.db.clone();
         let cfg = st.cfg.clone();
         let queues = st.queues.clone();
+        let events = st.events.clone();
+        let tid = msg.tenant_id.clone();
         tokio::spawn(async move {
+            let _ = events.send(DeskEvent {
+                tenant_id: tid.clone(),
+                kind: "inbound",
+            });
             if let Err(e) = router::handle_inbound(db, cfg, queues, msg).await {
                 eprintln!("WhatsApp QR error: {e}");
             }
+            let _ = events.send(DeskEvent {
+                tenant_id: tid,
+                kind: "update",
+            });
         });
     }
     StatusCode::OK

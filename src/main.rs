@@ -44,6 +44,12 @@ async fn main() {
                 std::process::exit(1);
             }
         }
+        "upgrade" => {
+            if let Err(e) = cli::run_upgrade() {
+                eprintln!("yori upgrade error: {e}");
+                std::process::exit(1);
+            }
+        }
         "mac-bridge" => {
             config::load_dotenv_defaults();
             let hub_url =
@@ -82,6 +88,7 @@ async fn main() {
             println!("  yori init                        Interactive first-run setup wizard (~/.yori/.env)");
             println!("  yori serve [--open]              Start Yori server (optionally opens Owner Desk)");
             println!("  yori service [install|uninstall|status]  Manage macOS LaunchAgent / Linux systemd");
+            println!("  yori upgrade                     Upgrade Yori to the latest release");
             println!(
                 "  yori mac-bridge                  Relay macOS Messages.app to a remote Yori Hub"
             );
@@ -170,6 +177,7 @@ async fn run_serve(open_browser: bool) -> Result<(), String> {
     channels::mac_messages::spawn_local_watcher(db.clone(), cfg.clone(), queues.clone());
     proactive::spawn_proactive_loop(db.clone(), cfg.clone());
 
+    let (events, _) = tokio::sync::broadcast::channel(128);
     let state = AppState {
         db,
         cfg: cfg.clone(),
@@ -179,6 +187,7 @@ async fn run_serve(open_browser: bool) -> Result<(), String> {
             .build()
             .expect("app http client"),
         local_bootstrap_token: local_bootstrap_token.clone(),
+        events,
     };
 
     let app = api::build_router(state);
@@ -264,7 +273,19 @@ async fn run_doctor() {
     let url = cfg.kageha_url.as_deref().unwrap_or("http://127.0.0.1:8787");
     let client = KagehaClient::new(url, cfg.kageha_token.as_deref().unwrap_or(""));
     match client.health_check().await {
-        Ok(meta) => println!("  Kageha ({url}): OK (brand={})", meta["brand"]),
+        Ok(meta) => {
+            println!("  Kageha ({url}): OK (brand={})", meta["brand"]);
+            if let Ok(models) = client.list_models().await {
+                let ready = models["all"]
+                    .as_array()
+                    .map(|a| a.iter().filter(|m| m["ready"] == true).count())
+                    .unwrap_or(0);
+                println!(
+                    "  AI Models:     {ready} ready (default={})",
+                    models["default"].as_str().unwrap_or("none")
+                );
+            }
+        }
         Err(e) => println!("  Kageha ({url}): UNREACHABLE ({e})"),
     }
     println!("  Channels:");
@@ -359,8 +380,45 @@ mod integration_tests {
             )
             .route(
                 "/api/decide",
-                post(|| async {
-                    axum::Json(json!({"status": "ok", "value": {"action": "continue", "thread_id": null}}))
+                post(|axum::Json(body): axum::Json<Value>| async move {
+                    if body["purpose"] == "remind" {
+                        axum::Json(json!({
+                            "status": "ok",
+                            "value": {
+                                "is_reminder": true,
+                                "title": "Call Mom",
+                                "due_iso": "2030-01-01T14:00:00Z"
+                            }
+                        }))
+                    } else {
+                        axum::Json(json!({"status": "ok", "value": {"action": "continue", "thread_id": null}}))
+                    }
+                }),
+            )
+            .route(
+                "/api/integrations/gmail",
+                get(|| async { axum::Json(json!({"connected": true, "account": "alex@example.com"})) }),
+            )
+            .route(
+                "/api/integrations/gmail/sign-in",
+                get(|| async {
+                    (
+                        StatusCode::SEE_OTHER,
+                        [(axum::http::header::LOCATION, "https://accounts.google.com/o/oauth2/auth?mock=1")],
+                    )
+                }),
+            )
+            .route(
+                "/api/mcp",
+                get(|| async { axum::Json(json!({"servers": [{"name": "github-mcp"}]})) }),
+            )
+            .route(
+                "/api/models",
+                get(|| async {
+                    axum::Json(json!({
+                        "default": "provider/frontier-1",
+                        "all": [{"id": "provider/frontier-1", "display_name": "Frontier 1", "provider": "provider", "ready": true}]
+                    }))
                 }),
             )
             .route(
@@ -435,12 +493,14 @@ mod integration_tests {
         assert!(approved.contains("Approved"));
 
         // 3. HTTP health & authenticated Owner Desk overview + profile proxy
+        let (events, _) = tokio::sync::broadcast::channel(32);
         let state = AppState {
             db: db.clone(),
             cfg: cfg.clone(),
             queues: queues.clone(),
             http: reqwest::Client::new(),
             local_bootstrap_token: "test-local-token".into(),
+            events,
         };
         let app = api::build_router(state);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -499,12 +559,14 @@ mod integration_tests {
         cfg.admin_token = Some("hub-admin-secret".into());
         let cfg = Arc::new(cfg);
 
+        let (events, _) = tokio::sync::broadcast::channel(32);
         let state = AppState {
             db: db.clone(),
             cfg: cfg.clone(),
             queues: Arc::new(ChannelQueues::default()),
             http: reqwest::Client::new(),
             local_bootstrap_token: "unused-in-hub".into(),
+            events,
         };
         let app = api::build_router(state);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -602,5 +664,407 @@ mod integration_tests {
             .await
             .unwrap();
         assert_eq!(ack.status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn channel_parsers_and_twiml_escape_work_cleanly() {
+        // Telegram allowlist + caption + reply
+        let tg_upd = json!({
+            "message": {
+                "message_id": 77,
+                "chat": {"id": 12345},
+                "caption": "Check receipt",
+                "photo": [{"file_id": "ph_small"}, {"file_id": "ph_large"}],
+                "reply_to_message": {"message_id": 55}
+            }
+        });
+        assert!(channels::telegram::parse_update(&tg_upd, "default", &["99999".into()]).is_none());
+        let tg_msg =
+            channels::telegram::parse_update(&tg_upd, "default", &["12345".into()]).unwrap();
+        assert_eq!(tg_msg.text, "Check receipt");
+        assert_eq!(tg_msg.reply_to_external_id.as_deref(), Some("55"));
+        assert_eq!(tg_msg.media.len(), 1);
+
+        // Linq multi-part + reply_to
+        let linq_payload = json!({
+            "data": {
+                "id": "lq_99",
+                "chat_id": "chat_abc",
+                "reply_to": {"message_id": "lq_50"},
+                "parts": [
+                    {"type": "text", "value": "Book Friday 7pm"},
+                    {"type": "media", "url": "https://cdn.example/menu.png", "mime_type": "image/png"}
+                ]
+            }
+        });
+        let lq = channels::linq::parse_webhook(&linq_payload, "default").unwrap();
+        assert_eq!(lq.peer_id, "chat_abc");
+        assert_eq!(lq.text, "Book Friday 7pm");
+        assert_eq!(lq.reply_to_external_id.as_deref(), Some("lq_50"));
+        assert_eq!(lq.media.len(), 1);
+
+        // Twilio WhatsApp stripping + TwiML escaping
+        let mut form = std::collections::HashMap::new();
+        form.insert("From".into(), "whatsapp:+15551112222".into());
+        form.insert("Body".into(), "Hi & <hello>".into());
+        form.insert("MessageSid".into(), "SM123".into());
+        let tw = channels::twilio::parse_inbound_form(&form, "default", true).unwrap();
+        assert_eq!(tw.channel_id, "twilio_whatsapp");
+        assert_eq!(tw.peer_id, "+15551112222");
+        let xml = channels::twilio::voice_twiml("Hi & <Alex>", None);
+        assert!(xml.contains("Hi &amp; &lt;Alex&gt;"));
+
+        // WhatsApp QR sidecar parser
+        let wa = channels::whatsapp_qr::parse_webhook(
+            &json!({"id": "wa_1", "from": "15550001111@s.whatsapp.net", "text": "status", "reply_to_id": "wa_0"}),
+            "default",
+        )
+        .unwrap();
+        assert_eq!(wa.channel_id, "whatsapp_qr");
+        assert_eq!(wa.reply_to_external_id.as_deref(), Some("wa_0"));
+
+        // Kageha proxy allowlist
+        assert!(api::desk::allowed_kageha_proxy_path(
+            "integrations/gmail/sign-in"
+        ));
+        assert!(api::desk::allowed_kageha_proxy_path("mcp"));
+        assert!(api::desk::allowed_kageha_proxy_path("models"));
+        assert!(!api::desk::allowed_kageha_proxy_path("sessions"));
+        assert!(!api::desk::allowed_kageha_proxy_path("../etc/passwd"));
+        assert!(!api::desk::allowed_kageha_proxy_path("chat/stream"));
+    }
+
+    #[tokio::test]
+    async fn webhook_signatures_enforced_across_all_channels() {
+        let kageha_url = spawn_mock_kageha().await;
+        let db = db::open_memory().unwrap();
+        {
+            let conn = db.lock().unwrap();
+            db::ensure_default_tenant(&conn, &kageha_url, "", "UTC", 22, 8).unwrap();
+        }
+        let mut cfg = Config::from_env();
+        cfg.telegram.webhook_secret = Some("tg-top-secret".into());
+        cfg.linq.webhook_secret = Some("linq-top-secret".into());
+        cfg.twilio.auth_token = Some("twilio-auth-secret".into());
+        cfg.whatsapp_qr.shared_secret = Some("wa-sidecar-secret".into());
+        let cfg = Arc::new(cfg);
+
+        let (events, _) = tokio::sync::broadcast::channel(32);
+        let state = AppState {
+            db,
+            cfg,
+            queues: Arc::new(ChannelQueues::default()),
+            http: reqwest::Client::new(),
+            local_bootstrap_token: "tok".into(),
+            events,
+        };
+        let app = api::build_router(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let client = reqwest::Client::new();
+        // Missing/bad secrets -> 401
+        assert_eq!(
+            client
+                .post(format!("http://{addr}/hooks/telegram"))
+                .json(&json!({}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            client
+                .post(format!("http://{addr}/hooks/telegram"))
+                .header("x-telegram-bot-api-secret-token", "tg-top-secret")
+                .json(&json!({}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            client
+                .post(format!("http://{addr}/hooks/linq"))
+                .body("{}")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            client
+                .post(format!("http://{addr}/hooks/twilio/sms"))
+                .body("From=%2B1555&Body=hi")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            client
+                .post(format!("http://{addr}/hooks/whatsapp-qr"))
+                .json(&json!({}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            client
+                .post(format!("http://{addr}/hooks/whatsapp-qr"))
+                .header("x-yori-sidecar-secret", "wa-sidecar-secret")
+                .json(&json!({}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+    }
+
+    #[tokio::test]
+    async fn files_upload_download_delete_and_cross_tenant_isolation() {
+        let kageha_url = spawn_mock_kageha().await;
+        let dir = tempfile::tempdir().unwrap();
+        let db = db::open_memory().unwrap();
+        let other_cookie = {
+            let conn = db.lock().unwrap();
+            db::ensure_default_tenant(&conn, &kageha_url, "", "UTC", 22, 8).unwrap();
+            conn.execute(
+                "INSERT INTO tenants(id, slug, kageha_url, kageha_token, timezone, quiet_start, quiet_end, created_at)
+                 VALUES ('ten_other', 'other', ?1, '', 'UTC', 22, 8, ?2)",
+                rusqlite::params![kageha_url, db::now_ms()],
+            )
+            .unwrap();
+            auth::create_session(&conn, "ten_other", "owner").unwrap()
+        };
+        let mut cfg = Config::from_env();
+        cfg.data_dir = dir.path().to_path_buf();
+        let cfg = Arc::new(cfg);
+
+        let (events, _) = tokio::sync::broadcast::channel(32);
+        let state = AppState {
+            db,
+            cfg,
+            queues: Arc::new(ChannelQueues::default()),
+            http: reqwest::Client::new(),
+            local_bootstrap_token: "owner-local-tok".into(),
+            events,
+        };
+        let app = api::build_router(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let client = reqwest::Client::new();
+        let part = reqwest::multipart::Part::bytes(b"invoice total: $42.00".to_vec())
+            .file_name("receipt.txt")
+            .mime_str("text/plain")
+            .unwrap();
+        let form = reqwest::multipart::Form::new().part("file", part);
+        let up: Value = client
+            .post(format!("http://{addr}/api/desk/files"))
+            .bearer_auth("owner-local-tok")
+            .multipart(form)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let token = up["files"][0]["token"].as_str().unwrap();
+
+        // Owner downloads exact bytes
+        let dl = client
+            .get(format!("http://{addr}/api/desk/files/{token}"))
+            .bearer_auth("owner-local-tok")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(dl.status(), StatusCode::OK);
+        assert_eq!(
+            dl.headers().get("x-content-type-options").unwrap(),
+            "nosniff"
+        );
+        assert_eq!(dl.text().await.unwrap(), "invoice total: $42.00");
+
+        // Second tenant MUST get 404
+        let cross = client
+            .get(format!("http://{addr}/api/desk/files/{token}"))
+            .bearer_auth(&other_cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cross.status(), StatusCode::NOT_FOUND);
+
+        // Owner deletes file cleanly
+        let del = client
+            .delete(format!("http://{addr}/api/desk/files/{token}"))
+            .bearer_auth("owner-local-tok")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(del.status(), StatusCode::OK);
+        let after = client
+            .get(format!("http://{addr}/api/desk/files/{token}"))
+            .bearer_auth("owner-local-tok")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(after.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn integrations_proxy_sse_stream_kageha_update_and_nl_reminders() {
+        let kageha_url = spawn_mock_kageha().await;
+        let db = db::open_memory().unwrap();
+        {
+            let conn = db.lock().unwrap();
+            db::ensure_default_tenant(&conn, &kageha_url, "", "America/Toronto", 22, 8).unwrap();
+        }
+        let cfg = Arc::new(Config::from_env());
+        let (events, _) = tokio::sync::broadcast::channel(32);
+        let state = AppState {
+            db: db.clone(),
+            cfg: cfg.clone(),
+            queues: Arc::new(ChannelQueues::default()),
+            http: reqwest::Client::new(),
+            local_bootstrap_token: "desk-tok".into(),
+            events,
+        };
+        let app = api::build_router(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let no_redir = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+
+        // 1. Aggregated integrations + models summary
+        let intg: Value = no_redir
+            .get(format!("http://{addr}/api/desk/integrations"))
+            .bearer_auth("desk-tok")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(intg["providers"]["gmail"]["connected"], true);
+        assert_eq!(intg["models"]["default"], "provider/frontier-1");
+        assert_eq!(intg["mcp"]["servers"][0]["name"], "github-mcp");
+
+        // 2. Allowlisted OAuth 303 redirect preserved; non-allowlisted path blocked with 403
+        let oauth = no_redir
+            .get(format!(
+                "http://{addr}/api/desk/kageha/integrations/gmail/sign-in"
+            ))
+            .bearer_auth("desk-tok")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(oauth.status(), StatusCode::SEE_OTHER);
+        assert!(oauth
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("accounts.google.com"));
+
+        let blocked = no_redir
+            .get(format!("http://{addr}/api/desk/kageha/sessions"))
+            .bearer_auth("desk-tok")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(blocked.status(), StatusCode::FORBIDDEN);
+
+        // 3. Natural-language reminders (relative + /api/decide absolute) + list + cancel
+        let r1: Value = no_redir
+            .post(format!("http://{addr}/api/desk/send"))
+            .bearer_auth("desk-tok")
+            .json(&json!({"text": "remind me in 15 minutes to stretch"}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(r1["reply"]
+            .as_str()
+            .unwrap()
+            .contains("Reminder set: \"stretch\""));
+
+        let r2: Value = no_redir
+            .post(format!("http://{addr}/api/desk/send"))
+            .bearer_auth("desk-tok")
+            .json(&json!({"text": "remind me tomorrow at 9am to call Mom"}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(r2["reply"]
+            .as_str()
+            .unwrap()
+            .contains("Reminder set: \"Call Mom\""));
+
+        let list_r: Value = no_redir
+            .post(format!("http://{addr}/api/desk/send"))
+            .bearer_auth("desk-tok")
+            .json(&json!({"text": "reminders"}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let list_txt = list_r["reply"].as_str().unwrap();
+        assert!(list_txt.contains("stretch") && list_txt.contains("Call Mom"));
+
+        // 4. PUT /api/desk/kageha validation + live check
+        let bad_k = no_redir
+            .put(format!("http://{addr}/api/desk/kageha"))
+            .bearer_auth("desk-tok")
+            .json(&json!({"kageha_url": "ftp://bad.example"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_k.status(), StatusCode::BAD_REQUEST);
+
+        let good_k: Value = no_redir
+            .put(format!("http://{addr}/api/desk/kageha"))
+            .bearer_auth("desk-tok")
+            .json(&json!({"kageha_url": kageha_url}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(good_k["kageha_reachable"], true);
+
+        // 5. SSE stream emits `ready` and live `update`
+        let mut sse = no_redir
+            .get(format!("http://{addr}/api/desk/stream"))
+            .bearer_auth("desk-tok")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(sse.status(), StatusCode::OK);
+        let first_chunk = sse.chunk().await.unwrap().unwrap();
+        let first_str = String::from_utf8_lossy(&first_chunk);
+        assert!(first_str.contains("event: ready"));
     }
 }

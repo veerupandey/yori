@@ -59,7 +59,7 @@
       <text x="32" y="185" fill="#a8a298" font-size="11">Reminders · ICS/DST events · schedules bridge · daily brief</text>
 
       <rect x="18" y="202" width="352" height="44" rx="8" fill="#151b18" stroke="#35554a"/>
-      <text x="32" y="221" fill="#f5f2eb" font-weight="600">12-Table SQLite + Hybrid Auth</text>
+      <text x="32" y="221" fill="#f5f2eb" font-weight="600">11-Table SQLite + Hybrid Auth</text>
       <text x="32" y="237" fill="#a8a298" font-size="11">Single-owner local default · optional Hub multi-tenant invites</text>
     </g>
   </g>

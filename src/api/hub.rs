@@ -188,10 +188,20 @@ pub async fn bridge_inbound(
     let db = st.db.clone();
     let cfg = st.cfg.clone();
     let queues = st.queues.clone();
+    let events = st.events.clone();
+    let tid = msg.tenant_id.clone();
     tokio::spawn(async move {
+        let _ = events.send(crate::api::DeskEvent {
+            tenant_id: tid.clone(),
+            kind: "inbound",
+        });
         if let Err(e) = router::handle_inbound(db, cfg, queues, msg).await {
             eprintln!("Mac bridge inbound error: {e}");
         }
+        let _ = events.send(crate::api::DeskEvent {
+            tenant_id: tid,
+            kind: "update",
+        });
     });
     Json(json!({ "accepted": true })).into_response()
 }

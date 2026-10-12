@@ -5,7 +5,7 @@
 <p align="center">
   <a href="#quickstart"><img src="https://img.shields.io/badge/Rust-Single%20Binary-1c1917?style=flat-square&logo=rust" alt="Rust Single Binary" /></a>
   <a href="#channels"><img src="https://img.shields.io/badge/Channels-iMessage%20%7C%20WhatsApp%20%7C%20Telegram%20%7C%20SMS-2f5d50?style=flat-square" alt="5 Channels" /></a>
-  <a href="docs/ARCHITECTURE.md"><img src="https://img.shields.io/badge/SQLite-12%20Tables-4d9a84?style=flat-square" alt="12 SQLite Tables" /></a>
+  <a href="docs/ARCHITECTURE.md"><img src="https://img.shields.io/badge/SQLite-11%20Tables-4d9a84?style=flat-square" alt="11 SQLite Tables" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-d6c5a3?style=flat-square" alt="MIT License" /></a>
 </p>
 
@@ -114,6 +114,7 @@ Send these from any connected channel (or inside Owner Desk):
 | `more` | Sends the next phone-sized chunk when a long reply was split |
 | `approve` / `deny` | Resolves a pending Kageha approval directly from chat |
 | `reminders` / `cancel reminder <text>` | Lists or cancels pending one-time reminders |
+| `remind me in 20m to <text>` | Schedules a one-time reminder directly from any chat |
 | `schedules` | Lists active recurring Kageha schedules |
 
 ---

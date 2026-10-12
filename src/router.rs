@@ -3,6 +3,7 @@ use crate::config::Config;
 use crate::db::{self, Db, Tenant, ThreadRow};
 use crate::kageha::KagehaClient;
 use crate::outbound_gate::{self, MessageCategory, OutboundRequest};
+use crate::proactive;
 use crate::renderer;
 use crate::turn_runner;
 use serde_json::{json, Value};
@@ -145,6 +146,14 @@ pub async fn handle_inbound(
         if let Some(reply) =
             execute_control(&db, &cfg, &tenant, &kageha, &msg, &threads, cmd).await?
         {
+            enqueue_reply(&db, &cfg, &tenant, &msg, None, &reply)?;
+            return Ok(reply);
+        }
+    }
+
+    // 1b. Natural-language reminder creation ("remind me in 20m to..." or via Kageha /api/decide)
+    if looks_like_reminder_ask(&msg.text) {
+        if let Some(reply) = try_schedule_nl_reminder(&db, &cfg, &tenant, &kageha, &msg).await? {
             enqueue_reply(&db, &cfg, &tenant, &msg, None, &reply)?;
             return Ok(reply);
         }
@@ -617,6 +626,141 @@ pub fn enqueue_reply(
     Ok(())
 }
 
+pub fn looks_like_reminder_ask(text: &str) -> bool {
+    let lower = text.trim().to_lowercase();
+    lower.starts_with("remind me ")
+        || lower.starts_with("set a reminder ")
+        || lower.starts_with("set reminder ")
+        || lower.starts_with("ping me in ")
+}
+
+/// Fast deterministic parser for relative reminders like "remind me in 20 minutes to call Alex".
+pub fn parse_relative_reminder(text: &str, now_millis: i64) -> Option<(String, i64)> {
+    let trimmed = text.trim();
+    let lower = trimmed.to_lowercase();
+    let rest_offset = [
+        "remind me in ",
+        "ping me in ",
+        "set a reminder in ",
+        "set reminder in ",
+    ]
+    .iter()
+    .find_map(|p| lower.starts_with(p).then_some(p.len()))?;
+    let rest = trimmed[rest_offset..].trim();
+    let mut parts = rest.split_whitespace();
+    let qty_raw = parts.next()?;
+    let (qty, unit, consumed_tokens) = if let Some(num) = qty_raw.strip_suffix('m') {
+        (num.parse::<i64>().ok()?, "m", 1)
+    } else if let Some(num) = qty_raw.strip_suffix('h') {
+        (num.parse::<i64>().ok()?, "h", 1)
+    } else if let Some(num) = qty_raw.strip_suffix('d') {
+        (num.parse::<i64>().ok()?, "d", 1)
+    } else {
+        let num = qty_raw.parse::<i64>().ok()?;
+        let u = parts.next()?;
+        (num, u, 2)
+    };
+    if qty <= 0 || qty > 365 * 24 {
+        return None;
+    }
+    let unit_ms: i64 = match unit
+        .to_lowercase()
+        .trim_end_matches(|c: char| !c.is_ascii_alphabetic())
+    {
+        "m" | "min" | "mins" | "minute" | "minutes" => 60_000,
+        "h" | "hr" | "hrs" | "hour" | "hours" => 3_600_000,
+        "d" | "day" | "days" => 86_400_000,
+        _ => return None,
+    };
+    let remaining: Vec<&str> = rest.split_whitespace().skip(consumed_tokens).collect();
+    let mut title = remaining.join(" ");
+    for lead in ["to ", "about ", "that ", "- ", ": "] {
+        if title.to_lowercase().starts_with(lead) {
+            title = title[lead.len()..].trim().to_string();
+            break;
+        }
+    }
+    if title.is_empty() {
+        return None;
+    }
+    Some((title, now_millis + qty * unit_ms))
+}
+
+async fn try_schedule_nl_reminder(
+    db: &Db,
+    cfg: &Config,
+    tenant: &Tenant,
+    kageha: &KagehaClient,
+    msg: &InboundMessage,
+) -> Result<Option<String>, String> {
+    let now = db::now_ms();
+    let parsed = if let Some(rel) = parse_relative_reminder(&msg.text, now) {
+        Some(rel)
+    } else {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "is_reminder": { "type": "boolean" },
+                "title": { "type": ["string", "null"] },
+                "due_iso": { "type": ["string", "null"] }
+            },
+            "required": ["is_reminder"],
+            "additionalProperties": false
+        });
+        let instructions = "Extract a one-time reminder from the owner's message. Compute `due_iso` as an exact RFC3339 timestamp with offset or Z using the owner's timezone and current_local_time. Set is_reminder=false if no specific time can be determined.";
+        let input = json!({
+            "message": msg.text,
+            "timezone": tenant.timezone,
+            "current_local_time": format_local_time(now, &tenant.timezone),
+            "current_utc_ms": now,
+        });
+        match kageha
+            .decide(
+                "remind",
+                instructions,
+                input,
+                schema,
+                &cfg.channel_models,
+                4000,
+            )
+            .await
+        {
+            Ok(resp) if resp.status == "ok" => resp.value.and_then(|v| {
+                if v["is_reminder"] != true {
+                    return None;
+                }
+                let title = v["title"].as_str()?.trim().to_string();
+                let due_iso = v["due_iso"].as_str()?.trim();
+                let ts = due_iso.parse::<jiff::Timestamp>().ok()?;
+                if title.is_empty() || ts.as_millisecond() <= now - 60_000 {
+                    return None;
+                }
+                Some((title, ts.as_millisecond()))
+            }),
+            _ => None,
+        }
+    };
+
+    let Some((title, due_at)) = parsed else {
+        return Ok(None);
+    };
+    let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
+    proactive::create_reminder(
+        &conn,
+        &tenant.id,
+        &msg.channel_id,
+        &msg.peer_id,
+        None,
+        &title,
+        due_at,
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(Some(format!(
+        "Reminder set: \"{title}\" for {}.",
+        format_local_time(due_at, &tenant.timezone)
+    )))
+}
+
 pub fn summarize_title(text: &str) -> String {
     let cleaned: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let title: String = cleaned.chars().take(48).collect();
@@ -677,5 +821,27 @@ mod tests {
             Some(ControlCommand::Approve(None))
         );
         assert_eq!(parse_control("book dinner at 7pm"), None);
+    }
+
+    #[test]
+    fn parses_relative_nl_reminders() {
+        let now = 1_700_000_000_000i64;
+        assert_eq!(
+            parse_relative_reminder("remind me in 20m to call Alex", now),
+            Some(("call Alex".into(), now + 20 * 60_000))
+        );
+        assert_eq!(
+            parse_relative_reminder("Remind me in 2 hours about flight check-in", now),
+            Some(("flight check-in".into(), now + 2 * 3_600_000))
+        );
+        assert_eq!(
+            parse_relative_reminder("ping me in 1 day to pay rent", now),
+            Some(("pay rent".into(), now + 86_400_000))
+        );
+        assert_eq!(
+            parse_relative_reminder("remind me in 0m to nothing", now),
+            None
+        );
+        assert_eq!(parse_relative_reminder("remind me in 20m", now), None);
     }
 }
