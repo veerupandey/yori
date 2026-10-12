@@ -62,7 +62,7 @@ docker compose up -d
 
 ### Option 3 — Build From Source
 
-Requires Rust 1.80+ and Node.js 20+:
+Requires Rust 1.87+ and Node.js 20+:
 
 ```bash
 git clone https://github.com/veerupandey/yori.git && cd yori

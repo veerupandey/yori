@@ -2,8 +2,14 @@
 name = "yori"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.87"
 license = "MIT"
-description = "Yori — lean, personal assistant runtime powered by Kageha"
+description = "Yori — lean, single-binary Rust personal assistant runtime powered by Kageha"
+repository = "https://github.com/veerupandey/yori"
+homepage = "https://github.com/veerupandey/yori"
+readme = "README.md"
+keywords = ["assistant", "kageha", "imessage", "telegram", "whatsapp"]
+categories = ["command-line-utilities", "web-programming"]
 
 [dependencies]
 axum = { version = "0.8", features = ["ws", "multipart"] }
