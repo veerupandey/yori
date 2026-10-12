@@ -217,19 +217,21 @@ impl KagehaClient {
             .map_err(|e| e.to_string())
     }
 
-    pub async fn get_owner_profile(&self) -> Result<Value, String> {
+    async fn get_json(&self, path: &str, timeout_secs: u64) -> Result<Value, String> {
         let res = self
-            .auth(
-                self.http
-                    .get(format!("{}/api/owner-profile", self.base_url)),
-            )
+            .auth(self.http.get(format!("{}{path}", self.base_url)))
+            .timeout(Duration::from_secs(timeout_secs))
             .send()
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| format!("{path} failed: {e}"))?;
         if !res.status().is_success() {
-            return Err(format!("get_owner_profile HTTP {}", res.status()));
+            return Err(format!("{path} HTTP {}", res.status()));
         }
         res.json::<Value>().await.map_err(|e| e.to_string())
+    }
+
+    pub async fn get_owner_profile(&self) -> Result<Value, String> {
+        self.get_json("/api/owner-profile", 45).await
     }
 
     pub async fn put_owner_profile(&self, profile: &Value) -> Result<Value, String> {
@@ -269,15 +271,7 @@ impl KagehaClient {
     }
 
     pub async fn list_schedules(&self) -> Result<Value, String> {
-        let res = self
-            .auth(self.http.get(format!("{}/api/schedules", self.base_url)))
-            .send()
-            .await
-            .map_err(|e| e.to_string())?;
-        if !res.status().is_success() {
-            return Err(format!("list_schedules HTTP {}", res.status()));
-        }
-        res.json::<Value>().await.map_err(|e| e.to_string())
+        self.get_json("/api/schedules", 45).await
     }
 
     pub async fn create_schedule(&self, spec: &Value) -> Result<Value, String> {
@@ -314,48 +308,16 @@ impl KagehaClient {
     }
 
     pub async fn list_models(&self) -> Result<Value, String> {
-        let res = self
-            .auth(self.http.get(format!("{}/api/models", self.base_url)))
-            .timeout(Duration::from_secs(8))
-            .send()
-            .await
-            .map_err(|e| e.to_string())?;
-        if !res.status().is_success() {
-            return Err(format!("list_models HTTP {}", res.status()));
-        }
-        res.json::<Value>().await.map_err(|e| e.to_string())
+        self.get_json("/api/models", 8).await
     }
 
     pub async fn list_mcp(&self) -> Result<Value, String> {
-        let res = self
-            .auth(self.http.get(format!("{}/api/mcp", self.base_url)))
-            .timeout(Duration::from_secs(8))
-            .send()
-            .await
-            .map_err(|e| e.to_string())?;
-        if !res.status().is_success() {
-            return Err(format!("list_mcp HTTP {}", res.status()));
-        }
-        res.json::<Value>().await.map_err(|e| e.to_string())
+        self.get_json("/api/mcp", 8).await
     }
 
     pub async fn integration_status(&self, provider: &str) -> Result<Value, String> {
-        let res = self
-            .auth(
-                self.http
-                    .get(format!("{}/api/integrations/{}", self.base_url, provider)),
-            )
-            .timeout(Duration::from_secs(8))
-            .send()
+        self.get_json(&format!("/api/integrations/{provider}"), 8)
             .await
-            .map_err(|e| e.to_string())?;
-        if !res.status().is_success() {
-            return Err(format!(
-                "integration_status({provider}) HTTP {}",
-                res.status()
-            ));
-        }
-        res.json::<Value>().await.map_err(|e| e.to_string())
     }
 
     pub async fn proxy_raw(

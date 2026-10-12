@@ -3,17 +3,10 @@ import { api } from "./api";
 
 interface ProviderSetup {
   credentials?: { locked?: boolean };
-  connections?: Array<{ id: string; label?: string; kind?: string; ready?: boolean }>;
-  models?: Array<{
-    id: string;
-    display_name?: string;
-    provider?: string;
-    model?: string;
-    ready?: boolean;
-  }>;
+  connections?: Array<{ id: string; ready?: boolean }>;
+  models?: Array<{ id: string; display_name?: string; provider?: string; ready?: boolean }>;
   default_model?: string;
   roles?: { default?: string; planner?: string; worker?: string };
-  codex?: { available?: boolean; signed_in?: boolean; models?: any[]; status?: string };
 }
 
 interface Props {
@@ -23,287 +16,133 @@ interface Props {
   onError: (msg: string) => void;
 }
 
+const PROVIDERS = {
+  openai: { label: "OpenAI", placeholder: "sk-...", verify: true },
+  anthropic: { label: "Anthropic", placeholder: "sk-ant-...", verify: true },
+  gemini: { label: "Google Gemini", placeholder: "AIza...", verify: false },
+} as const;
+type BuiltinProvider = keyof typeof PROVIDERS;
+
 const PRESETS = [
-  { label: "Ollama (local)", provider: "ollama", baseUrl: "http://127.0.0.1:11434/v1", protocol: "openai_compat", modelHint: "llama3.3" },
-  { label: "OpenRouter", provider: "openrouter", baseUrl: "https://openrouter.ai/api/v1", protocol: "openai_compat", modelHint: "anthropic/claude-sonnet-4" },
-  { label: "LM Studio", provider: "lmstudio", baseUrl: "http://127.0.0.1:1234/v1", protocol: "openai_compat", modelHint: "local-model" },
-];
+  { label: "Ollama (local)", provider: "ollama", url: "http://127.0.0.1:11434/v1", protocol: "openai_compat" },
+  { label: "OpenRouter", provider: "openrouter", url: "https://openrouter.ai/api/v1", protocol: "openai_compat" },
+  { label: "LM Studio", provider: "lmstudio", url: "http://127.0.0.1:1234/v1", protocol: "openai_compat" },
+] as const;
+
+const post = <T = any>(subpath: string, body: unknown = {}) =>
+  api<T>(`/api/desk/kageha/provider-setup/${subpath}`, { method: "POST", body: JSON.stringify(body) });
 
 export function ModelsPanel({ kagehaReachable, onUpdated, onNotice, onError }: Props) {
   const [setup, setSetup] = useState<ProviderSetup | null>(null);
-  const [loading, setLoading] = useState(false);
-
-  // Built-in API key form
-  const [provider, setProvider] = useState<"openai" | "anthropic" | "gemini">("openai");
+  const [busy, setBusy] = useState<string | null>(null);
+  const [roles, setRoles] = useState({ default: "", planner: "", worker: "" });
+  const [provider, setProvider] = useState<BuiltinProvider>("openai");
   const [apiKey, setApiKey] = useState("");
   const [verifyKey, setVerifyKey] = useState(true);
-  const [savingKey, setSavingKey] = useState(false);
-
-  // Roles & test
-  const [roleDefault, setRoleDefault] = useState("");
-  const [rolePlanner, setRolePlanner] = useState("");
-  const [roleWorker, setRoleWorker] = useState("");
-  const [savingRoles, setSavingRoles] = useState(false);
-  const [testingModel, setTestingModel] = useState(false);
-
-  // Custom / local endpoint form
-  const [customProvider, setCustomProvider] = useState("ollama");
-  const [customUrl, setCustomUrl] = useState("http://127.0.0.1:11434/v1");
-  const [customProtocol, setCustomProtocol] = useState<"openai_compat" | "openai_responses" | "anthropic_compat">("openai_compat");
-  const [customKey, setCustomKey] = useState("");
-  const [customModel, setCustomModel] = useState("");
+  const [custom, setCustom] = useState({
+    provider: "ollama",
+    url: "http://127.0.0.1:11434/v1",
+    protocol: "openai_compat",
+    key: "",
+    model: "",
+  });
   const [discovered, setDiscovered] = useState<string[]>([]);
-  const [discovering, setDiscovering] = useState(false);
-  const [connecting, setConnecting] = useState(false);
-
-  // Codex / Vault
   const [codexUrl, setCodexUrl] = useState<string | null>(null);
-  const [codexBusy, setCodexBusy] = useState(false);
-  const [unlocking, setUnlocking] = useState(false);
 
-  async function loadSetup() {
-    if (!kagehaReachable) return;
-    setLoading(true);
+  async function run(tag: string, fn: () => Promise<void>) {
+    setBusy(tag);
+    onError("");
     try {
-      const data = await api<ProviderSetup>("/api/desk/kageha/provider-setup");
-      setSetup(data);
-      const def = data.roles?.default || data.default_model || "";
-      setRoleDefault(def);
-      setRolePlanner(data.roles?.planner || "");
-      setRoleWorker(data.roles?.worker || "");
+      await fn();
     } catch (err: any) {
       onError(err.message);
     } finally {
-      setLoading(false);
+      setBusy(null);
     }
+  }
+
+  async function loadSetup() {
+    if (!kagehaReachable) return;
+    await run("load", async () => {
+      const data = await api<ProviderSetup>("/api/desk/kageha/provider-setup");
+      setSetup(data);
+      setRoles({
+        default: data.roles?.default || data.default_model || "",
+        planner: data.roles?.planner || "",
+        worker: data.roles?.worker || "",
+      });
+    });
   }
 
   useEffect(() => {
     loadSetup();
   }, [kagehaReachable]);
 
-  const readyModels = (setup?.models || []).filter((m) => m.ready);
-
-  async function unlockVault() {
-    setUnlocking(true);
-    onError("");
-    try {
-      await api("/api/desk/kageha/provider-setup/unlock", { method: "POST", body: JSON.stringify({}) });
-      onNotice("Kageha credential vault unlocked.");
-      await loadSetup();
-      await onUpdated();
-    } catch (err: any) {
-      onError(err.message);
-    } finally {
-      setUnlocking(false);
-    }
-  }
-
-  async function saveProviderKey(e: React.FormEvent) {
-    e.preventDefault();
-    if (!apiKey.trim()) return;
-    setSavingKey(true);
-    onError("");
-    try {
-      const canVerify = verifyKey && (provider === "openai" || provider === "anthropic");
-      const res = await api<any>("/api/desk/kageha/provider-setup/key", {
-        method: "POST",
-        body: JSON.stringify({
-          provider,
-          api_key: apiKey.trim(),
-          verify: canVerify,
-        }),
-      });
-      setApiKey("");
-      const count = Array.isArray(res.model_ids) ? ` (${res.model_ids.length} models verified)` : "";
-      onNotice(`Saved ${provider} API key into Kageha's vault${count}.`);
-      await loadSetup();
-      await onUpdated();
-    } catch (err: any) {
-      onError(err.message);
-    } finally {
-      setSavingKey(false);
-    }
-  }
-
-  async function saveRoles(e: React.FormEvent) {
-    e.preventDefault();
-    setSavingRoles(true);
-    onError("");
-    try {
-      await api("/api/desk/kageha/provider-setup/roles", {
-        method: "POST",
-        body: JSON.stringify({
-          default: roleDefault,
-          planner: rolePlanner,
-          worker: roleWorker,
-        }),
-      });
-      onNotice("Saved default and role models. Applies to new runs.");
-      await loadSetup();
-      await onUpdated();
-    } catch (err: any) {
-      onError(err.message);
-    } finally {
-      setSavingRoles(false);
-    }
-  }
-
-  async function testSelectedModel() {
-    setTestingModel(true);
-    onError("");
-    try {
-      const res = await api<any>("/api/desk/kageha/provider-setup/test", {
-        method: "POST",
-        body: JSON.stringify({ model_id: roleDefault, make_default: Boolean(roleDefault) }),
-      });
-      onNotice(`Live model test passed: ${res.model_id || roleDefault} replied "${res.message || "OK"}".`);
-      await loadSetup();
-      await onUpdated();
-    } catch (err: any) {
-      onError(err.message);
-    } finally {
-      setTestingModel(false);
-    }
-  }
-
-  async function discoverModels() {
-    if (!customUrl.trim()) return;
-    setDiscovering(true);
-    onError("");
-    try {
-      const res = await api<{ models?: Array<{ id: string }> }>("/api/desk/kageha/provider-setup/discover", {
-        method: "POST",
-        body: JSON.stringify({
-          base_url: customUrl.trim(),
-          api_key: customKey.trim(),
-          protocol: customProtocol,
-        }),
-      });
-      const ids = (res.models || []).map((m) => m.id).slice(0, 40);
-      setDiscovered(ids);
-      if (ids.length && !customModel) setCustomModel(ids[0]);
-      onNotice(ids.length ? `Discovered ${ids.length} model(s).` : "Endpoint reachable, but returned no models.");
-    } catch (err: any) {
-      onError(err.message);
-    } finally {
-      setDiscovering(false);
-    }
-  }
-
-  async function connectCustomModel(e: React.FormEvent) {
-    e.preventDefault();
-    if (!customProvider.trim() || !customUrl.trim() || !customModel.trim()) return;
-    setConnecting(true);
-    onError("");
-    try {
-      const res = await api<any>("/api/desk/kageha/provider-setup/connect", {
-        method: "POST",
-        body: JSON.stringify({
-          provider_name: customProvider.trim(),
-          base_url: customUrl.trim(),
-          protocol: customProtocol,
-          api_key: customKey.trim(),
-          model: customModel.trim(),
-        }),
-      });
-      setCustomKey("");
-      onNotice(`Connected model ${res.id || `${customProvider}/${customModel}`}.`);
-      await loadSetup();
-      await onUpdated();
-    } catch (err: any) {
-      onError(err.message);
-    } finally {
-      setConnecting(false);
-    }
-  }
-
-  async function startCodexLogin() {
-    setCodexBusy(true);
-    onError("");
-    try {
-      const res = await api<{ authorization_url?: string }>("/api/desk/kageha/provider-setup/codex/login", {
-        method: "POST",
-        body: JSON.stringify({}),
-      });
-      if (res.authorization_url) {
-        setCodexUrl(res.authorization_url);
-        window.open(res.authorization_url, "_blank", "noopener,noreferrer");
-        onNotice("Opened ChatGPT Codex sign-in. Click Refresh Codex once finished.");
-      }
-    } catch (err: any) {
-      onError(err.message);
-    } finally {
-      setCodexBusy(false);
-    }
-  }
-
-  async function refreshCodex() {
-    setCodexBusy(true);
-    onError("");
-    try {
-      const data = await api<ProviderSetup>("/api/desk/kageha/provider-setup/codex/refresh", {
-        method: "POST",
-        body: JSON.stringify({}),
-      });
-      setSetup(data);
-      setCodexUrl(null);
-      onNotice("Refreshed Codex model inventory.");
-      await onUpdated();
-    } catch (err: any) {
-      onError(err.message);
-    } finally {
-      setCodexBusy(false);
-    }
-  }
-
   if (!kagehaReachable) {
     return (
       <div className="card">
         <h2>AI Models &amp; Providers</h2>
-        <p className="muted">Connect a Kageha engine first so Yori can configure providers and store keys in Kageha's encrypted vault.</p>
+        <p className="muted">Connect a Kageha engine first so Yori can store keys in Kageha's encrypted vault.</p>
       </div>
     );
   }
 
-  const providerReady = (id: string) =>
+  const readyModels = (setup?.models || []).filter((m) => m.ready);
+  const isReady = (id: string) =>
     Boolean(setup?.connections?.some((c) => c.id === id && c.ready) || readyModels.some((m) => m.provider === id));
+  const refresh = async () => {
+    await loadSetup();
+    await onUpdated();
+  };
 
   return (
     <>
       {setup?.credentials?.locked && (
-        <div className="card" style={{ borderColor: "var(--warn)" }}>
-          <div className="between">
-            <div>
-              <h2 style={{ margin: "0 0 4px" }}>Kageha Vault Locked</h2>
-              <p className="muted" style={{ margin: 0 }}>
-                Unlock Kageha's keychain to load saved API keys and resume waiting turns.
-              </p>
-            </div>
-            <button className="primary" type="button" onClick={unlockVault} disabled={unlocking}>
-              {unlocking ? "Unlocking…" : "Unlock Vault"}
-            </button>
+        <div className="card between" style={{ borderColor: "var(--warn)" }}>
+          <div>
+            <h2 style={{ margin: "0 0 4px" }}>Kageha Vault Locked</h2>
+            <p className="muted" style={{ margin: 0 }}>Unlock Kageha's keychain to load saved API keys.</p>
           </div>
+          <button
+            className="primary"
+            type="button"
+            disabled={busy !== null}
+            onClick={() =>
+              run("unlock", async () => {
+                await post("unlock");
+                onNotice("Kageha credential vault unlocked.");
+                await refresh();
+              })
+            }
+          >
+            {busy === "unlock" ? "Unlocking…" : "Unlock Vault"}
+          </button>
         </div>
       )}
 
       <div className="card">
         <div className="between" style={{ marginBottom: 10 }}>
           <h2 style={{ margin: 0 }}>Active AI Models ({readyModels.length} ready)</h2>
-          <button type="button" onClick={loadSetup} disabled={loading}>
-            {loading ? "Loading…" : "Reload"}
+          <button type="button" onClick={loadSetup} disabled={busy !== null}>
+            {busy === "load" ? "Loading…" : "Reload"}
           </button>
         </div>
-
         {!readyModels.length ? (
-          <p className="muted">
-            No ready models yet. Add an OpenAI, Anthropic, or Gemini API key below, connect a local Ollama endpoint, or sign in with ChatGPT Codex.
-          </p>
+          <p className="muted">No ready models yet. Add an API key, local Ollama endpoint, or ChatGPT Codex below.</p>
         ) : (
-          <form onSubmit={saveRoles}>
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              run("roles", async () => {
+                await post("roles", roles);
+                onNotice("Saved model roles. Applies to new runs.");
+                await refresh();
+              });
+            }}
+          >
             <div className="field">
-              <label>Default Model (used for all messages unless overridden)</label>
-              <select value={roleDefault} onChange={(e) => setRoleDefault(e.target.value)}>
+              <label>Default Model</label>
+              <select value={roles.default} onChange={(e) => setRoles({ ...roles, default: e.target.value })}>
                 <option value="">Auto (Kageha default ladder)</option>
                 {readyModels.map((m) => (
                   <option key={m.id} value={m.id}>
@@ -313,35 +152,34 @@ export function ModelsPanel({ kagehaReachable, onUpdated, onNotice, onError }: P
               </select>
             </div>
             <div className="row" style={{ marginBottom: 12 }}>
-              <div style={{ flex: 1, minWidth: 200 }}>
-                <label className="muted">Planner Role (optional)</label>
-                <select value={rolePlanner} onChange={(e) => setRolePlanner(e.target.value)}>
-                  <option value="">Same as default</option>
-                  {readyModels.map((m) => (
-                    <option key={m.id} value={m.id}>
-                      {m.display_name || m.id}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div style={{ flex: 1, minWidth: 200 }}>
-                <label className="muted">Worker Role (optional)</label>
-                <select value={roleWorker} onChange={(e) => setRoleWorker(e.target.value)}>
-                  <option value="">Same as default</option>
-                  {readyModels.map((m) => (
-                    <option key={m.id} value={m.id}>
-                      {m.display_name || m.id}
-                    </option>
-                  ))}
-                </select>
-              </div>
+              {(["planner", "worker"] as const).map((role) => (
+                <div key={role} style={{ flex: 1, minWidth: 180 }}>
+                  <label className="muted">{role[0].toUpperCase() + role.slice(1)} Role (optional)</label>
+                  <select value={roles[role]} onChange={(e) => setRoles({ ...roles, [role]: e.target.value })}>
+                    <option value="">Same as default</option>
+                    {readyModels.map((m) => (
+                      <option key={m.id} value={m.id}>{m.display_name || m.id}</option>
+                    ))}
+                  </select>
+                </div>
+              ))}
             </div>
             <div className="row">
-              <button className="primary" type="submit" disabled={savingRoles}>
-                {savingRoles ? "Saving…" : "Save Model Roles"}
+              <button className="primary" type="submit" disabled={busy !== null}>
+                {busy === "roles" ? "Saving…" : "Save Roles"}
               </button>
-              <button type="button" onClick={testSelectedModel} disabled={testingModel}>
-                {testingModel ? "Testing…" : "Test Model Live"}
+              <button
+                type="button"
+                disabled={busy !== null}
+                onClick={() =>
+                  run("test", async () => {
+                    const res = await post("test", { model_id: roles.default, make_default: Boolean(roles.default) });
+                    onNotice(`Model test OK: ${res.model_id || roles.default} replied "${res.message || "OK"}".`);
+                    await refresh();
+                  })
+                }
+              >
+                {busy === "test" ? "Testing…" : "Test Model Live"}
               </button>
             </div>
           </form>
@@ -350,73 +188,62 @@ export function ModelsPanel({ kagehaReachable, onUpdated, onNotice, onError }: P
 
       <div className="card">
         <h2>Connect Provider API Key</h2>
-        <p className="muted" style={{ marginTop: 0 }}>
-          Keys are sent straight to Kageha's encrypted credential vault and never stored in Yori.
-        </p>
+        <p className="muted" style={{ marginTop: 0 }}>Saved directly into Kageha's encrypted vault — never stored in Yori.</p>
         <div className="row" style={{ marginBottom: 12 }}>
-          {(["openai", "anthropic", "gemini"] as const).map((id) => (
-            <button
-              key={id}
-              type="button"
-              className={provider === id ? "primary" : ""}
-              onClick={() => setProvider(id)}
-            >
-              {id === "openai" ? "OpenAI" : id === "anthropic" ? "Anthropic" : "Google Gemini"}
-              {providerReady(id) ? " ✓" : ""}
+          {(Object.keys(PROVIDERS) as BuiltinProvider[]).map((id) => (
+            <button key={id} type="button" className={provider === id ? "primary" : ""} onClick={() => setProvider(id)}>
+              {PROVIDERS[id].label}{isReady(id) ? " ✓" : ""}
             </button>
           ))}
         </div>
-        <form onSubmit={saveProviderKey}>
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (!apiKey.trim()) return;
+            run("key", async () => {
+              const res = await post("key", {
+                provider,
+                api_key: apiKey.trim(),
+                verify: verifyKey && PROVIDERS[provider].verify,
+              });
+              setApiKey("");
+              const extra = Array.isArray(res.model_ids) ? ` (${res.model_ids.length} models verified)` : "";
+              onNotice(`Saved ${PROVIDERS[provider].label} key into Kageha's vault${extra}.`);
+              await refresh();
+            });
+          }}
+        >
           <div className="field">
-            <label>
-              {provider === "openai"
-                ? "OpenAI API Key (sk-...)"
-                : provider === "anthropic"
-                ? "Anthropic API Key (sk-ant-...)"
-                : "Google Gemini API Key"}
-            </label>
+            <label>{PROVIDERS[provider].label} API Key</label>
             <input
               type="password"
               autoComplete="off"
               value={apiKey}
               onChange={(e) => setApiKey(e.target.value)}
-              placeholder={
-                provider === "openai"
-                  ? "sk-..."
-                  : provider === "anthropic"
-                  ? "sk-ant-..."
-                  : "AIza..."
-              }
+              placeholder={PROVIDERS[provider].placeholder}
             />
           </div>
-          {(provider === "openai" || provider === "anthropic") && (
+          {PROVIDERS[provider].verify && (
             <label className="row muted" style={{ marginBottom: 12, cursor: "pointer" }}>
-              <input
-                type="checkbox"
-                checked={verifyKey}
-                onChange={(e) => setVerifyKey(e.target.checked)}
-                style={{ width: "auto" }}
-              />
-              Verify key and auto-select default model if none is set
+              <input type="checkbox" checked={verifyKey} onChange={(e) => setVerifyKey(e.target.checked)} style={{ width: "auto" }} />
+              Verify key and auto-select default model
             </label>
           )}
-          <button className="primary" type="submit" disabled={savingKey || !apiKey.trim()}>
-            {savingKey ? "Saving…" : `Save ${provider} Key`}
+          <button className="primary" type="submit" disabled={busy !== null || !apiKey.trim()}>
+            {busy === "key" ? "Saving…" : `Save ${PROVIDERS[provider].label} Key`}
           </button>
         </form>
       </div>
 
       <div className="card">
-        <h2>Custom / Local Endpoint (Ollama, OpenRouter, LM Studio, vLLM)</h2>
+        <h2>Custom / Local Endpoint (Ollama, OpenRouter, LM Studio)</h2>
         <div className="row" style={{ marginBottom: 12 }}>
           {PRESETS.map((p) => (
             <button
               key={p.provider}
               type="button"
               onClick={() => {
-                setCustomProvider(p.provider);
-                setCustomUrl(p.baseUrl);
-                setCustomProtocol(p.protocol as any);
+                setCustom({ ...custom, provider: p.provider, url: p.url, protocol: p.protocol });
                 setDiscovered([]);
               }}
             >
@@ -424,19 +251,32 @@ export function ModelsPanel({ kagehaReachable, onUpdated, onNotice, onError }: P
             </button>
           ))}
         </div>
-        <form onSubmit={connectCustomModel}>
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (!custom.provider.trim() || !custom.url.trim() || !custom.model.trim()) return;
+            run("connect", async () => {
+              const res = await post("connect", {
+                provider_name: custom.provider.trim(),
+                base_url: custom.url.trim(),
+                protocol: custom.protocol,
+                api_key: custom.key.trim(),
+                model: custom.model.trim(),
+              });
+              setCustom({ ...custom, key: "" });
+              onNotice(`Connected ${res.id || `${custom.provider}/${custom.model}`}.`);
+              await refresh();
+            });
+          }}
+        >
           <div className="row" style={{ marginBottom: 10 }}>
-            <div style={{ flex: 1, minWidth: 150 }}>
+            <div style={{ flex: 1, minWidth: 140 }}>
               <label className="muted">Provider Name</label>
-              <input
-                value={customProvider}
-                onChange={(e) => setCustomProvider(e.target.value)}
-                placeholder="ollama"
-              />
+              <input value={custom.provider} onChange={(e) => setCustom({ ...custom, provider: e.target.value })} placeholder="ollama" />
             </div>
-            <div style={{ flex: 1, minWidth: 180 }}>
+            <div style={{ flex: 1, minWidth: 170 }}>
               <label className="muted">Protocol</label>
-              <select value={customProtocol} onChange={(e) => setCustomProtocol(e.target.value as any)}>
+              <select value={custom.protocol} onChange={(e) => setCustom({ ...custom, protocol: e.target.value })}>
                 <option value="openai_compat">OpenAI Chat Completions</option>
                 <option value="openai_responses">OpenAI Responses API</option>
                 <option value="anthropic_compat">Anthropic Messages</option>
@@ -445,33 +285,36 @@ export function ModelsPanel({ kagehaReachable, onUpdated, onNotice, onError }: P
           </div>
           <div className="field">
             <label>Base URL</label>
-            <input
-              value={customUrl}
-              onChange={(e) => setCustomUrl(e.target.value)}
-              placeholder="http://127.0.0.1:11434/v1"
-            />
+            <input value={custom.url} onChange={(e) => setCustom({ ...custom, url: e.target.value })} placeholder="http://127.0.0.1:11434/v1" />
           </div>
           <div className="field">
             <label>API Key (leave blank for local Ollama / LM Studio)</label>
-            <input
-              type="password"
-              autoComplete="off"
-              value={customKey}
-              onChange={(e) => setCustomKey(e.target.value)}
-              placeholder="Optional bearer token"
-            />
+            <input type="password" autoComplete="off" value={custom.key} onChange={(e) => setCustom({ ...custom, key: e.target.value })} placeholder="Optional" />
           </div>
           <div className="row" style={{ marginBottom: 10 }}>
-            <div style={{ flex: 1, minWidth: 200 }}>
+            <div style={{ flex: 1, minWidth: 190 }}>
               <label className="muted">Model ID</label>
-              <input
-                value={customModel}
-                onChange={(e) => setCustomModel(e.target.value)}
-                placeholder="llama3.3 or anthropic/claude-sonnet-4"
-              />
+              <input value={custom.model} onChange={(e) => setCustom({ ...custom, model: e.target.value })} placeholder="llama3.3 or anthropic/claude-sonnet-4" />
             </div>
-            <button type="button" onClick={discoverModels} disabled={discovering} style={{ alignSelf: "flex-end" }}>
-              {discovering ? "Discovering…" : "Discover Models"}
+            <button
+              type="button"
+              disabled={busy !== null || !custom.url.trim()}
+              style={{ alignSelf: "flex-end" }}
+              onClick={() =>
+                run("discover", async () => {
+                  const res = await post<{ models?: Array<{ id: string }> }>("discover", {
+                    base_url: custom.url.trim(),
+                    api_key: custom.key.trim(),
+                    protocol: custom.protocol,
+                  });
+                  const ids = (res.models || []).map((m) => m.id).slice(0, 24);
+                  setDiscovered(ids);
+                  if (ids.length && !custom.model) setCustom({ ...custom, model: ids[0] });
+                  onNotice(ids.length ? `Discovered ${ids.length} model(s).` : "Endpoint returned no models.");
+                })
+              }
+            >
+              {busy === "discover" ? "Discovering…" : "Discover"}
             </button>
           </div>
           {discovered.length > 0 && (
@@ -480,8 +323,8 @@ export function ModelsPanel({ kagehaReachable, onUpdated, onNotice, onError }: P
                 <button
                   key={id}
                   type="button"
-                  className={customModel === id ? "primary" : ""}
-                  onClick={() => setCustomModel(id)}
+                  className={custom.model === id ? "primary" : ""}
+                  onClick={() => setCustom({ ...custom, model: id })}
                   style={{ fontSize: 12, padding: "5px 10px" }}
                 >
                   {id}
@@ -489,12 +332,8 @@ export function ModelsPanel({ kagehaReachable, onUpdated, onNotice, onError }: P
               ))}
             </div>
           )}
-          <button
-            className="primary"
-            type="submit"
-            disabled={connecting || !customProvider.trim() || !customUrl.trim() || !customModel.trim()}
-          >
-            {connecting ? "Connecting…" : "Connect Endpoint & Model"}
+          <button className="primary" type="submit" disabled={busy !== null || !custom.provider.trim() || !custom.url.trim() || !custom.model.trim()}>
+            {busy === "connect" ? "Connecting…" : "Connect Endpoint & Model"}
           </button>
         </form>
       </div>
@@ -504,26 +343,45 @@ export function ModelsPanel({ kagehaReachable, onUpdated, onNotice, onError }: P
           <div>
             <h2 style={{ margin: "0 0 4px" }}>ChatGPT Codex Sign-In</h2>
             <p className="muted" style={{ margin: 0 }}>
-              {providerReady("openai-codex-app")
-                ? "Codex subscription models are connected in Kageha."
-                : "Use your ChatGPT / Codex subscription on the Kageha host without a separate API key."}
+              {isReady("openai-codex-app") ? "Codex subscription models are connected." : "Use a ChatGPT / Codex subscription on the Kageha host."}
             </p>
           </div>
           <div className="row">
-            <button type="button" onClick={startCodexLogin} disabled={codexBusy}>
-              {codexBusy ? "Working…" : "Sign In"}
+            <button
+              type="button"
+              disabled={busy !== null}
+              onClick={() =>
+                run("codex", async () => {
+                  const res = await post<{ authorization_url?: string }>("codex/login");
+                  if (res.authorization_url) {
+                    setCodexUrl(res.authorization_url);
+                    window.open(res.authorization_url, "_blank", "noopener,noreferrer");
+                    onNotice("Opened ChatGPT Codex sign-in. Click Refresh once finished.");
+                  }
+                })
+              }
+            >
+              {busy === "codex" ? "Working…" : "Sign In"}
             </button>
-            <button type="button" onClick={refreshCodex} disabled={codexBusy}>
+            <button
+              type="button"
+              disabled={busy !== null}
+              onClick={() =>
+                run("codex", async () => {
+                  setSetup(await post<ProviderSetup>("codex/refresh"));
+                  setCodexUrl(null);
+                  onNotice("Refreshed Codex models.");
+                  await onUpdated();
+                })
+              }
+            >
               Refresh
             </button>
           </div>
         </div>
         {codexUrl && (
-          <p className="muted" style={{ marginTop: 10, marginBottom: 0 }}>
-            Sign-in link:{" "}
-            <a href={codexUrl} target="_blank" rel="noreferrer">
-              Open ChatGPT Codex Authorization
-            </a>
+          <p className="muted" style={{ margin: "10px 0 0" }}>
+            <a href={codexUrl} target="_blank" rel="noreferrer">Open ChatGPT Codex Authorization</a>
           </p>
         )}
       </div>

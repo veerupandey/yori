@@ -282,21 +282,7 @@ async fn run_doctor() {
     }
     let (url, token) = cli::resolve_kageha_connection(&cfg);
     let client = KagehaClient::new(&url, &token);
-    let env_llm_keys: Vec<&str> = [
-        "OPENAI_API_KEY",
-        "ANTHROPIC_API_KEY",
-        "GEMINI_API_KEY",
-        "GOOGLE_API_KEY",
-        "OPENROUTER_API_KEY",
-    ]
-    .iter()
-    .copied()
-    .filter(|k| {
-        std::env::var(k)
-            .map(|v| !v.trim().is_empty())
-            .unwrap_or(false)
-    })
-    .collect();
+    let env_llm_keys = cli::detected_llm_env_keys();
     println!(
         "  LLM Env Keys:  {}",
         if env_llm_keys.is_empty() {

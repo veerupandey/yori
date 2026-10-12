@@ -83,73 +83,37 @@ pub fn run_init() -> Result<(), String> {
         String::new()
     };
 
-    let detected_keys: Vec<&str> = [
-        "OPENAI_API_KEY",
-        "ANTHROPIC_API_KEY",
-        "GEMINI_API_KEY",
-        "GOOGLE_API_KEY",
-        "OPENROUTER_API_KEY",
-    ]
-    .iter()
-    .copied()
-    .filter(|k| {
-        std::env::var(k)
-            .map(|v| !v.trim().is_empty())
-            .unwrap_or(false)
-    })
-    .collect();
-
+    let detected_keys = detected_llm_env_keys();
     println!("\n  AI Model Provider (LLM):");
     if !detected_keys.is_empty() {
         println!("    Detected in environment: {}", detected_keys.join(", "));
     }
-    println!("    1. OpenAI (OPENAI_API_KEY)");
-    println!("    2. Anthropic (ANTHROPIC_API_KEY)");
-    println!("    3. Google Gemini (GEMINI_API_KEY)");
-    println!("    4. OpenRouter / Custom OpenAI-compatible (configure in Owner Desk -> Models)");
-    println!("    5. Local Ollama (no API key — discover models in Owner Desk -> Models)");
-    println!("    6. Skip (use Codex login, existing env vars, or configure in Owner Desk)");
-    let llm_default = if detected_keys.is_empty() { "1" } else { "6" };
-    let llm_choice = prompt("Choose provider [1-6]", llm_default)?;
-    let mut llm_env_pair: Option<(&'static str, String)> = None;
-    match llm_choice.trim() {
-        "1" => {
-            let key = prompt("OpenAI API key (sk-..., Enter to skip)", "")?;
-            if !key.is_empty() {
-                llm_env_pair = Some(("OPENAI_API_KEY", key));
-            }
-        }
-        "2" => {
-            let key = prompt("Anthropic API key (sk-ant-..., Enter to skip)", "")?;
-            if !key.is_empty() {
-                llm_env_pair = Some(("ANTHROPIC_API_KEY", key));
-            }
-        }
-        "3" => {
-            let key = prompt("Google Gemini API key (Enter to skip)", "")?;
-            if !key.is_empty() {
-                llm_env_pair = Some(("GEMINI_API_KEY", key));
-            }
-        }
+    println!("    1. OpenAI          2. Anthropic        3. Google Gemini");
+    println!("    4. OpenRouter      5. Local Ollama     6. Skip / Owner Desk");
+    let llm_choice = prompt(
+        "Choose provider [1-6]",
+        if detected_keys.is_empty() { "1" } else { "6" },
+    )?;
+    let llm_env_pair = match llm_choice.trim() {
+        "1" => prompt_opt_env("OpenAI API key (sk-...)", "OPENAI_API_KEY")?,
+        "2" => prompt_opt_env("Anthropic API key (sk-ant-...)", "ANTHROPIC_API_KEY")?,
+        "3" => prompt_opt_env("Google Gemini API key", "GEMINI_API_KEY")?,
         "4" => {
-            let key = prompt(
-                "OpenRouter API key (optional, Enter to configure in Owner Desk)",
-                "",
-            )?;
-            if !key.is_empty() {
-                llm_env_pair = Some(("OPENROUTER_API_KEY", key));
-            }
             println!(
                 "    Tip: Open Owner Desk -> Models after starting Yori to pick OpenRouter models."
             );
+            prompt_opt_env("OpenRouter API key", "OPENROUTER_API_KEY")?
         }
         "5" => {
-            println!("    Tip: Open Owner Desk -> Models -> Custom / Local Endpoint and click Discover (http://127.0.0.1:11434/v1).");
+            println!(
+                "    Tip: Open Owner Desk -> Models -> Custom / Local Endpoint and click Discover."
+            );
+            None
         }
-        _ => {}
-    }
+        _ => None,
+    };
     let default_model_override = prompt(
-        "Default model override (optional, e.g. openai/gpt-4o, Enter for Kageha default)",
+        "Default model override (optional, Enter for Kageha default)",
         "",
     )?;
 
@@ -215,6 +179,27 @@ pub fn run_init() -> Result<(), String> {
     Ok(())
 }
 
+pub fn detected_llm_env_keys() -> Vec<&'static str> {
+    [
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "OPENROUTER_API_KEY",
+    ]
+    .into_iter()
+    .filter(|k| std::env::var(k).is_ok_and(|v| !v.trim().is_empty()))
+    .collect()
+}
+
+fn prompt_opt_env(
+    label: &str,
+    key: &'static str,
+) -> Result<Option<(&'static str, String)>, String> {
+    let val = prompt(&format!("{label} (Enter to skip)"), "")?;
+    Ok((!val.is_empty()).then_some((key, val)))
+}
+
 /// Resolve the active Kageha URL & bearer token from env or the running Yori SQLite state.
 pub fn resolve_kageha_connection(cfg: &config::Config) -> (String, String) {
     if let Some(ref url) = cfg.kageha_url {
@@ -222,9 +207,11 @@ pub fn resolve_kageha_connection(cfg: &config::Config) -> (String, String) {
     }
     if cfg.db_path().exists() {
         if let Ok(conn) = db::open(&cfg.db_path()) {
-            if let Ok(Some(t)) = db::get_tenant(&conn.lock().unwrap(), db::DEFAULT_TENANT) {
-                if !t.kageha_url.trim().is_empty() {
-                    return (t.kageha_url, t.kageha_token);
+            if let Ok(guard) = conn.lock() {
+                if let Ok(Some(t)) = db::get_tenant(&guard, db::DEFAULT_TENANT) {
+                    if !t.kageha_url.trim().is_empty() {
+                        return (t.kageha_url, t.kageha_token);
+                    }
                 }
             }
         }
@@ -235,43 +222,50 @@ pub fn resolve_kageha_connection(cfg: &config::Config) -> (String, String) {
     )
 }
 
+async fn kageha_json(
+    client: &KagehaClient,
+    method: reqwest::Method,
+    path: &str,
+    body: Option<Value>,
+) -> Result<Value, String> {
+    let (bytes, ct) = match body {
+        Some(v) => (
+            serde_json::to_vec(&v).map_err(|e| e.to_string())?,
+            Some("application/json"),
+        ),
+        None => (Vec::new(), None),
+    };
+    let (status, _, _, raw) = client.proxy_raw(method, path, None, bytes, ct).await?;
+    let val: Value = serde_json::from_slice(&raw).unwrap_or_else(|_| json!({}));
+    if status >= 400 {
+        return Err(val["error"]
+            .as_str()
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("Kageha returned HTTP {status}")));
+    }
+    Ok(val)
+}
+
 pub async fn run_models(args: &[String]) -> Result<(), String> {
     let cfg = config::Config::from_env();
     let (url, token) = resolve_kageha_connection(&cfg);
     let client = KagehaClient::new(&url, &token);
-    let action = args.first().map(String::as_str).unwrap_or("list");
 
-    match action {
+    match args.first().map(String::as_str).unwrap_or("list") {
         "list" | "status" => {
-            let (status, _, _, body) = client
-                .proxy_raw(reqwest::Method::GET, "provider-setup", None, Vec::new(), None)
-                .await?;
-            let val: Value = serde_json::from_slice(&body)
-                .map_err(|_| format!("Unexpected response from Kageha (HTTP {status})"))?;
-            if status >= 400 {
-                return Err(val["error"]
-                    .as_str()
-                    .unwrap_or("Failed to query Kageha models")
-                    .to_string());
-            }
-            let locked = val["credentials"]["locked"].as_bool().unwrap_or(false);
+            let val = kageha_json(&client, reqwest::Method::GET, "provider-setup", None).await?;
             let default_model = val["default_model"].as_str().unwrap_or("");
             let ready: Vec<&Value> = val["models"]
                 .as_array()
                 .map(|a| a.iter().filter(|m| m["ready"] == true).collect())
                 .unwrap_or_default();
-
             println!("Yori AI Models (Kageha at {url})");
             println!(
                 "  Default:  {}",
-                if default_model.is_empty() {
-                    "(none)"
-                } else {
-                    default_model
-                }
+                if default_model.is_empty() { "(none)" } else { default_model }
             );
-            if locked {
-                println!("  Vault:    LOCKED — run `yori models unlock` or unlock in Owner Desk -> Models");
+            if val["credentials"]["locked"].as_bool().unwrap_or(false) {
+                println!("  Vault:    LOCKED — run `yori models unlock`");
             }
             println!("  Ready ({}):", ready.len());
             for m in &ready {
@@ -281,101 +275,60 @@ pub async fn run_models(args: &[String]) -> Result<(), String> {
                 println!("   {mark} {id:<38} {name}");
             }
             if ready.is_empty() {
-                println!("    No models are ready yet. Add a provider key via:");
-                println!("      yori models set-key openai <YOUR_API_KEY>");
-                println!("      yori models set-key anthropic <YOUR_API_KEY>");
-                println!("      yori models set-key gemini <YOUR_API_KEY>");
-                println!("    Or open Owner Desk -> Models for OpenRouter, Ollama, and ChatGPT Codex.");
+                println!("    None ready. Run `yori models set-key openai <KEY>` or open Owner Desk -> Models.");
             }
             Ok(())
         }
         "set-default" => {
             let model_id = args
                 .get(1)
-                .map(String::as_str)
                 .filter(|s| !s.trim().is_empty())
-                .ok_or_else(|| "Usage: yori models set-default <model_id>".to_string())?;
-            let payload = serde_json::to_vec(&json!({ "default": model_id }))
-                .map_err(|e| e.to_string())?;
-            let (status, _, _, body) = client
-                .proxy_raw(
-                    reqwest::Method::POST,
-                    "provider-setup/roles",
-                    None,
-                    payload,
-                    Some("application/json"),
-                )
-                .await?;
-            let val: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
-            if status >= 400 {
-                return Err(val["error"]
-                    .as_str()
-                    .unwrap_or("Failed to set default model")
-                    .to_string());
-            }
+                .ok_or("Usage: yori models set-default <model_id>")?;
+            kageha_json(
+                &client,
+                reqwest::Method::POST,
+                "provider-setup/roles",
+                Some(json!({ "default": model_id })),
+            )
+            .await?;
             println!("Default model set to: {model_id}");
             Ok(())
         }
         "set-key" => {
             let provider = args
                 .get(1)
-                .map(String::as_str)
                 .filter(|s| !s.trim().is_empty())
-                .ok_or_else(|| "Usage: yori models set-key <openai|anthropic|gemini> [api_key]".to_string())?;
-            let key = if let Some(k) = args.get(2).filter(|s| !s.trim().is_empty()) {
-                k.clone()
-            } else {
-                prompt(&format!("API key for {provider}"), "")?
+                .ok_or("Usage: yori models set-key <openai|anthropic|gemini> [api_key]")?;
+            let key = match args.get(2).filter(|s| !s.trim().is_empty()) {
+                Some(k) => k.clone(),
+                None => prompt(&format!("API key for {provider}"), "")?,
             };
             if key.trim().is_empty() {
                 return Err("API key cannot be empty".into());
             }
-            let verify = matches!(provider, "openai" | "anthropic");
-            let payload = serde_json::to_vec(&json!({
-                "provider": provider,
-                "api_key": key.trim(),
-                "verify": verify,
-            }))
-            .map_err(|e| e.to_string())?;
-            let (status, _, _, body) = client
-                .proxy_raw(
-                    reqwest::Method::POST,
-                    "provider-setup/key",
-                    None,
-                    payload,
-                    Some("application/json"),
-                )
-                .await?;
-            let val: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
-            if status >= 400 {
-                return Err(val["error"]
-                    .as_str()
-                    .unwrap_or("Failed to save provider key")
-                    .to_string());
-            }
+            kageha_json(
+                &client,
+                reqwest::Method::POST,
+                "provider-setup/key",
+                Some(json!({
+                    "provider": provider,
+                    "api_key": key.trim(),
+                    "verify": matches!(provider.as_str(), "openai" | "anthropic"),
+                })),
+            )
+            .await?;
             println!("Saved {provider} API key into Kageha's credential vault.");
             Ok(())
         }
         "test" => {
             let model_id = args.get(1).map(String::as_str).unwrap_or("");
-            let payload = serde_json::to_vec(&json!({ "model_id": model_id }))
-                .map_err(|e| e.to_string())?;
-            let (status, _, _, body) = client
-                .proxy_raw(
-                    reqwest::Method::POST,
-                    "provider-setup/test",
-                    None,
-                    payload,
-                    Some("application/json"),
-                )
-                .await?;
-            let val: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
-            if status >= 400 {
-                return Err(val["error"]
-                    .as_str()
-                    .unwrap_or("Model test failed")
-                    .to_string());
-            }
+            let val = kageha_json(
+                &client,
+                reqwest::Method::POST,
+                "provider-setup/test",
+                Some(json!({ "model_id": model_id })),
+            )
+            .await?;
             println!(
                 "Model test OK: {} ({})",
                 val["model_id"].as_str().unwrap_or("default"),
@@ -384,29 +337,11 @@ pub async fn run_models(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "unlock" => {
-            let (status, _, _, body) = client
-                .proxy_raw(
-                    reqwest::Method::POST,
-                    "provider-setup/unlock",
-                    None,
-                    b"{}".to_vec(),
-                    Some("application/json"),
-                )
-                .await?;
-            let val: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
-            if status >= 400 {
-                return Err(val["error"]
-                    .as_str()
-                    .unwrap_or("Failed to unlock Kageha vault")
-                    .to_string());
-            }
+            kageha_json(&client, reqwest::Method::POST, "provider-setup/unlock", Some(json!({}))).await?;
             println!("Kageha credential vault unlocked.");
             Ok(())
         }
-        _ => Err(
-            "Usage: yori models [list | set-default <model_id> | set-key <provider> [api_key] | test [model_id] | unlock]"
-                .into(),
-        ),
+        _ => Err("Usage: yori models [list | set-default <id> | set-key <provider> [key] | test [id] | unlock]".into()),
     }
 }
 
