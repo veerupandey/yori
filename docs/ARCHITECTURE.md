@@ -13,17 +13,19 @@ Yori is intentionally small: a single Rust binary (`yori`) with an embedded mobi
 
 | Module | Responsibility |
 | :--- | :--- |
-| `src/config.rs` | Environment configuration (`local` vs `hub`, quiet hours, channels, model lists) |
+| `src/cli.rs` | Interactive `yori init` wizard, `yori models` CLI, `yori service` (LaunchAgent/systemd), and `yori upgrade` |
+| `src/config.rs` | Environment configuration (auto-loads `.env` / `~/.yori/.env`, persists `0600` `auth.secret`, auto-discovers `kageha-loop`) |
 | `src/db.rs` | 11-table WAL SQLite schema (`tenants`, `auth_sessions`, `invites`, `threads`, `messages`, `outbox`, `outbound_policy_log`, `reminders`, `event_follows`, `schedule_deliveries`, `media_blobs`) |
 | `src/auth.rs` | Sliding `HttpOnly` cookies, HMAC-SHA256 magic links, single-use invites, bridge bearer tokens, and constant-time Linq/Twilio/Telegram webhook verification |
-| `src/kageha.rs` | Pure HTTP client for Kageha + optional `KagehaSupervisor` child process manager |
-| `src/router.rs` | Per-peer FIFO queues, deterministic controls, quoted-reply & waiting-prompt binding, `/api/decide` topic routing fallback |
+| `src/kageha.rs` | Pure HTTP client for Kageha + allowlisted raw proxy + optional `KagehaSupervisor` child process manager |
+| `src/router.rs` | Per-peer FIFO queues, deterministic controls, natural-language reminders, quoted-reply & waiting-prompt binding, `/api/decide` topic routing fallback |
 | `src/turn_runner.rs` | Drives Kageha `POST /api/chat/stream` (`event_stream: "session"`), polls `/api/sessions/:id/events?include_live=decisions`, surfaces approvals, questions, and browser handoffs |
 | `src/outbound_gate.rs` | Quiet hours (`jiff` IANA timezones), rolling 3/hr proactive cap, 24h expiry, deduplication, retry backoff |
 | `src/proactive.rs` | One-time reminders (>2h honest missed notices), RFC 5545 ICS parser (`TZID`, `EXDATE`, `STATUS:CANCELLED`), Kageha `/api/schedules` bridge, daily digest |
 | `src/renderer.rs` | Phone-friendly markdown cleanup, Unicode-safe chunking, and `"reply \"more\" for the rest."` remainder queuing |
 | `src/channels/` | Outbox dispatcher + Mac Messages.app, Linq, Telegram, Twilio, and WhatsApp QR adapters |
-| `src/api/` | Axum HTTP router (`/health`, `/api/auth/*`, `/api/desk/*`, `/api/hub/*`, `/hooks/*`, embedded `/desk/*`) |
+| `src/api/` | Axum HTTP router (`/health`, `/api/auth/*`, `/api/desk/*` including SSE stream, Files shelf, and allowlisted `/api/desk/kageha/*` proxy, `/api/hub/*`, `/hooks/*`, embedded `/desk/*`) |
+| `web/src/` | Embedded mobile-first React + Vite Owner Desk PWA (`App.tsx`, `ModelsPanel.tsx`) |
 
 ## How Yori Learns Over Time
 

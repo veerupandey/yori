@@ -2,19 +2,18 @@
 
 Yori supports five messaging channels alongside the embedded Owner Desk PWA (`/desk/`). Enable only the ones you use.
 
-## 1. Mac Messages.app (`yori mac-bridge`)
+## 1. Mac Messages.app (Local Built-In or Remote `yori mac-bridge`)
 
-Relays your personal macOS Messages.app inbox and outbound replies to either a local or hosted Yori server.
+Relays your personal macOS Messages.app inbox and outbound replies. Grant **Full Disk Access** (for read-only `~/Library/Messages/chat.db` polling) and **Automation → Messages** permission to the terminal or LaunchAgent running Yori.
 
-1. Grant **Full Disk Access** (for read-only `~/Library/Messages/chat.db` polling) and **Automation → Messages** permission to the terminal running `yori mac-bridge`.
-2. In **Owner Desk → Channels**, click **Generate Bridge Command** (or call `POST /api/hub/bridge/token`).
-3. Run the printed command on your Mac:
-   ```bash
-   YORI_HUB_URL=https://yori.example.com \
-   YORI_BRIDGE_TOKEN=yori_br_... \
-   YORI_MAC_ALLOWED_HANDLE=+15551234567 \
-   yori mac-bridge
-   ```
+- **Local Mac (recommended, zero second terminal):** Set `YORI_MAC_MESSAGES=1` (and optionally `YORI_MAC_ALLOWED_HANDLE=+15551234567`) in `~/.yori/.env` or during `yori init`. Yori polls and replies in-process.
+- **Remote Yori Hub:** In **Owner Desk → Channels**, click **Generate Bridge Command** (or call `POST /api/hub/bridge/token`) and run the printed command on your Mac:
+  ```bash
+  YORI_HUB_URL=https://yori.example.com \
+  YORI_BRIDGE_TOKEN=yori_br_... \
+  YORI_MAC_ALLOWED_HANDLE=+15551234567 \
+  yori mac-bridge
+  ```
 
 ## 2. Linq iMessage
 
