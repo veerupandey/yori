@@ -1,0 +1,8 @@
+target
+data
+.git
+.env
+web/node_modules
+web/dist
+sidecars/whatsapp-qr/node_modules
+sidecars/whatsapp-qr/auth_info

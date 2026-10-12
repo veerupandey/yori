@@ -40,46 +40,47 @@ Yori speaks to Kageha **exclusively over HTTP** — it never touches Kageha's in
 
 ## Quickstart
 
-### Prerequisites
-- Rust 1.80+ (`cargo`)
-- Node.js 20+ (only to build the embedded Owner Desk PWA in `web/`)
-- A running Kageha HTTP server (`KAGEHA_URL`) **or** a local `kageha-loop` binary (`KAGEHA_BIN`)
-
-### 1. Build the embedded Owner Desk PWA & Yori binary
+### Option 1 — One-Line Install (macOS & Linux, Zero Toolchain Needed)
 
 ```bash
-npm --prefix web install && npm --prefix web run build
-cargo build --release
+curl -fsSL https://raw.githubusercontent.com/veerupandey/yori/main/install.sh | sh
+yori init
+yori serve --open
 ```
 
-### 2. Run locally (single-owner mode)
+- `install.sh` installs the prebuilt `yori` binary (with the Owner Desk PWA already embedded) and checks for `kageha-loop` from [veerupandey/kageha](https://github.com/veerupandey/kageha).
+- `yori init` runs a 30-second interactive setup and saves `~/.yori/.env` (automatically loaded on every run).
+- `yori serve --open` starts Yori, auto-spawns local `kageha-loop` if discovered (or connects to `KAGEHA_URL`), and opens Owner Desk right in your browser.
+- Want Yori to run quietly on login? Run `yori service install` (macOS LaunchAgent or Linux `systemd --user`).
 
-Point Yori at an existing Kageha server — or pass `KAGEHA_BIN` and let Yori spawn and supervise `kageha-loop` automatically:
+### Option 2 — Docker Compose (Servers & VPS)
 
 ```bash
 cp .env.example .env
-YORI_BIND=127.0.0.1:4141 \
-KAGEHA_BIN=/path/to/kageha-loop \
-KAGEHA_RESOURCE_DIR=/path/to/kageha/resources \
-./target/release/yori serve
+docker compose up -d
 ```
 
-Yori prints a one-click Owner Desk sign-in URL (`http://127.0.0.1:4141/desk/#magic=...`). Open it on your desktop or add it to your iPhone home screen as a PWA.
+### Option 3 — Build From Source
 
-### 3. Link macOS Messages.app (optional)
-
-Generate a bridge command in **Owner Desk → Channels → Mac Messages Bridge**, or run:
+Requires Rust 1.80+ and Node.js 20+:
 
 ```bash
-YORI_HUB_URL=http://127.0.0.1:4141 \
-YORI_BRIDGE_TOKEN=yori_br_... \
-./target/release/yori mac-bridge
+git clone https://github.com/veerupandey/yori.git && cd yori
+npm --prefix web install && npm --prefix web run build
+cargo build --release
+./target/release/yori init
+./target/release/yori serve --open
 ```
 
-### 4. Verify health & diagnostics
+### Connecting macOS Messages.app
+
+- **Local Mac (simplest):** Enable `YORI_MAC_MESSAGES=1` during `yori init` — Yori watches Messages.app and replies in-process with zero second terminal or bridge token.
+- **Remote Hub VPS:** Generate a bridge command in **Owner Desk → Channels → Mac Messages Bridge** and run `yori mac-bridge` on your Mac.
+
+### Health & Diagnostics
 
 ```bash
-./target/release/yori doctor
+yori doctor
 curl -s http://127.0.0.1:4141/health
 ```
 

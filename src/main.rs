@@ -1,6 +1,7 @@
 mod api;
 mod auth;
 mod channels;
+mod cli;
 mod config;
 mod db;
 mod kageha;
@@ -24,19 +25,34 @@ async fn main() {
 
     match cmd {
         "serve" => {
-            if let Err(e) = run_serve().await {
+            let open_browser = args.iter().any(|a| a == "--open" || a == "-o");
+            if let Err(e) = run_serve(open_browser).await {
                 eprintln!("yori serve error: {e}");
                 std::process::exit(1);
             }
         }
+        "init" => {
+            if let Err(e) = cli::run_init() {
+                eprintln!("yori init error: {e}");
+                std::process::exit(1);
+            }
+        }
+        "service" => {
+            let sub = args.get(2).map(String::as_str).unwrap_or("status");
+            if let Err(e) = cli::run_service(sub) {
+                eprintln!("yori service error: {e}");
+                std::process::exit(1);
+            }
+        }
         "mac-bridge" => {
+            config::load_dotenv_defaults();
             let hub_url =
                 std::env::var("YORI_HUB_URL").unwrap_or_else(|_| "http://127.0.0.1:4141".into());
             let token = match std::env::var("YORI_BRIDGE_TOKEN") {
                 Ok(t) if !t.trim().is_empty() => t,
                 _ => {
                     eprintln!(
-                        "YORI_BRIDGE_TOKEN is required (issue one via POST /api/hub/bridge/token)"
+                        "YORI_BRIDGE_TOKEN is required (issue one via Owner Desk -> Channels or POST /api/hub/bridge/token)"
                     );
                     std::process::exit(1);
                 }
@@ -57,38 +73,68 @@ async fn main() {
                 env!("YORI_GIT_SHA")
             );
         }
+        "help" | "--help" | "-h" => {
+            println!(
+                "Yori {} — Personal Assistant Runtime (powered by Kageha)\n",
+                env!("CARGO_PKG_VERSION")
+            );
+            println!("Commands:");
+            println!("  yori init                        Interactive first-run setup wizard (~/.yori/.env)");
+            println!("  yori serve [--open]              Start Yori server (optionally opens Owner Desk)");
+            println!("  yori service [install|uninstall|status]  Manage macOS LaunchAgent / Linux systemd");
+            println!(
+                "  yori mac-bridge                  Relay macOS Messages.app to a remote Yori Hub"
+            );
+            println!("  yori doctor                      Check configuration, Kageha health, and channels");
+            println!("  yori version                     Show version and build SHA");
+        }
         other => {
             eprintln!(
-                "Usage: yori [serve | mac-bridge | doctor | version]\nUnknown command: {other}"
+                "Usage: yori [init | serve [--open] | service | mac-bridge | doctor | version]\nUnknown command: {other}"
             );
             std::process::exit(2);
         }
     }
 }
 
-async fn run_serve() -> Result<(), String> {
+async fn run_serve(open_browser: bool) -> Result<(), String> {
     let cfg = Arc::new(Config::from_env());
     std::fs::create_dir_all(&cfg.data_dir).map_err(|e| e.to_string())?;
     std::fs::create_dir_all(cfg.media_dir()).map_err(|e| e.to_string())?;
 
-    // Resolve Kageha URL/token: use configured KAGEHA_URL, or auto-spawn local kageha-loop if KAGEHA_BIN is set
+    // Resolve Kageha URL/token: use configured KAGEHA_URL, or auto-spawn local kageha-loop if discovered.
+    // Never crash on startup if Kageha isn't installed yet — boot Owner Desk cleanly with guidance.
     let mut supervisor: Option<KagehaSupervisor> = None;
+    let mut kageha_missing_hint = false;
     let (kageha_url, kageha_token) = if let Some(url) = cfg.kageha_url.clone() {
         (url, cfg.kageha_token.clone().unwrap_or_default())
     } else if cfg.mode == Mode::Local {
         if let Some(bin) = cfg.kageha_bin.clone() {
             eprintln!("Spawning local kageha-loop from {}...", bin.display());
-            let sup = KagehaSupervisor::spawn(
+            match KagehaSupervisor::spawn(
                 bin,
                 cfg.kageha_workspace.clone(),
                 cfg.data_dir.clone(),
                 cfg.kageha_resource_dir.clone(),
             )
-            .await?;
-            let pair = (sup.url.clone(), sup.token.clone());
-            supervisor = Some(sup);
-            pair
+            .await
+            {
+                Ok(sup) => {
+                    let pair = (sup.url.clone(), sup.token.clone());
+                    supervisor = Some(sup);
+                    pair
+                }
+                Err(e) => {
+                    eprintln!("Warning: could not auto-spawn kageha-loop ({e}). Continuing in setup mode.");
+                    kageha_missing_hint = true;
+                    (
+                        "http://127.0.0.1:8787".to_string(),
+                        cfg.kageha_token.clone().unwrap_or_default(),
+                    )
+                }
+            }
         } else {
+            kageha_missing_hint = true;
             (
                 "http://127.0.0.1:8787".to_string(),
                 cfg.kageha_token.clone().unwrap_or_default(),
@@ -121,6 +167,7 @@ async fn run_serve() -> Result<(), String> {
     // Start background workers
     channels::spawn_outbox_dispatcher(db.clone(), cfg.clone());
     channels::telegram::spawn_poller(db.clone(), cfg.clone(), queues.clone());
+    channels::mac_messages::spawn_local_watcher(db.clone(), cfg.clone(), queues.clone());
     proactive::spawn_proactive_loop(db.clone(), cfg.clone());
 
     let state = AppState {
@@ -147,9 +194,17 @@ async fn run_serve() -> Result<(), String> {
         cfg.mode,
         kageha_url
     );
+    if kageha_missing_hint {
+        eprintln!("Note: No local `kageha-loop` binary found and KAGEHA_URL is unset.");
+        eprintln!("      Install Kageha (https://github.com/veerupandey/kageha) or connect a Kageha URL inside Owner Desk.");
+    }
     if cfg.mode == Mode::Local {
         let magic = auth::sign_magic_token(&cfg.auth_secret, db::DEFAULT_TENANT, db::now_ms());
-        eprintln!("Owner Desk: {}/desk/#magic={}", cfg.public_url, magic);
+        let desk_url = format!("{}/desk/#magic={}", cfg.public_url, magic);
+        eprintln!("Owner Desk: {desk_url}");
+        if open_browser {
+            cli::open_in_browser(&desk_url);
+        }
     }
 
     axum::serve(listener, app)
@@ -201,6 +256,11 @@ async fn run_doctor() {
         "  Quiet Hours:   {:02}:00 - {:02}:00",
         cfg.quiet_start_hour, cfg.quiet_end_hour
     );
+    if let Some(ref bin) = cfg.kageha_bin {
+        println!("  Kageha Binary: {}", bin.display());
+    } else {
+        println!("  Kageha Binary: not found on PATH (https://github.com/veerupandey/kageha)");
+    }
     let url = cfg.kageha_url.as_deref().unwrap_or("http://127.0.0.1:8787");
     let client = KagehaClient::new(url, cfg.kageha_token.as_deref().unwrap_or(""));
     match client.health_check().await {
@@ -208,7 +268,14 @@ async fn run_doctor() {
         Err(e) => println!("  Kageha ({url}): UNREACHABLE ({e})"),
     }
     println!("  Channels:");
-    println!("    - Mac Messages:    ready (via `yori mac-bridge`)");
+    println!(
+        "    - Mac Messages:    {}",
+        if cfg.mac_messages_local {
+            "built-in local watcher (YORI_MAC_MESSAGES=1)"
+        } else {
+            "ready via `yori mac-bridge` (or set YORI_MAC_MESSAGES=1 locally)"
+        }
+    );
     println!(
         "    - Linq iMessage:   {}",
         if cfg.linq.api_token.is_some() {

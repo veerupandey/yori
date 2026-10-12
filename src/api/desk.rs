@@ -498,6 +498,54 @@ pub async fn update_tenant_settings(
     .into_response()
 }
 
+pub async fn update_kageha_connection(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    let tenant = match tenant_for(&st, &headers) {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    let url = body["kageha_url"]
+        .as_str()
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .unwrap_or_default();
+    if url.is_empty() || !(url.starts_with("http://") || url.starts_with("https://")) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "kageha_url must start with http:// or https://" })),
+        )
+            .into_response();
+    }
+    let token = body["kageha_token"]
+        .as_str()
+        .map(str::trim)
+        .unwrap_or(&tenant.kageha_token)
+        .to_string();
+
+    let reachable = KagehaClient::new(&url, &token).health_check().await.is_ok();
+    let Ok(conn) = st.db.lock() else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    if let Err(e) = conn.execute(
+        "UPDATE tenants SET kageha_url=?1, kageha_token=?2 WHERE id=?3",
+        params![url, token, tenant.id],
+    ) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response();
+    }
+    Json(json!({
+        "ok": true,
+        "kageha_url": url,
+        "kageha_reachable": reachable,
+    }))
+    .into_response()
+}
+
 pub async fn list_files(State(st): State<AppState>, headers: HeaderMap) -> Response {
     let tenant = match tenant_for(&st, &headers) {
         Ok(t) => t,

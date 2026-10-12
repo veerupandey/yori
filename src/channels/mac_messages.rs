@@ -1,7 +1,70 @@
+use crate::channels::InboundMessage;
+use crate::config::Config;
+use crate::db::{now_ms, Db, DEFAULT_TENANT};
+use crate::router::{self, ChannelQueues};
 use serde_json::{json, Value};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::process::Command;
+
+/// In-process macOS Messages.app watcher for single-owner local mode (`YORI_MAC_MESSAGES=1`).
+/// Zero second terminal and zero bridge token needed on the local Mac.
+pub fn spawn_local_watcher(db: Db, cfg: Arc<Config>, queues: Arc<ChannelQueues>) {
+    if !cfg!(target_os = "macos") || !cfg.mac_messages_local {
+        return;
+    }
+    tokio::spawn(async move {
+        let Ok(home) = std::env::var("HOME") else {
+            return;
+        };
+        let chat_db_path = PathBuf::from(home).join("Library/Messages/chat.db");
+        let mut last_rowid = match read_max_rowid(&chat_db_path) {
+            Ok(id) => id,
+            Err(e) => {
+                eprintln!(
+                    "Mac Messages local watcher inactive (grant Full Disk Access to read chat.db): {e}"
+                );
+                return;
+            }
+        };
+        eprintln!("Mac Messages local watcher active (starting at Messages ROWID {last_rowid})");
+        loop {
+            if let Ok(rows) = read_new_messages(&chat_db_path, last_rowid) {
+                for row in rows {
+                    last_rowid = last_rowid.max(row.rowid);
+                    if let Some(ref allowed) = cfg.mac_allowed_handle {
+                        if row.handle != *allowed {
+                            continue;
+                        }
+                    }
+                    if row.text.trim().is_empty() {
+                        continue;
+                    }
+                    let msg = InboundMessage {
+                        tenant_id: DEFAULT_TENANT.into(),
+                        channel_id: "mac_imessage".into(),
+                        peer_id: row.handle,
+                        text: row.text,
+                        external_msg_id: Some(row.guid),
+                        reply_to_external_id: row.reply_guid,
+                        media: vec![],
+                        received_at: now_ms(),
+                    };
+                    let db_c = db.clone();
+                    let cfg_c = cfg.clone();
+                    let q_c = queues.clone();
+                    tokio::spawn(async move {
+                        if let Err(e) = router::handle_inbound(db_c, cfg_c, q_c, msg).await {
+                            eprintln!("Mac Messages inbound error: {e}");
+                        }
+                    });
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    });
+}
 
 /// Sends a text message (and optional local file attachments) via macOS Messages.app AppleScript.
 pub async fn send_local_applescript(

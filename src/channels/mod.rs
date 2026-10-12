@@ -32,9 +32,10 @@ pub fn spawn_outbox_dispatcher(db: Db, cfg: Arc<Config>) {
             .timeout(Duration::from_secs(45))
             .build()
             .expect("outbox http client");
-        let local_mac_send = std::env::var("YORI_MAC_LOCAL_SEND")
-            .map(|v| matches!(v.as_str(), "1" | "true"))
-            .unwrap_or(false);
+        let local_mac_send = cfg.mac_messages_local
+            || std::env::var("YORI_MAC_LOCAL_SEND")
+                .map(|v| matches!(v.as_str(), "1" | "true"))
+                .unwrap_or(false);
 
         loop {
             let batch = {

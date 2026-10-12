@@ -1,0 +1,23 @@
+services:
+  yori:
+    build: .
+    container_name: yori
+    restart: unless-stopped
+    ports:
+      - "4141:4141"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      YORI_BIND: 0.0.0.0:4141
+      YORI_DATA_DIR: /data
+      # Reach Kageha running on the host (or replace with your Kageha container/URL)
+      KAGEHA_URL: ${KAGEHA_URL:-http://host.docker.internal:8787}
+      KAGEHA_TOKEN: ${KAGEHA_TOKEN:-}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - yori_data:/data
+
+volumes:
+  yori_data:

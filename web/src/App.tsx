@@ -22,6 +22,9 @@ export default function App() {
   const [icsText, setIcsText] = useState("");
   const [inviteCode, setInviteCode] = useState("");
   const [bridgeToken, setBridgeToken] = useState<string | null>(null);
+  const [kagehaReachable, setKagehaReachable] = useState<boolean>(true);
+  const [kagehaUrlInput, setKagehaUrlInput] = useState("http://127.0.0.1:8787");
+  const [kagehaTokenInput, setKagehaTokenInput] = useState("");
 
   useEffect(() => {
     bootstrap();
@@ -54,8 +57,13 @@ export default function App() {
 
   async function refreshAll() {
     try {
-      const ov = await api<Overview>("/api/desk/overview");
+      const [ov, health] = await Promise.all([
+        api<Overview>("/api/desk/overview"),
+        api<{ kageha_reachable?: boolean }>("/health").catch(() => ({ kageha_reachable: false })),
+      ]);
       setOverview(ov);
+      setKagehaReachable(Boolean(health.kageha_reachable));
+      if (ov.tenant?.kageha_url) setKagehaUrlInput(ov.tenant.kageha_url);
       const [prof, ch, fl, sc] = await Promise.allSettled([
         api<{ profile: OwnerProfile | null }>("/api/desk/profile"),
         api<{ channels: Record<string, any> }>("/api/desk/channels"),
@@ -219,6 +227,30 @@ export default function App() {
     }
   }
 
+  async function saveKagehaConnection(e: React.FormEvent) {
+    e.preventDefault();
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await api<{ kageha_reachable: boolean }>("/api/desk/kageha", {
+        method: "PUT",
+        body: JSON.stringify({
+          kageha_url: kagehaUrlInput.trim(),
+          kageha_token: kagehaTokenInput.trim() || undefined,
+        }),
+      });
+      setKagehaReachable(res.kageha_reachable);
+      setNotice(
+        res.kageha_reachable
+          ? "Connected to Kageha engine."
+          : "Saved Kageha URL, but Kageha is not reachable yet."
+      );
+      await refreshAll();
+    } catch (err: any) {
+      setError(err.message);
+    }
+  }
+
   async function generateBridgeToken() {
     try {
       const res = await api<{ bridge_token: string; hub_url: string }>("/api/hub/bridge/token", {
@@ -275,6 +307,39 @@ export default function App() {
 
       {error && <div className="error">{error}</div>}
       {notice && <div className="notice">{notice}</div>}
+
+      {!kagehaReachable && (
+        <div className="card" style={{ borderColor: "var(--warn)" }}>
+          <h2>Connect Kageha Engine</h2>
+          <p className="muted">
+            Yori is running, but could not reach Kageha yet. Point to a running Kageha URL below, or install{" "}
+            <a href="https://github.com/veerupandey/kageha" target="_blank" rel="noreferrer">
+              veerupandey/kageha
+            </a>{" "}
+            and restart Yori.
+          </p>
+          <form onSubmit={saveKagehaConnection}>
+            <div className="field">
+              <label>Kageha URL</label>
+              <input
+                value={kagehaUrlInput}
+                onChange={(e) => setKagehaUrlInput(e.target.value)}
+                placeholder="http://127.0.0.1:8787"
+              />
+            </div>
+            <div className="field">
+              <label>Kageha Bearer Token (optional)</label>
+              <input
+                type="password"
+                value={kagehaTokenInput}
+                onChange={(e) => setKagehaTokenInput(e.target.value)}
+                placeholder="Paste KAGEHA_SERVER_TOKEN"
+              />
+            </div>
+            <button className="primary" type="submit">Save &amp; Test Connection</button>
+          </form>
+        </div>
+      )}
 
       {tab === "desk" && (
         <>

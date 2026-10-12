@@ -24,6 +24,8 @@ pub struct Config {
     pub kageha_bin: Option<PathBuf>,
     pub kageha_workspace: PathBuf,
     pub kageha_resource_dir: Option<PathBuf>,
+    pub mac_messages_local: bool,
+    pub mac_allowed_handle: Option<String>,
     pub channel_models: Vec<String>,
     pub media_model: Option<String>,
     pub auth_secret: String,
@@ -67,6 +69,8 @@ pub struct WhatsappQrConfig {
 
 impl Config {
     pub fn from_env() -> Self {
+        load_dotenv_defaults();
+
         let mode = match env::var("YORI_MODE").as_deref() {
             Ok("hub") | Ok("HUB") => Mode::Hub,
             _ => Mode::Local,
@@ -74,11 +78,7 @@ impl Config {
         let bind = env::var("YORI_BIND").unwrap_or_else(|_| "127.0.0.1:4141".into());
         let data_dir = env::var("YORI_DATA_DIR")
             .map(PathBuf::from)
-            .unwrap_or_else(|_| {
-                env::var("HOME")
-                    .map(|h| PathBuf::from(h).join(".yori"))
-                    .unwrap_or_else(|_| PathBuf::from("./data"))
-            });
+            .unwrap_or_else(|_| default_data_dir());
         let public_url = env::var("YORI_PUBLIC_URL")
             .unwrap_or_else(|_| format!("http://{bind}"))
             .trim_end_matches('/')
@@ -92,11 +92,19 @@ impl Config {
             .unwrap_or(3);
         let kageha_url = non_empty_env("KAGEHA_URL").map(|s| s.trim_end_matches('/').to_string());
         let kageha_token = non_empty_env("KAGEHA_TOKEN");
-        let kageha_bin = non_empty_env("KAGEHA_BIN").map(PathBuf::from);
+        let kageha_bin = non_empty_env("KAGEHA_BIN")
+            .map(PathBuf::from)
+            .or_else(discover_kageha_bin);
         let kageha_workspace = non_empty_env("KAGEHA_WORKSPACE")
             .map(PathBuf::from)
             .unwrap_or_else(|| data_dir.join("workspace"));
-        let kageha_resource_dir = non_empty_env("KAGEHA_RESOURCE_DIR").map(PathBuf::from);
+        let kageha_resource_dir = non_empty_env("KAGEHA_RESOURCE_DIR")
+            .map(PathBuf::from)
+            .or_else(|| kageha_bin.as_deref().and_then(discover_kageha_resources));
+        let mac_messages_local = env::var("YORI_MAC_MESSAGES")
+            .map(|v| matches!(v.as_str(), "1" | "true" | "yes"))
+            .unwrap_or(false);
+        let mac_allowed_handle = non_empty_env("YORI_MAC_ALLOWED_HANDLE");
         let channel_models = env::var("YORI_CHANNEL_MODELS")
             .ok()
             .map(|s| {
@@ -108,7 +116,7 @@ impl Config {
             .unwrap_or_default();
         let media_model = non_empty_env("YORI_MEDIA_MODEL");
         let auth_secret = non_empty_env("YORI_AUTH_SECRET")
-            .unwrap_or_else(|| format!("yori-local-{}", uuid::Uuid::new_v4()));
+            .unwrap_or_else(|| load_or_create_auth_secret(&data_dir));
         let admin_token = non_empty_env("YORI_ADMIN_TOKEN");
 
         let linq = LinqConfig {
@@ -170,6 +178,8 @@ impl Config {
             kageha_bin,
             kageha_workspace,
             kageha_resource_dir,
+            mac_messages_local,
+            mac_allowed_handle,
             channel_models,
             media_model,
             auth_secret,
@@ -211,4 +221,184 @@ fn detect_system_tz() -> String {
         .and_then(|tz| tz.iana_name().map(str::to_string))
         .filter(|name| name.contains('/') && !name.starts_with("Etc/"))
         .unwrap_or_else(|| "UTC".to_string())
+}
+
+pub fn default_data_dir() -> PathBuf {
+    env::var("HOME")
+        .map(|h| PathBuf::from(h).join(".yori"))
+        .unwrap_or_else(|_| PathBuf::from("./data"))
+}
+
+pub fn load_dotenv_defaults() {
+    // Precedence: explicit shell env > ./.env > $YORI_DATA_DIR/.env (or ~/.yori/.env)
+    let cwd_env = PathBuf::from(".env");
+    if cwd_env.is_file() {
+        load_dotenv_file(&cwd_env);
+    }
+    let home_env = env::var("YORI_DATA_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| default_data_dir())
+        .join(".env");
+    if home_env.is_file() {
+        load_dotenv_file(&home_env);
+    }
+}
+
+pub fn parse_dotenv_line(line: &str) -> Option<(String, String)> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return None;
+    }
+    let stripped = trimmed.strip_prefix("export ").unwrap_or(trimmed).trim();
+    let (raw_key, raw_val) = stripped.split_once('=')?;
+    let key = raw_key.trim();
+    if key.is_empty() || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        return None;
+    }
+    let val_trimmed = raw_val.trim();
+    let value = if (val_trimmed.starts_with('"')
+        && val_trimmed.ends_with('"')
+        && val_trimmed.len() >= 2)
+        || (val_trimmed.starts_with('\'') && val_trimmed.ends_with('\'') && val_trimmed.len() >= 2)
+    {
+        val_trimmed[1..val_trimmed.len() - 1].to_string()
+    } else {
+        val_trimmed
+            .split_once(" #")
+            .map(|(v, _)| v.trim())
+            .unwrap_or(val_trimmed)
+            .to_string()
+    };
+    Some((key.to_string(), value))
+}
+
+fn load_dotenv_file(path: &std::path::Path) {
+    let Ok(content) = std::fs::read_to_string(path) else {
+        return;
+    };
+    for line in content.lines() {
+        if let Some((key, val)) = parse_dotenv_line(line) {
+            if env::var_os(&key).is_none() && !val.is_empty() {
+                env::set_var(&key, &val);
+            }
+        }
+    }
+}
+
+fn load_or_create_auth_secret(data_dir: &std::path::Path) -> String {
+    let secret_path = data_dir.join("auth.secret");
+    if let Ok(existing) = std::fs::read_to_string(&secret_path) {
+        let trimmed = existing.trim();
+        if trimmed.len() >= 32 {
+            return trimmed.to_string();
+        }
+    }
+    let generated = format!("yori-{}", crate::auth::random_token(32));
+    if std::fs::create_dir_all(data_dir).is_ok()
+        && std::fs::write(&secret_path, format!("{generated}\n")).is_ok()
+    {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&secret_path, std::fs::Permissions::from_mode(0o600));
+        }
+    }
+    generated
+}
+
+pub fn discover_kageha_bin() -> Option<PathBuf> {
+    if let Some(path_var) = env::var_os("PATH") {
+        for dir in env::split_paths(&path_var) {
+            let candidate = dir.join("kageha-loop");
+            if is_executable_file(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    let mut candidates = Vec::new();
+    if let Ok(home) = env::var("HOME") {
+        let h = PathBuf::from(&home);
+        candidates.push(h.join(".yori/bin/kageha-loop"));
+        candidates.push(h.join(".local/bin/kageha-loop"));
+        candidates.push(h.join(".cargo/bin/kageha-loop"));
+        candidates.push(h.join(".kageha/bin/kageha-loop"));
+    }
+    candidates.push(PathBuf::from("/opt/homebrew/bin/kageha-loop"));
+    candidates.push(PathBuf::from("/usr/local/bin/kageha-loop"));
+    if let Ok(cwd) = env::current_dir() {
+        if let Some(parent) = cwd.parent() {
+            candidates.push(parent.join("kageha_rust/target/release/kageha-loop"));
+            candidates.push(parent.join("kageha_rust/target/debug/kageha-loop"));
+        }
+    }
+    candidates.into_iter().find(|p| is_executable_file(p))
+}
+
+pub fn discover_kageha_resources(bin: &std::path::Path) -> Option<PathBuf> {
+    let mut dir = bin.parent();
+    for _ in 0..4 {
+        let Some(d) = dir else { break };
+        let res = d.join("resources");
+        if res.join("skills").is_dir() {
+            return Some(res);
+        }
+        dir = d.parent();
+    }
+    if let Ok(home) = env::var("HOME") {
+        let h = PathBuf::from(home).join(".yori/resources");
+        if h.join("skills").is_dir() {
+            return Some(h);
+        }
+    }
+    None
+}
+
+fn is_executable_file(path: &std::path::Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_dotenv_lines_safely() {
+        assert_eq!(parse_dotenv_line("# comment"), None);
+        assert_eq!(parse_dotenv_line("   "), None);
+        assert_eq!(
+            parse_dotenv_line("YORI_TIMEZONE=America/Toronto"),
+            Some(("YORI_TIMEZONE".into(), "America/Toronto".into()))
+        );
+        assert_eq!(
+            parse_dotenv_line("export YORI_PUBLIC_URL=\"https://yori.example.com\""),
+            Some(("YORI_PUBLIC_URL".into(), "https://yori.example.com".into()))
+        );
+        assert_eq!(
+            parse_dotenv_line("YORI_QUIET_START_HOUR=22 # 10pm"),
+            Some(("YORI_QUIET_START_HOUR".into(), "22".into()))
+        );
+    }
+
+    #[test]
+    fn persists_local_auth_secret_across_restarts() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = load_or_create_auth_secret(dir.path());
+        let second = load_or_create_auth_secret(dir.path());
+        assert_eq!(first, second);
+        assert!(first.starts_with("yori-"));
+    }
 }

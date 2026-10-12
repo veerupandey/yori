@@ -53,6 +53,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/desk/schedules/{id}", delete(desk::delete_schedule))
         .route("/api/desk/channels", get(desk::channels_status))
         .route("/api/desk/settings", put(desk::update_tenant_settings))
+        .route("/api/desk/kageha", put(desk::update_kageha_connection))
         .route("/api/desk/files", get(desk::list_files))
         // Hub & Mac Bridge API
         .route("/api/hub/tenants", get(hub::list_tenants))
