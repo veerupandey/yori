@@ -71,6 +71,13 @@ async fn main() {
                 std::process::exit(1);
             }
         }
+        "models" | "llm" => {
+            let rest = if args.len() > 2 { &args[2..] } else { &[] };
+            if let Err(e) = cli::run_models(rest).await {
+                eprintln!("yori models error: {e}");
+                std::process::exit(1);
+            }
+        }
         "doctor" => run_doctor().await,
         "version" | "--version" | "-V" => {
             println!(
@@ -87,6 +94,9 @@ async fn main() {
             println!("Commands:");
             println!("  yori init                        Interactive first-run setup wizard (~/.yori/.env)");
             println!("  yori serve [--open]              Start Yori server (optionally opens Owner Desk)");
+            println!(
+                "  yori models [list|set-default|set-key|test|unlock]  Configure & test AI models"
+            );
             println!("  yori service [install|uninstall|status]  Manage macOS LaunchAgent / Linux systemd");
             println!("  yori upgrade                     Upgrade Yori to the latest release");
             println!(
@@ -97,7 +107,7 @@ async fn main() {
         }
         other => {
             eprintln!(
-                "Usage: yori [init | serve [--open] | service | mac-bridge | doctor | version]\nUnknown command: {other}"
+                "Usage: yori [init | serve [--open] | models | service | mac-bridge | doctor | version]\nUnknown command: {other}"
             );
             std::process::exit(2);
         }
@@ -270,8 +280,31 @@ async fn run_doctor() {
     } else {
         println!("  Kageha Binary: not found on PATH (https://github.com/veerupandey/kageha)");
     }
-    let url = cfg.kageha_url.as_deref().unwrap_or("http://127.0.0.1:8787");
-    let client = KagehaClient::new(url, cfg.kageha_token.as_deref().unwrap_or(""));
+    let (url, token) = cli::resolve_kageha_connection(&cfg);
+    let client = KagehaClient::new(&url, &token);
+    let env_llm_keys: Vec<&str> = [
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "OPENROUTER_API_KEY",
+    ]
+    .iter()
+    .copied()
+    .filter(|k| {
+        std::env::var(k)
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false)
+    })
+    .collect();
+    println!(
+        "  LLM Env Keys:  {}",
+        if env_llm_keys.is_empty() {
+            "none (use `yori models set-key` or Owner Desk -> Models)".to_string()
+        } else {
+            env_llm_keys.join(", ")
+        }
+    );
     match client.health_check().await {
         Ok(meta) => {
             println!("  Kageha ({url}): OK (brand={})", meta["brand"]);
@@ -419,6 +452,41 @@ mod integration_tests {
                         "default": "provider/frontier-1",
                         "all": [{"id": "provider/frontier-1", "display_name": "Frontier 1", "provider": "provider", "ready": true}]
                     }))
+                }),
+            )
+            .route(
+                "/api/provider-setup",
+                get(|| async {
+                    axum::Json(json!({
+                        "ok": true,
+                        "credentials": {"locked": false},
+                        "default_model": "provider/frontier-1",
+                        "roles": {"default": "provider/frontier-1", "planner": "provider/frontier-1", "worker": "provider/frontier-1"},
+                        "models": [{"id": "provider/frontier-1", "display_name": "Frontier 1", "provider": "provider", "ready": true}],
+                        "codex": {"available": false}
+                    }))
+                }),
+            )
+            .route(
+                "/api/provider-setup/key",
+                post(|axum::Json(body): axum::Json<Value>| async move {
+                    axum::Json(json!({
+                        "ok": true,
+                        "provider": body["provider"],
+                        "ready": true
+                    }))
+                }),
+            )
+            .route(
+                "/api/provider-setup/roles",
+                post(|axum::Json(body): axum::Json<Value>| async move {
+                    axum::Json(json!({"ok": true, "roles": body}))
+                }),
+            )
+            .route(
+                "/api/provider-setup/test",
+                post(|axum::Json(body): axum::Json<Value>| async move {
+                    axum::Json(json!({"ok": true, "model_id": body["model_id"], "message": "OK"}))
                 }),
             )
             .route(
@@ -988,6 +1056,57 @@ mod integration_tests {
             .await
             .unwrap();
         assert_eq!(blocked.status(), StatusCode::FORBIDDEN);
+
+        // 2b. LLM provider-setup proxy round-trips (GET setup, POST key, POST roles, POST test)
+        let setup_resp: Value = no_redir
+            .get(format!("http://{addr}/api/desk/kageha/provider-setup"))
+            .bearer_auth("desk-tok")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(setup_resp["default_model"], "provider/frontier-1");
+
+        let key_resp: Value = no_redir
+            .post(format!("http://{addr}/api/desk/kageha/provider-setup/key"))
+            .bearer_auth("desk-tok")
+            .json(&json!({"provider": "openai", "api_key": "sk-test", "verify": true}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(key_resp["ok"], true);
+        assert_eq!(key_resp["provider"], "openai");
+
+        let roles_resp: Value = no_redir
+            .post(format!(
+                "http://{addr}/api/desk/kageha/provider-setup/roles"
+            ))
+            .bearer_auth("desk-tok")
+            .json(&json!({"default": "provider/frontier-1"}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(roles_resp["ok"], true);
+
+        let test_resp: Value = no_redir
+            .post(format!("http://{addr}/api/desk/kageha/provider-setup/test"))
+            .bearer_auth("desk-tok")
+            .json(&json!({"model_id": "provider/frontier-1"}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(test_resp["message"], "OK");
 
         // 3. Natural-language reminders (relative + /api/decide absolute) + list + cancel
         let r1: Value = no_redir

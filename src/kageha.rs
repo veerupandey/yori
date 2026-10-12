@@ -368,7 +368,7 @@ impl KagehaClient {
     ) -> Result<(u16, Option<String>, Option<String>, Vec<u8>), String> {
         let no_redirect = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(30))
+            .timeout(Duration::from_secs(50))
             .build()
             .map_err(|e| e.to_string())?;
         let mut url = format!("{}/api/{}", self.base_url, subpath.trim_start_matches('/'));

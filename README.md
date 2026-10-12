@@ -110,6 +110,23 @@ Yori separates **who you are** from **how to get things done** — without ever 
 
 ---
 
+## Configure AI Models (LLMs)
+
+Yori delegates model execution and encrypted API-key storage directly to Kageha — zero secrets are duplicated in Yori. Configure models in whichever way you prefer:
+
+- **Owner Desk → Models (recommended):** Connect **OpenAI**, **Anthropic**, or **Google Gemini** API keys straight into Kageha's encrypted vault, connect **Ollama / OpenRouter / LM Studio / vLLM** with live model discovery, sign in with **ChatGPT Codex**, choose `default` / `planner` / `worker` models, and run a 1-click live test.
+- **Interactive setup wizard:** `yori init` prompts for your preferred provider (`OpenAI`, `Anthropic`, `Google Gemini`, `OpenRouter`, `Ollama`, or `Codex`) and writes keys to `0600` `~/.yori/.env`.
+- **Terminal CLI:**
+  ```bash
+  yori models                                   # List ready models & current default
+  yori models set-key openai sk-...             # Save & verify key in Kageha's vault
+  yori models set-default openai/gpt-5.4-mini   # Switch default model
+  yori models test                              # Run a live "OK" completion check
+  ```
+- **Per-channel & media overrides:** Set `YORI_CHANNEL_MODELS` (comma-separated fallback list) or `YORI_MEDIA_MODEL` (vision/audio) in `~/.yori/.env`.
+
+---
+
 ## Channels
 
 | Channel | Transport | Media | Replies / Tapbacks | Extra Runtime |
@@ -197,12 +214,13 @@ Run multiple isolated workspaces with single-use invite links, per-tenant Kageha
 <summary><strong>CLI Reference &amp; Verification</strong></summary>
 
 ```bash
-yori init                                # Interactive setup wizard (~/.yori/.env)
-yori serve [--open]                      # Start Yori (and open Owner Desk)
-yori service [install|uninstall|status]  # Manage macOS LaunchAgent / Linux systemd
-yori doctor                              # Check Kageha health, AI models, and channels
-yori upgrade                             # Upgrade to the latest release
-yori version                             # Print version and embedded git SHA
+yori init                                          # Interactive setup wizard (~/.yori/.env)
+yori serve [--open]                                # Start Yori (and open Owner Desk)
+yori models [list|set-default|set-key|test|unlock] # Configure & test AI models
+yori service [install|uninstall|status]            # Manage macOS LaunchAgent / Linux systemd
+yori doctor                                        # Check Kageha health, AI models, and channels
+yori upgrade                                       # Upgrade to the latest release
+yori version                                       # Print version and embedded git SHA
 ```
 
 Run the full local test suite:

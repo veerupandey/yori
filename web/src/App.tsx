@@ -1,7 +1,8 @@
 import React, { useEffect, useState } from "react";
 import { api, Overview, OwnerProfile } from "./api";
+import { ModelsPanel } from "./ModelsPanel";
 
-type Tab = "desk" | "schedule" | "profile" | "channels" | "files";
+type Tab = "desk" | "models" | "schedule" | "profile" | "channels" | "files";
 
 export default function App() {
   const [auth, setAuth] = useState<{ authenticated: boolean; mode: "local" | "hub" } | null>(null);
@@ -434,6 +435,34 @@ export default function App() {
         </div>
       )}
 
+      {kagehaReachable && integrations.models && !(integrations.models.ready?.length) && tab !== "models" && (
+        <div className="card" style={{ borderColor: "var(--warn)" }}>
+          <div className="between">
+            <div>
+              <h2 style={{ margin: "0 0 4px" }}>Configure an AI Model</h2>
+              <p className="muted" style={{ margin: 0 }}>
+                Kageha is connected, but no LLM provider is ready yet. Add OpenAI, Anthropic, Gemini, Ollama, or Codex in 30 seconds.
+              </p>
+            </div>
+            <button className="primary" type="button" onClick={() => setTab("models")}>
+              Configure Models
+            </button>
+          </div>
+        </div>
+      )}
+
+      {tab === "models" && (
+        <ModelsPanel
+          kagehaReachable={kagehaReachable}
+          onUpdated={refreshAll}
+          onNotice={(m) => {
+            setError(null);
+            setNotice(m);
+          }}
+          onError={(m) => setError(m || null)}
+        />
+      )}
+
       {tab === "desk" && (
         <>
           <div className="card">
@@ -747,13 +776,18 @@ export default function App() {
                   </div>
                 </div>
               ))}
-            <div className="item">
-              <strong>Ready AI Models ({integrations.models?.ready?.length || 0})</strong>
-              <div className="muted">
-                {integrations.models?.default
-                  ? `Default: ${integrations.models.default}`
-                  : "Configure an LLM provider key (OPENAI_API_KEY, ANTHROPIC_API_KEY, or GOOGLE_API_KEY) on your Kageha host."}
+            <div className="item between">
+              <div>
+                <strong>Ready AI Models ({integrations.models?.ready?.length || 0})</strong>
+                <div className="muted">
+                  {integrations.models?.default
+                    ? `Default: ${integrations.models.default}`
+                    : "No AI model configured yet."}
+                </div>
               </div>
+              <button className="primary" type="button" onClick={() => setTab("models")}>
+                Configure Models
+              </button>
             </div>
             <div className="item">
               <strong>MCP Servers ({integrations.mcp?.servers?.length || 0})</strong>
@@ -811,7 +845,7 @@ export default function App() {
       )}
 
       <nav className="tabbar">
-        {(["desk", "schedule", "profile", "channels", "files"] as Tab[]).map((t) => (
+        {(["desk", "models", "schedule", "profile", "channels", "files"] as Tab[]).map((t) => (
           <button key={t} className={tab === t ? "active" : ""} onClick={() => setTab(t)}>
             {t[0].toUpperCase() + t.slice(1)}
           </button>

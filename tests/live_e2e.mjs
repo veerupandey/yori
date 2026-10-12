@@ -108,14 +108,18 @@ try {
   assert.equal(good.status, 200);
   console.log("PASS | Owner Profile secret guard + save");
 
-  // 2. Integrations & Models proxy
+  // 2. Integrations & Models proxy + provider-setup
   const intg = await api("/api/desk/integrations");
   assert.equal(intg.status, 200);
   assert.ok(intg.json?.providers?.gmail !== undefined);
   assert.ok(intg.json?.models !== undefined);
+  const setup = await api("/api/desk/kageha/provider-setup");
+  assert.equal(setup.status, 200);
+  assert.equal(setup.json?.ok, true);
+  assert.ok(Array.isArray(setup.json?.models));
   const forbidden = await api("/api/desk/kageha/sessions");
   assert.equal(forbidden.status, 403);
-  console.log("PASS | Kageha integrations & models proxy + allowlist");
+  console.log("PASS | Kageha integrations, provider-setup & allowlist");
 
   // 3. Real multipart File upload -> download -> delete
   const form = new FormData();
