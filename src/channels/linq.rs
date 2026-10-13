@@ -180,9 +180,13 @@ pub async fn send(
     if !body.trim().is_empty() {
         parts.push(json!({ "type": "text", "value": body }));
     }
+    let allow_local_media = cfg.api_base.starts_with("http://127.0.0.1")
+        || cfg.api_base.starts_with("http://localhost");
     for item in media {
         if let Some(url) = item["url"].as_str() {
-            parts.push(json!({ "type": "media", "url": url }));
+            if url.starts_with("https://") || (allow_local_media && url.starts_with("http://")) {
+                parts.push(json!({ "type": "media", "url": url }));
+            }
         }
     }
     if parts.is_empty() {

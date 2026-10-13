@@ -2,7 +2,18 @@
 
 All notable changes to **Yori** are documented in this file.
 
-## [0.2.0] - 2026-12-07
+## [0.3.0] - 2026-10-12
+
+Full autonomy, end-to-end creative media delivery, and human-friendly messaging release.
+
+### Highlights
+- **Full Autonomy by Default (`YORI_AUTONOMY=full` + Owner Desk Selector):** Explicitly configures Kageha sessions via `POST /api/permissions` (`profile: "full"`, `confirm_full: true`) with an Owner Desk → Models toggle (`Full Autonomy` / `Auto-Review` / `Ask Before Actions`), eliminating read-only refusals and unlocking autonomous multi-step execution & video scene generation (`personal_context.scene_video = "generate"`).
+- **End-to-End Slide, Image & Video Delivery:** Downloads Kageha `turn_artifacts` and deliverables over HTTP (`GET /api/sessions/{sid}/files/{path}`), sorts visual files naturally (`slide-01` → `slide-02` → `slide-03`), stages them into Yori's tenant-scoped Files Shelf (`media_blobs`), serves them via HMAC-SHA256 signed public media URLs (`/api/media/{token}/{sig}/{filename}`), attaches them natively to outbound iMessage/Linq, Telegram (`sendPhoto`/`sendVideo`), Twilio, and Mac Messages replies, and renders inline image thumbnails & video players inside Owner Desk **Recent Messages** and **Files Shelf**. Also ingests inbound remote Linq iMessage photo/file URLs into Kageha sessions.
+- **Automatic Gemini Image, Video & Vision Wiring:** Saving a Google Gemini API key (in Owner Desk → Models, `yori models set-key gemini`, or via `GEMINI_API_KEY`/`GOOGLE_API_KEY` on startup) automatically registers `provider-setup/gemini-images` so image generation, video generation, and visual inspection work alongside Codex or any executor. Owner Desk → Models and `yori doctor` now display live **Images / Video / Visual Check** readiness.
+- **Crisp Phone Formatting & Human-Like Communication:** Strips raw markdown (`**bold**`, `*italic*`, `` `code` ``, code fences, ATX headings while preserving `#hashtags`, pipe tables, dead `Download ...` artifact links, and 32-hex artifact hash prefixes) for clean plain-text iMessage/SMS bubbles, and passes concise human-assistant tone and cross-turn artifact context in `personal_context`.
+- **Upgrades Refresh Managed Kageha Bundle:** `yori upgrade` and `install.sh` (`YORI_UPGRADE_KAGEHA=1`) now refresh the managed Kageha bundle alongside the Yori binary.
+
+## [0.2.0] - 2026-10-12
 
 Major first-user onboarding, channel hardening, and full Kageha integrations release.
 

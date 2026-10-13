@@ -1,3 +1,4 @@
+use crate::auth;
 use crate::config::Config;
 use crate::db::{self, Db, Tenant, ThreadRow};
 use crate::kageha::KagehaClient;
@@ -10,6 +11,9 @@ use std::time::Duration;
 const POLL_INTERVAL_MS: u64 = 450;
 const MAX_POLL_DURATION_SECS: u64 = 180;
 const MAX_BG_POLL_DURATION_SECS: u64 = 900;
+const MAX_INBOUND_REMOTE_BYTES: usize = 15 * 1024 * 1024;
+const MAX_OUTBOUND_ARTIFACTS: usize = 10;
+const MEDIA_TTL_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 
 pub async fn run_turn(
     db: Db,
@@ -20,8 +24,34 @@ pub async fn run_turn(
     prompt: String,
     media: Vec<Value>,
 ) -> Result<String, String> {
-    // Bridge local/Files-Shelf attachments into Kageha session uploads so Kageha accepts them.
+    let autonomy = normalized_autonomy(&tenant.autonomy);
+    // Ensure Kageha's session permission profile matches tenant autonomy (default: "full").
+    let _ = kageha
+        .set_session_permissions(&thread.kageha_session_id, autonomy)
+        .await;
+
     let mut kageha_attachments: Vec<Value> = Vec::new();
+    let has_remote_url = media.iter().any(|item| {
+        item["url"]
+            .as_str()
+            .is_some_and(|u| u.starts_with("https://") || u.starts_with("http://"))
+    });
+    let http = has_remote_url.then(|| {
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(30))
+            .build()
+            .unwrap_or_default()
+    });
+    let linq_token = if has_remote_url && thread.channel_id == "linq" {
+        db.lock().ok().and_then(|conn| {
+            db::resolve_linq_config(&conn, &tenant.id, &cfg.linq)
+                .0
+                .api_token
+        })
+    } else {
+        None
+    };
+
     for item in &media {
         if let Some(token) = item["token"].as_str().filter(|s| !s.is_empty()) {
             let meta: Option<(String, String, String)> = db.lock().ok().and_then(|conn| {
@@ -42,17 +72,28 @@ pub async fn run_turn(
                     }
                 }
             }
+        } else if let Some(url) = item["url"]
+            .as_str()
+            .filter(|u| u.starts_with("https://") || u.starts_with("http://"))
+        {
+            if let Some(client) = http.as_ref() {
+                if let Some((bytes, mime, filename)) =
+                    download_inbound_media(client, url, item, linq_token.as_deref()).await
+                {
+                    if let Ok(pinned) = kageha
+                        .upload_session_file(&thread.kageha_session_id, &filename, &mime, bytes)
+                        .await
+                    {
+                        kageha_attachments.push(json!(pinned));
+                    }
+                }
+            }
         } else if let Some(path) = item["path"].as_str().or_else(|| item.as_str()) {
             kageha_attachments.push(json!(path));
         }
     }
 
-    let personal_context = json!({
-        "channel": thread.channel_id,
-        "peer_id": thread.peer_id,
-        "thread_id": thread.id,
-        "timezone": tenant.timezone,
-    });
+    let personal_context = build_personal_context(&db, &tenant, &thread, autonomy);
 
     let send_resp = kageha
         .send_chat(
@@ -81,13 +122,147 @@ pub async fn run_turn(
         .or_else(|| send_resp["reply"].as_str())
         .filter(|s| !s.trim().is_empty())
     {
-        return finish_turn(&db, &cfg, &tenant, &thread, answer, &[]).await;
+        return finish_turn(&db, &cfg, &tenant, &kageha, &thread, answer, &[]).await;
     }
 
     let after = send_resp["after_sequence"]
         .as_i64()
         .unwrap_or(thread.last_event_seq);
     poll_until_settled(db, cfg, tenant, kageha, thread, turn_id, after).await
+}
+
+fn normalized_autonomy(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "ask" => "ask",
+        "auto_review" | "auto" => "auto_review",
+        _ => "full",
+    }
+}
+
+fn build_personal_context(db: &Db, tenant: &Tenant, thread: &ThreadRow, autonomy: &str) -> Value {
+    let style_guide = if thread.channel_id != "desk" {
+        "Write like a warm, sharp human assistant texting someone you know well: natural, direct, concise plain text (no **bold**, headings, pipe tables, or 'Download ...' labels). Lead with the result, skip filler and raw hashes. Yori automatically attaches generated images, slides, and videos, so include any caption text inline."
+    } else {
+        "Write like a warm, sharp human assistant: clear, natural, and concise. Lead with the outcome; Yori renders attached images, slides, and videos inline."
+    };
+
+    let autonomy_guide = if autonomy == "full" {
+        "Full autonomy is active via Kageha's native tools (write_file, edit_file, shell, generate_image, generate_video, render_carousel, view_image, view_video). Never assume read-only without calling native tools. Finish tasks end-to-end, save deliverables as registered artifacts, use recent_artifacts directly in this session instead of asking the user to re-attach files, avoid unnecessary ask_human pauses, and stay honest about what was actually verified or published."
+    } else {
+        "Use Kageha's native tools to execute thoroughly and verify outputs. Request approval before external sends or transactions."
+    };
+
+    let recent_artifacts = load_recent_thread_artifacts(db, &tenant.id, &thread.id);
+
+    let mut ctx = json!({
+        "channel": thread.channel_id,
+        "peer_id": thread.peer_id,
+        "thread_id": thread.id,
+        "timezone": tenant.timezone,
+        "autonomy": autonomy,
+        "communication_style": style_guide,
+        "execution_guidance": autonomy_guide,
+    });
+
+    if !recent_artifacts.is_empty() {
+        ctx["recent_artifacts"] = json!(recent_artifacts);
+    }
+
+    // Kageha unlocks native `generate_video` + `assess_video_motion` on Personal bearer-authenticated
+    // turns when `personal_context.scene_video == "generate"`.
+    if autonomy == "full" && !tenant.kageha_token.trim().is_empty() {
+        ctx["scene_video"] = json!("generate");
+    }
+    ctx
+}
+
+fn load_recent_thread_artifacts(db: &Db, tenant_id: &str, thread_id: &str) -> Vec<Value> {
+    let Ok(conn) = db.lock() else {
+        return Vec::new();
+    };
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT media_json FROM messages
+         WHERE tenant_id=?1 AND thread_id=?2 AND direction='out' AND media_json != '[]'
+         ORDER BY created_at DESC LIMIT 3",
+    ) else {
+        return Vec::new();
+    };
+    let rows: Vec<String> = stmt
+        .query_map(rusqlite::params![tenant_id, thread_id], |r| r.get(0))
+        .ok()
+        .map(|it| it.flatten().collect())
+        .unwrap_or_default();
+    let mut out = Vec::new();
+    for raw in rows {
+        if let Ok(Value::Array(items)) = serde_json::from_str::<Value>(&raw) {
+            for item in items {
+                let Some(kpath) = item["kageha_path"].as_str().filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                if out
+                    .iter()
+                    .any(|x: &Value| x["path"].as_str() == Some(kpath))
+                {
+                    continue;
+                }
+                out.push(json!({
+                    "name": item["name"].as_str().unwrap_or("file"),
+                    "path": kpath,
+                    "mime_type": item["mime_type"].as_str().unwrap_or("application/octet-stream"),
+                }));
+                if out.len() >= 10 {
+                    return out;
+                }
+            }
+        }
+    }
+    out
+}
+
+async fn download_inbound_media(
+    http: &reqwest::Client,
+    url: &str,
+    item: &Value,
+    bearer_token: Option<&str>,
+) -> Option<(Vec<u8>, String, String)> {
+    let mut req = http.get(url);
+    if let Some(tok) = bearer_token {
+        if url.contains("linqapp.com") {
+            req = req.bearer_auth(tok);
+        }
+    }
+    let res = req.send().await.ok()?;
+    if !res.status().is_success() {
+        return None;
+    }
+    let header_mime = res
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.split(';').next().unwrap_or(s).trim().to_string());
+    let bytes = res.bytes().await.ok()?;
+    if bytes.is_empty() || bytes.len() > MAX_INBOUND_REMOTE_BYTES {
+        return None;
+    }
+    let mime = item["mime_type"]
+        .as_str()
+        .filter(|s| !s.is_empty() && *s != "application/octet-stream")
+        .map(str::to_string)
+        .or(header_mime)
+        .unwrap_or_else(|| "application/octet-stream".into());
+    let raw_name = item["name"]
+        .as_str()
+        .filter(|s| !s.is_empty() && *s != "attachment")
+        .map(str::to_string)
+        .or_else(|| {
+            url.split('?')
+                .next()
+                .and_then(|p| p.rsplit('/').next())
+                .filter(|s| !s.is_empty() && s.contains('.'))
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| format!("attachment.{}", ext_for_mime(&mime)));
+    Some((bytes.to_vec(), mime, sanitize_filename(&raw_name)))
 }
 
 /// Polls Kageha session events with `include_live=decisions` until a turn finishes or pauses
@@ -115,7 +290,8 @@ pub async fn poll_until_settled(
     {
         PollOutcome::Settled(reply) => Ok(reply),
         PollOutcome::TimedOut(last_seq) => {
-            let timeout_msg = "Still working on this in the background — check Owner Desk for live progress, and I'll follow up here once it finishes.";
+            let timeout_msg =
+                "Still working on this — I'll text you as soon as it's ready, or you can watch live in Owner Desk.";
             {
                 let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
                 let _ = conn.execute(
@@ -151,7 +327,7 @@ pub async fn poll_until_settled(
                 );
             }
             tokio::spawn(async move {
-                let bg = poll_with_budget(
+                let _ = poll_with_budget(
                     &db,
                     &cfg,
                     &tenant,
@@ -162,58 +338,6 @@ pub async fn poll_until_settled(
                     MAX_BG_POLL_DURATION_SECS,
                 )
                 .await;
-                let notice = match bg {
-                    Ok(PollOutcome::Settled(_)) => None,
-                    Ok(PollOutcome::TimedOut(final_seq)) => {
-                        if let Ok(conn) = db.lock() {
-                            let _ = conn.execute(
-                                "UPDATE threads SET last_event_seq=?1 WHERE id=?2",
-                                rusqlite::params![final_seq, thread.id],
-                            );
-                        }
-                        Some(
-                            "This background task is still running past the live wait window. Check Owner Desk for its latest status."
-                                .to_string(),
-                        )
-                    }
-                    Err(err) => {
-                        let short: String = err.chars().take(160).collect();
-                        Some(format!(
-                            "Background monitoring hit an error ({short}). Check Owner Desk for details."
-                        ))
-                    }
-                };
-                if let Some(body) = notice {
-                    if let Ok(conn) = db.lock() {
-                        let _ = db::record_message(
-                            &conn,
-                            &tenant.id,
-                            &thread.id,
-                            &thread.channel_id,
-                            None,
-                            "out",
-                            &body,
-                            &[],
-                            None,
-                        );
-                        let _ = outbound_gate::enqueue_gated(
-                            &conn,
-                            &OutboundRequest {
-                                tenant: &tenant,
-                                channel_id: &thread.channel_id,
-                                peer_id: &thread.peer_id,
-                                thread_id: Some(&thread.id),
-                                category: MessageCategory::Reply,
-                                dedupe_key: None,
-                                body: &body,
-                                media: &[],
-                                source_due_at: None,
-                                proactive_cap_per_hour: cfg.proactive_cap_per_hour,
-                            },
-                            db::now_ms(),
-                        );
-                    }
-                }
             });
             Ok(timeout_msg.into())
         }
@@ -279,8 +403,7 @@ async fn poll_with_budget(
                                         if let Some(p) =
                                             item.as_str().or_else(|| item["path"].as_str())
                                         {
-                                            let name = p.rsplit('/').next().unwrap_or("artifact");
-                                            attachments.push(json!({ "path": p, "name": name }));
+                                            push_unique_artifact(&mut attachments, p, item);
                                         }
                                     }
                                 }
@@ -326,7 +449,7 @@ async fn poll_with_budget(
                             .or_else(|| payload["prompt"].as_str())
                             .or_else(|| payload["content"].as_str())
                             .or_else(|| ev["question"].as_str())
-                            .unwrap_or("I need a quick answer to continue.");
+                            .unwrap_or("Quick question before I keep going:");
                         let link = desk_link(
                             &public_url,
                             &thread.kageha_session_id,
@@ -334,7 +457,8 @@ async fn poll_with_budget(
                             "question",
                             None,
                         );
-                        let body = format!("{q}\n\nReply here or open Owner Desk: {link}");
+                        let body =
+                            format!("{q}\n\nReply right here, or answer in Owner Desk: {link}");
                         return emit_waiting(
                             db,
                             cfg,
@@ -356,10 +480,7 @@ async fn poll_with_budget(
                             .or_else(|| ev["path"].as_str())
                             .or_else(|| ev["url"].as_str())
                         {
-                            attachments.push(json!({
-                                "url": path,
-                                "name": payload["name"].as_str().or_else(|| ev["name"].as_str()).unwrap_or("file")
-                            }));
+                            push_unique_artifact(&mut attachments, path, payload);
                         }
                     }
                     _ => {}
@@ -380,7 +501,7 @@ async fn poll_with_budget(
                 let q = pending["question"]
                     .as_str()
                     .or_else(|| pending["detail"].as_str())
-                    .unwrap_or("I need a quick answer to continue.");
+                    .unwrap_or("Quick question before I keep going:");
                 let opts = pending["options"]
                     .as_array()
                     .map(|arr| {
@@ -398,7 +519,8 @@ async fn poll_with_budget(
                     "question",
                     None,
                 );
-                let body = format!("{q}{opts}\n\nReply here or open Owner Desk: {link}");
+                let body =
+                    format!("{q}{opts}\n\nReply right here, or answer in Owner Desk: {link}");
                 return emit_waiting(
                     db,
                     cfg,
@@ -416,7 +538,7 @@ async fn poll_with_budget(
             let detail = pending["detail"]
                 .as_str()
                 .or_else(|| pending["action"].as_str())
-                .unwrap_or("Action requires your approval");
+                .unwrap_or("This step needs your OK before I go ahead");
             let link = desk_link(
                 &public_url,
                 &thread.kageha_session_id,
@@ -450,7 +572,7 @@ async fn poll_with_budget(
             let reason = first["reason"]
                 .as_str()
                 .or_else(|| first["summary"].as_str())
-                .unwrap_or("Sign-in or verification is needed in the browser.");
+                .unwrap_or("I need a quick sign-in or verification in the browser.");
             let link = desk_link(
                 &public_url,
                 &thread.kageha_session_id,
@@ -458,7 +580,7 @@ async fn poll_with_budget(
                 "browser",
                 Some("browser"),
             );
-            let body = format!("Browser handoff needed: {reason}\nOpen Owner Desk: {link}");
+            let body = format!("Quick browser step needed: {reason}\nOpen Owner Desk: {link}");
             return emit_waiting(
                 db,
                 cfg,
@@ -482,7 +604,7 @@ async fn poll_with_budget(
             let q = wait["question"]
                 .as_str()
                 .or_else(|| wait["prompt"].as_str())
-                .unwrap_or("I need a quick answer to continue.");
+                .unwrap_or("Quick question before I keep going:");
             let link = desk_link(
                 &public_url,
                 &thread.kageha_session_id,
@@ -490,7 +612,7 @@ async fn poll_with_budget(
                 "question",
                 None,
             );
-            let body = format!("{q}\n\nReply here or open Owner Desk: {link}");
+            let body = format!("{q}\n\nReply right here, or answer in Owner Desk: {link}");
             return emit_waiting(
                 db,
                 cfg,
@@ -551,15 +673,16 @@ async fn poll_with_budget(
                     .map(str::to_string)
                     .or_else(|| error_text.clone())
                     .unwrap_or_else(|| match native_status {
-                        "cancelled" | "interrupted" => "Stopped as requested.".into(),
+                        "cancelled" | "interrupted" => "Stopped that for you.".into(),
                         "waiting_for_unlock" => {
-                            "Kageha is waiting for credential vault unlock in Owner Desk -> Models."
+                            "Kageha needs its credential vault unlocked in Owner Desk -> Models before I can finish."
                                 .into()
                         }
                         "failed" | "error" => {
-                            "That run hit an error. Check Owner Desk for details.".into()
+                            "Hit a snag on that run — check Owner Desk for the full error details."
+                                .into()
                         }
-                        _ => "Done.".into(),
+                        _ => "All done.".into(),
                     });
             }
             {
@@ -569,7 +692,7 @@ async fn poll_with_budget(
                     rusqlite::params![after, thread.id],
                 );
             }
-            return finish_turn(db, cfg, tenant, thread, &final_text, &attachments)
+            return finish_turn(db, cfg, tenant, kageha, thread, &final_text, &attachments)
                 .await
                 .map(PollOutcome::Settled);
         }
@@ -578,6 +701,182 @@ async fn poll_with_budget(
     }
 
     Ok(PollOutcome::TimedOut(after))
+}
+
+fn push_unique_artifact(attachments: &mut Vec<Value>, path: &str, item: &Value) {
+    let clean = path.trim();
+    if clean.is_empty() {
+        return;
+    }
+    if attachments.iter().any(|existing| {
+        existing["path"].as_str() == Some(clean) || existing["url"].as_str() == Some(clean)
+    }) {
+        return;
+    }
+    let name = item["name"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| clean_artifact_filename(clean));
+    if clean.starts_with("http://") || clean.starts_with("https://") {
+        attachments.push(json!({ "url": clean, "name": name }));
+    } else {
+        attachments.push(json!({ "path": clean, "name": name }));
+    }
+}
+
+fn clean_artifact_filename(path: &str) -> String {
+    let base = path.rsplit('/').next().unwrap_or("file");
+    // Strip Kageha's 32-char hex prefix (`<32hex>-slide-01.png` -> `slide-01.png`) for clean human names.
+    if let Some((prefix, rest)) = base.split_once('-') {
+        if prefix.len() == 32 && prefix.bytes().all(|b| b.is_ascii_hexdigit()) && !rest.is_empty() {
+            return sanitize_filename(rest);
+        }
+    }
+    sanitize_filename(base)
+}
+
+fn sanitize_filename(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        .take(96)
+        .collect();
+    if cleaned.is_empty() {
+        "file.bin".into()
+    } else {
+        cleaned
+    }
+}
+
+fn is_visual_or_deliverable(name: &str, mime: &str) -> bool {
+    if mime.starts_with("image/")
+        || mime.starts_with("video/")
+        || mime.starts_with("audio/")
+        || mime == "application/pdf"
+    {
+        return true;
+    }
+    let lower = name.to_ascii_lowercase();
+    [
+        ".png", ".jpg", ".jpeg", ".webp", ".gif", ".mp4", ".mov", ".webm", ".pdf", ".pptx",
+        ".docx", ".xlsx", ".csv", ".mp3", ".wav", ".m4a",
+    ]
+    .iter()
+    .any(|ext| lower.ends_with(ext))
+}
+
+fn ext_for_mime(mime: &str) -> &'static str {
+    match mime {
+        "image/png" => "png",
+        "image/jpeg" => "jpg",
+        "image/webp" => "webp",
+        "image/gif" => "gif",
+        "video/mp4" => "mp4",
+        "video/quicktime" => "mov",
+        "application/pdf" => "pdf",
+        "audio/mpeg" => "mp3",
+        "audio/wav" => "wav",
+        _ => "bin",
+    }
+}
+
+/// Downloads Kageha-generated session artifacts over HTTP, persists them into Yori's tenant-scoped
+/// `media_blobs` Files Shelf, and returns channel-ready media items with signed public URLs.
+async fn stage_turn_artifacts(
+    db: &Db,
+    cfg: &Config,
+    tenant: &Tenant,
+    kageha: &KagehaClient,
+    thread: &ThreadRow,
+    raw_media: &[Value],
+) -> Vec<Value> {
+    if raw_media.is_empty() {
+        return Vec::new();
+    }
+    let public_url = db::effective_public_url(tenant, &cfg.public_url);
+    let media_dir = cfg.media_dir();
+    let _ = tokio::fs::create_dir_all(&media_dir).await;
+
+    // Sort visual deliverables (images/videos/PDFs) ahead of auxiliary manifests/markdown,
+    // and sort naturally by clean filename so slide-01, slide-02, slide-03 arrive in exact order.
+    let mut ordered: Vec<&Value> = raw_media.iter().collect();
+    ordered.sort_by_key(|item| {
+        let name = item["name"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(sanitize_filename)
+            .unwrap_or_else(|| clean_artifact_filename(item["path"].as_str().unwrap_or("")));
+        let rank = if is_visual_or_deliverable(&name, "") {
+            0
+        } else {
+            1
+        };
+        (rank, name.to_ascii_lowercase())
+    });
+
+    let mut staged = Vec::new();
+    for item in ordered.into_iter().take(MAX_OUTBOUND_ARTIFACTS) {
+        if item["url"]
+            .as_str()
+            .is_some_and(|u| u.starts_with("https://") || u.starts_with("http://"))
+        {
+            staged.push(item.clone());
+            continue;
+        }
+        let Some(kpath) = item["path"].as_str().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let Ok((bytes, mime)) = kageha
+            .download_session_file(&thread.kageha_session_id, kpath)
+            .await
+        else {
+            continue;
+        };
+        if bytes.is_empty() {
+            continue;
+        }
+        let filename = item["name"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(sanitize_filename)
+            .unwrap_or_else(|| clean_artifact_filename(kpath));
+        let token = format!("fil_{}", auth::random_token(16));
+        let disk_path = media_dir.join(&token);
+        if tokio::fs::write(&disk_path, &bytes).await.is_err() {
+            continue;
+        }
+        let expires_at = db::now_ms() + MEDIA_TTL_MS;
+        let size_bytes = bytes.len() as i64;
+        if let Ok(conn) = db.lock() {
+            let _ = conn.execute(
+                "INSERT INTO media_blobs(token, tenant_id, filename, mime_type, path, size_bytes, expires_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                rusqlite::params![
+                    token,
+                    tenant.id,
+                    filename,
+                    mime,
+                    disk_path.to_string_lossy().to_string(),
+                    size_bytes,
+                    expires_at
+                ],
+            );
+        }
+        let sig = auth::sign_media_token(&cfg.auth_secret, &token);
+        let signed_url = format!("{public_url}/api/media/{token}/{sig}/{filename}");
+        staged.push(json!({
+            "token": token,
+            "url": signed_url,
+            "desk_url": format!("/api/desk/files/{token}"),
+            "local_path": disk_path.to_string_lossy().to_string(),
+            "kageha_path": kpath,
+            "mime_type": mime,
+            "name": filename,
+            "size_bytes": size_bytes,
+        }));
+    }
+    staged
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -593,6 +892,7 @@ fn emit_waiting(
     dedupe_key: &str,
     body: &str,
 ) -> Result<String, String> {
+    let clean_body = renderer::normalize_phone_text(body);
     let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
     db::update_thread_state(&conn, &thread.id, "waiting", Some(waiting_for), turn_id)
         .map_err(|e| e.to_string())?;
@@ -607,7 +907,7 @@ fn emit_waiting(
         &thread.channel_id,
         None,
         "out",
-        body,
+        &clean_body,
         &[],
         None,
     );
@@ -620,25 +920,67 @@ fn emit_waiting(
             thread_id: Some(&thread.id),
             category,
             dedupe_key: Some(dedupe_key),
-            body,
+            body: &clean_body,
             media: &[],
             source_due_at: None,
             proactive_cap_per_hour: cfg.proactive_cap_per_hour,
         },
         db::now_ms(),
     );
-    Ok(body.to_string())
+    Ok(clean_body)
 }
 
 async fn finish_turn(
     db: &Db,
     cfg: &Config,
     tenant: &Tenant,
+    kageha: &KagehaClient,
     thread: &ThreadRow,
     answer: &str,
-    media: &[Value],
+    raw_media: &[Value],
 ) -> Result<String, String> {
-    let rendered = renderer::render_for_phone(answer);
+    let staged_media = stage_turn_artifacts(db, cfg, tenant, kageha, thread, raw_media).await;
+    // For phone channels (Linq/SMS/WhatsApp), attach visual/deliverable files (images, videos, PDFs).
+    let channel_media: Vec<Value> = staged_media
+        .iter()
+        .filter(|m| {
+            let name = m["name"].as_str().unwrap_or("");
+            let mime = m["mime_type"].as_str().unwrap_or("");
+            is_visual_or_deliverable(name, mime)
+        })
+        .cloned()
+        .collect();
+
+    let public_url = db::effective_public_url(tenant, &cfg.public_url);
+    let linq_is_local_test = thread.channel_id == "linq"
+        && db
+            .lock()
+            .ok()
+            .map(|conn| {
+                let base = db::resolve_linq_config(&conn, &tenant.id, &cfg.linq)
+                    .0
+                    .api_base;
+                base.starts_with("http://127.0.0.1") || base.starts_with("http://localhost")
+            })
+            .unwrap_or(false);
+
+    let mut reply_text = answer.to_string();
+    let outbound_media: Vec<Value> = if thread.channel_id == "linq"
+        && !channel_media.is_empty()
+        && !public_url.starts_with("https://")
+        && !linq_is_local_test
+    {
+        reply_text.push_str(&format!(
+            "\n\nSaved {} file(s) to Owner Desk -> Files (start an HTTPS tunnel in Channels to receive images & videos directly in iMessage).",
+            channel_media.len()
+        ));
+        Vec::new()
+    } else {
+        channel_media
+    };
+
+    let clean_text = renderer::normalize_phone_text(&reply_text);
+    let rendered = renderer::render_for_phone(&clean_text);
     let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
     db::update_thread_state(&conn, &thread.id, "active", None, None).map_err(|e| e.to_string())?;
     conn.execute(
@@ -653,19 +995,14 @@ async fn finish_turn(
         &thread.channel_id,
         None,
         "out",
-        answer,
-        media,
+        &clean_text,
+        &staged_media,
         None,
     )
     .map_err(|e| e.to_string())?;
 
     let now = db::now_ms();
-    for (idx, chunk) in rendered.chunks.iter().enumerate() {
-        let chunk_media = if idx == rendered.chunks.len() - 1 {
-            media
-        } else {
-            &[]
-        };
+    if rendered.chunks.is_empty() && !outbound_media.is_empty() {
         outbound_gate::enqueue_gated(
             &conn,
             &OutboundRequest {
@@ -675,16 +1012,41 @@ async fn finish_turn(
                 thread_id: Some(&thread.id),
                 category: MessageCategory::Reply,
                 dedupe_key: None,
-                body: chunk,
-                media: chunk_media,
+                body: "",
+                media: &outbound_media,
                 source_due_at: None,
                 proactive_cap_per_hour: cfg.proactive_cap_per_hour,
             },
             now,
         )
         .map_err(|e| e.to_string())?;
+    } else {
+        for (idx, chunk) in rendered.chunks.iter().enumerate() {
+            let chunk_media = if idx == rendered.chunks.len() - 1 {
+                outbound_media.as_slice()
+            } else {
+                &[]
+            };
+            outbound_gate::enqueue_gated(
+                &conn,
+                &OutboundRequest {
+                    tenant,
+                    channel_id: &thread.channel_id,
+                    peer_id: &thread.peer_id,
+                    thread_id: Some(&thread.id),
+                    category: MessageCategory::Reply,
+                    dedupe_key: None,
+                    body: chunk,
+                    media: chunk_media,
+                    source_due_at: None,
+                    proactive_cap_per_hour: cfg.proactive_cap_per_hour,
+                },
+                now,
+            )
+            .map_err(|e| e.to_string())?;
+        }
     }
-    Ok(answer.to_string())
+    Ok(clean_text)
 }
 
 pub fn desk_link(

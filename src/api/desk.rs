@@ -142,19 +142,22 @@ pub async fn overview(State(st): State<AppState>, headers: HeaderMap) -> Respons
             .unwrap_or_default();
         let recent_messages: Vec<Value> = conn
             .prepare(
-                "SELECT id, thread_id, channel_id, direction, body, created_at FROM messages
+                "SELECT id, thread_id, channel_id, direction, body, media_json, created_at FROM messages
                  WHERE tenant_id=?1 ORDER BY created_at DESC LIMIT 40",
             )
             .ok()
             .and_then(|mut s| {
                 s.query_map([&tenant.id], |r| {
+                    let media_raw = r.get::<_, String>(5).unwrap_or_else(|_| "[]".into());
+                    let media: Value = serde_json::from_str(&media_raw).unwrap_or_else(|_| json!([]));
                     Ok(json!({
                         "id": r.get::<_, String>(0)?,
                         "thread_id": r.get::<_, String>(1)?,
                         "channel_id": r.get::<_, String>(2)?,
                         "direction": r.get::<_, String>(3)?,
                         "body": r.get::<_, String>(4)?,
-                        "created_at": r.get::<_, i64>(5)?,
+                        "media": media,
+                        "created_at": r.get::<_, i64>(6)?,
                     }))
                 })
                 .ok()
@@ -173,6 +176,7 @@ pub async fn overview(State(st): State<AppState>, headers: HeaderMap) -> Respons
             "quiet_start": tenant.quiet_start,
             "quiet_end": tenant.quiet_end,
             "digest_hour": tenant.digest_hour,
+            "autonomy": tenant.autonomy,
             "kageha_url": tenant.kageha_url,
             "public_url": public_url,
         },
@@ -893,12 +897,27 @@ pub async fn update_tenant_settings(
     } else {
         tenant.public_url.clone()
     };
+    let next_autonomy: String = if let Some(val) = body.get("autonomy") {
+        let raw = val.as_str().unwrap_or("").trim().to_ascii_lowercase();
+        match raw.as_str() {
+            "full" | "auto_review" | "ask" => raw,
+            _ => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": "autonomy must be full, auto_review, or ask" })),
+                )
+                    .into_response();
+            }
+        }
+    } else {
+        tenant.autonomy.clone()
+    };
     let Ok(conn) = st.db.lock() else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
     if let Err(e) = conn.execute(
-        "UPDATE tenants SET timezone=?1, quiet_start=?2, quiet_end=?3, digest_hour=?4, public_url=?5 WHERE id=?6",
-        params![tz, qs, qe, digest_hour, next_public_url, tenant.id],
+        "UPDATE tenants SET timezone=?1, quiet_start=?2, quiet_end=?3, digest_hour=?4, public_url=?5, autonomy=?6 WHERE id=?7",
+        params![tz, qs, qe, digest_hour, next_public_url, next_autonomy, tenant.id],
     ) {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -914,6 +933,7 @@ pub async fn update_tenant_settings(
         "quiet_start": qs,
         "quiet_end": qe,
         "digest_hour": digest_hour,
+        "autonomy": next_autonomy,
         "public_url": next_public_url.unwrap_or_else(|| st.cfg.public_url.clone()),
     }))
     .into_response()
@@ -1145,7 +1165,15 @@ pub async fn download_file(
     let Ok(bytes) = tokio::fs::read(&path).await else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let disp = format!("attachment; filename=\"{}\"", filename.replace('"', ""));
+    let is_inline = mime_type.starts_with("image/")
+        || mime_type.starts_with("video/")
+        || mime_type.starts_with("audio/")
+        || mime_type == "application/pdf";
+    let disp = format!(
+        "{}; filename=\"{}\"",
+        if is_inline { "inline" } else { "attachment" },
+        filename.replace('"', "")
+    );
     (
         StatusCode::OK,
         [
@@ -1219,6 +1247,7 @@ pub async fn list_integrations(State(st): State<AppState>, headers: HeaderMap) -
         email_commands,
         mcp,
         models,
+        media_providers,
     ) = tokio::join!(
         kageha.integration_status("gmail"),
         kageha.integration_status("google-calendar"),
@@ -1236,6 +1265,7 @@ pub async fn list_integrations(State(st): State<AppState>, headers: HeaderMap) -
         kageha.get_json("/api/email-commands", 8),
         kageha.list_mcp(),
         kageha.list_models(),
+        kageha.media_providers(),
     );
     let summarize = |res: Result<Value, String>| match res {
         Ok(v) => v,
@@ -1252,6 +1282,7 @@ pub async fn list_integrations(State(st): State<AppState>, headers: HeaderMap) -
                         "id": m["id"],
                         "display_name": m["display_name"],
                         "provider": m["provider"],
+                        "capabilities": m["capabilities"],
                     })
                 })
                 .collect()
@@ -1298,6 +1329,7 @@ pub async fn list_integrations(State(st): State<AppState>, headers: HeaderMap) -
         "meta_setup": meta_setup.unwrap_or_else(|_| json!({ "configured": false })),
         "email_commands": email_commands.unwrap_or_else(|_| json!({ "state": "unconfigured", "accounts": [] })),
         "mcp": mcp.unwrap_or_else(|_| json!({ "servers": [] })),
+        "media_providers": media_providers.unwrap_or_else(|_| json!({})),
         "models": {
             "default": models_json["default"],
             "ready": ready_models,
@@ -1418,6 +1450,8 @@ pub fn allowed_kageha_proxy_path(subpath: &str) -> bool {
         || clean == "integrations"
         || clean.starts_with("integrations/")
         || clean == "permissions"
+        || clean == "media-providers"
+        || clean.starts_with("media-providers/")
         || clean == "extensions/skills"
 }
 

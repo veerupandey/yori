@@ -27,12 +27,22 @@ export interface EventFollow {
   status: string;
 }
 
+export interface MediaItem {
+  token?: string;
+  url?: string;
+  desk_url?: string;
+  mime_type?: string;
+  name?: string;
+  size_bytes?: number;
+}
+
 export interface DeskMessage {
   id: string;
   thread_id: string;
   channel_id: string;
   direction: "in" | "out";
   body: string;
+  media?: MediaItem[];
   created_at: number;
 }
 
@@ -44,6 +54,7 @@ export interface Overview {
     quiet_start: number;
     quiet_end: number;
     digest_hour: number | null;
+    autonomy?: "full" | "auto_review" | "ask";
     kageha_url: string;
     public_url?: string;
   };

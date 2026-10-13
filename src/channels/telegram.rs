@@ -96,12 +96,11 @@ pub async fn send(
 
     for item in media {
         if let Some(url) = item["url"].as_str() {
-            let method = if item["mime_type"]
-                .as_str()
-                .map(|m| m.starts_with("image/"))
-                .unwrap_or(false)
-            {
+            let mime = item["mime_type"].as_str().unwrap_or("");
+            let method = if mime.starts_with("image/") {
                 ("sendPhoto", "photo")
+            } else if mime.starts_with("video/") {
+                ("sendVideo", "video")
             } else {
                 ("sendDocument", "document")
             };

@@ -86,9 +86,9 @@ else
   err "Could not download $BASE_URL/$ARCHIVE, and git/cargo/npm are unavailable for source fallback. See https://github.com/$YORI_REPO"
 fi
 
-# Optional: check for kageha-loop and install the relocatable bundle from veerupandey/kageha releases
+# Optional: check for kageha-loop and install/upgrade the relocatable bundle from veerupandey/kageha releases
 KAGEHA_HOME="${YORI_DATA_DIR:-$HOME/.yori}/kageha"
-if command -v kageha-loop >/dev/null 2>&1 || [ -x "$INSTALL_DIR/kageha-loop" ] || [ -x "$KAGEHA_HOME/bin/kageha-loop" ]; then
+if [ "${YORI_UPGRADE_KAGEHA:-0}" != "1" ] && { command -v kageha-loop >/dev/null 2>&1 || [ -x "$INSTALL_DIR/kageha-loop" ] || [ -x "$KAGEHA_HOME/bin/kageha-loop" ]; }; then
   say "==> Found existing kageha-loop binary."
 else
   KAGEHA_ARCHIVE=""

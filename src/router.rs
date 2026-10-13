@@ -167,6 +167,9 @@ pub async fn handle_inbound(
             RouteChoice::Existing(t) => (*t, msg.text.clone()),
             RouteChoice::New { title, message } => {
                 let session_id = kageha.create_session(None).await?;
+                let _ = kageha
+                    .set_session_permissions(&session_id, &tenant.autonomy)
+                    .await;
                 let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
                 let created = db::create_thread(
                     &conn,
@@ -377,6 +380,9 @@ async fn execute_control(
         }
         ControlCommand::NewTopic(None) => {
             let session_id = kageha.create_session(None).await?;
+            let _ = kageha
+                .set_session_permissions(&session_id, &tenant.autonomy)
+                .await;
             let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
             db::create_thread(
                 &conn,
@@ -387,9 +393,7 @@ async fn execute_control(
                 "New topic",
             )
             .map_err(|e| e.to_string())?;
-            Ok(Some(
-                "Started a fresh topic. What would you like to work on?".into(),
-            ))
+            Ok(Some("Fresh thread ready — what's on your mind?".into()))
         }
         ControlCommand::NewTopic(Some(_)) => {
             // Let choose_thread create the fresh topic and forward the message to Kageha
@@ -540,9 +544,9 @@ async fn handle_approval_control(
         .await;
     });
     Ok(Some(if is_approve {
-        "Approved — continuing the task.".into()
+        "Approved — continuing now.".into()
     } else {
-        "Denied — letting the assistant know not to proceed.".into()
+        "Declined — I won't go ahead with that.".into()
     }))
 }
 

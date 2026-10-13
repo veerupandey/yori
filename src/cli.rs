@@ -368,6 +368,12 @@ pub async fn run_models(args: &[String]) -> Result<(), String> {
             )
             .await?;
             println!("Saved {provider} API key into Kageha's credential vault.");
+            if provider == "gemini" {
+                match client.connect_gemini_images(key.trim()).await {
+                    Ok(_) => println!("Enabled Gemini image & video generation."),
+                    Err(e) => eprintln!("Note: could not also enable Gemini image/video media provider ({e})."),
+                }
+            }
             Ok(())
         }
         "test" => {
@@ -561,7 +567,7 @@ pub fn run_upgrade() -> Result<(), String> {
     println!("Upgrading Yori via official installer (veerupandey/yori)...");
     let status = Command::new("sh")
         .arg("-c")
-        .arg("curl -fsSL https://raw.githubusercontent.com/veerupandey/yori/main/install.sh | sh")
+        .arg("YORI_UPGRADE_KAGEHA=1 curl -fsSL https://raw.githubusercontent.com/veerupandey/yori/main/install.sh | YORI_UPGRADE_KAGEHA=1 sh")
         .status()
         .map_err(|e| format!("Failed to launch installer: {e}"))?;
     if !status.success() {

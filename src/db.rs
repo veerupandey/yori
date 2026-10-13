@@ -55,6 +55,7 @@ fn init(conn: &Connection) -> rusqlite::Result<()> {
              digest_hour INTEGER,
              bridge_token_hash TEXT,
              public_url TEXT,
+             autonomy TEXT NOT NULL DEFAULT 'full',
              created_at INTEGER NOT NULL
          );
 
@@ -194,14 +195,20 @@ fn init(conn: &Connection) -> rusqlite::Result<()> {
              PRIMARY KEY(tenant_id, channel_id)
          );",
     )?;
-    // Idempotent migration for existing databases created before tenants.public_url existed.
-    let has_public_url: bool = conn
+    // Idempotent migrations for existing databases.
+    let cols: Vec<String> = conn
         .prepare("PRAGMA table_info(tenants)")?
         .query_map([], |r| r.get::<_, String>(1))?
         .flatten()
-        .any(|col| col == "public_url");
-    if !has_public_url {
+        .collect();
+    if !cols.iter().any(|col| col == "public_url") {
         conn.execute("ALTER TABLE tenants ADD COLUMN public_url TEXT", [])?;
+    }
+    if !cols.iter().any(|col| col == "autonomy") {
+        conn.execute(
+            "ALTER TABLE tenants ADD COLUMN autonomy TEXT NOT NULL DEFAULT 'full'",
+            [],
+        )?;
     }
     Ok(())
 }
@@ -217,6 +224,7 @@ pub struct Tenant {
     pub quiet_end: u8,
     pub digest_hour: Option<u8>,
     pub public_url: Option<String>,
+    pub autonomy: String,
     pub created_at: i64,
 }
 
@@ -330,7 +338,7 @@ pub fn ensure_default_tenant(
 
 pub fn get_tenant(conn: &Connection, id: &str) -> rusqlite::Result<Option<Tenant>> {
     conn.query_row(
-        "SELECT id, slug, kageha_url, kageha_token, timezone, quiet_start, quiet_end, digest_hour, public_url, created_at
+        "SELECT id, slug, kageha_url, kageha_token, timezone, quiet_start, quiet_end, digest_hour, public_url, autonomy, created_at
          FROM tenants WHERE id=?1",
         [id],
         |r| {
@@ -344,7 +352,8 @@ pub fn get_tenant(conn: &Connection, id: &str) -> rusqlite::Result<Option<Tenant
                 quiet_end: r.get::<_, i64>(6)? as u8,
                 digest_hour: r.get::<_, Option<i64>>(7)?.map(|h| h as u8),
                 public_url: r.get(8)?,
-                created_at: r.get(9)?,
+                autonomy: r.get::<_, Option<String>>(9)?.unwrap_or_else(|| "full".into()),
+                created_at: r.get(10)?,
             })
         },
     )
@@ -353,7 +362,7 @@ pub fn get_tenant(conn: &Connection, id: &str) -> rusqlite::Result<Option<Tenant
 
 pub fn list_tenants(conn: &Connection) -> rusqlite::Result<Vec<Tenant>> {
     let mut stmt = conn.prepare(
-        "SELECT id, slug, kageha_url, kageha_token, timezone, quiet_start, quiet_end, digest_hour, public_url, created_at
+        "SELECT id, slug, kageha_url, kageha_token, timezone, quiet_start, quiet_end, digest_hour, public_url, autonomy, created_at
          FROM tenants ORDER BY created_at ASC",
     )?;
     let rows = stmt.query_map([], |r| {
@@ -367,7 +376,10 @@ pub fn list_tenants(conn: &Connection) -> rusqlite::Result<Vec<Tenant>> {
             quiet_end: r.get::<_, i64>(6)? as u8,
             digest_hour: r.get::<_, Option<i64>>(7)?.map(|h| h as u8),
             public_url: r.get(8)?,
-            created_at: r.get(9)?,
+            autonomy: r
+                .get::<_, Option<String>>(9)?
+                .unwrap_or_else(|| "full".into()),
+            created_at: r.get(10)?,
         })
     })?;
     rows.collect()

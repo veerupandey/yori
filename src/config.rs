@@ -29,6 +29,7 @@ pub struct Config {
     pub mac_allowed_handle: Option<String>,
     pub channel_models: Vec<String>,
     pub media_model: Option<String>,
+    pub autonomy: String,
     pub auth_secret: String,
     pub admin_token: Option<String>,
     pub linq: LinqConfig,
@@ -126,6 +127,16 @@ impl Config {
             })
             .unwrap_or_default();
         let media_model = non_empty_env("YORI_MEDIA_MODEL");
+        let autonomy = match env::var("YORI_AUTONOMY")
+            .unwrap_or_else(|_| "full".into())
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "ask" => "ask".to_string(),
+            "auto_review" | "auto" => "auto_review".to_string(),
+            _ => "full".to_string(),
+        };
         let auth_secret = non_empty_env("YORI_AUTH_SECRET")
             .unwrap_or_else(|| load_or_create_auth_secret(&data_dir));
         let admin_token = non_empty_env("YORI_ADMIN_TOKEN");
@@ -202,6 +213,7 @@ impl Config {
             mac_allowed_handle,
             channel_models,
             media_model,
+            autonomy,
             auth_secret,
             admin_token,
             linq,

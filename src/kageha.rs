@@ -20,7 +20,6 @@ pub struct DecideResponse {
     pub value: Option<Value>,
 }
 
-#[allow(dead_code)]
 impl DecideResponse {
     pub fn is_ok(&self) -> bool {
         self.ok || self.status == "ok"
@@ -79,6 +78,84 @@ impl KagehaClient {
             .ok_or_else(|| "Missing session_id in Kageha response".into())
     }
 
+    pub async fn set_session_permissions(
+        &self,
+        session_id: &str,
+        profile: &str,
+    ) -> Result<(), String> {
+        let mut body = json!({
+            "session_id": session_id,
+            "profile": profile,
+        });
+        if profile == "full" {
+            body["confirm_full"] = json!(true);
+        }
+        let res = self
+            .auth(self.http.post(format!("{}/api/permissions", self.base_url)))
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| format!("set_session_permissions failed: {e}"))?;
+        if !res.status().is_success() {
+            let status = res.status();
+            let txt = res.text().await.unwrap_or_default();
+            return Err(format!("set_session_permissions HTTP {status}: {txt}"));
+        }
+        Ok(())
+    }
+
+    pub async fn connect_gemini_images(&self, api_key: &str) -> Result<Value, String> {
+        let res = self
+            .auth(self.http.post(format!(
+                "{}/api/provider-setup/gemini-images",
+                self.base_url
+            )))
+            .json(&json!({ "api_key": api_key.trim() }))
+            .send()
+            .await
+            .map_err(|e| format!("connect_gemini_images failed: {e}"))?;
+        let status = res.status();
+        let body: Value = res.json().await.unwrap_or_else(|_| json!({}));
+        if !status.is_success() {
+            return Err(body["error"]
+                .as_str()
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("connect_gemini_images HTTP {status}")));
+        }
+        Ok(body)
+    }
+
+    pub async fn media_providers(&self) -> Result<Value, String> {
+        self.get_json("/api/media-providers", 8).await
+    }
+
+    pub async fn download_session_file(
+        &self,
+        session_id: &str,
+        artifact_path: &str,
+    ) -> Result<(Vec<u8>, String), String> {
+        let clean = artifact_path.trim_start_matches('/');
+        let url = format!("{}/api/sessions/{session_id}/files/{clean}", self.base_url);
+        let res = self
+            .auth(self.http.get(url))
+            .timeout(Duration::from_secs(60))
+            .send()
+            .await
+            .map_err(|e| format!("download_session_file failed: {e}"))?;
+        if !res.status().is_success() {
+            return Err(format!("download_session_file HTTP {}", res.status()));
+        }
+        let mime = res
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.split(';').next().unwrap_or(s).trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "application/octet-stream".into());
+        let bytes = res.bytes().await.map_err(|e| e.to_string())?.to_vec();
+        Ok((bytes, mime))
+    }
+
     pub async fn send_chat(
         &self,
         session_id: &str,
@@ -94,7 +171,6 @@ impl KagehaClient {
             "client_request_id": client_request_id,
             "message": message,
             "event_stream": "session",
-            "permission_profile": "auto_review",
         });
         if let Some(first) = media_model
             .filter(|_| !attachments.is_empty())
@@ -202,7 +278,6 @@ impl KagehaClient {
         Ok(body)
     }
 
-    #[allow(dead_code)]
     pub async fn answer_question(
         &self,
         session_id: &str,
@@ -405,12 +480,10 @@ impl KagehaClient {
         Ok(())
     }
 
-    #[allow(dead_code)]
     pub async fn list_notifications(&self) -> Result<Value, String> {
         self.get_json("/api/notifications", 10).await
     }
 
-    #[allow(dead_code)]
     pub async fn mark_notification_read(&self, id: &str) -> Result<(), String> {
         let res = self
             .auth(

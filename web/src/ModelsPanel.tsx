@@ -15,13 +15,53 @@ interface ProviderSetup {
   gemini_images?: { ready?: boolean; configured?: boolean };
 }
 
+interface ReadyModelInfo {
+  id: string;
+  display_name?: string;
+  provider?: string;
+  capabilities?: string[];
+}
+
 interface Props {
   kagehaReachable: boolean;
+  autonomy?: "full" | "auto_review" | "ask";
   channelModels?: string[];
+  mediaProviders?: Record<string, any>;
+  readyModelInfos?: ReadyModelInfo[];
   onUpdated: () => Promise<void> | void;
   onNotice: (msg: string) => void;
   onError: (msg: string) => void;
 }
+
+function formatModelLabel(m: { id: string; display_name?: string }): string {
+  if (m.display_name && m.display_name.trim()) {
+    return `${m.display_name} (${m.id})`;
+  }
+  const pretty = m.id
+    .split(/[-_/]/)
+    .filter(Boolean)
+    .map((part) => (part.toLowerCase() === "gpt" ? "GPT" : part[0].toUpperCase() + part.slice(1)))
+    .join(" ");
+  return pretty !== m.id ? `${pretty} (${m.id})` : m.id;
+}
+
+const AUTONOMY_MODES = [
+  {
+    id: "full" as const,
+    label: "Full Autonomy (Recommended)",
+    desc: "Executes tools, writes files, renders slides/images/videos, and finishes multi-step work end-to-end without pausing for routine confirmations.",
+  },
+  {
+    id: "auto_review" as const,
+    label: "Auto-Review",
+    desc: "Runs local workspace tools automatically, and asks before high-impact external actions.",
+  },
+  {
+    id: "ask" as const,
+    label: "Ask Before Actions",
+    desc: "Requests your approval before executing tools or modifying files.",
+  },
+];
 
 const PROVIDERS = {
   openai: { label: "OpenAI", placeholder: "sk-...", verify: true },
@@ -39,7 +79,16 @@ const PRESETS = [
 const post = <T = any>(subpath: string, body: unknown = {}) =>
   api<T>(`/api/desk/kageha/provider-setup/${subpath}`, { method: "POST", body: JSON.stringify(body) });
 
-export function ModelsPanel({ kagehaReachable, channelModels = [], onUpdated, onNotice, onError }: Props) {
+export function ModelsPanel({
+  kagehaReachable,
+  autonomy = "full",
+  channelModels = [],
+  mediaProviders = {},
+  readyModelInfos = [],
+  onUpdated,
+  onNotice,
+  onError,
+}: Props) {
   const [setup, setSetup] = useState<ProviderSetup | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [roles, setRoles] = useState({ default: "", planner: "", worker: "" });
@@ -114,6 +163,31 @@ export function ModelsPanel({ kagehaReachable, channelModels = [], onUpdated, on
   const readyModels = (setup?.models || []).filter((m) => m.ready);
   const isReady = (id: string) =>
     Boolean(setup?.connections?.some((c) => c.id === id && c.ready) || readyModels.some((m) => m.provider === id));
+  const mpProviders = mediaProviders?.providers || mediaProviders || {};
+  const hasReadyMedia = (kind: "image" | "video") => {
+    const entry = mpProviders?.[kind];
+    if (Array.isArray(entry)) return entry.some((p: any) => Boolean(p?.ready));
+    return Boolean(entry?.ready);
+  };
+  const imageGenReady = Boolean(
+    hasReadyMedia("image") ||
+      mediaProviders?.gemini_images?.ready ||
+      setup?.gemini_images?.ready ||
+      setup?.gemini_images?.configured ||
+      isReady("openai")
+  );
+  const videoGenReady = Boolean(
+    hasReadyMedia("video") ||
+      mediaProviders?.gemini_images?.ready ||
+      setup?.gemini_images?.ready ||
+      setup?.gemini_images?.configured
+  );
+  const visionReady = Boolean(
+    readyModelInfos.some((m) => Array.isArray(m.capabilities) && m.capabilities.includes("vision")) ||
+      isReady("gemini") ||
+      isReady("openai") ||
+      isReady("anthropic")
+  );
   const refresh = async () => {
     await loadSetup(true);
     await onUpdated();
@@ -121,6 +195,43 @@ export function ModelsPanel({ kagehaReachable, channelModels = [], onUpdated, on
 
   return (
     <>
+      <div className="card">
+        <div className="between" style={{ marginBottom: 8 }}>
+          <h2 style={{ margin: 0 }}>Agent Autonomy</h2>
+          <span className={`badge ${autonomy === "full" ? "working" : "waiting"}`}>
+            {autonomy === "full" ? "Full Autonomy" : autonomy === "auto_review" ? "Auto-Review" : "Ask"}
+          </span>
+        </div>
+        <p className="muted" style={{ marginTop: 0, marginBottom: 10 }}>
+          Controls how independently your assistant executes tools, writes workspace deliverables, and finishes complex tasks.
+        </p>
+        <div className="row" style={{ marginBottom: 8 }}>
+          {AUTONOMY_MODES.map((m) => (
+            <button
+              key={m.id}
+              type="button"
+              className={autonomy === m.id ? "primary" : ""}
+              disabled={busy !== null}
+              onClick={() =>
+                run("autonomy", async () => {
+                  await api("/api/desk/settings", {
+                    method: "PUT",
+                    body: JSON.stringify({ autonomy: m.id }),
+                  });
+                  onNotice(`Agent autonomy set to ${m.label}.`);
+                  await onUpdated();
+                })
+              }
+            >
+              {m.label}
+            </button>
+          ))}
+        </div>
+        <p className="muted" style={{ margin: 0 }}>
+          {AUTONOMY_MODES.find((m) => m.id === autonomy)?.desc}
+        </p>
+      </div>
+
       {setup?.credentials?.locked && (
         <div className="card between" style={{ borderColor: "var(--warn)" }}>
           <div>
@@ -185,7 +296,7 @@ export function ModelsPanel({ kagehaReachable, channelModels = [], onUpdated, on
                 <option value="">Auto (Kageha default ladder)</option>
                 {readyModels.map((m) => (
                   <option key={m.id} value={m.id}>
-                    {m.display_name ? `${m.display_name} (${m.id})` : m.id}
+                    {formatModelLabel(m)}
                   </option>
                 ))}
               </select>
@@ -197,7 +308,7 @@ export function ModelsPanel({ kagehaReachable, channelModels = [], onUpdated, on
                   <select value={roles[role]} onChange={(e) => setRoles({ ...roles, [role]: e.target.value })}>
                     <option value="">Same as default</option>
                     {readyModels.map((m) => (
-                      <option key={m.id} value={m.id}>{m.display_name || m.id}</option>
+                      <option key={m.id} value={m.id}>{formatModelLabel(m)}</option>
                     ))}
                   </select>
                 </div>
@@ -225,6 +336,22 @@ export function ModelsPanel({ kagehaReachable, channelModels = [], onUpdated, on
                 {busy === "test" ? "Testing…" : "Test Model Live"}
               </button>
             </div>
+            <div className="cap-strip">
+              <span className={`cap-pill ${imageGenReady ? "ok" : "warn"}`}>
+                Images: {imageGenReady ? "Ready" : "Needs Gemini / OpenAI key"}
+              </span>
+              <span className={`cap-pill ${videoGenReady ? "ok" : "warn"}`}>
+                Video: {videoGenReady ? "Ready" : "Needs Gemini key"}
+              </span>
+              <span className={`cap-pill ${visionReady ? "ok" : "warn"}`}>
+                Visual Check: {visionReady ? "Ready" : "Add Gemini / OpenAI key"}
+              </span>
+            </div>
+            {!visionReady && isReady("openai-codex-app") && (
+              <p className="muted" style={{ margin: "8px 0 0" }}>
+                Tip: Codex models don't include built-in image/video generation or vision. Add a Google Gemini API key below once to unlock Images, Video, and Visual Inspection alongside Codex.
+              </p>
+            )}
           </form>
         )}
       </div>
@@ -244,24 +371,31 @@ export function ModelsPanel({ kagehaReachable, channelModels = [], onUpdated, on
             e.preventDefault();
             if (!apiKey.trim()) return;
             run("key", async () => {
+              const trimmedKey = apiKey.trim();
               const res = await post("key", {
                 provider,
-                api_key: apiKey.trim(),
+                api_key: trimmedKey,
                 verify: verifyKey && PROVIDERS[provider].verify,
               });
               setApiKey("");
               const extra = Array.isArray(res.model_ids) ? ` (${res.model_ids.length} models verified)` : "";
               let autoSelected = "";
-              if (provider === "gemini" && !roles.default) {
-                const fresh = await api<ProviderSetup>("/api/desk/kageha/provider-setup").catch(() => null);
-                const freshReady = (fresh?.models || []).filter((m) => m.ready && m.provider === "gemini");
-                const preferred =
-                  freshReady.find((m) => m.id === "gemini-hydrogen") ||
-                  freshReady.find((m) => m.id === "gemini-flash") ||
-                  freshReady[0];
-                if (preferred?.id) {
-                  await post("roles", { default: preferred.id, planner: "", worker: "" }).catch(() => {});
-                  autoSelected = ` Default set to ${preferred.display_name || preferred.id}.`;
+              if (provider === "gemini") {
+                const imgRes = await post("gemini-images", { api_key: trimmedKey }).catch(() => null);
+                if (imgRes) {
+                  autoSelected += " Image & video generation enabled.";
+                }
+                if (!roles.default) {
+                  const fresh = await api<ProviderSetup>("/api/desk/kageha/provider-setup").catch(() => null);
+                  const freshReady = (fresh?.models || []).filter((m) => m.ready && m.provider === "gemini");
+                  const preferred =
+                    freshReady.find((m) => m.id === "gemini-hydrogen") ||
+                    freshReady.find((m) => m.id === "gemini-flash") ||
+                    freshReady[0];
+                  if (preferred?.id) {
+                    await post("roles", { default: preferred.id, planner: "", worker: "" }).catch(() => {});
+                    autoSelected += ` Default set to ${preferred.display_name || preferred.id}.`;
+                  }
                 }
               }
               onNotice(`Saved ${PROVIDERS[provider].label} key into Kageha's vault${extra}.${autoSelected}`);
@@ -506,8 +640,8 @@ export function ModelsPanel({ kagehaReachable, channelModels = [], onUpdated, on
             onChange={(e) => setGeminiImgKey(e.target.value)}
             placeholder={
               setup?.gemini_images?.ready || setup?.gemini_images?.configured
-                ? "Gemini Images connected ✓ (paste new key to rotate)"
-                : "Gemini Images API key (optional)"
+                ? "Gemini Image & Video key connected ✓ (auto-synced with Gemini above)"
+                : "Gemini Image & Video key (optional — auto-synced when saving Gemini above)"
             }
           />
           <button type="submit" disabled={busy !== null || !geminiImgKey.trim()}>Save Image Key</button>

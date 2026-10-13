@@ -103,6 +103,11 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/desk/files", post(desk::upload_file))
         .route("/api/desk/files/{token}", get(desk::download_file))
         .route("/api/desk/files/{token}", delete(desk::delete_file))
+        // Signed public media URLs for channel attachments (Linq iMessage, Twilio, Telegram)
+        .route(
+            "/api/media/{token}/{sig}/{filename}",
+            get(serve_signed_media),
+        )
         // Hub & Mac Bridge API
         .route("/api/hub/tenants", get(hub::list_tenants))
         .route("/api/hub/tenants", post(hub::create_tenant))
@@ -284,8 +289,9 @@ fn is_https_request(st: &AppState, headers: &HeaderMap) -> bool {
 
 fn enqueue_inbound_error(db: &Db, cfg: &Config, msg: &crate::channels::InboundMessage, err: &str) {
     let short: String = err.chars().take(180).collect();
-    let body =
-        format!("I couldn't complete that right now: {short}. Check Owner Desk for details.");
+    let body = format!(
+        "Sorry, I hit a snag handling that ({short}). You can see the full details in Owner Desk."
+    );
     if let Ok(conn) = db.lock() {
         if let Ok(Some(tenant)) = db::get_tenant(&conn, &msg.tenant_id) {
             let _ = crate::outbound_gate::enqueue_gated(
@@ -816,6 +822,47 @@ async fn hook_whatsapp_qr(
         });
     }
     StatusCode::OK
+}
+
+async fn serve_signed_media(
+    State(st): State<AppState>,
+    Path((token, sig, _filename)): Path<(String, String, String)>,
+) -> Response {
+    if !auth::verify_media_token(&st.cfg.auth_secret, &token, &sig) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let row: Option<(String, String, String, i64)> = {
+        let Ok(conn) = st.db.lock() else {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        };
+        conn.query_row(
+            "SELECT filename, mime_type, path, expires_at FROM media_blobs WHERE token=?1",
+            [&token],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .ok()
+    };
+    let Some((filename, mime_type, path, expires_at)) = row else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if expires_at > 0 && db::now_ms() > expires_at {
+        return StatusCode::GONE.into_response();
+    }
+    let Ok(bytes) = tokio::fs::read(&path).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let disp = format!("inline; filename=\"{}\"", filename.replace('"', ""));
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, mime_type),
+            (header::CONTENT_DISPOSITION, disp),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
+            (header::CACHE_CONTROL, "private, max-age=3600".to_string()),
+        ],
+        bytes,
+    )
+        .into_response()
 }
 
 async fn serve_desk_index() -> Response {

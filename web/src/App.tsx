@@ -551,7 +551,10 @@ export default function App() {
       {tab === "models" && (
         <ModelsPanel
           kagehaReachable={kagehaReachable}
+          autonomy={overview?.tenant.autonomy || "full"}
           channelModels={integrations.models?.channel_models || []}
+          mediaProviders={integrations.media_providers || {}}
+          readyModelInfos={integrations.models?.ready || []}
           onUpdated={refreshAll}
           onNotice={(m) => {
             setError(null);
@@ -762,7 +765,43 @@ export default function App() {
             ) : (
               [...overview.messages].reverse().slice(-15).map((m) => (
                 <div className={`msg ${m.direction}`} key={m.id}>
-                  {m.body}
+                  {m.body && <div>{m.body}</div>}
+                  {Array.isArray(m.media) && m.media.length > 0 && (
+                    <div className="msg-media">
+                      {m.media.map((item, idx) => {
+                        const src =
+                          item.desk_url ||
+                          (item.token ? `/api/desk/files/${item.token}` : item.url || "");
+                        if (!src) return null;
+                        const name = item.name || "attachment";
+                        const mime = (item.mime_type || "").toLowerCase();
+                        const lower = name.toLowerCase();
+                        const isImg =
+                          mime.startsWith("image/") ||
+                          /\.(png|jpe?g|webp|gif)$/.test(lower);
+                        const isVid =
+                          mime.startsWith("video/") ||
+                          /\.(mp4|mov|webm)$/.test(lower);
+                        if (isImg) {
+                          return (
+                            <a key={idx} href={src} target="_blank" rel="noreferrer" title={name}>
+                              <img className="msg-thumb" src={src} alt={name} loading="lazy" />
+                            </a>
+                          );
+                        }
+                        if (isVid) {
+                          return (
+                            <video key={idx} className="msg-video" src={src} controls playsInline />
+                          );
+                        }
+                        return (
+                          <a key={idx} className="btn-link" href={src} target="_blank" rel="noreferrer">
+                            {name}
+                          </a>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
               ))
             )}
@@ -1047,20 +1086,31 @@ export default function App() {
           {!files.length ? (
             <p className="muted">No shared files or deliverables yet. Upload a file above (up to 10 MB).</p>
           ) : (
-            files.map((f) => (
-              <div className="item between" key={f.token}>
-                <div>
-                  <strong>{f.filename}</strong>
-                  <div className="muted">{f.mime_type} · {(f.size_bytes / 1024).toFixed(1)} KB</div>
+            files.map((f) => {
+              const fileUrl = f.url || `/api/desk/files/${f.token}`;
+              const isImg = String(f.mime_type || "").startsWith("image/");
+              return (
+                <div className="item between" key={f.token}>
+                  <div className="row" style={{ flex: 1 }}>
+                    {isImg && (
+                      <a href={fileUrl} target="_blank" rel="noreferrer">
+                        <img className="file-thumb" src={fileUrl} alt={f.filename} loading="lazy" />
+                      </a>
+                    )}
+                    <div>
+                      <strong>{f.filename}</strong>
+                      <div className="muted">{f.mime_type} · {(f.size_bytes / 1024).toFixed(1)} KB</div>
+                    </div>
+                  </div>
+                  <div className="row">
+                    <a className="btn-link" href={fileUrl} download={f.filename}>
+                      Download
+                    </a>
+                    <button type="button" onClick={() => removeFile(f.token)}>Delete</button>
+                  </div>
                 </div>
-                <div className="row">
-                  <a className="btn-link" href={f.url || `/api/desk/files/${f.token}`} download={f.filename}>
-                    Download
-                  </a>
-                  <button type="button" onClick={() => removeFile(f.token)}>Delete</button>
-                </div>
-              </div>
-            ))
+              );
+            })
           )}
         </div>
       )}

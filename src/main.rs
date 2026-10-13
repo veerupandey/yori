@@ -185,6 +185,39 @@ async fn run_serve(open_browser: bool) -> Result<(), String> {
         {
             let _ = db::set_tenant_public_url(&conn, db::DEFAULT_TENANT, None);
         }
+        if std::env::var("YORI_AUTONOMY")
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty())
+        {
+            let _ = conn.execute(
+                "UPDATE tenants SET autonomy=?1 WHERE id=?2",
+                rusqlite::params![cfg.autonomy, db::DEFAULT_TENANT],
+            );
+        }
+    }
+
+    // Best-effort: if GEMINI_API_KEY/GOOGLE_API_KEY is in the environment, ensure Kageha's
+    // `media:gemini` credential is also registered so image & video generation work out of the box.
+    if let Some(gemini_key) = std::env::var("GEMINI_API_KEY")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var("GOOGLE_API_KEY")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
+    {
+        let k_url = kageha_url.clone();
+        let k_tok = kageha_token.clone();
+        tokio::spawn(async move {
+            let client = KagehaClient::new(&k_url, &k_tok);
+            let already_ready = client.media_providers().await.ok().is_some_and(|v| {
+                media_provider_kind_ready(&v, "image") && media_provider_kind_ready(&v, "video")
+            });
+            if !already_ready {
+                let _ = client.connect_gemini_images(gemini_key.trim()).await;
+            }
+        });
     }
 
     let queues = Arc::new(ChannelQueues::default());
@@ -257,6 +290,16 @@ async fn run_serve(open_browser: bool) -> Result<(), String> {
     Ok(())
 }
 
+fn media_provider_kind_ready(mp: &serde_json::Value, kind: &str) -> bool {
+    if let Some(arr) = mp["providers"][kind].as_array() {
+        if arr.iter().any(|p| p["ready"] == true) {
+            return true;
+        }
+    }
+    mp[kind]["ready"].as_bool().unwrap_or(false)
+        || mp["gemini_images"]["ready"].as_bool().unwrap_or(false)
+}
+
 async fn shutdown_signal() {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
@@ -286,27 +329,42 @@ async fn run_doctor() {
         env!("CARGO_PKG_VERSION"),
         env!("YORI_GIT_SHA")
     );
-    let (effective_public_url, live_linq_configured) = if cfg.db_path().exists() {
+    let (effective_public_url, live_linq_configured, live_autonomy) = if cfg.db_path().exists() {
         db::open(&cfg.db_path())
             .ok()
             .and_then(|conn| {
                 let g = conn.lock().ok()?;
-                let pub_url = db::get_tenant(&g, db::DEFAULT_TENANT)
-                    .ok()
-                    .flatten()
-                    .map(|t| db::effective_public_url(&t, &cfg.public_url))
+                let tenant = db::get_tenant(&g, db::DEFAULT_TENANT).ok().flatten();
+                let pub_url = tenant
+                    .as_ref()
+                    .map(|t| db::effective_public_url(t, &cfg.public_url))
                     .unwrap_or_else(|| cfg.public_url.clone());
+                let auto = tenant
+                    .as_ref()
+                    .map(|t| t.autonomy.clone())
+                    .unwrap_or_else(|| cfg.autonomy.clone());
                 let (linq_cfg, _) = db::resolve_linq_config(&g, db::DEFAULT_TENANT, &cfg.linq);
-                Some((pub_url, linq_cfg.api_token.is_some()))
+                Some((pub_url, linq_cfg.api_token.is_some(), auto))
             })
-            .unwrap_or_else(|| (cfg.public_url.clone(), cfg.linq.api_token.is_some()))
+            .unwrap_or_else(|| {
+                (
+                    cfg.public_url.clone(),
+                    cfg.linq.api_token.is_some(),
+                    cfg.autonomy.clone(),
+                )
+            })
     } else {
-        (cfg.public_url.clone(), cfg.linq.api_token.is_some())
+        (
+            cfg.public_url.clone(),
+            cfg.linq.api_token.is_some(),
+            cfg.autonomy.clone(),
+        )
     };
     println!("  Mode:          {:?}", cfg.mode);
     println!("  Bind:          {}", cfg.bind);
     println!("  Public URL:    {effective_public_url}");
     println!("  Data Dir:      {}", cfg.data_dir.display());
+    println!("  Autonomy:      {live_autonomy}");
     println!("  Timezone:      {}", cfg.timezone);
     println!(
         "  Quiet Hours:   {:02}:00 - {:02}:00",
@@ -332,13 +390,33 @@ async fn run_doctor() {
         Ok(meta) => {
             println!("  Kageha ({url}): OK (brand={})", meta["brand"]);
             if let Ok(models) = client.list_models().await {
-                let ready = models["all"]
+                let ready_arr: Vec<&serde_json::Value> = models["all"]
                     .as_array()
-                    .map(|a| a.iter().filter(|m| m["ready"] == true).count())
-                    .unwrap_or(0);
+                    .map(|a| a.iter().filter(|m| m["ready"] == true).collect())
+                    .unwrap_or_default();
+                let vision_ready = ready_arr.iter().any(|m| {
+                    m["capabilities"]
+                        .as_array()
+                        .is_some_and(|c| c.iter().any(|x| x.as_str() == Some("vision")))
+                });
                 println!(
-                    "  AI Models:     {ready} ready (default={})",
-                    models["default"].as_str().unwrap_or("none")
+                    "  AI Models:     {} ready (default={}, vision={})",
+                    ready_arr.len(),
+                    models["default"].as_str().unwrap_or("none"),
+                    if vision_ready { "ready" } else { "unavailable" }
+                );
+            }
+            if let Ok(mp) = client.media_providers().await {
+                let img = media_provider_kind_ready(&mp, "image");
+                let vid = media_provider_kind_ready(&mp, "video");
+                println!(
+                    "  Media Gen:     images={}, video={}",
+                    if img {
+                        "ready"
+                    } else {
+                        "needs Gemini/OpenAI API key"
+                    },
+                    if vid { "ready" } else { "needs Gemini API key" }
                 );
             }
         }
@@ -399,6 +477,26 @@ mod integration_tests {
         let app = axum::Router::new()
             .route("/api/meta", get(|| async { axum::Json(json!({"brand": "Kageha"})) }))
             .route("/api/sessions", post(|| async { axum::Json(json!({"session_id": "sess_test_1"})) }))
+            .route(
+                "/api/permissions",
+                post(|axum::Json(body): axum::Json<Value>| async move {
+                    axum::Json(json!({
+                        "ok": true,
+                        "profile": body["profile"],
+                        "session_id": body["session_id"]
+                    }))
+                }),
+            )
+            .route(
+                "/api/media-providers",
+                get(|| async {
+                    axum::Json(json!({
+                        "gemini_images": {"ready": true},
+                        "image": {"ready": true, "provider": "gemini"},
+                        "video": {"ready": true, "provider": "gemini"}
+                    }))
+                }),
+            )
             .route(
                 "/api/chat/stream",
                 post(|axum::Json(body): axum::Json<Value>| async move {
@@ -1571,5 +1669,224 @@ mod integration_tests {
                 std::fs::canonicalize(bundle.join("share/kageha")).unwrap()
             );
         }
+    }
+
+    #[tokio::test]
+    async fn autonomy_artifact_delivery_and_signed_media_roundtrip() {
+        let perm_log = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let chat_log = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let perm_log_c = perm_log.clone();
+        let chat_log_c = chat_log.clone();
+        // Minimal 1x1 PNG bytes
+        let png_bytes: Vec<u8> = vec![
+            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1f, 0x15, 0xc4, 0x89,
+        ];
+        let png_bytes_c = png_bytes.clone();
+
+        let mock_kageha = axum::Router::new()
+            .route("/api/meta", get(|| async { axum::Json(json!({"brand": "Kageha"})) }))
+            .route(
+                "/api/sessions",
+                post(|| async { axum::Json(json!({"session_id": "sess_slides_1"})) }),
+            )
+            .route(
+                "/api/permissions",
+                post(move |axum::Json(body): axum::Json<Value>| {
+                    let log = perm_log_c.clone();
+                    async move {
+                        log.lock().unwrap().push(body.clone());
+                        axum::Json(json!({"ok": true, "profile": body["profile"]}))
+                    }
+                }),
+            )
+            .route(
+                "/api/chat/stream",
+                post(move |axum::Json(body): axum::Json<Value>| {
+                    let log = chat_log_c.clone();
+                    async move {
+                        log.lock().unwrap().push(body);
+                        axum::Json(json!({"turn_id": "turn_slides", "status": "accepted", "after_sequence": 0}))
+                    }
+                }),
+            )
+            .route(
+                "/api/sessions/{sid}/events",
+                get(|| async {
+                    axum::Json(json!({
+                        "running": false,
+                        "status": "completed",
+                        "has_more": false,
+                        "events": [{
+                            "sequence": 1,
+                            "kind": "done",
+                            "payload": {
+                                "message": "Rendered your **1080 × 1350** deck! See [Slide 1](artifacts/0123456789abcdef0123456789abcdef-slide-01.png).",
+                                "turn_artifacts": [
+                                    "artifacts/0123456789abcdef0123456789abcdef-slide-01.png"
+                                ]
+                            }
+                        }],
+                        "live": {}
+                    }))
+                }),
+            )
+            .route(
+                "/api/sessions/{sid}/files/{*path}",
+                get(move || {
+                    let bytes = png_bytes_c.clone();
+                    async move {
+                        (
+                            StatusCode::OK,
+                            [(axum::http::header::CONTENT_TYPE, "image/png")],
+                            bytes,
+                        )
+                    }
+                }),
+            );
+        let kl = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ka = kl.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(kl, mock_kageha).await.unwrap() });
+        let kageha_url = format!("http://{ka}");
+
+        let tmp = tempfile::tempdir().unwrap();
+        let db = db::open(&tmp.path().join("yori.sqlite")).unwrap();
+        {
+            let conn = db.lock().unwrap();
+            db::ensure_default_tenant(&conn, &kageha_url, "kageha-tok", "UTC", 22, 8).unwrap();
+        }
+        let mut cfg = Config::from_env();
+        cfg.data_dir = tmp.path().to_path_buf();
+        cfg.auth_secret = "test-media-secret".into();
+        let cfg = Arc::new(cfg);
+        let queues = Arc::new(ChannelQueues::default());
+
+        let (events, _) = tokio::sync::broadcast::channel(32);
+        let state = AppState {
+            db: db.clone(),
+            cfg: cfg.clone(),
+            queues: queues.clone(),
+            http: reqwest::Client::new(),
+            local_bootstrap_token: "desk-tok".into(),
+            events,
+            tunnel: Arc::new(tunnel::TunnelManager::new()),
+        };
+        let app = api::build_router(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        // Point tenant public_url at our test server so signed media URLs resolve directly.
+        {
+            let conn = db.lock().unwrap();
+            db::set_tenant_public_url(&conn, db::DEFAULT_TENANT, Some(&format!("http://{addr}")))
+                .unwrap();
+        }
+
+        let msg = channels::InboundMessage {
+            tenant_id: db::DEFAULT_TENANT.into(),
+            channel_id: "desk".into(),
+            peer_id: "owner".into(),
+            text: "Make me a slide".into(),
+            external_msg_id: None,
+            reply_to_external_id: None,
+            media: vec![],
+            received_at: db::now_ms(),
+        };
+        let reply = router::handle_inbound(db.clone(), cfg.clone(), queues.clone(), msg)
+            .await
+            .unwrap();
+        assert!(
+            !reply.contains("**"),
+            "Markdown bold must be stripped: {reply}"
+        );
+        assert!(reply.contains("1080 × 1350"));
+        assert!(
+            !reply.contains("artifacts/0123"),
+            "Internal path must be stripped: {reply}"
+        );
+
+        // 1. Verify full autonomy was explicitly applied via POST /api/permissions
+        let perms = perm_log.lock().unwrap().clone();
+        assert!(
+            perms.iter().any(|p| p["session_id"] == "sess_slides_1"
+                && p["profile"] == "full"
+                && p["confirm_full"] == true),
+            "Expected full autonomy permission call, got: {perms:?}"
+        );
+        // 2. Verify human communication & scene_video context were passed to Kageha
+        let chats = chat_log.lock().unwrap().clone();
+        assert_eq!(chats.len(), 1);
+        assert_eq!(chats[0]["personal_context"]["scene_video"], "generate");
+        assert!(chats[0]["personal_context"]["communication_style"]
+            .as_str()
+            .is_some_and(|s| s.contains("warm")));
+
+        // 3. Verify staged artifact appears in Owner Desk overview.messages & Files Shelf
+        let client = reqwest::Client::new();
+        let ov: Value = client
+            .get(format!("http://{addr}/api/desk/overview"))
+            .bearer_auth("desk-tok")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(ov["tenant"]["autonomy"], "full");
+        let out_msg = ov["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["direction"] == "out")
+            .expect("outbound message recorded");
+        let media = out_msg["media"].as_array().unwrap();
+        assert_eq!(media.len(), 1);
+        assert_eq!(media[0]["name"], "slide-01.png");
+        let signed_url = media[0]["url"].as_str().unwrap();
+
+        // 4. Signed URL returns PNG bytes with 200 OK; tampered signature returns 403
+        let media_resp = client.get(signed_url).send().await.unwrap();
+        assert_eq!(media_resp.status(), StatusCode::OK);
+        assert_eq!(
+            media_resp
+                .headers()
+                .get(axum::http::header::CONTENT_TYPE)
+                .unwrap(),
+            "image/png"
+        );
+        assert_eq!(
+            media_resp.bytes().await.unwrap().as_ref(),
+            png_bytes.as_slice()
+        );
+
+        let tampered = signed_url.replacen("/slide-01.png", "bad/slide-01.png", 1);
+        let bad_resp = client.get(tampered).send().await.unwrap();
+        assert_eq!(bad_resp.status(), StatusCode::FORBIDDEN);
+
+        // 5. Autonomy setting can be updated via PUT /api/desk/settings and rejects bad values
+        let upd: Value = client
+            .put(format!("http://{addr}/api/desk/settings"))
+            .bearer_auth("desk-tok")
+            .json(&json!({"autonomy": "auto_review"}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(upd["autonomy"], "auto_review");
+        assert_eq!(
+            client
+                .put(format!("http://{addr}/api/desk/settings"))
+                .bearer_auth("desk-tok")
+                .json(&json!({"autonomy": "bogus"}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
     }
 }

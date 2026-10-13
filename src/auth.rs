@@ -111,6 +111,18 @@ pub fn verify_magic_token(secret: &str, token: &str, now: i64) -> Option<String>
     }
 }
 
+pub fn sign_media_token(secret: &str, token: &str) -> String {
+    let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).expect("hmac key");
+    mac.update(b"media:");
+    mac.update(token.as_bytes());
+    hex::encode(mac.finalize().into_bytes())
+}
+
+pub fn verify_media_token(secret: &str, token: &str, sig: &str) -> bool {
+    let expected = sign_media_token(secret, token);
+    ct_eq(expected.as_bytes(), sig.trim().as_bytes())
+}
+
 pub fn create_invite(conn: &Connection, tenant_id: &str, ttl_ms: i64) -> rusqlite::Result<String> {
     let code = random_token(18);
     let hash = sha256_hex(&code);
