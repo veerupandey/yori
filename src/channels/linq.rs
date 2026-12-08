@@ -274,7 +274,9 @@ pub async fn send(
         Err((Some(code), err))
             if (400..500).contains(&code) && code != 429 && !media_items.is_empty() =>
         {
-            eprintln!("Linq rejected media bundle ({err}); falling back to honest per-item/text delivery");
+            eprintln!(
+                "Linq rejected media bundle ({err}); falling back to honest per-item/text delivery"
+            );
             if media_items.len() == 1 {
                 let failed_name = &media_items[0].0;
                 let fallback_text = if trimmed_body.is_empty() {
