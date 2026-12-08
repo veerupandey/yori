@@ -235,6 +235,14 @@ pub fn claim_due_outbox(
     limit: usize,
 ) -> rusqlite::Result<Vec<OutboxRow>> {
     let now = now_ms();
+    // Recover rows orphaned in `claimed` (e.g. after a crash/restart) after 5 minutes
+    let stale_before = now - 5 * 60 * 1000;
+    let _ = conn.execute(
+        "UPDATE outbox SET status='queued', next_attempt_at=?1
+         WHERE status='claimed' AND next_attempt_at <= ?2 AND attempts < 5",
+        params![now, stale_before],
+    );
+
     let mut sql = String::from(
         "SELECT id, tenant_id, channel_id, peer_id, thread_id, category, dedupe_key, body, media_json,
                 status, suppression_reason, attempts, next_attempt_at, created_at
@@ -270,13 +278,49 @@ pub fn claim_due_outbox(
             .collect::<rusqlite::Result<Vec<_>>>()?,
     };
 
-    for row in &rows {
+    let mut claimed = Vec::new();
+    let mut batch_proactive: std::collections::HashMap<(String, String), usize> =
+        std::collections::HashMap::new();
+    for row in rows {
+        let is_proactive = matches!(row.category.as_str(), "reminder" | "event" | "digest");
+        if is_proactive {
+            // Re-enforce 24h expiry, quiet hours, and rolling hourly cap at dispatch time
+            if now - row.created_at > EXPIRED_PROACTIVE_MS {
+                let _ = conn.execute(
+                    "UPDATE outbox SET status='suppressed', suppression_reason='expired_over_24h' WHERE id=?1",
+                    [&row.id],
+                );
+                continue;
+            }
+            if let Ok(Some(tenant)) = crate::db::get_tenant(conn, &row.tenant_id) {
+                if in_quiet_hours(now, &tenant.timezone, tenant.quiet_start, tenant.quiet_end) {
+                    let _ = conn.execute(
+                        "UPDATE outbox SET next_attempt_at=?1, suppression_reason='quiet_hours' WHERE id=?2",
+                        params![now + 15 * 60 * 1000, row.id],
+                    );
+                    continue;
+                }
+                let sent_recent =
+                    count_recent_proactive(conn, &tenant.id, &row.channel_id, now).unwrap_or(0);
+                let key = (tenant.id.clone(), row.channel_id.clone());
+                let inflight = *batch_proactive.get(&key).unwrap_or(&0);
+                if sent_recent + inflight >= 3 {
+                    let _ = conn.execute(
+                        "UPDATE outbox SET next_attempt_at=?1, suppression_reason='proactive_cap' WHERE id=?2",
+                        params![now + 15 * 60 * 1000, row.id],
+                    );
+                    continue;
+                }
+                *batch_proactive.entry(key).or_insert(0) += 1;
+            }
+        }
         conn.execute(
-            "UPDATE outbox SET status='claimed', attempts=attempts+1 WHERE id=?1",
-            [&row.id],
+            "UPDATE outbox SET status='claimed', attempts=attempts+1, next_attempt_at=?1 WHERE id=?2",
+            params![now, row.id],
         )?;
+        claimed.push(row);
     }
-    Ok(rows)
+    Ok(claimed)
 }
 
 pub fn mark_sent(conn: &Connection, row: &OutboxRow) -> rusqlite::Result<()> {

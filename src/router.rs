@@ -146,6 +146,7 @@ pub async fn handle_inbound(
         if let Some(reply) =
             execute_control(&db, &cfg, &tenant, &kageha, &msg, &threads, cmd).await?
         {
+            record_desk_exchange(&db, &tenant, &msg, threads.first(), &reply);
             enqueue_reply(&db, &cfg, &tenant, &msg, None, &reply)?;
             return Ok(reply);
         }
@@ -154,6 +155,7 @@ pub async fn handle_inbound(
     // 1b. Natural-language reminder creation ("remind me in 20m to..." or via Kageha /api/decide)
     if looks_like_reminder_ask(&msg.text) {
         if let Some(reply) = try_schedule_nl_reminder(&db, &cfg, &tenant, &kageha, &msg).await? {
+            record_desk_exchange(&db, &tenant, &msg, threads.first(), &reply);
             enqueue_reply(&db, &cfg, &tenant, &msg, None, &reply)?;
             return Ok(reply);
         }
@@ -197,6 +199,39 @@ pub async fn handle_inbound(
             .map_err(|e| e.to_string())?;
     }
 
+    // 2b. If the chosen thread is waiting on a Kageha `ask_human` question, answer it directly
+    // via POST /api/sessions/{sid}/questions/{qid} and resume polling the turn.
+    if let Some(qid) = thread
+        .waiting_for
+        .as_deref()
+        .and_then(|w| w.strip_prefix("question:"))
+        .filter(|id| !id.is_empty() && *id != "pending")
+    {
+        let skip = matches!(
+            prompt_text.trim().to_ascii_lowercase().as_str(),
+            "skip" | "/skip"
+        );
+        kageha
+            .answer_question(
+                &thread.kageha_session_id,
+                qid,
+                if skip { None } else { Some(&prompt_text) },
+                skip,
+            )
+            .await?;
+        let outcome = turn_runner::poll_until_settled(
+            db.clone(),
+            cfg.clone(),
+            tenant.clone(),
+            kageha,
+            thread.clone(),
+            thread.last_turn_id.clone(),
+            thread.last_event_seq,
+        )
+        .await?;
+        return Ok(outcome);
+    }
+
     // 3. Dispatch turn on Kageha and deliver outcome cleanly
     let outcome = turn_runner::run_turn(
         db.clone(),
@@ -210,6 +245,49 @@ pub async fn handle_inbound(
     .await?;
 
     Ok(outcome)
+}
+
+fn record_desk_exchange(
+    db: &Db,
+    tenant: &Tenant,
+    msg: &InboundMessage,
+    existing_thread: Option<&ThreadRow>,
+    reply: &str,
+) {
+    if msg.channel_id != "desk" {
+        return;
+    }
+    if let Ok(conn) = db.lock() {
+        let tid = match existing_thread {
+            Some(t) => t.id.clone(),
+            None => match db::ensure_desk_system_thread(&conn, &tenant.id) {
+                Ok(id) => id,
+                Err(_) => return,
+            },
+        };
+        let _ = db::record_message(
+            &conn,
+            &tenant.id,
+            &tid,
+            "desk",
+            None,
+            "in",
+            &msg.text,
+            &[],
+            None,
+        );
+        let _ = db::record_message(
+            &conn,
+            &tenant.id,
+            &tid,
+            "desk",
+            None,
+            "out",
+            reply,
+            &[],
+            None,
+        );
+    }
 }
 
 async fn execute_control(
@@ -366,8 +444,9 @@ async fn execute_control(
         }
         ControlCommand::ListSchedules => match kageha.list_schedules().await {
             Ok(v) => {
-                let items = v["schedules"]
+                let items = v["jobs"]
                     .as_array()
+                    .or_else(|| v["schedules"].as_array())
                     .or_else(|| v.as_array())
                     .cloned()
                     .unwrap_or_default();
@@ -392,17 +471,18 @@ async fn execute_control(
             Err(e) => Ok(Some(format!("Couldn't fetch schedules from Kageha: {e}"))),
         },
         ControlCommand::Approve(explicit_id) => {
-            handle_approval_control(db, cfg, threads, kageha, true, explicit_id).await
+            handle_approval_control(db, cfg, tenant, threads, kageha, true, explicit_id).await
         }
         ControlCommand::Deny(explicit_id) => {
-            handle_approval_control(db, cfg, threads, kageha, false, explicit_id).await
+            handle_approval_control(db, cfg, tenant, threads, kageha, false, explicit_id).await
         }
     }
 }
 
 async fn handle_approval_control(
     db: &Db,
-    _cfg: &Config,
+    cfg: &Config,
+    tenant: &Tenant,
     threads: &[ThreadRow],
     kageha: &KagehaClient,
     is_approve: bool,
@@ -438,8 +518,27 @@ async fn handle_approval_control(
         .await?;
     {
         let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
-        db::update_thread_state(&conn, &t.id, "working", None, None).map_err(|e| e.to_string())?;
+        db::update_thread_state(&conn, &t.id, "working", None, t.last_turn_id.as_deref())
+            .map_err(|e| e.to_string())?;
     }
+    // Resume polling in background so the post-approval final reply is delivered cleanly
+    let db_c = db.clone();
+    let cfg_c = Arc::new(cfg.clone());
+    let tenant_c = tenant.clone();
+    let kageha_c = kageha.clone();
+    let thread_c = t.clone();
+    tokio::spawn(async move {
+        let _ = turn_runner::poll_until_settled(
+            db_c,
+            cfg_c,
+            tenant_c,
+            kageha_c,
+            thread_c.clone(),
+            thread_c.last_turn_id.clone(),
+            thread_c.last_event_seq,
+        )
+        .await;
+    });
     Ok(Some(if is_approve {
         "Approved — continuing the task.".into()
     } else {
@@ -514,6 +613,15 @@ async fn choose_thread(
         });
     }
 
+    // Fast path: a single recently active thread (< 10 min) continues directly without an extra
+    // `/api/decide` round-trip (avoids unnecessary multi-second latency on back-and-forth chats).
+    if candidates.len() == 1 {
+        let recent_window_ms = 10 * 60 * 1000;
+        if msg.received_at.saturating_sub(candidates[0].updated_at) <= recent_window_ms {
+            return Ok(RouteChoice::Existing(Box::new(candidates[0].clone())));
+        }
+    }
+
     // 5. Model-assisted `/api/decide` topic routing with configured `channel_models` fallback
     let topic_rows: Vec<Value> = candidates
         .iter()
@@ -555,7 +663,7 @@ async fn choose_thread(
         )
         .await
     {
-        if resp.status == "ok" {
+        if resp.is_ok() {
             if let Some(val) = resp.value {
                 match val["action"].as_str() {
                     Some("new") => {
@@ -725,7 +833,7 @@ async fn try_schedule_nl_reminder(
             )
             .await
         {
-            Ok(resp) if resp.status == "ok" => resp.value.and_then(|v| {
+            Ok(resp) if resp.is_ok() => resp.value.and_then(|v| {
                 if v["is_reminder"] != true {
                     return None;
                 }

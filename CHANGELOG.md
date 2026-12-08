@@ -2,6 +2,21 @@
 
 All notable changes to **Yori** are documented in this file.
 
+## [0.2.0] - 2026-12-07
+
+Major first-user onboarding, channel hardening, and full Kageha integrations release.
+
+### Highlights
+- **One-Command Kageha Bundle Install (`install.sh`):** Downloads and SHA-256-verifies `veerupandey/kageha`'s real relocatable bundles (`kageha-macos-arm64.tar.gz` / `kageha-linux-x64.tar.gz`) into `~/.yori/kageha`, symlinks `kageha-loop`, and discovers `share/kageha` skills/models automatically. Fails closed when checksums or hashing tools are missing.
+- **Built-In Local HTTPS Tunnel Supervisor (`src/tunnel.rs`):** Auto-detects `cloudflared` and `tailscale` for 1-click Cloudflare Quick Tunnels, Named Cloudflare Tunnels, and Tailscale Funnel (with automatic rollback on lookup failure) directly from Owner Desk, syncing `tenants.public_url` live.
+- **First-Class iMessage over Linq:** Live Owner Desk configuration (zero restart, persisted per tenant in the new `channel_configs` 12th SQLite table with `0600` file permissions), mandatory HMAC-SHA256 webhook verification, strict `message.received` / outbound-echo filtering, `LINQ_ALLOWED_SENDERS`, and 1-click **Approve Sender / Dismiss** for pending unknown senders via SSE.
+- **Root OAuth Callback & Signed Webhook Passthrough:** Strictly allowlisted `/api/integrations/{*path}` and Hub multi-tenant `/t/{tenant}/api/integrations/{*path}` routes supporting `GET`/`HEAD` OAuth callbacks and signed Shopify/Meta/Instagram webhooks (`X-Hub-Signature-256`, `X-Shopify-*`) directly on Yori's fixed port or public HTTPS URL.
+- **Full Owner Desk Connected Accounts & Setup Checklist:**
+  - Dismissible **First-Run Setup Checklist** banner on the Desk tab.
+  - **Dual Gmail + Email Commands Pairing:** Guided Google OAuth setup, multi-account Gmail with role labels (`Yori` send-enabled + `Personal`), and 1-click pairing via Kageha's `/api/email-commands`.
+  - **Instagram, Facebook/Meta, Shopify, Google Calendar/Drive, GitHub, LinkedIn, X (Twitter), and MCP Servers:** Complete guided setup, working `POST .../connect` → `/sign-in?attempt=` and `DELETE` flows, plus optional operator `YORI_OAUTH_*` workspace defaults.
+- **Security & Reliability Hardening:** Rejects forged-`Host` tokenless local sign-in behind reverse proxies/tunnels (`X-Forwarded-*` / `CF-*`), surfaces background turn errors/timeouts honestly, and distinguishes `sent` vs `queued` receipts on channel test pings.
+
 ## [0.1.0] - 2026-10-12
 
 Initial public release of **Yori** (*powered by Kageha*).

@@ -10,7 +10,7 @@
 <p align="center">
   <a href="#15-second-install"><img src="https://img.shields.io/badge/Binary-8%20MB%20Rust-1c1917?style=flat-square&logo=rust&logoColor=f5f2eb" alt="8 MB Rust Binary" /></a>
   <a href="#channels"><img src="https://img.shields.io/badge/Channels-iMessage%20%C2%B7%20WhatsApp%20%C2%B7%20Telegram%20%C2%B7%20SMS-2f5d50?style=flat-square" alt="5 Channels" /></a>
-  <a href="#architecture"><img src="https://img.shields.io/badge/Storage-11%20SQLite%20Tables-4d9a84?style=flat-square" alt="11 SQLite Tables" /></a>
+  <a href="#architecture"><img src="https://img.shields.io/badge/Storage-12%20SQLite%20Tables-4d9a84?style=flat-square" alt="12 SQLite Tables" /></a>
   <a href="#safety--4-layer-learning"><img src="https://img.shields.io/badge/Privacy-Vault%20Redacted-24211d?style=flat-square" alt="Vault Redacted" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-d6c5a3?style=flat-square" alt="MIT License" /></a>
 </p>
@@ -27,7 +27,7 @@
 
 ---
 
-**Yori** (*寄り — close by, someone you lean on*) turns [Kageha](https://github.com/veerupandey/kageha) into a daily personal assistant you can text from **iMessage, WhatsApp, Telegram, SMS, or its embedded Owner Desk PWA**. Everything — Axum server, 11-table WAL SQLite store, proactive scheduler, channel adapters, live SSE stream, and compiled React PWA — ships inside one **8 MB** binary.
+**Yori** (*寄り — close by, someone you lean on*) turns [Kageha](https://github.com/veerupandey/kageha) into a daily personal assistant you can text from **iMessage, WhatsApp, Telegram, SMS, or its embedded Owner Desk PWA**. Everything — Axum server, 12-table WAL SQLite store, proactive scheduler, channel adapters, live SSE stream, and compiled React PWA — ships inside one **8 MB** binary.
 
 ---
 
@@ -118,10 +118,10 @@ Yori delegates model execution and encrypted API-key storage directly to Kageha 
 - **Interactive setup wizard:** `yori init` prompts for your preferred provider (`OpenAI`, `Anthropic`, `Google Gemini`, `OpenRouter`, `Ollama`, or `Codex`) and writes keys to `0600` `~/.yori/.env`.
 - **Terminal CLI:**
   ```bash
-  yori models                                   # List ready models & current default
-  yori models set-key openai sk-...             # Save & verify key in Kageha's vault
-  yori models set-default openai/gpt-5.4-mini   # Switch default model
-  yori models test                              # Run a live "OK" completion check
+  yori models                             # List ready models & current default
+  yori models set-key openai sk-...       # Save & verify OpenAI key in Kageha's vault
+  yori models set-default gpt-6.1-terra   # Switch default model (or gemini-hydrogen)
+  yori models test                        # Run a live "OK" completion check
   ```
 - **Per-channel & media overrides:** Set `YORI_CHANNEL_MODELS` (comma-separated fallback list) or `YORI_MEDIA_MODEL` (vision/audio) in `~/.yori/.env`.
 
@@ -238,7 +238,7 @@ KAGEHA_BIN=/path/to/kageha-loop KAGEHA_RESOURCE_DIR=/path/to/resources node test
 
 ## Documentation & Community
 
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Module map, 11-table SQLite schema, and Kageha HTTP boundary
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Module map, 12-table SQLite schema, and Kageha HTTP boundary
 - [docs/CHANNELS.md](docs/CHANNELS.md) — Webhook signatures and setup for all 5 channels
 - [CHANGELOG.md](CHANGELOG.md) — Release history
 - [SECURITY.md](SECURITY.md) — Threat model, webhook verification, and secret boundaries

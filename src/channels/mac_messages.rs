@@ -89,6 +89,7 @@ pub async fn send_local_applescript(
         let out = Command::new("osascript")
             .arg("-e")
             .arg(script)
+            .arg("--")
             .arg(peer_id)
             .arg(body)
             .output()
@@ -114,6 +115,7 @@ pub async fn send_local_applescript(
             let out = Command::new("osascript")
                 .arg("-e")
                 .arg(script)
+                .arg("--")
                 .arg(peer_id)
                 .arg(path)
                 .output()
@@ -148,7 +150,8 @@ pub async fn run_mac_bridge(
     let hub = hub_url.trim_end_matches('/').to_string();
 
     // Start cursor at current max ROWID so we never replay historical messages on startup
-    let mut last_rowid = read_max_rowid(&chat_db_path).unwrap_or(0);
+    let mut last_rowid = read_max_rowid(&chat_db_path)
+        .map_err(|e| format!("Could not read Messages chat.db (grant Full Disk Access): {e}"))?;
     eprintln!("yori mac-bridge connected to {hub} (starting at Messages ROWID {last_rowid})");
 
     loop {
@@ -225,6 +228,7 @@ fn read_max_rowid(path: &PathBuf) -> rusqlite::Result<i64> {
         path,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
+    let _ = conn.busy_timeout(Duration::from_secs(3));
     conn.query_row("SELECT COALESCE(MAX(ROWID), 0) FROM message", [], |r| {
         r.get(0)
     })
@@ -243,6 +247,7 @@ fn read_new_messages(path: &PathBuf, after_rowid: i64) -> rusqlite::Result<Vec<M
         path,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
+    let _ = conn.busy_timeout(Duration::from_secs(3));
     let mut stmt = conn.prepare(
         "SELECT m.ROWID, m.guid, h.id, COALESCE(m.text, ''), m.thread_originator_guid
          FROM message m

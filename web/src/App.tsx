@@ -1,5 +1,7 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { api, Overview, OwnerProfile } from "./api";
+import { ChannelsPanel } from "./ChannelsPanel";
+import { IntegrationsPanel } from "./IntegrationsPanel";
 import { ModelsPanel } from "./ModelsPanel";
 
 type Tab = "desk" | "models" | "schedule" | "profile" | "channels" | "files";
@@ -17,23 +19,29 @@ export default function App() {
 
   // Composer & form state
   const [draft, setDraft] = useState("");
+  const [attachedTokens, setAttachedTokens] = useState<string[]>([]);
+  const [questionDrafts, setQuestionDrafts] = useState<Record<string, string>>({});
   const [sending, setSending] = useState(false);
   const [remTitle, setRemTitle] = useState("");
   const [remWhen, setRemWhen] = useState("");
   const [icsText, setIcsText] = useState("");
+  const [schedName, setSchedName] = useState("");
+  const [schedInstruction, setSchedInstruction] = useState("");
+  const [schedCadence, setSchedCadence] = useState<"daily" | "weekdays" | "weekly" | "monthly" | "once">("daily");
+  const [schedTime, setSchedTime] = useState("09:00");
+  const dirtyProfile = useRef(false);
+  const dirtySettings = useRef(false);
   const [inviteCode, setInviteCode] = useState("");
-  const [bridgeToken, setBridgeToken] = useState<string | null>(null);
   const [kagehaReachable, setKagehaReachable] = useState<boolean>(true);
   const [kagehaUrlInput, setKagehaUrlInput] = useState("http://127.0.0.1:8787");
   const [kagehaTokenInput, setKagehaTokenInput] = useState("");
-  const [integrations, setIntegrations] = useState<{
-    providers?: Record<string, any>;
-    mcp?: { servers?: any[] };
-    models?: { default?: string; ready?: any[] };
-  }>({});
+  const [publicUrl, setPublicUrl] = useState(window.location.origin);
+  const [integrations, setIntegrations] = useState<Record<string, any>>({});
   const [liveConnected, setLiveConnected] = useState(false);
   const [uploading, setUploading] = useState(false);
-  const [testTarget, setTestTarget] = useState<Record<string, string>>({});
+  const [checklistDismissed, setChecklistDismissed] = useState<boolean>(
+    () => localStorage.getItem("yori_checklist_dismissed") === "1"
+  );
 
   useEffect(() => {
     bootstrap();
@@ -73,7 +81,11 @@ export default function App() {
       }
     } catch (e: any) {
       setError(e.message);
-      setAuth({ authenticated: false, mode: "local" });
+      const fallback = await api<{ authenticated: boolean; mode: "local" | "hub" }>("/api/auth/me").catch(() => ({
+        authenticated: false,
+        mode: "local" as const,
+      }));
+      setAuth(fallback);
     }
   }
 
@@ -83,24 +95,37 @@ export default function App() {
         api<Overview>("/api/desk/overview"),
         api<{ kageha_reachable?: boolean }>("/health").catch(() => ({ kageha_reachable: false })),
       ]);
-      setOverview(ov);
+      setOverview((prev) =>
+        dirtySettings.current && prev ? { ...ov, tenant: prev.tenant } : ov
+      );
       setKagehaReachable(Boolean(health.kageha_reachable));
       if (ov.tenant?.kageha_url) setKagehaUrlInput(ov.tenant.kageha_url);
+      if (ov.tenant?.public_url) setPublicUrl(ov.tenant.public_url);
       const [prof, ch, fl, sc, intg] = await Promise.allSettled([
         api<{ profile: OwnerProfile | null }>("/api/desk/profile"),
-        api<{ channels: Record<string, any> }>("/api/desk/channels"),
+        api<{ channels: Record<string, any>; public_url?: string }>("/api/desk/channels"),
         api<{ files: any[] }>("/api/desk/files"),
-        api<{ schedules?: any[] }>("/api/desk/schedules"),
+        api<{ jobs?: any[]; schedules?: any[] }>("/api/desk/schedules"),
         api<any>("/api/desk/integrations"),
       ]);
-      if (prof.status === "fulfilled" && prof.value.profile) setProfile(prof.value.profile);
-      if (ch.status === "fulfilled") setChannels(ch.value.channels || {});
+      if (prof.status === "fulfilled" && prof.value.profile && !dirtyProfile.current) {
+        setProfile(prof.value.profile);
+      }
+      if (ch.status === "fulfilled") {
+        setChannels(ch.value.channels || {});
+        if (ch.value.public_url) setPublicUrl(ch.value.public_url);
+      }
       if (fl.status === "fulfilled") setFiles(fl.value.files || []);
       if (sc.status === "fulfilled") {
-        const list = Array.isArray(sc.value) ? sc.value : sc.value.schedules || [];
+        const list = Array.isArray(sc.value)
+          ? sc.value
+          : sc.value.jobs || sc.value.schedules || [];
         setSchedules(list);
       }
-      if (intg.status === "fulfilled") setIntegrations(intg.value || {});
+      if (intg.status === "fulfilled") {
+        setIntegrations(intg.value || {});
+        if (intg.value?.public_url) setPublicUrl(intg.value.public_url);
+      }
     } catch (e: any) {
       setError(e.message);
     }
@@ -134,14 +159,51 @@ export default function App() {
     if (!draft.trim() || sending) return;
     setSending(true);
     setError(null);
+    setNotice(null);
     try {
-      await api("/api/desk/send", { method: "POST", body: JSON.stringify({ text: draft.trim() }) });
+      await api("/api/desk/send", {
+        method: "POST",
+        body: JSON.stringify({
+          text: draft.trim(),
+          media: attachedTokens.map((token) => ({ token })),
+        }),
+      });
       setDraft("");
+      setAttachedTokens([]);
       await refreshAll();
     } catch (err: any) {
       setError(err.message);
     } finally {
       setSending(false);
+    }
+  }
+
+  async function answerQuestion(
+    questionId: string,
+    sessionId: string,
+    threadId: string,
+    skip = false
+  ) {
+    const answer = (questionDrafts[threadId] || "").trim();
+    if (!skip && !answer) return;
+    setError(null);
+    setNotice(null);
+    try {
+      await api("/api/desk/questions", {
+        method: "POST",
+        body: JSON.stringify({
+          question_id: questionId,
+          session_id: sessionId,
+          thread_id: threadId,
+          answer: skip ? undefined : answer,
+          skip,
+        }),
+      });
+      setQuestionDrafts((prev) => ({ ...prev, [threadId]: "" }));
+      setNotice(skip ? "Skipped question." : "Answer sent.");
+      await refreshAll();
+    } catch (err: any) {
+      setError(err.message);
     }
   }
 
@@ -193,8 +255,71 @@ export default function App() {
   }
 
   async function cancelReminder(id: string) {
-    await api(`/api/desk/reminders/${id}`, { method: "DELETE" });
-    await refreshAll();
+    setError(null);
+    setNotice(null);
+    try {
+      await api(`/api/desk/reminders/${id}`, { method: "DELETE" });
+      setNotice("Reminder cancelled.");
+      await refreshAll();
+    } catch (err: any) {
+      setError(err.message);
+    }
+  }
+
+  async function addSchedule(e: React.FormEvent) {
+    e.preventDefault();
+    if (!schedName.trim() || !schedInstruction.trim()) return;
+    setError(null);
+    setNotice(null);
+    try {
+      const timing: Record<string, string> = {
+        cadence: schedCadence,
+        time: schedTime || "09:00",
+        timezone: overview?.tenant.timezone || "UTC",
+      };
+      if (schedCadence === "once" || schedCadence === "weekly" || schedCadence === "monthly") {
+        timing.start_date = new Date().toISOString().slice(0, 10);
+      }
+      await api("/api/desk/schedules", {
+        method: "POST",
+        body: JSON.stringify({
+          name: schedName.trim(),
+          instruction: schedInstruction.trim(),
+          timing,
+        }),
+      });
+      setSchedName("");
+      setSchedInstruction("");
+      setNotice("Recurring schedule created in Kageha.");
+      await refreshAll();
+    } catch (err: any) {
+      setError(err.message);
+    }
+  }
+
+  async function deleteSchedule(id: string) {
+    setError(null);
+    setNotice(null);
+    try {
+      await api(`/api/desk/schedules/${encodeURIComponent(id)}`, { method: "DELETE" });
+      setNotice("Schedule deleted.");
+      await refreshAll();
+    } catch (err: any) {
+      setError(err.message);
+    }
+  }
+
+  async function clearProfile() {
+    setError(null);
+    setNotice(null);
+    try {
+      await api("/api/desk/profile", { method: "DELETE" });
+      dirtyProfile.current = false;
+      setProfile({});
+      setNotice("Owner profile cleared.");
+    } catch (err: any) {
+      setError(err.message);
+    }
   }
 
   async function importIcs(e: React.FormEvent) {
@@ -216,16 +341,19 @@ export default function App() {
   async function saveProfile(e: React.FormEvent) {
     e.preventDefault();
     setError(null);
+    setNotice(null);
     try {
       await api("/api/desk/profile", {
         method: "PUT",
         body: JSON.stringify({
+          ...profile,
           name: profile.name || undefined,
           timezone: profile.timezone || undefined,
           communication: profile.communication || undefined,
           notes: profile.notes || undefined,
         }),
       });
+      dirtyProfile.current = false;
       setNotice("Owner profile saved to Kageha.");
     } catch (err: any) {
       setError(err.message);
@@ -235,6 +363,8 @@ export default function App() {
   async function saveTenantSettings(e: React.FormEvent) {
     e.preventDefault();
     if (!overview) return;
+    setError(null);
+    setNotice(null);
     try {
       await api("/api/desk/settings", {
         method: "PUT",
@@ -245,6 +375,7 @@ export default function App() {
           digest_hour: overview.tenant.digest_hour,
         }),
       });
+      dirtySettings.current = false;
       setNotice("Delivery settings saved.");
     } catch (err: any) {
       setError(err.message);
@@ -310,43 +441,9 @@ export default function App() {
     }
   }
 
-  async function disconnectIntegration(provider: string) {
-    setError(null);
-    try {
-      await api(`/api/desk/kageha/integrations/${provider}/disconnect`, {
-        method: "POST",
-        body: JSON.stringify({}),
-      });
-      setNotice(`Disconnected ${provider}.`);
-      await refreshAll();
-    } catch (err: any) {
-      setError(err.message);
-    }
-  }
-
-  async function pingChannel(channel: string) {
-    setError(null);
-    setNotice(null);
-    try {
-      await api("/api/desk/channels/test", {
-        method: "POST",
-        body: JSON.stringify({ channel, to: testTarget[channel] || "" }),
-      });
-      setNotice(`Test ping sent via ${channel}.`);
-    } catch (err: any) {
-      setError(err.message);
-    }
-  }
-
-  async function generateBridgeToken() {
-    try {
-      const res = await api<{ bridge_token: string; hub_url: string }>("/api/hub/bridge/token", {
-        method: "POST",
-      });
-      setBridgeToken(`YORI_HUB_URL=${res.hub_url} YORI_BRIDGE_TOKEN=${res.bridge_token} yori mac-bridge`);
-    } catch (err: any) {
-      setError(err.message);
-    }
+  function dismissChecklist() {
+    localStorage.setItem("yori_checklist_dismissed", "1");
+    setChecklistDismissed(true);
   }
 
   if (!auth) {
@@ -454,6 +551,7 @@ export default function App() {
       {tab === "models" && (
         <ModelsPanel
           kagehaReachable={kagehaReachable}
+          channelModels={integrations.models?.channel_models || []}
           onUpdated={refreshAll}
           onNotice={(m) => {
             setError(null);
@@ -465,17 +563,109 @@ export default function App() {
 
       {tab === "desk" && (
         <>
+          {!checklistDismissed && (() => {
+            const hasModel = Boolean(integrations.models?.ready?.length);
+            const hasHttps = publicUrl.startsWith("https://");
+            const hasChannel = Boolean(
+              channels.linq?.configured ||
+                channels.mac_imessage?.local_enabled ||
+                channels.telegram?.configured ||
+                channels.twilio_sms?.configured ||
+                channels.twilio_whatsapp?.configured ||
+                channels.whatsapp_qr?.connected
+            );
+            const hasAccount = Boolean(
+              Object.values(integrations.providers || {}).some((p: any) => p?.connected) ||
+                (integrations.social?.accounts?.length || 0) > 0 ||
+                (integrations.shopify?.stores?.length || 0) > 0 ||
+                (integrations.mcp?.servers?.length || 0) > 0
+            );
+            const items = [
+              { done: kagehaReachable, label: "Kageha engine connected", action: null as Tab | null, cta: "" },
+              { done: hasModel, label: "AI model ready", action: "models" as Tab, cta: "Models" },
+              { done: hasHttps, label: "Public HTTPS URL / tunnel ready (Linq, Instagram, Shopify)", action: "channels" as Tab, cta: "Setup HTTPS" },
+              { done: hasChannel, label: "Messaging channel configured (iMessage / Linq / Telegram)", action: "channels" as Tab, cta: "Channels" },
+              { done: hasAccount, label: "Connected account added (Gmail, Instagram, Shopify, MCP)", action: "channels" as Tab, cta: "Accounts" },
+            ];
+            const doneCount = items.filter((i) => i.done).length;
+            if (doneCount === items.length) return null;
+            return (
+              <div className="card">
+                <div className="between" style={{ marginBottom: 10 }}>
+                  <div>
+                    <h2 style={{ margin: 0 }}>First-Run Setup ({doneCount}/{items.length})</h2>
+                  </div>
+                  <button type="button" onClick={dismissChecklist}>Dismiss</button>
+                </div>
+                <div className="checklist">
+                  {items.map((item) => (
+                    <div className="checkrow" key={item.label}>
+                      <div className="row" style={{ flex: 1 }}>
+                        <span className={`checkdot ${item.done ? "done" : ""}`}>
+                          {item.done ? "✓" : ""}
+                        </span>
+                        <span style={{ fontSize: 13 }}>{item.label}</span>
+                      </div>
+                      {!item.done && item.action && (
+                        <button type="button" onClick={() => setTab(item.action!)}>
+                          {item.cta}
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            );
+          })()}
+
           <div className="card">
-            <form onSubmit={sendDeskMessage} className="row">
-              <input
-                value={draft}
-                onChange={(e) => setDraft(e.target.value)}
-                placeholder="Ask Yori anything, or type stop / status / reminders…"
-                disabled={sending}
-              />
-              <button className="primary" type="submit" disabled={sending}>
-                {sending ? "Working…" : "Send"}
-              </button>
+            <form onSubmit={sendDeskMessage}>
+              <div className="row">
+                <input
+                  style={{ flex: 1 }}
+                  value={draft}
+                  onChange={(e) => setDraft(e.target.value)}
+                  placeholder="Ask Yori anything, or type stop / status / reminders…"
+                  disabled={sending}
+                />
+                <button className="primary" type="submit" disabled={sending}>
+                  {sending ? "Working…" : "Send"}
+                </button>
+              </div>
+              {files.length > 0 && (
+                <div className="row" style={{ marginTop: 8 }}>
+                  <select
+                    style={{ maxWidth: 260 }}
+                    value=""
+                    onChange={(e) => {
+                      const tok = e.target.value;
+                      if (tok && !attachedTokens.includes(tok)) {
+                        setAttachedTokens([...attachedTokens, tok]);
+                      }
+                    }}
+                  >
+                    <option value="">+ Attach file from Files Shelf…</option>
+                    {files.map((f) => (
+                      <option key={f.token} value={f.token}>
+                        {f.filename}
+                      </option>
+                    ))}
+                  </select>
+                  {attachedTokens.map((tok) => {
+                    const file = files.find((f) => f.token === tok);
+                    return (
+                      <button
+                        key={tok}
+                        type="button"
+                        style={{ fontSize: 12, padding: "4px 8px" }}
+                        onClick={() => setAttachedTokens(attachedTokens.filter((t) => t !== tok))}
+                      >
+                        {file?.filename || tok.slice(0, 8)} ×
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
             </form>
           </div>
 
@@ -488,6 +678,9 @@ export default function App() {
                 const approvalId = t.waiting_for?.startsWith("approval:")
                   ? t.waiting_for.slice("approval:".length)
                   : null;
+                const questionId = t.waiting_for?.startsWith("question:")
+                  ? t.waiting_for.slice("question:".length)
+                  : null;
                 return (
                   <div className="item" key={t.id}>
                     <div className="between">
@@ -497,6 +690,31 @@ export default function App() {
                     <div className="muted" style={{ margin: "4px 0 8px" }}>
                       {t.channel_id} · {new Date(t.updated_at).toLocaleString()}
                     </div>
+                    {questionId && (
+                      <div className="row" style={{ marginBottom: 8 }}>
+                        <input
+                          style={{ flex: 1 }}
+                          value={questionDrafts[t.id] || ""}
+                          onChange={(e) =>
+                            setQuestionDrafts((prev) => ({ ...prev, [t.id]: e.target.value }))
+                          }
+                          placeholder="Type your answer to Kageha's question…"
+                        />
+                        <button
+                          className="primary"
+                          type="button"
+                          onClick={() => answerQuestion(questionId, t.kageha_session_id, t.id, false)}
+                        >
+                          Answer
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => answerQuestion(questionId, t.kageha_session_id, t.id, true)}
+                        >
+                          Skip
+                        </button>
+                      </div>
+                    )}
                     <div className="row">
                       {approvalId && (
                         <>
@@ -516,11 +734,12 @@ export default function App() {
                       )}
                       {t.waiting_for === "browser_handoff" && overview && (
                         <a
+                          className="btn-link"
                           href={`${overview.tenant.kageha_url}/?session=${t.kageha_session_id}&focus=browser&surface=browser`}
                           target="_blank"
                           rel="noreferrer"
                         >
-                          <button className="primary" type="button">Open Browser Handoff</button>
+                          Open Browser Handoff
                         </a>
                       )}
                       {t.state === "paused" ? (
@@ -612,12 +831,53 @@ export default function App() {
               <p className="muted">No recurring Kageha schedules configured.</p>
             ) : (
               schedules.map((s: any, idx: number) => (
-                <div className="item" key={s.id || idx}>
-                  <strong>{s.name || s.id}</strong>
-                  <div className="muted">{s.timing?.cadence || "scheduled"} · {s.active === false ? "paused" : "active"}</div>
+                <div className="item between" key={s.id || idx}>
+                  <div>
+                    <strong>{s.name || s.id}</strong>
+                    <div className="muted">{s.timing?.cadence || "scheduled"} · {s.active === false ? "paused" : "active"}</div>
+                  </div>
+                  {s.id && (
+                    <button type="button" onClick={() => deleteSchedule(s.id)}>Delete</button>
+                  )}
                 </div>
               ))
             )}
+            <form onSubmit={addSchedule} style={{ marginTop: 12 }}>
+              <div className="row" style={{ marginBottom: 8 }}>
+                <input
+                  style={{ flex: 1 }}
+                  value={schedName}
+                  onChange={(e) => setSchedName(e.target.value)}
+                  placeholder="Schedule name (e.g. Morning inbox triage)"
+                />
+                <select
+                  style={{ width: "auto" }}
+                  value={schedCadence}
+                  onChange={(e) => setSchedCadence(e.target.value as any)}
+                >
+                  <option value="daily">Daily</option>
+                  <option value="weekdays">Weekdays</option>
+                  <option value="weekly">Weekly</option>
+                  <option value="monthly">Monthly</option>
+                  <option value="once">Once</option>
+                </select>
+                <input
+                  style={{ width: "auto" }}
+                  type="time"
+                  value={schedTime}
+                  onChange={(e) => setSchedTime(e.target.value)}
+                />
+              </div>
+              <div className="row">
+                <input
+                  style={{ flex: 1 }}
+                  value={schedInstruction}
+                  onChange={(e) => setSchedInstruction(e.target.value)}
+                  placeholder="Instruction for Kageha to run…"
+                />
+                <button className="primary" type="submit">Add Schedule</button>
+              </div>
+            </form>
           </div>
 
           <div className="card">
@@ -627,9 +887,10 @@ export default function App() {
                 <label>Timezone (IANA)</label>
                 <input
                   value={overview.tenant.timezone}
-                  onChange={(e) =>
-                    setOverview({ ...overview, tenant: { ...overview.tenant, timezone: e.target.value } })
-                  }
+                  onChange={(e) => {
+                    dirtySettings.current = true;
+                    setOverview({ ...overview, tenant: { ...overview.tenant, timezone: e.target.value } });
+                  }}
                 />
               </div>
               <div className="row" style={{ marginBottom: 10 }}>
@@ -640,9 +901,10 @@ export default function App() {
                     min={0}
                     max={23}
                     value={overview.tenant.quiet_start}
-                    onChange={(e) =>
-                      setOverview({ ...overview, tenant: { ...overview.tenant, quiet_start: Number(e.target.value) } })
-                    }
+                    onChange={(e) => {
+                      dirtySettings.current = true;
+                      setOverview({ ...overview, tenant: { ...overview.tenant, quiet_start: Number(e.target.value) } });
+                    }}
                   />
                 </div>
                 <div style={{ flex: 1 }}>
@@ -652,9 +914,10 @@ export default function App() {
                     min={0}
                     max={23}
                     value={overview.tenant.quiet_end}
-                    onChange={(e) =>
-                      setOverview({ ...overview, tenant: { ...overview.tenant, quiet_end: Number(e.target.value) } })
-                    }
+                    onChange={(e) => {
+                      dirtySettings.current = true;
+                      setOverview({ ...overview, tenant: { ...overview.tenant, quiet_end: Number(e.target.value) } });
+                    }}
                   />
                 </div>
                 <div style={{ flex: 1 }}>
@@ -665,15 +928,16 @@ export default function App() {
                     max={23}
                     value={overview.tenant.digest_hour ?? ""}
                     placeholder="Off"
-                    onChange={(e) =>
+                    onChange={(e) => {
+                      dirtySettings.current = true;
                       setOverview({
                         ...overview,
                         tenant: {
                           ...overview.tenant,
                           digest_hour: e.target.value === "" ? null : Number(e.target.value),
                         },
-                      })
-                    }
+                      });
+                    }}
                   />
                 </div>
               </div>
@@ -692,13 +956,22 @@ export default function App() {
           <form onSubmit={saveProfile}>
             <div className="field">
               <label>Name</label>
-              <input value={profile.name || ""} onChange={(e) => setProfile({ ...profile, name: e.target.value })} />
+              <input
+                value={profile.name || ""}
+                onChange={(e) => {
+                  dirtyProfile.current = true;
+                  setProfile({ ...profile, name: e.target.value });
+                }}
+              />
             </div>
             <div className="field">
               <label>Home Timezone</label>
               <input
                 value={profile.timezone || ""}
-                onChange={(e) => setProfile({ ...profile, timezone: e.target.value })}
+                onChange={(e) => {
+                  dirtyProfile.current = true;
+                  setProfile({ ...profile, timezone: e.target.value });
+                }}
                 placeholder="America/Toronto"
               />
             </div>
@@ -706,7 +979,10 @@ export default function App() {
               <label>Communication Style</label>
               <input
                 value={profile.communication || ""}
-                onChange={(e) => setProfile({ ...profile, communication: e.target.value })}
+                onChange={(e) => {
+                  dirtyProfile.current = true;
+                  setProfile({ ...profile, communication: e.target.value });
+                }}
                 placeholder="Concise, direct, no filler"
               />
             </div>
@@ -714,101 +990,46 @@ export default function App() {
               <label>Durable Preferences &amp; Notes</label>
               <textarea
                 value={profile.notes || ""}
-                onChange={(e) => setProfile({ ...profile, notes: e.target.value })}
+                onChange={(e) => {
+                  dirtyProfile.current = true;
+                  setProfile({ ...profile, notes: e.target.value });
+                }}
                 placeholder="Dietary preferences, travel defaults, frequent contacts…"
               />
             </div>
-            <button className="primary" type="submit">Save Profile</button>
+            <div className="row">
+              <button className="primary" type="submit">Save Profile</button>
+              <button type="button" onClick={clearProfile}>Clear Profile</button>
+            </div>
           </form>
         </div>
       )}
 
       {tab === "channels" && (
         <>
-          <div className="card">
-            <h2>Connected Channels &amp; Test Ping</h2>
-            {Object.entries(channels).map(([name, info]) => (
-              <div className="item" key={name}>
-                <div className="between" style={{ marginBottom: 6 }}>
-                  <strong>{name}</strong>
-                  <span className="badge">
-                    {info.connected ? "connected" : info.configured ? "configured" : "not configured"}
-                  </span>
-                </div>
-                <div className="row">
-                  <input
-                    style={{ flex: 1 }}
-                    value={testTarget[name] || ""}
-                    onChange={(e) => setTestTarget({ ...testTarget, [name]: e.target.value })}
-                    placeholder={name === "telegram" ? "Chat ID (optional if allowlisted)" : "Phone / handle / chat ID"}
-                  />
-                  <button type="button" onClick={() => pingChannel(name)}>Send Test Ping</button>
-                </div>
-              </div>
-            ))}
-            {channels.whatsapp_qr?.qrDataUrl && (
-              <div style={{ marginTop: 12 }}>
-                <p className="muted">Scan with WhatsApp Linked Devices:</p>
-                <img src={channels.whatsapp_qr.qrDataUrl} alt="WhatsApp QR" style={{ maxWidth: 220, borderRadius: 10 }} />
-              </div>
-            )}
-          </div>
-
-          <div className="card">
-            <h2>Kageha Integrations &amp; Models</h2>
-            {integrations.providers &&
-              Object.entries(integrations.providers).map(([provider, status]) => (
-                <div className="item between" key={provider}>
-                  <div>
-                    <strong>{provider}</strong>
-                    <div className="muted">
-                      {status?.connected ? "Connected in Kageha" : "Not connected"}
-                    </div>
-                  </div>
-                  <div className="row">
-                    {status?.connected ? (
-                      <button type="button" onClick={() => disconnectIntegration(provider)}>Disconnect</button>
-                    ) : (
-                      <a href={`/api/desk/kageha/integrations/${provider}/sign-in`}>
-                        <button className="primary" type="button">Connect</button>
-                      </a>
-                    )}
-                  </div>
-                </div>
-              ))}
-            <div className="item between">
-              <div>
-                <strong>Ready AI Models ({integrations.models?.ready?.length || 0})</strong>
-                <div className="muted">
-                  {integrations.models?.default
-                    ? `Default: ${integrations.models.default}`
-                    : "No AI model configured yet."}
-                </div>
-              </div>
-              <button className="primary" type="button" onClick={() => setTab("models")}>
-                Configure Models
-              </button>
-            </div>
-            <div className="item">
-              <strong>MCP Servers ({integrations.mcp?.servers?.length || 0})</strong>
-              <div className="muted">
-                {integrations.mcp?.servers?.length
-                  ? integrations.mcp.servers.map((s: any) => s.name || s.id).join(", ")
-                  : "No external MCP servers configured in Kageha."}
-              </div>
-            </div>
-          </div>
-
-          <div className="card">
-            <h2>Mac Messages Bridge</h2>
-            <p className="muted">Connect Messages.app on your Mac to a remote Yori Hub (for local Mac, set YORI_MAC_MESSAGES=1).</p>
-            <button className="primary" onClick={generateBridgeToken}>Generate Bridge Command</button>
-            {bridgeToken && (
-              <pre style={{ overflowX: "auto", background: "var(--surface-alt)", padding: 10, borderRadius: 8, fontSize: 12 }}>
-                {bridgeToken}
-              </pre>
-            )}
-          </div>
+          <ChannelsPanel
+            mode={auth.mode}
+            channels={channels}
+            publicUrl={publicUrl}
+            onUpdated={refreshAll}
+            onNotice={(m) => {
+              setError(null);
+              setNotice(m);
+            }}
+            onError={(m) => setError(m || null)}
+          />
+          <IntegrationsPanel
+            kagehaReachable={kagehaReachable}
+            integrations={integrations}
+            publicUrl={publicUrl}
+            onUpdated={refreshAll}
+            onNotice={(m) => {
+              setError(null);
+              setNotice(m);
+            }}
+            onError={(m) => setError(m || null)}
+            onGoModels={() => setTab("models")}
+          />
         </>
       )}
 
@@ -833,8 +1054,8 @@ export default function App() {
                   <div className="muted">{f.mime_type} · {(f.size_bytes / 1024).toFixed(1)} KB</div>
                 </div>
                 <div className="row">
-                  <a href={f.url || `/api/desk/files/${f.token}`} download={f.filename}>
-                    <button type="button">Download</button>
+                  <a className="btn-link" href={f.url || `/api/desk/files/${f.token}`} download={f.filename}>
+                    Download
                   </a>
                   <button type="button" onClick={() => removeFile(f.token)}>Delete</button>
                 </div>
@@ -846,7 +1067,15 @@ export default function App() {
 
       <nav className="tabbar">
         {(["desk", "models", "schedule", "profile", "channels", "files"] as Tab[]).map((t) => (
-          <button key={t} className={tab === t ? "active" : ""} onClick={() => setTab(t)}>
+          <button
+            key={t}
+            className={tab === t ? "active" : ""}
+            onClick={() => {
+              setError(null);
+              setNotice(null);
+              setTab(t);
+            }}
+          >
             {t[0].toUpperCase() + t.slice(1)}
           </button>
         ))}

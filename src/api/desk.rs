@@ -6,6 +6,7 @@ use crate::kageha::KagehaClient;
 use crate::outbound_gate::{self, MessageCategory, OutboundRequest};
 use crate::proactive;
 use crate::router;
+use crate::turn_runner;
 use axum::body::Bytes;
 use axum::extract::{Multipart, Path, State};
 use axum::http::{header, HeaderMap, Method, StatusCode, Uri};
@@ -163,6 +164,7 @@ pub async fn overview(State(st): State<AppState>, headers: HeaderMap) -> Respons
         (threads, reminders, events, recent_messages)
     };
 
+    let public_url = db::effective_public_url(&tenant, &st.cfg.public_url);
     Json(json!({
         "tenant": {
             "id": tenant.id,
@@ -172,6 +174,7 @@ pub async fn overview(State(st): State<AppState>, headers: HeaderMap) -> Respons
             "quiet_end": tenant.quiet_end,
             "digest_hour": tenant.digest_hour,
             "kageha_url": tenant.kageha_url,
+            "public_url": public_url,
         },
         "mode": st.cfg.mode,
         "threads": threads,
@@ -245,10 +248,120 @@ pub async fn decide_approval(
         .await
     {
         Ok(val) => {
-            if let Some(tid) = thread_id {
-                if let Ok(conn) = st.db.lock() {
-                    let _ = db::update_thread_state(&conn, tid, "working", None, None);
+            let resumed_thread = thread_id.and_then(|tid| {
+                let conn = st.db.lock().ok()?;
+                let t = db::get_thread(&conn, tid).ok()??;
+                if t.tenant_id != tenant.id {
+                    return None;
                 }
+                let _ =
+                    db::update_thread_state(&conn, tid, "working", None, t.last_turn_id.as_deref());
+                Some(t)
+            });
+            st.notify(&tenant.id, "update");
+            if let Some(t) = resumed_thread {
+                let db_c = st.db.clone();
+                let cfg_c = st.cfg.clone();
+                let ev_c = st.events.clone();
+                let tid_owner = tenant.id.clone();
+                tokio::spawn(async move {
+                    let _ = turn_runner::poll_until_settled(
+                        db_c,
+                        cfg_c,
+                        tenant,
+                        kageha,
+                        t.clone(),
+                        t.last_turn_id.clone(),
+                        t.last_event_seq,
+                    )
+                    .await;
+                    let _ = ev_c.send(crate::api::DeskEvent {
+                        tenant_id: tid_owner,
+                        kind: "update",
+                    });
+                });
+            }
+            Json(json!({ "ok": true, "result": val })).into_response()
+        }
+        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+pub async fn answer_question(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    let tenant = match tenant_for(&st, &headers) {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    let question_id = body["question_id"].as_str().unwrap_or("").trim();
+    let session_id = body["session_id"].as_str().unwrap_or("").trim();
+    let thread_id = body["thread_id"].as_str();
+    let skip = body["skip"].as_bool().unwrap_or(false);
+    let answer = body["answer"].as_str().map(str::trim);
+    if question_id.is_empty()
+        || session_id.is_empty()
+        || (!skip && answer.is_none_or(str::is_empty))
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "question_id, session_id, and answer (or skip=true) required"})),
+        )
+            .into_response();
+    }
+    let kageha = KagehaClient::new(&tenant.kageha_url, &tenant.kageha_token);
+    match kageha
+        .answer_question(session_id, question_id, answer, skip)
+        .await
+    {
+        Ok(val) => {
+            let resumed_thread = thread_id.and_then(|tid| {
+                let conn = st.db.lock().ok()?;
+                let t = db::get_thread(&conn, tid).ok()??;
+                if t.tenant_id != tenant.id {
+                    return None;
+                }
+                let _ =
+                    db::update_thread_state(&conn, tid, "working", None, t.last_turn_id.as_deref());
+                if let Some(ans) = answer.filter(|s| !s.is_empty()) {
+                    let _ = db::record_message(
+                        &conn,
+                        &tenant.id,
+                        tid,
+                        "desk",
+                        None,
+                        "in",
+                        ans,
+                        &[],
+                        None,
+                    );
+                }
+                Some(t)
+            });
+            st.notify(&tenant.id, "update");
+            if let Some(t) = resumed_thread {
+                let db_c = st.db.clone();
+                let cfg_c = st.cfg.clone();
+                let ev_c = st.events.clone();
+                let tid_owner = tenant.id.clone();
+                tokio::spawn(async move {
+                    let _ = turn_runner::poll_until_settled(
+                        db_c,
+                        cfg_c,
+                        tenant,
+                        kageha,
+                        t.clone(),
+                        t.last_turn_id.clone(),
+                        t.last_event_seq,
+                    )
+                    .await;
+                    let _ = ev_c.send(crate::api::DeskEvent {
+                        tenant_id: tid_owner,
+                        kind: "update",
+                    });
+                });
             }
             Json(json!({ "ok": true, "result": val })).into_response()
         }
@@ -298,6 +411,7 @@ pub async fn thread_control(
     if let Ok(conn) = st.db.lock() {
         let _ = db::update_thread_state(&conn, &thread.id, next_state, None, None);
     }
+    st.notify(&tenant.id, "update");
     Json(json!({ "ok": true, "state": next_state })).into_response()
 }
 
@@ -504,15 +618,31 @@ pub async fn delete_schedule(
 }
 
 pub async fn channels_status(State(st): State<AppState>, headers: HeaderMap) -> Response {
-    let _tenant = match tenant_for(&st, &headers) {
+    let tenant = match tenant_for(&st, &headers) {
         Ok(t) => t,
         Err(r) => return r,
     };
+    let public_url = db::effective_public_url(&tenant, &st.cfg.public_url);
+    let (linq_cfg, pending_senders) = st
+        .db
+        .lock()
+        .map(|conn| db::resolve_linq_config(&conn, &tenant.id, &st.cfg.linq))
+        .unwrap_or_else(|_| (st.cfg.linq.clone(), Vec::new()));
     let wa = whatsapp_qr::status(&st.http, &st.cfg.whatsapp_qr).await;
     Json(json!({
+        "public_url": public_url,
+        "public_url_is_https": public_url.starts_with("https://"),
         "channels": {
-            "mac_imessage": { "configured": true, "mode": "bridge" },
-            "linq": { "configured": st.cfg.linq.api_token.is_some() },
+            "mac_imessage": { "configured": true, "local_enabled": st.cfg.mac_messages_local, "mode": if st.cfg.mac_messages_local { "local" } else { "bridge" } },
+            "linq": {
+                "configured": linq_cfg.api_token.is_some(),
+                "has_api_token": linq_cfg.api_token.is_some(),
+                "has_webhook_secret": linq_cfg.webhook_secret.is_some(),
+                "from_number": linq_cfg.from_number.unwrap_or_default(),
+                "allowed_senders": linq_cfg.allowed_senders,
+                "pending_senders": pending_senders,
+                "webhook_url": format!("{public_url}/hooks/linq"),
+            },
             "telegram": { "configured": st.cfg.telegram.bot_token.is_some(), "polling": st.cfg.telegram.poll },
             "twilio_sms": { "configured": st.cfg.twilio.account_sid.is_some() && st.cfg.twilio.sms_from.is_some() },
             "twilio_whatsapp": { "configured": st.cfg.twilio.account_sid.is_some() && st.cfg.twilio.whatsapp_from.is_some() },
@@ -520,6 +650,208 @@ pub async fn channels_status(State(st): State<AppState>, headers: HeaderMap) -> 
         }
     }))
     .into_response()
+}
+
+pub async fn update_linq_channel(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    let tenant = match tenant_for(&st, &headers) {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    let Ok(conn) = st.db.lock() else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let mut saved = db::get_channel_config(&conn, &tenant.id, "linq")
+        .ok()
+        .flatten()
+        .filter(|v| v.is_object())
+        .unwrap_or_else(|| json!({}));
+
+    if let Some(tok) = body["api_token"].as_str().map(str::trim) {
+        if !tok.is_empty() {
+            saved["api_token"] = json!(tok);
+        }
+    }
+    if body["clear_api_token"].as_bool() == Some(true) {
+        saved.as_object_mut().map(|m| m.remove("api_token"));
+    }
+    if let Some(sec) = body["webhook_secret"].as_str().map(str::trim) {
+        if !sec.is_empty() {
+            saved["webhook_secret"] = json!(sec);
+        }
+    }
+    if body["clear_webhook_secret"].as_bool() == Some(true) {
+        saved.as_object_mut().map(|m| m.remove("webhook_secret"));
+    }
+    if let Some(from) = body["from_number"].as_str() {
+        saved["from_number"] = json!(from.trim());
+    }
+    if let Some(base) = body["api_base"].as_str().map(str::trim) {
+        if !base.is_empty() {
+            if !(base.starts_with("http://") || base.starts_with("https://")) {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": "api_base must start with http:// or https://" })),
+                )
+                    .into_response();
+            }
+            saved["api_base"] = json!(base.trim_end_matches('/'));
+        }
+    }
+    if let Some(senders_val) = body.get("allowed_senders") {
+        let parsed: Vec<String> = if let Some(arr) = senders_val.as_array() {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
+                .map(str::to_string)
+                .collect()
+        } else if let Some(csv) = senders_val.as_str() {
+            csv.split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        saved["allowed_senders"] = json!(parsed);
+    }
+
+    if let Err(e) = db::upsert_channel_config(&conn, &tenant.id, "linq", &saved) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response();
+    }
+    let (resolved, pending) = db::resolve_linq_config(&conn, &tenant.id, &st.cfg.linq);
+    drop(conn);
+    st.notify(&tenant.id, "update");
+    Json(json!({
+        "ok": true,
+        "configured": resolved.api_token.is_some(),
+        "has_api_token": resolved.api_token.is_some(),
+        "has_webhook_secret": resolved.webhook_secret.is_some(),
+        "from_number": resolved.from_number.unwrap_or_default(),
+        "allowed_senders": resolved.allowed_senders,
+        "pending_senders": pending,
+    }))
+    .into_response()
+}
+
+pub async fn resolve_linq_pending(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    let tenant = match tenant_for(&st, &headers) {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    let sender = body["sender"].as_str().unwrap_or("").trim();
+    let action = body["action"].as_str().unwrap_or("");
+    if sender.is_empty() || !matches!(action, "approve" | "dismiss") {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "sender and action (approve|dismiss) are required" })),
+        )
+            .into_response();
+    }
+    let Ok(conn) = st.db.lock() else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    match db::resolve_pending_linq_sender(
+        &conn,
+        &tenant.id,
+        &st.cfg.linq,
+        sender,
+        action == "approve",
+    ) {
+        Ok(allowed) => {
+            drop(conn);
+            st.notify(&tenant.id, "update");
+            Json(json!({ "ok": true, "allowed_senders": allowed })).into_response()
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+pub async fn tunnel_status(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(r) = tenant_for(&st, &headers) {
+        return r;
+    }
+    Json(st.tunnel.status().await).into_response()
+}
+
+pub async fn tunnel_start(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    let tenant = match tenant_for(&st, &headers) {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    if st.cfg.mode != crate::config::Mode::Local {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "Built-in local tunnels are only available in local mode." })),
+        )
+            .into_response();
+    }
+    let provider = body["provider"].as_str().unwrap_or("cloudflared_quick");
+    let res = match provider {
+        "cloudflared_quick" => st.tunnel.start_cloudflared_quick(&st.cfg.bind).await,
+        "cloudflared_token" => {
+            let token = body["token"].as_str().unwrap_or("");
+            let public_url = body["public_url"].as_str().unwrap_or("");
+            st.tunnel.start_cloudflared_token(token, public_url).await
+        }
+        "tailscale_funnel" => {
+            let port = st
+                .cfg
+                .bind
+                .rsplit_once(':')
+                .and_then(|(_, p)| p.parse::<u16>().ok())
+                .unwrap_or(4141);
+            st.tunnel.start_tailscale_funnel(port).await
+        }
+        _ => Err("Unsupported tunnel provider (use cloudflared_quick, cloudflared_token, or tailscale_funnel)".into()),
+    };
+    match res {
+        Ok(url) => {
+            if let Ok(conn) = st.db.lock() {
+                let _ = db::set_tenant_public_url(&conn, &tenant.id, Some(&url));
+            }
+            st.notify(&tenant.id, "update");
+            Json(json!({ "ok": true, "url": url, "tunnel": st.tunnel.status().await }))
+                .into_response()
+        }
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": e })),
+        )
+            .into_response(),
+    }
+}
+
+pub async fn tunnel_stop(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    let tenant = match tenant_for(&st, &headers) {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    st.tunnel.stop().await;
+    if let Ok(conn) = st.db.lock() {
+        let _ = db::set_tenant_public_url(&conn, &tenant.id, None);
+    }
+    st.notify(&tenant.id, "update");
+    Json(json!({ "ok": true, "tunnel": st.tunnel.status().await })).into_response()
 }
 
 pub async fn update_tenant_settings(
@@ -545,12 +877,28 @@ pub async fn update_tenant_settings(
     } else {
         tenant.digest_hour.map(|h| h as i64)
     };
+    let next_public_url: Option<String> = if let Some(val) = body.get("public_url") {
+        let raw = val.as_str().unwrap_or("").trim().trim_end_matches('/');
+        if raw.is_empty() {
+            None
+        } else if raw.starts_with("http://") || raw.starts_with("https://") {
+            Some(raw.to_string())
+        } else {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "public_url must start with http:// or https://" })),
+            )
+                .into_response();
+        }
+    } else {
+        tenant.public_url.clone()
+    };
     let Ok(conn) = st.db.lock() else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
     if let Err(e) = conn.execute(
-        "UPDATE tenants SET timezone=?1, quiet_start=?2, quiet_end=?3, digest_hour=?4 WHERE id=?5",
-        params![tz, qs, qe, digest_hour, tenant.id],
+        "UPDATE tenants SET timezone=?1, quiet_start=?2, quiet_end=?3, digest_hour=?4, public_url=?5 WHERE id=?6",
+        params![tz, qs, qe, digest_hour, next_public_url, tenant.id],
     ) {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -558,12 +906,15 @@ pub async fn update_tenant_settings(
         )
             .into_response();
     }
+    drop(conn);
+    st.notify(&tenant.id, "update");
     Json(json!({
         "ok": true,
         "timezone": tz,
         "quiet_start": qs,
         "quiet_end": qe,
         "digest_hour": digest_hour,
+        "public_url": next_public_url.unwrap_or_else(|| st.cfg.public_url.clone()),
     }))
     .into_response()
 }
@@ -577,6 +928,22 @@ pub async fn update_kageha_connection(
         Ok(t) => t,
         Err(r) => return r,
     };
+    if st.cfg.mode == crate::config::Mode::Hub {
+        let is_admin = st.cfg.admin_token.as_deref().is_some_and(|admin| {
+            headers
+                .get(header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.strip_prefix("Bearer "))
+                .is_some_and(|tok| auth::ct_eq(tok.trim().as_bytes(), admin.as_bytes()))
+        });
+        if !is_admin {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "error": "Only Hub administrators can change tenant Kageha URLs" })),
+            )
+                .into_response();
+        }
+    }
     let url = body["kageha_url"]
         .as_str()
         .map(|s| s.trim().trim_end_matches('/').to_string())
@@ -608,6 +975,8 @@ pub async fn update_kageha_connection(
         )
             .into_response();
     }
+    drop(conn);
+    st.notify(&tenant.id, "update");
     Json(json!({
         "ok": true,
         "kageha_url": url,
@@ -831,12 +1200,40 @@ pub async fn list_integrations(State(st): State<AppState>, headers: HeaderMap) -
         Ok(t) => t,
         Err(r) => return r,
     };
+    let public_url = db::effective_public_url(&tenant, &st.cfg.public_url);
     let kageha = KagehaClient::new(&tenant.kageha_url, &tenant.kageha_token);
-    let (gmail, cal, drive, github, mcp, models) = tokio::join!(
+    let (
+        gmail,
+        cal,
+        drive,
+        github,
+        linkedin,
+        twitter,
+        shopify,
+        shopify_setup,
+        social,
+        instagram,
+        instagram_setup,
+        meta,
+        meta_setup,
+        email_commands,
+        mcp,
+        models,
+    ) = tokio::join!(
         kageha.integration_status("gmail"),
         kageha.integration_status("google-calendar"),
         kageha.integration_status("google-drive"),
         kageha.integration_status("github"),
+        kageha.integration_status("linkedin"),
+        kageha.integration_status("twitter"),
+        kageha.integration_status("shopify"),
+        kageha.get_json("/api/integrations/shopify/setup", 8),
+        kageha.integration_status("social"),
+        kageha.integration_status("instagram"),
+        kageha.get_json("/api/integrations/instagram/setup", 8),
+        kageha.integration_status("meta"),
+        kageha.get_json("/api/integrations/meta/setup", 8),
+        kageha.get_json("/api/email-commands", 8),
         kageha.list_mcp(),
         kageha.list_models(),
     );
@@ -861,25 +1258,154 @@ pub async fn list_integrations(State(st): State<AppState>, headers: HeaderMap) -
         })
         .unwrap_or_default();
 
+    let mut oauth_defaults_available = serde_json::Map::new();
+    for key in [
+        "gmail",
+        "google-calendar",
+        "google-drive",
+        "instagram",
+        "meta",
+        "shopify",
+        "github",
+        "linkedin",
+        "twitter",
+    ] {
+        oauth_defaults_available.insert(
+            key.to_string(),
+            json!(st.cfg.oauth_defaults.contains_key(key)),
+        );
+    }
+
+    let integration_callback_base = tenant_integration_base(st.cfg.mode, &public_url, &tenant.id);
     Json(json!({
+        "public_url": public_url,
+        "integration_callback_base": integration_callback_base,
+        "oauth_defaults_available": oauth_defaults_available,
         "providers": {
             "gmail": summarize(gmail),
             "google-calendar": summarize(cal),
             "google-drive": summarize(drive),
             "github": summarize(github),
+            "linkedin": summarize(linkedin),
+            "twitter": summarize(twitter),
         },
+        "shopify": shopify.unwrap_or_else(|_| json!({ "configured": false, "stores": [] })),
+        "shopify_setup": shopify_setup.unwrap_or_else(|_| json!({ "configured": false })),
+        "social": social.unwrap_or_else(|_| json!({ "accounts": [] })),
+        "instagram": instagram.unwrap_or_else(|_| json!({ "configured": false })),
+        "instagram_setup": instagram_setup.unwrap_or_else(|_| json!({ "configured": false })),
+        "meta": meta.unwrap_or_else(|_| json!({ "configured": false })),
+        "meta_setup": meta_setup.unwrap_or_else(|_| json!({ "configured": false })),
+        "email_commands": email_commands.unwrap_or_else(|_| json!({ "state": "unconfigured", "accounts": [] })),
         "mcp": mcp.unwrap_or_else(|_| json!({ "servers": [] })),
         "models": {
             "default": models_json["default"],
             "ready": ready_models,
+            "channel_models": st.cfg.channel_models,
         }
     }))
     .into_response()
 }
 
+pub async fn apply_oauth_defaults(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(provider): Path<String>,
+) -> Response {
+    let tenant = match tenant_for(&st, &headers) {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    let Some(def) = st.cfg.oauth_defaults.get(&provider) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("No workspace OAuth defaults configured for {provider}") })),
+        )
+            .into_response();
+    };
+    let public_url = db::effective_public_url(&tenant, &st.cfg.public_url);
+    let integration_base = tenant_integration_base(st.cfg.mode, &public_url, &tenant.id);
+    let redirect_uri = format!("{integration_base}/{provider}/callback");
+    let kageha = KagehaClient::new(&tenant.kageha_url, &tenant.kageha_token);
+    let mut payload = match provider.as_str() {
+        "shopify" => json!({
+            "client_id": def.client_id,
+            "client_secret": def.client_secret,
+            "redirect_uri": redirect_uri,
+            "api_version": "2026-07",
+            "mode": "oauth",
+            "scopes": ["read_products", "read_inventory", "read_orders"],
+        }),
+        "instagram" => json!({
+            "client_id": def.client_id,
+            "client_secret": def.client_secret,
+            "redirect_uri": redirect_uri,
+            "api_version": "v25.0",
+            "features": ["read", "publish", "comments", "messages", "insights"],
+            "webhook_verify_token": def.webhook_verify_token.clone().unwrap_or_default(),
+        }),
+        "meta" => json!({
+            "client_id": def.client_id,
+            "client_secret": def.client_secret,
+            "config_id": def.config_id.clone().unwrap_or_default(),
+            "redirect_uri": redirect_uri,
+            "api_version": "v25.0",
+            "webhook_verify_token": def.webhook_verify_token.clone().unwrap_or_default(),
+        }),
+        _ => json!({
+            "client_id": def.client_id,
+            "client_secret": def.client_secret,
+            "redirect_uri": redirect_uri,
+        }),
+    };
+    if provider == "twitter" {
+        if let Ok(existing) = kageha.get_json("/api/integrations/twitter/setup", 8).await {
+            if let Some(rev) = existing["revision"].as_u64() {
+                payload["expected_revision"] = json!(rev);
+            }
+        }
+    }
+    let body = serde_json::to_vec(&payload).unwrap_or_default();
+    match kageha
+        .proxy_raw(
+            reqwest::Method::PUT,
+            &format!("integrations/{provider}/setup"),
+            None,
+            body,
+            Some("application/json"),
+        )
+        .await
+    {
+        Ok((status, ct, _, bytes)) => {
+            let code = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
+            if code.is_success() {
+                st.notify(&tenant.id, "update");
+            }
+            let mut builder = Response::builder().status(code);
+            if let Some(c) = ct {
+                builder = builder.header(header::CONTENT_TYPE, c);
+            }
+            builder
+                .body(axum::body::Body::from(bytes))
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+        }
+        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+fn has_unsafe_path_chars(clean: &str) -> bool {
+    clean.is_empty()
+        || clean.contains('\\')
+        || clean.contains('%')
+        || clean.contains('?')
+        || clean.contains('#')
+        || clean.chars().any(char::is_control)
+        || clean.split('/').any(|seg| seg == "." || seg == "..")
+}
+
 pub fn allowed_kageha_proxy_path(subpath: &str) -> bool {
     let clean = subpath.trim_start_matches('/');
-    if clean.contains("..") || clean.contains('\\') {
+    if has_unsafe_path_chars(clean) {
         return false;
     }
     clean == "mcp"
@@ -888,7 +1414,167 @@ pub fn allowed_kageha_proxy_path(subpath: &str) -> bool {
         || clean.starts_with("models/")
         || clean == "provider-setup"
         || clean.starts_with("provider-setup/")
+        || clean == "email-commands"
+        || clean == "integrations"
         || clean.starts_with("integrations/")
+        || clean == "permissions"
+        || clean == "extensions/skills"
+}
+
+pub fn tenant_integration_base(
+    mode: crate::config::Mode,
+    public_url: &str,
+    tenant_id: &str,
+) -> String {
+    let base = public_url.trim_end_matches('/');
+    if mode == crate::config::Mode::Hub && tenant_id != db::DEFAULT_TENANT {
+        format!("{base}/t/{tenant_id}/api/integrations")
+    } else {
+        format!("{base}/api/integrations")
+    }
+}
+
+pub fn allowed_public_integration_path(method: &Method, subpath: &str) -> bool {
+    let clean = subpath.trim_start_matches('/');
+    if has_unsafe_path_chars(clean) {
+        return false;
+    }
+    let Some((provider, rest)) = clean.split_once('/') else {
+        return false;
+    };
+    matches!(
+        (method, provider, rest),
+        (
+            &Method::GET | &Method::HEAD,
+            "gmail"
+                | "google-calendar"
+                | "google-drive"
+                | "github"
+                | "linkedin"
+                | "twitter"
+                | "instagram"
+                | "meta"
+                | "shopify",
+            "callback",
+        ) | (
+            &Method::GET,
+            "instagram" | "meta",
+            "webhook" | "deletion-status"
+        ) | (
+            &Method::POST,
+            "instagram" | "meta",
+            "webhook" | "deauthorize" | "delete-data"
+        ) | (&Method::POST, "shopify", "webhook")
+    )
+}
+
+pub async fn public_integration_proxy(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    method: Method,
+    uri: Uri,
+    Path(subpath): Path<String>,
+    body: Bytes,
+) -> Response {
+    let tenant_id = uri
+        .query()
+        .and_then(|q| {
+            q.split('&')
+                .filter_map(|p| p.split_once('='))
+                .find(|(k, _)| *k == "tenant")
+                .map(|(_, v)| v.to_string())
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| db::DEFAULT_TENANT.to_string());
+    forward_public_integration(st, headers, method, uri, tenant_id, subpath, body).await
+}
+
+pub async fn public_tenant_integration_proxy(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    method: Method,
+    uri: Uri,
+    Path((tenant_id, subpath)): Path<(String, String)>,
+    body: Bytes,
+) -> Response {
+    forward_public_integration(st, headers, method, uri, tenant_id, subpath, body).await
+}
+
+async fn forward_public_integration(
+    st: AppState,
+    headers: HeaderMap,
+    method: Method,
+    uri: Uri,
+    tenant_id: String,
+    subpath: String,
+    body: Bytes,
+) -> Response {
+    if !allowed_public_integration_path(&method, &subpath) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "Public integration path is not allowlisted" })),
+        )
+            .into_response();
+    }
+    let tenant = {
+        let Ok(conn) = st.db.lock() else {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        };
+        match db::get_tenant(&conn, &tenant_id) {
+            Ok(Some(t)) => t,
+            _ => return StatusCode::NOT_FOUND.into_response(),
+        }
+    };
+    let req_method = match reqwest::Method::from_bytes(method.as_str().as_bytes()) {
+        Ok(m) => m,
+        Err(_) => return StatusCode::METHOD_NOT_ALLOWED.into_response(),
+    };
+    let ct = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok());
+    let mut forwarded_headers = Vec::new();
+    for name in [
+        "x-hub-signature-256",
+        "x-shopify-hmac-sha256",
+        "x-shopify-topic",
+        "x-shopify-shop-domain",
+        "x-shopify-api-version",
+        "x-shopify-webhook-id",
+    ] {
+        if let Some(val) = headers.get(name).and_then(|v| v.to_str().ok()) {
+            forwarded_headers.push((name.to_string(), val.to_string()));
+        }
+    }
+    let kageha = KagehaClient::new(&tenant.kageha_url, &tenant.kageha_token);
+    match kageha
+        .proxy_raw_with_headers(
+            req_method,
+            &format!("integrations/{}", subpath.trim_start_matches('/')),
+            uri.query(),
+            body.to_vec(),
+            ct,
+            &forwarded_headers,
+        )
+        .await
+    {
+        Ok((status, content_type, location, bytes)) => {
+            if status < 400 {
+                st.notify(&tenant.id, "update");
+            }
+            let code = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
+            let mut builder = Response::builder().status(code);
+            if let Some(c) = content_type {
+                builder = builder.header(header::CONTENT_TYPE, c);
+            }
+            if let Some(loc) = location {
+                builder = builder.header(header::LOCATION, loc);
+            }
+            builder
+                .body(axum::body::Body::from(bytes))
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+        }
+        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": e }))).into_response(),
+    }
 }
 
 pub async fn proxy_kageha(
@@ -951,6 +1637,8 @@ pub async fn test_channel(
     let channel = body["channel"].as_str().unwrap_or("");
     let target = body["to"].as_str().unwrap_or("").trim();
     let ping = "Yori test ping — your channel is connected and working.";
+    let mut delivery_status = "sent";
+    let mut delivery_message = format!("Test ping sent via {channel}.");
     let res = match channel {
         "telegram" => {
             let chat = if !target.is_empty() {
@@ -973,7 +1661,14 @@ pub async fn test_channel(
             if target.is_empty() {
                 Err("Specify a phone number or Linq chat_id in `to`".into())
             } else {
-                linq::send(&st.http, &st.cfg.linq, target, ping, &[]).await
+                let linq_cfg = st
+                    .db
+                    .lock()
+                    .map(|conn| db::resolve_linq_config(&conn, &tenant.id, &st.cfg.linq).0)
+                    .unwrap_or_else(|_| st.cfg.linq.clone());
+                linq::send(&st.http, &linq_cfg, target, ping, &[])
+                    .await
+                    .map(|_| ())
             }
         }
         "twilio_sms" => {
@@ -1008,6 +1703,10 @@ pub async fn test_channel(
             } else if st.cfg.mac_messages_local {
                 mac_messages::send_local_applescript(&handle, ping, &[]).await
             } else {
+                delivery_status = "queued";
+                delivery_message =
+                    "Test ping queued in outbox for `yori mac-bridge` delivery (not yet delivered)."
+                        .to_string();
                 let Ok(conn) = st.db.lock() else {
                     return StatusCode::INTERNAL_SERVER_ERROR.into_response();
                 };
@@ -1034,7 +1733,13 @@ pub async fn test_channel(
         _ => Err("Unsupported channel (use telegram, linq, twilio_sms, twilio_whatsapp, whatsapp_qr, or mac_imessage)".into()),
     };
     match res {
-        Ok(()) => Json(json!({ "ok": true, "channel": channel })).into_response(),
+        Ok(()) => Json(json!({
+            "ok": true,
+            "channel": channel,
+            "status": delivery_status,
+            "message": delivery_message,
+        }))
+        .into_response(),
         Err(e) => (
             StatusCode::BAD_REQUEST,
             Json(json!({ "ok": false, "error": e })),

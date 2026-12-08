@@ -9,6 +9,7 @@ use std::time::Duration;
 
 const POLL_INTERVAL_MS: u64 = 450;
 const MAX_POLL_DURATION_SECS: u64 = 180;
+const MAX_BG_POLL_DURATION_SECS: u64 = 900;
 
 pub async fn run_turn(
     db: Db,
@@ -19,6 +20,33 @@ pub async fn run_turn(
     prompt: String,
     media: Vec<Value>,
 ) -> Result<String, String> {
+    // Bridge local/Files-Shelf attachments into Kageha session uploads so Kageha accepts them.
+    let mut kageha_attachments: Vec<Value> = Vec::new();
+    for item in &media {
+        if let Some(token) = item["token"].as_str().filter(|s| !s.is_empty()) {
+            let meta: Option<(String, String, String)> = db.lock().ok().and_then(|conn| {
+                conn.query_row(
+                    "SELECT filename, mime_type, path FROM media_blobs WHERE token=?1 AND tenant_id=?2",
+                    rusqlite::params![token, tenant.id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .ok()
+            });
+            if let Some((filename, mime, path)) = meta {
+                if let Ok(bytes) = tokio::fs::read(&path).await {
+                    if let Ok(pinned) = kageha
+                        .upload_session_file(&thread.kageha_session_id, &filename, &mime, bytes)
+                        .await
+                    {
+                        kageha_attachments.push(json!(pinned));
+                    }
+                }
+            }
+        } else if let Some(path) = item["path"].as_str().or_else(|| item.as_str()) {
+            kageha_attachments.push(json!(path));
+        }
+    }
+
     let personal_context = json!({
         "channel": thread.channel_id,
         "peer_id": thread.peer_id,
@@ -32,7 +60,7 @@ pub async fn run_turn(
             &prompt,
             &cfg.channel_models,
             cfg.media_model.as_deref(),
-            &media,
+            &kageha_attachments,
             Some(personal_context),
         )
         .await?;
@@ -48,7 +76,6 @@ pub async fn run_turn(
             .map_err(|e| e.to_string())?;
     }
 
-    // Fast path: synchronous answer returned directly by /api/chat/send
     if let Some(answer) = send_resp["answer"]
         .as_str()
         .or_else(|| send_resp["reply"].as_str())
@@ -57,11 +84,160 @@ pub async fn run_turn(
         return finish_turn(&db, &cfg, &tenant, &thread, answer, &[]).await;
     }
 
-    // Poll Kageha session events with `include_live=decisions` until terminal or waiting
-    let mut after = send_resp["after_sequence"]
+    let after = send_resp["after_sequence"]
         .as_i64()
         .unwrap_or(thread.last_event_seq);
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(MAX_POLL_DURATION_SECS);
+    poll_until_settled(db, cfg, tenant, kageha, thread, turn_id, after).await
+}
+
+/// Polls Kageha session events with `include_live=decisions` until a turn finishes or pauses
+/// for approval, question (`ask_human`), or browser handoff. Reused after approval/question replies.
+pub async fn poll_until_settled(
+    db: Db,
+    cfg: Arc<Config>,
+    tenant: Tenant,
+    kageha: KagehaClient,
+    thread: ThreadRow,
+    turn_id: Option<String>,
+    after: i64,
+) -> Result<String, String> {
+    match poll_with_budget(
+        &db,
+        &cfg,
+        &tenant,
+        &kageha,
+        &thread,
+        turn_id.as_deref(),
+        after,
+        MAX_POLL_DURATION_SECS,
+    )
+    .await?
+    {
+        PollOutcome::Settled(reply) => Ok(reply),
+        PollOutcome::TimedOut(last_seq) => {
+            let timeout_msg = "Still working on this in the background — check Owner Desk for live progress, and I'll follow up here once it finishes.";
+            {
+                let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
+                let _ = conn.execute(
+                    "UPDATE threads SET last_event_seq=?1 WHERE id=?2",
+                    rusqlite::params![last_seq, thread.id],
+                );
+                let _ = db::record_message(
+                    &conn,
+                    &tenant.id,
+                    &thread.id,
+                    &thread.channel_id,
+                    None,
+                    "out",
+                    timeout_msg,
+                    &[],
+                    None,
+                );
+                let _ = outbound_gate::enqueue_gated(
+                    &conn,
+                    &OutboundRequest {
+                        tenant: &tenant,
+                        channel_id: &thread.channel_id,
+                        peer_id: &thread.peer_id,
+                        thread_id: Some(&thread.id),
+                        category: MessageCategory::Reply,
+                        dedupe_key: None,
+                        body: timeout_msg,
+                        media: &[],
+                        source_due_at: None,
+                        proactive_cap_per_hour: cfg.proactive_cap_per_hour,
+                    },
+                    db::now_ms(),
+                );
+            }
+            tokio::spawn(async move {
+                let bg = poll_with_budget(
+                    &db,
+                    &cfg,
+                    &tenant,
+                    &kageha,
+                    &thread,
+                    turn_id.as_deref(),
+                    last_seq,
+                    MAX_BG_POLL_DURATION_SECS,
+                )
+                .await;
+                let notice = match bg {
+                    Ok(PollOutcome::Settled(_)) => None,
+                    Ok(PollOutcome::TimedOut(final_seq)) => {
+                        if let Ok(conn) = db.lock() {
+                            let _ = conn.execute(
+                                "UPDATE threads SET last_event_seq=?1 WHERE id=?2",
+                                rusqlite::params![final_seq, thread.id],
+                            );
+                        }
+                        Some(
+                            "This background task is still running past the live wait window. Check Owner Desk for its latest status."
+                                .to_string(),
+                        )
+                    }
+                    Err(err) => {
+                        let short: String = err.chars().take(160).collect();
+                        Some(format!(
+                            "Background monitoring hit an error ({short}). Check Owner Desk for details."
+                        ))
+                    }
+                };
+                if let Some(body) = notice {
+                    if let Ok(conn) = db.lock() {
+                        let _ = db::record_message(
+                            &conn,
+                            &tenant.id,
+                            &thread.id,
+                            &thread.channel_id,
+                            None,
+                            "out",
+                            &body,
+                            &[],
+                            None,
+                        );
+                        let _ = outbound_gate::enqueue_gated(
+                            &conn,
+                            &OutboundRequest {
+                                tenant: &tenant,
+                                channel_id: &thread.channel_id,
+                                peer_id: &thread.peer_id,
+                                thread_id: Some(&thread.id),
+                                category: MessageCategory::Reply,
+                                dedupe_key: None,
+                                body: &body,
+                                media: &[],
+                                source_due_at: None,
+                                proactive_cap_per_hour: cfg.proactive_cap_per_hour,
+                            },
+                            db::now_ms(),
+                        );
+                    }
+                }
+            });
+            Ok(timeout_msg.into())
+        }
+    }
+}
+
+enum PollOutcome {
+    Settled(String),
+    TimedOut(i64),
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn poll_with_budget(
+    db: &Db,
+    cfg: &Config,
+    tenant: &Tenant,
+    kageha: &KagehaClient,
+    thread: &ThreadRow,
+    turn_id: Option<&str>,
+    mut after: i64,
+    max_secs: u64,
+) -> Result<PollOutcome, String> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(max_secs);
+    let public_url = db::effective_public_url(tenant, &cfg.public_url);
     let mut final_text = String::new();
     let mut narrative_chunks: Vec<String> = Vec::new();
     let mut error_text: Option<String> = None;
@@ -70,7 +246,7 @@ pub async fn run_turn(
 
     while tokio::time::Instant::now() < deadline {
         let page = kageha
-            .poll_events(&thread.kageha_session_id, turn_id.as_deref(), after, 100)
+            .poll_events(&thread.kageha_session_id, turn_id, after, 100)
             .await?;
 
         if let Some(next_after) = page["next_after"].as_i64() {
@@ -91,18 +267,36 @@ pub async fn run_turn(
                     "done" | "assistant_message" | "answer" | "final" | "turn_completed" => {
                         if kind == "done" {
                             saw_done_event = true;
+                            if let Some(cause) = payload["failure_cause"]
+                                .as_str()
+                                .filter(|s| !s.trim().is_empty())
+                            {
+                                error_text = Some(cause.to_string());
+                            }
+                            for key in ["turn_artifacts", "artifacts"] {
+                                if let Some(arr) = payload[key].as_array() {
+                                    for item in arr {
+                                        if let Some(p) =
+                                            item.as_str().or_else(|| item["path"].as_str())
+                                        {
+                                            let name = p.rsplit('/').next().unwrap_or("artifact");
+                                            attachments.push(json!({ "path": p, "name": name }));
+                                        }
+                                    }
+                                }
+                            }
                         }
-                        if let Some(text) = payload["answer"]
+                        if let Some(text) = payload["message"]
                             .as_str()
+                            .or_else(|| payload["answer"].as_str())
                             .or_else(|| payload["content"].as_str())
                             .or_else(|| payload["text"].as_str())
                             .or_else(|| ev["answer"].as_str())
                             .or_else(|| ev["content"].as_str())
                             .or_else(|| ev["text"].as_str())
+                            .filter(|s| !s.trim().is_empty())
                         {
-                            if !text.trim().is_empty() {
-                                final_text = text.to_string();
-                            }
+                            final_text = text.to_string();
                         }
                     }
                     "assistant_narrative" => {
@@ -122,6 +316,11 @@ pub async fn run_turn(
                         }
                     }
                     "ask_human" | "question" => {
+                        let qid = payload["approval_id"]
+                            .as_str()
+                            .or_else(|| payload["question_id"].as_str())
+                            .or_else(|| payload["id"].as_str())
+                            .unwrap_or("pending");
                         let q = payload["question"]
                             .as_str()
                             .or_else(|| payload["prompt"].as_str())
@@ -129,41 +328,26 @@ pub async fn run_turn(
                             .or_else(|| ev["question"].as_str())
                             .unwrap_or("I need a quick answer to continue.");
                         let link = desk_link(
-                            &cfg.public_url,
+                            &public_url,
                             &thread.kageha_session_id,
-                            turn_id.as_deref(),
+                            turn_id,
                             "question",
                             None,
                         );
                         let body = format!("{q}\n\nReply here or open Owner Desk: {link}");
-                        {
-                            let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
-                            db::update_thread_state(
-                                &conn,
-                                &thread.id,
-                                "waiting",
-                                Some("question"),
-                                turn_id.as_deref(),
-                            )
-                            .map_err(|e| e.to_string())?;
-                            let _ = outbound_gate::enqueue_gated(
-                                &conn,
-                                &OutboundRequest {
-                                    tenant: &tenant,
-                                    channel_id: &thread.channel_id,
-                                    peer_id: &thread.peer_id,
-                                    thread_id: Some(&thread.id),
-                                    category: MessageCategory::Question,
-                                    dedupe_key: Some(&format!("q:{}:{}", thread.id, after)),
-                                    body: &body,
-                                    media: &[],
-                                    source_due_at: None,
-                                    proactive_cap_per_hour: cfg.proactive_cap_per_hour,
-                                },
-                                db::now_ms(),
-                            );
-                        }
-                        return Ok(body);
+                        return emit_waiting(
+                            db,
+                            cfg,
+                            tenant,
+                            thread,
+                            turn_id,
+                            after,
+                            &format!("question:{qid}"),
+                            MessageCategory::Question,
+                            &format!("q:{qid}"),
+                            &body,
+                        )
+                        .map(PollOutcome::Settled);
                     }
                     "deliverable" | "attachment" => {
                         if let Some(path) = payload["path"]
@@ -183,138 +367,145 @@ pub async fn run_turn(
             }
         }
 
-        // Inspect live decisions (approvals + browser handoffs)
+        // Inspect live decisions (approvals, ask_human questions, and browser handoffs)
         let live = &page["live"];
         if let Some(pending) = live.get("pending_approval").filter(|v| v.is_object()) {
-            let aid = pending["id"].as_str().unwrap_or("pending").to_string();
+            let aid = pending["approval_id"]
+                .as_str()
+                .or_else(|| pending["id"].as_str())
+                .unwrap_or("pending");
+            let is_question =
+                pending["action"].as_str() == Some("ask_human") || aid.starts_with("question-");
+            if is_question {
+                let q = pending["question"]
+                    .as_str()
+                    .or_else(|| pending["detail"].as_str())
+                    .unwrap_or("I need a quick answer to continue.");
+                let opts = pending["options"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|o| o.as_str().or_else(|| o["label"].as_str()))
+                            .collect::<Vec<_>>()
+                    })
+                    .filter(|v| !v.is_empty())
+                    .map(|v| format!("\nOptions: {}", v.join(" · ")))
+                    .unwrap_or_default();
+                let link = desk_link(
+                    &public_url,
+                    &thread.kageha_session_id,
+                    turn_id,
+                    "question",
+                    None,
+                );
+                let body = format!("{q}{opts}\n\nReply here or open Owner Desk: {link}");
+                return emit_waiting(
+                    db,
+                    cfg,
+                    tenant,
+                    thread,
+                    turn_id,
+                    after,
+                    &format!("question:{aid}"),
+                    MessageCategory::Question,
+                    &format!("q:{aid}"),
+                    &body,
+                )
+                .map(PollOutcome::Settled);
+            }
             let detail = pending["detail"]
                 .as_str()
                 .or_else(|| pending["action"].as_str())
                 .unwrap_or("Action requires your approval");
             let link = desk_link(
-                &cfg.public_url,
+                &public_url,
                 &thread.kageha_session_id,
-                turn_id.as_deref(),
+                turn_id,
                 "approval",
                 None,
             );
             let body = format!(
                 "Approval needed: {detail}\nReply \"approve\" or \"deny\", or review in Owner Desk: {link}"
             );
-            let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
-            db::update_thread_state(
-                &conn,
-                &thread.id,
-                "waiting",
-                Some(&format!("approval:{aid}")),
-                turn_id.as_deref(),
+            return emit_waiting(
+                db,
+                cfg,
+                tenant,
+                thread,
+                turn_id,
+                after,
+                &format!("approval:{aid}"),
+                MessageCategory::Approval,
+                &format!("approval:{aid}"),
+                &body,
             )
-            .map_err(|e| e.to_string())?;
-            let _ = outbound_gate::enqueue_gated(
-                &conn,
-                &OutboundRequest {
-                    tenant: &tenant,
-                    channel_id: &thread.channel_id,
-                    peer_id: &thread.peer_id,
-                    thread_id: Some(&thread.id),
-                    category: MessageCategory::Approval,
-                    dedupe_key: Some(&format!("approval:{aid}")),
-                    body: &body,
-                    media: &[],
-                    source_due_at: None,
-                    proactive_cap_per_hour: cfg.proactive_cap_per_hour,
-                },
-                db::now_ms(),
+            .map(PollOutcome::Settled);
+        }
+
+        if let Some(first) = live
+            .get("browser_handoffs")
+            .and_then(|v| v.as_array())
+            .and_then(|a| a.first())
+        {
+            let reason = first["reason"]
+                .as_str()
+                .or_else(|| first["summary"].as_str())
+                .unwrap_or("Sign-in or verification is needed in the browser.");
+            let link = desk_link(
+                &public_url,
+                &thread.kageha_session_id,
+                turn_id,
+                "browser",
+                Some("browser"),
             );
-            return Ok(body);
+            let body = format!("Browser handoff needed: {reason}\nOpen Owner Desk: {link}");
+            return emit_waiting(
+                db,
+                cfg,
+                tenant,
+                thread,
+                turn_id,
+                after,
+                "browser_handoff",
+                MessageCategory::Question,
+                &format!("handoff:{}:{after}", thread.id),
+                &body,
+            )
+            .map(PollOutcome::Settled);
         }
 
-        if let Some(handoffs) = live.get("browser_handoffs").and_then(|v| v.as_array()) {
-            if let Some(first) = handoffs.first() {
-                let reason = first["reason"]
-                    .as_str()
-                    .or_else(|| first["summary"].as_str())
-                    .unwrap_or("Sign-in or verification is needed in the browser.");
-                let link = desk_link(
-                    &cfg.public_url,
-                    &thread.kageha_session_id,
-                    turn_id.as_deref(),
-                    "browser",
-                    Some("browser"),
-                );
-                let body = format!("Browser handoff needed: {reason}\nOpen Owner Desk: {link}");
-                let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
-                db::update_thread_state(
-                    &conn,
-                    &thread.id,
-                    "waiting",
-                    Some("browser_handoff"),
-                    turn_id.as_deref(),
-                )
-                .map_err(|e| e.to_string())?;
-                let _ = outbound_gate::enqueue_gated(
-                    &conn,
-                    &OutboundRequest {
-                        tenant: &tenant,
-                        channel_id: &thread.channel_id,
-                        peer_id: &thread.peer_id,
-                        thread_id: Some(&thread.id),
-                        category: MessageCategory::Question,
-                        dedupe_key: Some(&format!("handoff:{}:{}", thread.id, after)),
-                        body: &body,
-                        media: &[],
-                        source_due_at: None,
-                        proactive_cap_per_hour: cfg.proactive_cap_per_hour,
-                    },
-                    db::now_ms(),
-                );
-                return Ok(body);
-            }
-        }
-
-        // Check if turn entered `input_wait` (ask_human question on `native_status == "unverified"`)
-        if let Some(wait) = page["turn"].get("input_wait").filter(|v| v.is_object()) {
+        // Only trigger input_wait when Kageha explicitly reports state == "waiting"
+        if let Some(wait) = page["turn"]
+            .get("input_wait")
+            .filter(|v| v.is_object() && v["state"].as_str() == Some("waiting"))
+        {
             let q = wait["question"]
                 .as_str()
                 .or_else(|| wait["prompt"].as_str())
                 .unwrap_or("I need a quick answer to continue.");
             let link = desk_link(
-                &cfg.public_url,
+                &public_url,
                 &thread.kageha_session_id,
-                turn_id.as_deref(),
+                turn_id,
                 "question",
                 None,
             );
             let body = format!("{q}\n\nReply here or open Owner Desk: {link}");
-            let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
-            db::update_thread_state(
-                &conn,
-                &thread.id,
-                "waiting",
-                Some("question"),
-                turn_id.as_deref(),
+            return emit_waiting(
+                db,
+                cfg,
+                tenant,
+                thread,
+                turn_id,
+                after,
+                "question:pending",
+                MessageCategory::Question,
+                &format!("wait:{}:{after}", thread.id),
+                &body,
             )
-            .map_err(|e| e.to_string())?;
-            let _ = outbound_gate::enqueue_gated(
-                &conn,
-                &OutboundRequest {
-                    tenant: &tenant,
-                    channel_id: &thread.channel_id,
-                    peer_id: &thread.peer_id,
-                    thread_id: Some(&thread.id),
-                    category: MessageCategory::Question,
-                    dedupe_key: Some(&format!("wait:{}:{}", thread.id, after)),
-                    body: &body,
-                    media: &[],
-                    source_due_at: None,
-                    proactive_cap_per_hour: cfg.proactive_cap_per_hour,
-                },
-                db::now_ms(),
-            );
-            return Ok(body);
+            .map(PollOutcome::Settled);
         }
 
-        // Detect clean terminal state (supports both `page["turn"]["running"]` and `page["running"]`)
         let running = page["turn"]["running"]
             .as_bool()
             .or_else(|| page["running"].as_bool())
@@ -338,7 +529,8 @@ pub async fn run_turn(
             )
             || matches!(
                 status,
-                "completed"
+                "success"
+                    | "completed"
                     | "done"
                     | "interrupted"
                     | "cancelled"
@@ -361,7 +553,8 @@ pub async fn run_turn(
                     .unwrap_or_else(|| match native_status {
                         "cancelled" | "interrupted" => "Stopped as requested.".into(),
                         "waiting_for_unlock" => {
-                            "Kageha is waiting for credential vault unlock in Owner Desk.".into()
+                            "Kageha is waiting for credential vault unlock in Owner Desk -> Models."
+                                .into()
                         }
                         "failed" | "error" => {
                             "That run hit an error. Check Owner Desk for details.".into()
@@ -376,31 +569,65 @@ pub async fn run_turn(
                     rusqlite::params![after, thread.id],
                 );
             }
-            return finish_turn(&db, &cfg, &tenant, &thread, &final_text, &attachments).await;
+            return finish_turn(db, cfg, tenant, thread, &final_text, &attachments)
+                .await
+                .map(PollOutcome::Settled);
         }
 
         tokio::time::sleep(Duration::from_millis(POLL_INTERVAL_MS)).await;
     }
 
-    let timeout_msg = "Still working on this in the background — I'll send an update when it finishes, or you can check Owner Desk.";
+    Ok(PollOutcome::TimedOut(after))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_waiting(
+    db: &Db,
+    cfg: &Config,
+    tenant: &Tenant,
+    thread: &ThreadRow,
+    turn_id: Option<&str>,
+    after: i64,
+    waiting_for: &str,
+    category: MessageCategory,
+    dedupe_key: &str,
+    body: &str,
+) -> Result<String, String> {
     let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
+    db::update_thread_state(&conn, &thread.id, "waiting", Some(waiting_for), turn_id)
+        .map_err(|e| e.to_string())?;
+    let _ = conn.execute(
+        "UPDATE threads SET last_event_seq=?1 WHERE id=?2",
+        rusqlite::params![after, thread.id],
+    );
+    let _ = db::record_message(
+        &conn,
+        &tenant.id,
+        &thread.id,
+        &thread.channel_id,
+        None,
+        "out",
+        body,
+        &[],
+        None,
+    );
     let _ = outbound_gate::enqueue_gated(
         &conn,
         &OutboundRequest {
-            tenant: &tenant,
+            tenant,
             channel_id: &thread.channel_id,
             peer_id: &thread.peer_id,
             thread_id: Some(&thread.id),
-            category: MessageCategory::Reply,
-            dedupe_key: None,
-            body: timeout_msg,
+            category,
+            dedupe_key: Some(dedupe_key),
+            body,
             media: &[],
             source_due_at: None,
             proactive_cap_per_hour: cfg.proactive_cap_per_hour,
         },
         db::now_ms(),
     );
-    Ok(timeout_msg.into())
+    Ok(body.to_string())
 }
 
 async fn finish_turn(

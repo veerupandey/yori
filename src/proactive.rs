@@ -488,67 +488,85 @@ async fn poll_kageha_schedules(db: &Db, cfg: &Config) {
     };
     for tenant in tenants {
         let client = KagehaClient::new(&tenant.kageha_url, &tenant.kageha_token);
-        let Ok(resp) = client.list_schedules().await else {
+        let Ok(resp) = client.list_notifications().await else {
             continue;
         };
-        let Some(items) = resp["schedules"].as_array().or_else(|| resp.as_array()) else {
+        let Some(items) = resp["notifications"]
+            .as_array()
+            .or_else(|| resp["items"].as_array())
+            .or_else(|| resp.as_array())
+        else {
             continue;
         };
-        let Ok(conn) = db.lock() else {
-            continue;
-        };
-        let Ok(Some((channel_id, peer_id))) = primary_peer(&conn, &tenant) else {
-            continue;
-        };
-        let now = db::now_ms();
-        for item in items {
-            let sid = item["id"].as_str().unwrap_or("");
-            let last_run = item["last_run_at"]
-                .as_i64()
-                .or_else(|| item["due_ms"].as_i64());
-            let summary = item["last_result"]
-                .as_str()
-                .or_else(|| item["last_summary"].as_str());
-            let (Some(due_at), Some(text)) = (last_run, summary) else {
+        let mut to_mark_read: Vec<String> = Vec::new();
+        {
+            let Ok(conn) = db.lock() else {
                 continue;
             };
-            if sid.is_empty() || text.trim().is_empty() {
+            let Ok(Some((channel_id, peer_id))) = primary_peer(&conn, &tenant) else {
                 continue;
+            };
+            let now = db::now_ms();
+            for item in items {
+                if item["read"].as_bool() == Some(true) || item["read_at"].is_i64() {
+                    continue;
+                }
+                let nid = item["id"].as_str().unwrap_or("");
+                let summary = item["summary"]
+                    .as_str()
+                    .or_else(|| item["body"].as_str())
+                    .or_else(|| item["message"].as_str())
+                    .unwrap_or("")
+                    .trim();
+                if nid.is_empty() || summary.is_empty() {
+                    continue;
+                }
+                let due_at = item["created_at"]
+                    .as_i64()
+                    .or_else(|| item["scheduled_for"].as_i64())
+                    .unwrap_or(now);
+                let already: bool = conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM schedule_deliveries WHERE tenant_id=?1 AND schedule_id=?2 AND due_at=?3)",
+                        params![tenant.id, nid, due_at],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(true);
+                if already {
+                    continue;
+                }
+                let title = item["title"]
+                    .as_str()
+                    .or_else(|| item["job_name"].as_str())
+                    .unwrap_or("Scheduled check");
+                let body = format!("{title}:\n{summary}");
+                let dedupe = format!("notif:{}:{}:{}", tenant.id, nid, due_at);
+                let _ = outbound_gate::enqueue_gated(
+                    &conn,
+                    &OutboundRequest {
+                        tenant: &tenant,
+                        channel_id: &channel_id,
+                        peer_id: &peer_id,
+                        thread_id: None,
+                        category: MessageCategory::Digest,
+                        dedupe_key: Some(&dedupe),
+                        body: &body,
+                        media: &[],
+                        source_due_at: Some(due_at),
+                        proactive_cap_per_hour: cfg.proactive_cap_per_hour,
+                    },
+                    now,
+                );
+                let _ = conn.execute(
+                    "INSERT OR IGNORE INTO schedule_deliveries(tenant_id, schedule_id, due_at, delivered_at)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![tenant.id, nid, due_at, now],
+                );
+                to_mark_read.push(nid.to_string());
             }
-            let already: bool = conn
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM schedule_deliveries WHERE tenant_id=?1 AND schedule_id=?2 AND due_at=?3)",
-                    params![tenant.id, sid, due_at],
-                    |r| r.get(0),
-                )
-                .unwrap_or(true);
-            if already {
-                continue;
-            }
-            let name = item["name"].as_str().unwrap_or("Scheduled check");
-            let body = format!("{name}:\n{}", text.trim());
-            let dedupe = format!("sched:{}:{}:{}", tenant.id, sid, due_at);
-            let _ = outbound_gate::enqueue_gated(
-                &conn,
-                &OutboundRequest {
-                    tenant: &tenant,
-                    channel_id: &channel_id,
-                    peer_id: &peer_id,
-                    thread_id: None,
-                    category: MessageCategory::Digest,
-                    dedupe_key: Some(&dedupe),
-                    body: &body,
-                    media: &[],
-                    source_due_at: Some(due_at),
-                    proactive_cap_per_hour: cfg.proactive_cap_per_hour,
-                },
-                now,
-            );
-            let _ = conn.execute(
-                "INSERT OR IGNORE INTO schedule_deliveries(tenant_id, schedule_id, due_at, delivered_at)
-                 VALUES (?1, ?2, ?3, ?4)",
-                params![tenant.id, sid, due_at, now],
-            );
+        }
+        for nid in to_mark_read {
+            let _ = client.mark_notification_read(&nid).await;
         }
     }
 }

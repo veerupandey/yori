@@ -3,13 +3,56 @@ use crate::config::LinqConfig;
 use crate::db::now_ms;
 use serde_json::{json, Value};
 
-pub fn parse_webhook(payload: &Value, tenant_id: &str) -> Option<InboundMessage> {
-    let data = payload.get("data").unwrap_or(payload);
-    let peer_id = data["chat_id"]
+#[derive(Debug, Clone)]
+pub enum LinqWebhookOutcome {
+    Ignored,
+    PendingSender {
+        sender: String,
+        chat_id: Option<String>,
+        preview: String,
+    },
+    Accepted(InboundMessage),
+}
+
+pub fn parse_webhook(
+    payload: &Value,
+    tenant_id: &str,
+    allowed_senders: &[String],
+) -> LinqWebhookOutcome {
+    // Only accept inbound messages; ignore sent echoes, delivery/read receipts, reactions, and typing events.
+    if let Some(ev) = payload["event_type"]
         .as_str()
-        .or_else(|| data["from"].as_str())
-        .or_else(|| data["sender_handle"]["handle"].as_str())?
-        .to_string();
+        .or_else(|| payload["type"].as_str())
+    {
+        if !ev.eq_ignore_ascii_case("message.received") {
+            return LinqWebhookOutcome::Ignored;
+        }
+    }
+
+    let data = payload.get("data").unwrap_or(payload);
+    if data["direction"]
+        .as_str()
+        .is_some_and(|d| d.eq_ignore_ascii_case("outbound"))
+        || data["from_me"].as_bool() == Some(true)
+        || data["is_from_me"].as_bool() == Some(true)
+    {
+        return LinqWebhookOutcome::Ignored;
+    }
+
+    let chat_id = data["chat_id"]
+        .as_str()
+        .or_else(|| data["chat"]["id"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let sender_handle = data["from"]
+        .as_str()
+        .or_else(|| data["sender_handle"]["handle"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let Some(peer_id) = chat_id.or(sender_handle).map(str::to_string) else {
+        return LinqWebhookOutcome::Ignored;
+    };
+    let sender_identity = sender_handle.unwrap_or(&peer_id).to_string();
 
     let mut text = data["text"]
         .as_str()
@@ -45,7 +88,27 @@ pub fn parse_webhook(payload: &Value, tenant_id: &str) -> Option<InboundMessage>
     }
 
     if text.is_empty() && media.is_empty() {
-        return None;
+        return LinqWebhookOutcome::Ignored;
+    }
+
+    let is_allowed = allowed_senders.iter().any(|allowed| {
+        let a = allowed.trim();
+        a == "*"
+            || a.eq_ignore_ascii_case(&sender_identity)
+            || a.eq_ignore_ascii_case(&peer_id)
+            || chat_id.is_some_and(|c| a.eq_ignore_ascii_case(c))
+    });
+    if !is_allowed {
+        let preview = if text.is_empty() {
+            format!("[{} attachment(s)]", media.len())
+        } else {
+            text.chars().take(120).collect()
+        };
+        return LinqWebhookOutcome::PendingSender {
+            sender: sender_identity,
+            chat_id: chat_id.map(str::to_string),
+            preview,
+        };
     }
 
     let external_msg_id = data["id"]
@@ -57,7 +120,7 @@ pub fn parse_webhook(payload: &Value, tenant_id: &str) -> Option<InboundMessage>
         .or_else(|| data["reply_to_id"].as_str())
         .map(str::to_string);
 
-    Some(InboundMessage {
+    LinqWebhookOutcome::Accepted(InboundMessage {
         tenant_id: tenant_id.to_string(),
         channel_id: "linq".into(),
         peer_id,
@@ -69,13 +132,45 @@ pub fn parse_webhook(payload: &Value, tenant_id: &str) -> Option<InboundMessage>
     })
 }
 
+pub fn is_linq_chat_id(peer_id: &str) -> bool {
+    let p = peer_id.trim();
+    if p.starts_with("chat_") {
+        return true;
+    }
+    if p.is_empty() || p.contains('@') || p.starts_with('+') {
+        return false;
+    }
+    // Formatted phone numbers like "555-123-4567" or "(555) 123-4567" contain only digits/separators.
+    let has_alpha = p.chars().any(|c| c.is_ascii_alphabetic());
+    has_alpha && p.contains('-')
+}
+
+fn normalize_phone_or_handle(peer_id: &str) -> String {
+    let p = peer_id.trim();
+    if p.contains('@') {
+        return p.to_string();
+    }
+    // Strip visual phone formatting (-, spaces, parens) while preserving leading '+' and digits.
+    let cleaned: String = p
+        .chars()
+        .enumerate()
+        .filter(|&(idx, c)| c.is_ascii_digit() || (idx == 0 && c == '+'))
+        .map(|(_, c)| c)
+        .collect();
+    if cleaned.len() >= 7 {
+        cleaned
+    } else {
+        p.to_string()
+    }
+}
+
 pub async fn send(
     http: &reqwest::Client,
     cfg: &LinqConfig,
     peer_id: &str,
     body: &str,
     media: &[Value],
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     let token = cfg
         .api_token
         .as_deref()
@@ -91,20 +186,21 @@ pub async fn send(
         }
     }
     if parts.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
 
-    let endpoint = if peer_id.starts_with("chat_") || peer_id.contains('-') {
-        format!("{}/chats/{peer_id}/messages", cfg.api_base)
+    let use_existing_chat = is_linq_chat_id(peer_id);
+    let endpoint = if use_existing_chat {
+        format!("{}/chats/{}/messages", cfg.api_base, peer_id.trim())
     } else {
         format!("{}/chats", cfg.api_base)
     };
 
-    let payload = if endpoint.ends_with("/messages") {
+    let payload = if use_existing_chat {
         json!({ "message": { "parts": parts } })
     } else {
         let mut p = json!({
-            "to": [peer_id],
+            "to": [normalize_phone_or_handle(peer_id)],
             "message": { "parts": parts }
         });
         if let Some(from) = cfg.from_number.as_deref() {
@@ -123,7 +219,15 @@ pub async fn send(
             .send()
             .await;
         match res {
-            Ok(r) if r.status().is_success() => return Ok(()),
+            Ok(r) if r.status().is_success() => {
+                let resp_json: Value = r.json().await.unwrap_or(Value::Null);
+                let msg_id = resp_json["message"]["id"]
+                    .as_str()
+                    .or_else(|| resp_json["data"]["id"].as_str())
+                    .or_else(|| resp_json["id"].as_str())
+                    .map(str::to_string);
+                return Ok(msg_id);
+            }
             Ok(r) => {
                 let status = r.status();
                 let txt = r.text().await.unwrap_or_default();
@@ -164,4 +268,45 @@ pub async fn send_tapback(
         return Err(format!("Linq tapback HTTP {}", res.status()));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn distinguishes_linq_chat_ids_from_formatted_phone_numbers() {
+        assert!(is_linq_chat_id("chat_abc123"));
+        assert!(is_linq_chat_id("550e8400-e29b-41d4-a716-446655440000"));
+        assert!(!is_linq_chat_id("+1-555-999-8888"));
+        assert!(!is_linq_chat_id("+15559998888"));
+        assert!(!is_linq_chat_id("555-999-8888"));
+        assert!(!is_linq_chat_id("(555) 999-8888"));
+        assert!(!is_linq_chat_id("owner@icloud.com"));
+        assert_eq!(normalize_phone_or_handle("+1-555-999-8888"), "+15559998888");
+        assert_eq!(
+            normalize_phone_or_handle("owner@icloud.com"),
+            "owner@icloud.com"
+        );
+    }
+
+    #[test]
+    fn parses_nested_chat_id_fallback() {
+        let payload = json!({
+            "event_type": "message.received",
+            "data": {
+                "id": "m_nested",
+                "chat": { "id": "chat_nested_1" },
+                "from": "+15559998888",
+                "text": "hello"
+            }
+        });
+        match parse_webhook(&payload, "default", &["+15559998888".into()]) {
+            LinqWebhookOutcome::Accepted(msg) => {
+                assert_eq!(msg.peer_id, "chat_nested_1");
+                assert_eq!(msg.text, "hello");
+            }
+            other => panic!("expected Accepted, got {other:?}"),
+        }
+    }
 }

@@ -45,6 +45,7 @@ export interface Overview {
     quiet_end: number;
     digest_hour: number | null;
     kageha_url: string;
+    public_url?: string;
   };
   mode: "local" | "hub";
   threads: Thread[];
@@ -63,10 +64,11 @@ export interface OwnerProfile {
 }
 
 export async function api<T = any>(path: string, init?: RequestInit): Promise<T> {
+  const { headers, ...rest } = init || {};
   const res = await fetch(path, {
     credentials: "include",
-    headers: { "content-type": "application/json", ...(init?.headers || {}) },
-    ...init,
+    ...rest,
+    headers: { "content-type": "application/json", ...(headers || {}) },
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {

@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::env;
 use std::path::PathBuf;
 
@@ -34,6 +35,15 @@ pub struct Config {
     pub telegram: TelegramConfig,
     pub twilio: TwilioConfig,
     pub whatsapp_qr: WhatsappQrConfig,
+    pub oauth_defaults: HashMap<String, OAuthAppDefault>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct OAuthAppDefault {
+    pub client_id: String,
+    pub client_secret: String,
+    pub config_id: Option<String>,
+    pub webhook_verify_token: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -42,6 +52,7 @@ pub struct LinqConfig {
     pub api_token: Option<String>,
     pub webhook_secret: Option<String>,
     pub from_number: Option<String>,
+    pub allowed_senders: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -127,6 +138,15 @@ impl Config {
             api_token: non_empty_env("LINQ_API_TOKEN"),
             webhook_secret: non_empty_env("LINQ_WEBHOOK_SECRET"),
             from_number: non_empty_env("LINQ_FROM_NUMBER"),
+            allowed_senders: env::var("LINQ_ALLOWED_SENDERS")
+                .ok()
+                .map(|s| {
+                    s.split(',')
+                        .map(|v| v.trim().to_string())
+                        .filter(|v| !v.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default(),
         };
 
         let telegram = TelegramConfig {
@@ -188,6 +208,7 @@ impl Config {
             telegram,
             twilio,
             whatsapp_qr,
+            oauth_defaults: load_oauth_defaults(),
         }
     }
 
@@ -318,6 +339,7 @@ pub fn discover_kageha_bin() -> Option<PathBuf> {
     let mut candidates = Vec::new();
     if let Ok(home) = env::var("HOME") {
         let h = PathBuf::from(&home);
+        candidates.push(h.join(".yori/kageha/bin/kageha-loop"));
         candidates.push(h.join(".yori/bin/kageha-loop"));
         candidates.push(h.join(".local/bin/kageha-loop"));
         candidates.push(h.join(".cargo/bin/kageha-loop"));
@@ -335,22 +357,69 @@ pub fn discover_kageha_bin() -> Option<PathBuf> {
 }
 
 pub fn discover_kageha_resources(bin: &std::path::Path) -> Option<PathBuf> {
-    let mut dir = bin.parent();
+    let resolved = std::fs::canonicalize(bin).unwrap_or_else(|_| bin.to_path_buf());
+    let mut dir = resolved.parent();
     for _ in 0..4 {
         let Some(d) = dir else { break };
-        let res = d.join("resources");
-        if res.join("skills").is_dir() {
-            return Some(res);
+        for rel in ["resources", "share/kageha"] {
+            let res = d.join(rel);
+            if res.join("skills").is_dir() {
+                return Some(res);
+            }
         }
         dir = d.parent();
     }
     if let Ok(home) = env::var("HOME") {
-        let h = PathBuf::from(home).join(".yori/resources");
-        if h.join("skills").is_dir() {
-            return Some(h);
+        let base = PathBuf::from(home).join(".yori");
+        for candidate in [base.join("kageha/share/kageha"), base.join("resources")] {
+            if candidate.join("skills").is_dir() {
+                return Some(candidate);
+            }
         }
     }
     None
+}
+
+fn load_oauth_defaults() -> HashMap<String, OAuthAppDefault> {
+    let mut map = HashMap::new();
+    let shared_google = non_empty_env("YORI_OAUTH_GOOGLE_CLIENT_ID")
+        .zip(non_empty_env("YORI_OAUTH_GOOGLE_CLIENT_SECRET"))
+        .map(|(client_id, client_secret)| OAuthAppDefault {
+            client_id,
+            client_secret,
+            config_id: None,
+            webhook_verify_token: None,
+        });
+    for (provider, env_prefix) in [
+        ("gmail", "YORI_OAUTH_GMAIL"),
+        ("google-calendar", "YORI_OAUTH_GOOGLE_CALENDAR"),
+        ("google-drive", "YORI_OAUTH_GOOGLE_DRIVE"),
+        ("instagram", "YORI_OAUTH_INSTAGRAM"),
+        ("meta", "YORI_OAUTH_META"),
+        ("shopify", "YORI_OAUTH_SHOPIFY"),
+        ("github", "YORI_OAUTH_GITHUB"),
+        ("linkedin", "YORI_OAUTH_LINKEDIN"),
+        ("twitter", "YORI_OAUTH_TWITTER"),
+    ] {
+        let cid = non_empty_env(&format!("{env_prefix}_CLIENT_ID"));
+        let csec = non_empty_env(&format!("{env_prefix}_CLIENT_SECRET"));
+        if let (Some(client_id), Some(client_secret)) = (cid, csec) {
+            map.insert(
+                provider.to_string(),
+                OAuthAppDefault {
+                    client_id,
+                    client_secret,
+                    config_id: non_empty_env(&format!("{env_prefix}_CONFIG_ID")),
+                    webhook_verify_token: non_empty_env(&format!("{env_prefix}_VERIFY_TOKEN")),
+                },
+            );
+        } else if matches!(provider, "gmail" | "google-calendar" | "google-drive") {
+            if let Some(ref g) = shared_google {
+                map.insert(provider.to_string(), g.clone());
+            }
+        }
+    }
+    map
 }
 
 fn is_executable_file(path: &std::path::Path) -> bool {

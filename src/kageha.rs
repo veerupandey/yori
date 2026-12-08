@@ -13,8 +13,18 @@ pub struct KagehaClient {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DecideResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
     pub status: String,
     pub value: Option<Value>,
+}
+
+#[allow(dead_code)]
+impl DecideResponse {
+    pub fn is_ok(&self) -> bool {
+        self.ok || self.status == "ok"
+    }
 }
 
 impl KagehaClient {
@@ -167,7 +177,11 @@ impl KagehaClient {
         decision: &str,
         session_id: Option<&str>,
     ) -> Result<Value, String> {
-        let mut payload = json!({ "id": approval_id, "decision": decision });
+        let mut payload = json!({
+            "approval_id": approval_id,
+            "approved": decision == "approve",
+            "scope": "once",
+        });
         if let Some(sid) = session_id {
             payload["session_id"] = json!(sid);
         }
@@ -177,10 +191,86 @@ impl KagehaClient {
             .send()
             .await
             .map_err(|e| format!("submit_approval failed: {e}"))?;
-        if !res.status().is_success() {
-            return Err(format!("submit_approval HTTP {}", res.status()));
+        let status = res.status();
+        let body: Value = res.json().await.unwrap_or_else(|_| json!({}));
+        if !status.is_success() {
+            return Err(body["error"]
+                .as_str()
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("submit_approval HTTP {status}")));
         }
-        res.json::<Value>().await.map_err(|e| e.to_string())
+        Ok(body)
+    }
+
+    #[allow(dead_code)]
+    pub async fn answer_question(
+        &self,
+        session_id: &str,
+        question_id: &str,
+        answer: Option<&str>,
+        skip: bool,
+    ) -> Result<Value, String> {
+        let payload = if skip {
+            json!({ "skip": true })
+        } else {
+            json!({ "answer": answer.unwrap_or("") })
+        };
+        let res = self
+            .auth(self.http.post(format!(
+                "{}/api/sessions/{session_id}/questions/{question_id}",
+                self.base_url
+            )))
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|e| format!("answer_question failed: {e}"))?;
+        let status = res.status();
+        let body: Value = res.json().await.unwrap_or_else(|_| json!({}));
+        if !status.is_success() {
+            return Err(body["error"]
+                .as_str()
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("answer_question HTTP {status}")));
+        }
+        Ok(body)
+    }
+
+    pub async fn upload_session_file(
+        &self,
+        session_id: &str,
+        filename: &str,
+        mime: &str,
+        bytes: Vec<u8>,
+    ) -> Result<String, String> {
+        let part = reqwest::multipart::Part::bytes(bytes)
+            .file_name(filename.to_string())
+            .mime_str(mime)
+            .unwrap_or_else(|_| {
+                reqwest::multipart::Part::bytes(Vec::new()).file_name(filename.to_string())
+            });
+        let form = reqwest::multipart::Form::new().part("file", part);
+        let res = self
+            .auth(self.http.post(format!(
+                "{}/api/sessions/{session_id}/upload",
+                self.base_url
+            )))
+            .multipart(form)
+            .send()
+            .await
+            .map_err(|e| format!("upload_session_file failed: {e}"))?;
+        let status = res.status();
+        let body: Value = res.json().await.unwrap_or_else(|_| json!({}));
+        if !status.is_success() {
+            return Err(body["error"]
+                .as_str()
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("upload_session_file HTTP {status}")));
+        }
+        body["path"]
+            .as_str()
+            .or_else(|| body["file"]["path"].as_str())
+            .map(str::to_string)
+            .ok_or_else(|| "Missing path in Kageha upload response".into())
     }
 
     pub async fn decide(
@@ -217,7 +307,7 @@ impl KagehaClient {
             .map_err(|e| e.to_string())
     }
 
-    async fn get_json(&self, path: &str, timeout_secs: u64) -> Result<Value, String> {
+    pub async fn get_json(&self, path: &str, timeout_secs: u64) -> Result<Value, String> {
         let res = self
             .auth(self.http.get(format!("{}{path}", self.base_url)))
             .timeout(Duration::from_secs(timeout_secs))
@@ -275,9 +365,14 @@ impl KagehaClient {
     }
 
     pub async fn create_schedule(&self, spec: &Value) -> Result<Value, String> {
+        let payload = if spec.get("op").is_some() {
+            spec.clone()
+        } else {
+            json!({ "op": "create", "job": spec })
+        };
         let res = self
             .auth(self.http.post(format!("{}/api/schedules", self.base_url)))
-            .json(spec)
+            .json(&payload)
             .send()
             .await
             .map_err(|e| e.to_string())?;
@@ -294,15 +389,40 @@ impl KagehaClient {
 
     pub async fn delete_schedule(&self, id: &str) -> Result<(), String> {
         let res = self
+            .auth(self.http.post(format!("{}/api/schedules", self.base_url)))
+            .json(&json!({ "op": "delete", "id": id }))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        let status = res.status();
+        if !status.is_success() {
+            let body: Value = res.json().await.unwrap_or_else(|_| json!({}));
+            return Err(body["error"]
+                .as_str()
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("delete_schedule HTTP {status}")));
+        }
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub async fn list_notifications(&self) -> Result<Value, String> {
+        self.get_json("/api/notifications", 10).await
+    }
+
+    #[allow(dead_code)]
+    pub async fn mark_notification_read(&self, id: &str) -> Result<(), String> {
+        let res = self
             .auth(
                 self.http
-                    .delete(format!("{}/api/schedules?id={}", self.base_url, id)),
+                    .post(format!("{}/api/notifications/{id}/read", self.base_url)),
             )
+            .json(&json!({}))
             .send()
             .await
             .map_err(|e| e.to_string())?;
         if !res.status().is_success() {
-            return Err(format!("delete_schedule HTTP {}", res.status()));
+            return Err(format!("mark_notification_read HTTP {}", res.status()));
         }
         Ok(())
     }
@@ -328,6 +448,19 @@ impl KagehaClient {
         body: Vec<u8>,
         content_type: Option<&str>,
     ) -> Result<(u16, Option<String>, Option<String>, Vec<u8>), String> {
+        self.proxy_raw_with_headers(method, subpath, query, body, content_type, &[])
+            .await
+    }
+
+    pub async fn proxy_raw_with_headers(
+        &self,
+        method: reqwest::Method,
+        subpath: &str,
+        query: Option<&str>,
+        body: Vec<u8>,
+        content_type: Option<&str>,
+        extra_headers: &[(String, String)],
+    ) -> Result<(u16, Option<String>, Option<String>, Vec<u8>), String> {
         let no_redirect = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(50))
@@ -344,6 +477,9 @@ impl KagehaClient {
         }
         if let Some(ct) = content_type {
             req = req.header(reqwest::header::CONTENT_TYPE, ct);
+        }
+        for (k, v) in extra_headers {
+            req = req.header(k.as_str(), v.as_str());
         }
         if !body.is_empty() {
             req = req.body(body);
@@ -399,7 +535,19 @@ impl KagehaSupervisor {
             .env("KAGEHA_LOCAL_READY_FILE", &ready_file)
             .kill_on_drop(true);
         if let Some(res_dir) = resource_dir {
-            cmd.env("KAGEHA_RESOURCE_DIR", res_dir);
+            cmd.env("KAGEHA_RESOURCE_DIR", &res_dir)
+                .env("KAGEHA_RESOURCE_ROOT", &res_dir);
+        }
+        if std::env::var("GEMINI_API_KEY")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .is_none()
+        {
+            if let Ok(google_key) = std::env::var("GOOGLE_API_KEY") {
+                if !google_key.trim().is_empty() {
+                    cmd.env("GEMINI_API_KEY", google_key.trim());
+                }
+            }
         }
         let child = cmd
             .spawn()

@@ -9,6 +9,7 @@ mod outbound_gate;
 mod proactive;
 mod renderer;
 mod router;
+mod tunnel;
 mod turn_runner;
 
 use api::AppState;
@@ -167,7 +168,7 @@ async fn run_serve(open_browser: bool) -> Result<(), String> {
     let db = db::open(&cfg.db_path()).map_err(|e| e.to_string())?;
     {
         let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
-        db::ensure_default_tenant(
+        let tenant = db::ensure_default_tenant(
             &conn,
             &kageha_url,
             &kageha_token,
@@ -176,6 +177,14 @@ async fn run_serve(open_browser: bool) -> Result<(), String> {
             cfg.quiet_end_hour,
         )
         .map_err(|e| e.to_string())?;
+        // Ephemeral Cloudflare Quick Tunnel URLs expire on process exit; clear stale ones on startup.
+        if tenant
+            .public_url
+            .as_deref()
+            .is_some_and(|u| u.contains(".trycloudflare.com"))
+        {
+            let _ = db::set_tenant_public_url(&conn, db::DEFAULT_TENANT, None);
+        }
     }
 
     let queues = Arc::new(ChannelQueues::default());
@@ -188,6 +197,7 @@ async fn run_serve(open_browser: bool) -> Result<(), String> {
     proactive::spawn_proactive_loop(db.clone(), cfg.clone());
 
     let (events, _) = tokio::sync::broadcast::channel(128);
+    let tunnel = Arc::new(tunnel::TunnelManager::new());
     let state = AppState {
         db,
         cfg: cfg.clone(),
@@ -198,6 +208,7 @@ async fn run_serve(open_browser: bool) -> Result<(), String> {
             .expect("app http client"),
         local_bootstrap_token: local_bootstrap_token.clone(),
         events,
+        tunnel: tunnel.clone(),
     };
 
     let app = api::build_router(state);
@@ -219,18 +230,27 @@ async fn run_serve(open_browser: bool) -> Result<(), String> {
     }
     if cfg.mode == Mode::Local {
         let magic = auth::sign_magic_token(&cfg.auth_secret, db::DEFAULT_TENANT, db::now_ms());
-        let desk_url = format!("{}/desk/#magic={}", cfg.public_url, magic);
+        let local_host = if bound.ip().is_unspecified() {
+            format!("127.0.0.1:{}", bound.port())
+        } else {
+            bound.to_string()
+        };
+        let desk_url = format!("http://{local_host}/desk/#magic={magic}");
         eprintln!("Owner Desk: {desk_url}");
         if open_browser {
             cli::open_in_browser(&desk_url);
         }
     }
 
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-        .map_err(|e| e.to_string())?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await
+    .map_err(|e| e.to_string())?;
 
+    tunnel.stop().await;
     if let Some(sup) = supervisor {
         sup.shutdown().await;
     }
@@ -266,9 +286,26 @@ async fn run_doctor() {
         env!("CARGO_PKG_VERSION"),
         env!("YORI_GIT_SHA")
     );
+    let (effective_public_url, live_linq_configured) = if cfg.db_path().exists() {
+        db::open(&cfg.db_path())
+            .ok()
+            .and_then(|conn| {
+                let g = conn.lock().ok()?;
+                let pub_url = db::get_tenant(&g, db::DEFAULT_TENANT)
+                    .ok()
+                    .flatten()
+                    .map(|t| db::effective_public_url(&t, &cfg.public_url))
+                    .unwrap_or_else(|| cfg.public_url.clone());
+                let (linq_cfg, _) = db::resolve_linq_config(&g, db::DEFAULT_TENANT, &cfg.linq);
+                Some((pub_url, linq_cfg.api_token.is_some()))
+            })
+            .unwrap_or_else(|| (cfg.public_url.clone(), cfg.linq.api_token.is_some()))
+    } else {
+        (cfg.public_url.clone(), cfg.linq.api_token.is_some())
+    };
     println!("  Mode:          {:?}", cfg.mode);
     println!("  Bind:          {}", cfg.bind);
-    println!("  Public URL:    {}", cfg.public_url);
+    println!("  Public URL:    {effective_public_url}");
     println!("  Data Dir:      {}", cfg.data_dir.display());
     println!("  Timezone:      {}", cfg.timezone);
     println!(
@@ -318,7 +355,7 @@ async fn run_doctor() {
     );
     println!(
         "    - Linq iMessage:   {}",
-        if cfg.linq.api_token.is_some() {
+        if live_linq_configured {
             "configured"
         } else {
             "unconfigured"
@@ -383,7 +420,7 @@ mod integration_tests {
                         "events": [],
                         "live": {
                             "pending_approval": {
-                                "id": "apr_42",
+                                "approval_id": "apr_42",
                                 "detail": "Send email to Alex?"
                             },
                             "browser_handoffs": []
@@ -394,7 +431,16 @@ mod integration_tests {
             .route(
                 "/api/approvals",
                 post(|axum::Json(body): axum::Json<Value>| async move {
-                    axum::Json(json!({"status": "recorded", "decision": body["decision"]}))
+                    assert!(body["approval_id"].is_string(), "Kageha requires approval_id");
+                    assert!(body["approved"].is_boolean(), "Kageha requires boolean approved");
+                    axum::Json(json!({"ok": true, "approved": body["approved"]}))
+                }),
+            )
+            .route(
+                "/api/sessions/{sid}/questions/{qid}",
+                post(|axum::Json(body): axum::Json<Value>| async move {
+                    assert!(body["answer"].is_string() || body["skip"] == true);
+                    axum::Json(json!({"ok": true}))
                 }),
             )
             .route(
@@ -402,7 +448,7 @@ mod integration_tests {
                 post(|axum::Json(body): axum::Json<Value>| async move {
                     if body["purpose"] == "remind" {
                         axum::Json(json!({
-                            "status": "ok",
+                            "ok": true,
                             "value": {
                                 "is_reminder": true,
                                 "title": "Call Mom",
@@ -410,7 +456,7 @@ mod integration_tests {
                             }
                         }))
                     } else {
-                        axum::Json(json!({"status": "ok", "value": {"action": "continue", "thread_id": null}}))
+                        axum::Json(json!({"ok": true, "value": {"action": "continue", "thread_id": null}}))
                     }
                 }),
             )
@@ -555,6 +601,7 @@ mod integration_tests {
             http: reqwest::Client::new(),
             local_bootstrap_token: "test-local-token".into(),
             events,
+            tunnel: Arc::new(tunnel::TunnelManager::new()),
         };
         let app = api::build_router(state);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -621,6 +668,7 @@ mod integration_tests {
             http: reqwest::Client::new(),
             local_bootstrap_token: "unused-in-hub".into(),
             events,
+            tunnel: Arc::new(tunnel::TunnelManager::new()),
         };
         let app = api::build_router(state);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -751,7 +799,11 @@ mod integration_tests {
                 ]
             }
         });
-        let lq = channels::linq::parse_webhook(&linq_payload, "default").unwrap();
+        let channels::linq::LinqWebhookOutcome::Accepted(lq) =
+            channels::linq::parse_webhook(&linq_payload, "default", &["chat_abc".to_string()])
+        else {
+            panic!("expected accepted Linq webhook");
+        };
         assert_eq!(lq.peer_id, "chat_abc");
         assert_eq!(lq.text, "Book Friday 7pm");
         assert_eq!(lq.reply_to_external_id.as_deref(), Some("lq_50"));
@@ -785,7 +837,12 @@ mod integration_tests {
         assert!(api::desk::allowed_kageha_proxy_path("models"));
         assert!(!api::desk::allowed_kageha_proxy_path("sessions"));
         assert!(!api::desk::allowed_kageha_proxy_path("../etc/passwd"));
+        assert!(!api::desk::allowed_kageha_proxy_path("mcp/%2e%2e/sessions"));
+        assert!(!api::desk::allowed_kageha_proxy_path("mcp/./sessions"));
+        assert!(!api::desk::allowed_kageha_proxy_path("mcp?foo=bar"));
         assert!(!api::desk::allowed_kageha_proxy_path("chat/stream"));
+        assert!(api::desk::allowed_kageha_proxy_path("extensions/skills"));
+        assert!(api::desk::allowed_kageha_proxy_path("permissions"));
     }
 
     #[tokio::test]
@@ -811,6 +868,7 @@ mod integration_tests {
             http: reqwest::Client::new(),
             local_bootstrap_token: "tok".into(),
             events,
+            tunnel: Arc::new(tunnel::TunnelManager::new()),
         };
         let app = api::build_router(state);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -911,6 +969,7 @@ mod integration_tests {
             http: reqwest::Client::new(),
             local_bootstrap_token: "owner-local-tok".into(),
             events,
+            tunnel: Arc::new(tunnel::TunnelManager::new()),
         };
         let app = api::build_router(state);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -992,6 +1051,7 @@ mod integration_tests {
             http: reqwest::Client::new(),
             local_bootstrap_token: "desk-tok".into(),
             events,
+            tunnel: Arc::new(tunnel::TunnelManager::new()),
         };
         let app = api::build_router(state);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1171,5 +1231,345 @@ mod integration_tests {
         let first_chunk = sse.chunk().await.unwrap().unwrap();
         let first_str = String::from_utf8_lossy(&first_chunk);
         assert!(first_str.contains("event: ready"));
+    }
+
+    #[tokio::test]
+    async fn linq_live_config_pending_sender_and_public_integration_proxy() {
+        use hmac::{Hmac, Mac};
+        use sha2::Sha256;
+
+        // Mock Kageha echoing callback query and webhook HMAC headers
+        let mock_kageha = axum::Router::new()
+            .route(
+                "/api/integrations/gmail/callback",
+                get(|axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>| async move {
+                    axum::Json(json!({"callback": "gmail", "code": q.get("code"), "state": q.get("state")}))
+                }),
+            )
+            .route(
+                "/api/integrations/shopify/webhook",
+                post(|headers: axum::http::HeaderMap, body: axum::body::Bytes| async move {
+                    let hmac_hdr = headers
+                        .get("x-shopify-hmac-sha256")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    let topic = headers
+                        .get("x-shopify-topic")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    axum::Json(json!({"hmac": hmac_hdr, "topic": topic, "len": body.len()}))
+                }),
+            )
+            .route(
+                "/api/integrations/instagram/webhook",
+                post(|headers: axum::http::HeaderMap| async move {
+                    let sig = headers
+                        .get("x-hub-signature-256")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    axum::Json(json!({"sig": sig}))
+                }),
+            );
+        let k_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let k_addr = k_listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(k_listener, mock_kageha).await.unwrap() });
+        let kageha_url = format!("http://{k_addr}");
+
+        let db = db::open_memory().unwrap();
+        {
+            let conn = db.lock().unwrap();
+            db::ensure_default_tenant(&conn, &kageha_url, "", "UTC", 22, 8).unwrap();
+        }
+        let cfg = Arc::new(Config::from_env());
+        let (events, _) = tokio::sync::broadcast::channel(32);
+        let state = AppState {
+            db: db.clone(),
+            cfg,
+            queues: Arc::new(ChannelQueues::default()),
+            http: reqwest::Client::new(),
+            local_bootstrap_token: "desk-tok".into(),
+            events,
+            tunnel: Arc::new(tunnel::TunnelManager::new()),
+        };
+        let app = api::build_router(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let client = reqwest::Client::new();
+
+        // 1. Proxy allowlist checks
+        assert!(api::desk::allowed_kageha_proxy_path("email-commands"));
+        assert!(api::desk::allowed_public_integration_path(
+            &axum::http::Method::GET,
+            "gmail/callback"
+        ));
+        assert!(api::desk::allowed_public_integration_path(
+            &axum::http::Method::POST,
+            "shopify/webhook"
+        ));
+        assert!(!api::desk::allowed_public_integration_path(
+            &axum::http::Method::PUT,
+            "gmail/setup"
+        ));
+        assert!(!api::desk::allowed_public_integration_path(
+            &axum::http::Method::POST,
+            "gmail/connect"
+        ));
+
+        // 2. Public OAuth callback & signed webhook passthrough (no Desk auth needed)
+        let cb: Value = client
+            .get(format!(
+                "http://{addr}/api/integrations/gmail/callback?state=st1&code=cd2"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(cb["callback"], "gmail");
+        assert_eq!(cb["code"], "cd2");
+        assert_eq!(cb["state"], "st1");
+
+        let shop_wh: Value = client
+            .post(format!("http://{addr}/api/integrations/shopify/webhook"))
+            .header("x-shopify-hmac-sha256", "sig-shop-123")
+            .header("x-shopify-topic", "orders/create")
+            .body(r#"{"id":1}"#)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(shop_wh["hmac"], "sig-shop-123");
+        assert_eq!(shop_wh["topic"], "orders/create");
+
+        let ig_wh: Value = client
+            .post(format!("http://{addr}/api/integrations/instagram/webhook"))
+            .header("x-hub-signature-256", "sha256=abc")
+            .body("{}")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(ig_wh["sig"], "sha256=abc");
+
+        // Non-public root paths MUST be rejected with 403
+        assert_eq!(
+            client
+                .put(format!("http://{addr}/api/integrations/gmail/setup"))
+                .json(&json!({"client_id": "x"}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+
+        // 3. Live Linq config via Owner Desk (zero restart, never echoes secrets)
+        let save_res: Value = client
+            .put(format!("http://{addr}/api/desk/channels/linq"))
+            .bearer_auth("desk-tok")
+            .json(&json!({
+                "api_token": "linq-secret-tok",
+                "webhook_secret": "linq-wh-sec",
+                "from_number": "+15550001111",
+                "allowed_senders": ""
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(save_res["configured"], true);
+        assert_eq!(save_res["has_api_token"], true);
+        assert_eq!(save_res["has_webhook_secret"], true);
+        assert!(!save_res.to_string().contains("linq-secret-tok"));
+        assert!(!save_res.to_string().contains("linq-wh-sec"));
+
+        // 4. Outbound echo is ignored; unknown inbound sender is recorded as pending (not accepted)
+        assert!(matches!(
+            channels::linq::parse_webhook(
+                &json!({"event_type": "message.sent", "data": {"from": "+15559998888", "text": "echo"}}),
+                "default",
+                &["+15559998888".into()]
+            ),
+            channels::linq::LinqWebhookOutcome::Ignored
+        ));
+        assert!(matches!(
+            channels::linq::parse_webhook(
+                &json!({"event_type": "message.received", "data": {"from": "+15559998888", "direction": "outbound", "text": "echo"}}),
+                "default",
+                &["+15559998888".into()]
+            ),
+            channels::linq::LinqWebhookOutcome::Ignored
+        ));
+
+        let body = serde_json::to_vec(&json!({
+            "event_type": "message.received",
+            "data": {
+                "id": "m_1",
+                "chat_id": "chat_owner",
+                "from": "+15559998888",
+                "text": "Hello Yori"
+            }
+        }))
+        .unwrap();
+        let ts = "1700000000";
+        let mut mac = Hmac::<Sha256>::new_from_slice(b"linq-wh-sec").unwrap();
+        mac.update(ts.as_bytes());
+        mac.update(b".");
+        mac.update(&body);
+        let sig = hex::encode(mac.finalize().into_bytes());
+
+        assert_eq!(
+            client
+                .post(format!("http://{addr}/hooks/linq"))
+                .header("x-webhook-timestamp", ts)
+                .header("x-webhook-signature", sig)
+                .body(body)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+
+        let ch: Value = client
+            .get(format!("http://{addr}/api/desk/channels"))
+            .bearer_auth("desk-tok")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let pending = ch["channels"]["linq"]["pending_senders"]
+            .as_array()
+            .unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0]["sender"], "+15559998888");
+        assert!(!ch.to_string().contains("linq-secret-tok"));
+
+        // Approve pending sender in 1 click
+        let approved: Value = client
+            .post(format!("http://{addr}/api/desk/channels/linq/pending"))
+            .bearer_auth("desk-tok")
+            .json(&json!({"sender": "+15559998888", "action": "approve"}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(approved["allowed_senders"], json!(["+15559998888"]));
+
+        // 5. Security & Hub routing regressions:
+        // - Forged Host: localhost behind a tunnel/proxy header MUST NOT allow tokenless local login
+        assert_eq!(
+            client
+                .post(format!("http://{addr}/api/auth/local"))
+                .header("x-forwarded-for", "203.0.113.10")
+                .json(&json!({}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            client
+                .post(format!("http://{addr}/api/auth/local"))
+                .header("cf-connecting-ip", "203.0.113.10")
+                .json(&json!({}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        // - HEAD callback probe passes cleanly
+        assert!(api::desk::allowed_public_integration_path(
+            &axum::http::Method::HEAD,
+            "gmail/callback"
+        ));
+        assert_eq!(
+            client
+                .head(format!("http://{addr}/api/integrations/gmail/callback"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        // - Multi-tenant /t/{tenant}/api/integrations/{provider}/callback routes to that tenant's Kageha
+        assert_eq!(
+            api::desk::tenant_integration_base(Mode::Hub, "https://hub.example.com", "tenant_a"),
+            "https://hub.example.com/t/tenant_a/api/integrations"
+        );
+        {
+            let mock_tenant_a = axum::Router::new().route(
+                "/api/integrations/gmail/callback",
+                get(|| async { axum::Json(json!({"routed_tenant": "tenant_a"})) }),
+            );
+            let tl = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let ta = tl.local_addr().unwrap();
+            tokio::spawn(async move { axum::serve(tl, mock_tenant_a).await.unwrap() });
+            let conn = db.lock().unwrap();
+            conn.execute(
+                "INSERT INTO tenants(id, slug, kageha_url, kageha_token, timezone, quiet_start, quiet_end, created_at)
+                 VALUES ('tenant_a', 'alice', ?1, '', 'UTC', 22, 8, 1)",
+                [format!("http://{ta}")],
+            )
+            .unwrap();
+        }
+        let tenant_cb: Value = client
+            .get(format!(
+                "http://{addr}/t/tenant_a/api/integrations/gmail/callback"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(tenant_cb["routed_tenant"], "tenant_a");
+
+        // - Linq webhook without a configured signing secret MUST be rejected (401)
+        assert_eq!(
+            client
+                .post(format!("http://{addr}/hooks/linq?tenant=tenant_a"))
+                .json(
+                    &json!({"event_type": "message.received", "data": {"from": "+1", "text": "hi"}})
+                )
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        // 6. Kageha bundle share/kageha discovery via symlink
+        let tmp = tempfile::tempdir().unwrap();
+        let bundle = tmp.path().join("kageha");
+        std::fs::create_dir_all(bundle.join("bin")).unwrap();
+        std::fs::create_dir_all(bundle.join("share/kageha/skills")).unwrap();
+        let real_bin = bundle.join("bin/kageha-loop");
+        std::fs::write(&real_bin, b"#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            let link = tmp.path().join("kageha-loop");
+            std::os::unix::fs::symlink(&real_bin, &link).unwrap();
+            let found = config::discover_kageha_resources(&link).unwrap();
+            assert_eq!(
+                std::fs::canonicalize(found).unwrap(),
+                std::fs::canonicalize(bundle.join("share/kageha")).unwrap()
+            );
+        }
     }
 }

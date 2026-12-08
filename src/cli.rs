@@ -83,6 +83,26 @@ pub fn run_init() -> Result<(), String> {
         String::new()
     };
 
+    let linq_token = prompt(
+        "\nLinq iMessage API token (optional, Enter to skip or configure in Owner Desk)",
+        "",
+    )?;
+    let (linq_secret, linq_from, linq_allowed, public_url_override) = if !linq_token.is_empty() {
+        let secret = prompt("Linq webhook signing secret (required for webhooks)", "")?;
+        let from = prompt("Linq from phone number, e.g. +15551234567 (optional)", "")?;
+        let allowed = prompt(
+            "Allowed iMessage sender phone/email (optional; can approve in Owner Desk)",
+            "",
+        )?;
+        let pub_url = prompt(
+            "Public HTTPS URL for Linq webhook (optional; or enable 1-click tunnel in Owner Desk)",
+            "",
+        )?;
+        (secret, from, allowed, pub_url)
+    } else {
+        (String::new(), String::new(), String::new(), String::new())
+    };
+
     let detected_keys = detected_llm_env_keys();
     println!("\n  AI Model Provider (LLM):");
     if !detected_keys.is_empty() {
@@ -113,7 +133,7 @@ pub fn run_init() -> Result<(), String> {
         _ => None,
     };
     let default_model_override = prompt(
-        "Default model override (optional, Enter for Kageha default)",
+        "Channel model override (optional, leave blank to manage models in Owner Desk)",
         "",
     )?;
 
@@ -158,6 +178,24 @@ pub fn run_init() -> Result<(), String> {
             lines.push(format!("TELEGRAM_ALLOWED_CHAT_IDS={tg_chat}"));
         }
     }
+    if !linq_token.is_empty() {
+        lines.push(format!("LINQ_API_TOKEN={linq_token}"));
+        if !linq_secret.is_empty() {
+            lines.push(format!("LINQ_WEBHOOK_SECRET={linq_secret}"));
+        }
+        if !linq_from.is_empty() {
+            lines.push(format!("LINQ_FROM_NUMBER={linq_from}"));
+        }
+        if !linq_allowed.is_empty() {
+            lines.push(format!("LINQ_ALLOWED_SENDERS={linq_allowed}"));
+        }
+    }
+    if !public_url_override.is_empty() {
+        lines.push(format!(
+            "YORI_PUBLIC_URL={}",
+            public_url_override.trim_end_matches('/')
+        ));
+    }
 
     let env_path = data_dir.join(".env");
     if env_path.exists() {
@@ -184,6 +222,7 @@ pub fn detected_llm_env_keys() -> Vec<&'static str> {
         "OPENAI_API_KEY",
         "ANTHROPIC_API_KEY",
         "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
         "OPENROUTER_API_KEY",
     ]
     .into_iter()
@@ -266,6 +305,12 @@ pub async fn run_models(args: &[String]) -> Result<(), String> {
             if val["credentials"]["locked"].as_bool().unwrap_or(false) {
                 println!("  Vault:    LOCKED — run `yori models unlock`");
             }
+            if !cfg.channel_models.is_empty() {
+                println!(
+                    "  Override: YORI_CHANNEL_MODELS={} (overrides default for channel turns)",
+                    cfg.channel_models.join(",")
+                );
+            }
             println!("  Ready ({}):", ready.len());
             for m in &ready {
                 let id = m["id"].as_str().unwrap_or("");
@@ -287,10 +332,16 @@ pub async fn run_models(args: &[String]) -> Result<(), String> {
                 &client,
                 reqwest::Method::POST,
                 "provider-setup/roles",
-                Some(json!({ "default": model_id })),
+                Some(json!({ "default": model_id, "planner": "", "worker": "" })),
             )
             .await?;
             println!("Default model set to: {model_id}");
+            if !cfg.channel_models.is_empty() {
+                println!(
+                    "Note: YORI_CHANNEL_MODELS={} is set in your environment/.env and overrides the default for channel turns.",
+                    cfg.channel_models.join(",")
+                );
+            }
             Ok(())
         }
         "set-key" => {
@@ -345,6 +396,7 @@ pub async fn run_models(args: &[String]) -> Result<(), String> {
 }
 
 pub fn run_service(action: &str) -> Result<(), String> {
+    config::load_dotenv_defaults();
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let home = std::env::var("HOME").map_err(|_| "HOME is not set".to_string())?;
     let data_dir = std::env::var("YORI_DATA_DIR")
@@ -352,6 +404,11 @@ pub fn run_service(action: &str) -> Result<(), String> {
         .unwrap_or_else(|_| PathBuf::from(&home).join(".yori"));
     let logs_dir = data_dir.join("logs");
     std::fs::create_dir_all(&logs_dir).map_err(|e| e.to_string())?;
+    let path_env = std::env::var("PATH").unwrap_or_else(|_| {
+        format!(
+            "{home}/.local/bin:{home}/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+        )
+    });
 
     if cfg!(target_os = "macos") {
         let agents_dir = PathBuf::from(&home).join("Library/LaunchAgents");
@@ -371,6 +428,13 @@ pub fn run_service(action: &str) -> Result<(), String> {
         <string>{}</string>
         <string>serve</string>
     </array>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>{}</string>
+        <key>YORI_DATA_DIR</key>
+        <string>{}</string>
+    </dict>
     <key>RunAtLoad</key>
     <true/>
     <key>KeepAlive</key>
@@ -383,6 +447,8 @@ pub fn run_service(action: &str) -> Result<(), String> {
 </plist>
 "#,
                     exe.display(),
+                    path_env,
+                    data_dir.display(),
                     logs_dir.join("yori.out.log").display(),
                     logs_dir.join("yori.err.log").display()
                 );

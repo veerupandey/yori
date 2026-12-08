@@ -17,9 +17,19 @@ Relays your personal macOS Messages.app inbox and outbound replies. Grant **Full
 
 ## 2. Linq iMessage
 
-1. Set `LINQ_API_TOKEN`, `LINQ_WEBHOOK_SECRET`, and optionally `LINQ_FROM_NUMBER` in `.env`.
-2. Configure your Linq webhook URL to `https://<YORI_PUBLIC_URL>/hooks/linq`.
-3. Yori verifies `X-Webhook-Signature` (`HMAC-SHA256(timestamp + "." + body)`) before accepting any payload.
+Configure live in **Owner Desk → Channels** (zero restart required) or via `yori init` / `~/.yori/.env`:
+
+1. Set `LINQ_API_TOKEN`, `LINQ_WEBHOOK_SECRET` (**required** for inbound webhook verification), and optionally `LINQ_FROM_NUMBER` and `LINQ_ALLOWED_SENDERS`.
+2. Ensure Yori has a public HTTPS URL — either click **Start Cloudflare Quick Tunnel** / **Start Tailscale Funnel** in **Owner Desk → Channels** (local mode) or set `YORI_PUBLIC_URL=https://...`.
+3. Configure your Linq webhook URL to `https://<YORI_PUBLIC_URL>/hooks/linq` and subscribe to `message.received`.
+4. Yori rejects unsigned webhooks (`401`), verifies `X-Webhook-Signature` (`HMAC-SHA256(timestamp + "." + body)`), ignores outbound/echo events, and holds messages from unapproved senders until you click **Approve Sender** in Owner Desk (or add them to `LINQ_ALLOWED_SENDERS`).
+
+## Connected Accounts (Gmail, Instagram, Shopify, Calendar, Drive, GitHub, LinkedIn, X, MCP)
+
+All OAuth accounts and MCP servers are managed through **Owner Desk → Channels** and stored strictly in Kageha's encrypted vault. Yori exposes a strictly allowlisted root passthrough (`/api/integrations/{provider}/callback` and signed provider webhooks) so callbacks work directly on Yori's fixed port or public HTTPS URL:
+
+- **Dual Gmail (Yori Mailbox + Personal Gmail):** Connect two Gmail accounts (e.g. labeled `Yori` with Send enabled and `Personal`), then pair them in the **Email Yori Directly** card (backed by Kageha's `/api/email-commands`).
+- **Instagram / Meta & Shopify:** Requires a public `https://` URL (use the 1-click HTTPS tunnel or your reverse proxy), then paste your app credentials once and click **Connect**.
 
 ## 3. Telegram Bot (Pure Rust)
 

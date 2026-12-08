@@ -56,19 +56,20 @@ ARCHIVE="yori-${TARGET}.tar.gz"
 say "==> Installing Yori ($TARGET) from $YORI_REPO..."
 
 if curl -fsSL "$BASE_URL/$ARCHIVE" -o "$TMPDIR/$ARCHIVE"; then
-  if curl -fsSL "$BASE_URL/SHA256SUMS.txt" -o "$TMPDIR/SHA256SUMS.txt" 2>/dev/null; then
+  if [ "${YORI_SKIP_CHECKSUM:-0}" != "1" ]; then
+    curl -fsSL "$BASE_URL/SHA256SUMS.txt" -o "$TMPDIR/SHA256SUMS.txt" \
+      || err "could not download SHA256SUMS.txt (set YORI_SKIP_CHECKSUM=1 to bypass)"
     EXPECTED="$(grep " $ARCHIVE\$" "$TMPDIR/SHA256SUMS.txt" | awk '{print $1}' || true)"
-    if [ -n "$EXPECTED" ]; then
-      if command -v shasum >/dev/null 2>&1; then
-        ACTUAL="$(shasum -a 256 "$TMPDIR/$ARCHIVE" | awk '{print $1}')"
-      elif command -v sha256sum >/dev/null 2>&1; then
-        ACTUAL="$(sha256sum "$TMPDIR/$ARCHIVE" | awk '{print $1}')"
-      else
-        ACTUAL="$EXPECTED"
-      fi
-      [ "$ACTUAL" = "$EXPECTED" ] || err "checksum mismatch for $ARCHIVE"
-      say "    Verified SHA-256 checksum."
+    [ -n "$EXPECTED" ] || err "no checksum entry for $ARCHIVE in SHA256SUMS.txt"
+    if command -v shasum >/dev/null 2>&1; then
+      ACTUAL="$(shasum -a 256 "$TMPDIR/$ARCHIVE" | awk '{print $1}')"
+    elif command -v sha256sum >/dev/null 2>&1; then
+      ACTUAL="$(sha256sum "$TMPDIR/$ARCHIVE" | awk '{print $1}')"
+    else
+      err "neither shasum nor sha256sum is available to verify $ARCHIVE (set YORI_SKIP_CHECKSUM=1 to bypass)"
     fi
+    [ "$ACTUAL" = "$EXPECTED" ] || err "checksum mismatch for $ARCHIVE"
+    say "    Verified SHA-256 checksum."
   fi
   tar -xzf "$TMPDIR/$ARCHIVE" -C "$TMPDIR"
   install -m 0755 "$TMPDIR/yori" "$INSTALL_DIR/yori"
@@ -85,21 +86,54 @@ else
   err "Could not download $BASE_URL/$ARCHIVE, and git/cargo/npm are unavailable for source fallback. See https://github.com/$YORI_REPO"
 fi
 
-# Optional: check for kageha-loop and install from veerupandey/kageha releases if available
-if command -v kageha-loop >/dev/null 2>&1 || [ -x "$INSTALL_DIR/kageha-loop" ]; then
+# Optional: check for kageha-loop and install the relocatable bundle from veerupandey/kageha releases
+KAGEHA_HOME="${YORI_DATA_DIR:-$HOME/.yori}/kageha"
+if command -v kageha-loop >/dev/null 2>&1 || [ -x "$INSTALL_DIR/kageha-loop" ] || [ -x "$KAGEHA_HOME/bin/kageha-loop" ]; then
   say "==> Found existing kageha-loop binary."
 else
-  KAGEHA_ARCHIVE="kageha-loop-${TARGET}.tar.gz"
-  KAGEHA_URL="https://github.com/$KAGEHA_REPO/releases/latest/download/$KAGEHA_ARCHIVE"
-  say "==> Checking for prebuilt kageha-loop ($KAGEHA_REPO)..."
-  if curl -fsSL "$KAGEHA_URL" -o "$TMPDIR/$KAGEHA_ARCHIVE" 2>/dev/null; then
-    tar -xzf "$TMPDIR/$KAGEHA_ARCHIVE" -C "$TMPDIR"
-    if [ -f "$TMPDIR/kageha-loop" ]; then
-      install -m 0755 "$TMPDIR/kageha-loop" "$INSTALL_DIR/kageha-loop"
-      say "    Installed kageha-loop -> $INSTALL_DIR/kageha-loop"
+  KAGEHA_ARCHIVE=""
+  case "$OS:$ARCH" in
+    Darwin:arm64|Darwin:aarch64) KAGEHA_ARCHIVE="kageha-macos-arm64.tar.gz" ;;
+    Linux:x86_64|Linux:amd64)    KAGEHA_ARCHIVE="kageha-linux-x64.tar.gz" ;;
+  esac
+  if [ -n "$KAGEHA_ARCHIVE" ]; then
+    KAGEHA_URL="https://github.com/$KAGEHA_REPO/releases/latest/download/$KAGEHA_ARCHIVE"
+    say "==> Checking for prebuilt Kageha bundle ($KAGEHA_REPO / $KAGEHA_ARCHIVE)..."
+    if curl -fsSL "$KAGEHA_URL" -o "$TMPDIR/$KAGEHA_ARCHIVE" 2>/dev/null; then
+      if [ "${YORI_SKIP_CHECKSUM:-0}" != "1" ]; then
+        curl -fsSL "${KAGEHA_URL}.sha256" -o "$TMPDIR/${KAGEHA_ARCHIVE}.sha256" \
+          || err "could not download ${KAGEHA_ARCHIVE}.sha256 (set YORI_SKIP_CHECKSUM=1 to bypass)"
+        EXPECTED_K="$(awk '{print $1}' "$TMPDIR/${KAGEHA_ARCHIVE}.sha256" | head -n 1 || true)"
+        [ -n "$EXPECTED_K" ] || err "empty checksum file for $KAGEHA_ARCHIVE"
+        if command -v shasum >/dev/null 2>&1; then
+          ACTUAL_K="$(shasum -a 256 "$TMPDIR/$KAGEHA_ARCHIVE" | awk '{print $1}')"
+        elif command -v sha256sum >/dev/null 2>&1; then
+          ACTUAL_K="$(sha256sum "$TMPDIR/$KAGEHA_ARCHIVE" | awk '{print $1}')"
+        else
+          err "neither shasum nor sha256sum is available to verify $KAGEHA_ARCHIVE (set YORI_SKIP_CHECKSUM=1 to bypass)"
+        fi
+        [ "$ACTUAL_K" = "$EXPECTED_K" ] || err "checksum mismatch for $KAGEHA_ARCHIVE"
+        say "    Verified Kageha SHA-256 checksum."
+      fi
+      mkdir -p "$TMPDIR/kageha-extract"
+      tar -xzf "$TMPDIR/$KAGEHA_ARCHIVE" -C "$TMPDIR/kageha-extract"
+      EXTRACTED_ROOT="$(find "$TMPDIR/kageha-extract" -mindepth 1 -maxdepth 1 -type d | head -n 1 || true)"
+      if [ -n "$EXTRACTED_ROOT" ] && [ -x "$EXTRACTED_ROOT/bin/kageha-loop" ]; then
+        mkdir -p "$(dirname "$KAGEHA_HOME")"
+        rm -rf "$KAGEHA_HOME"
+        mv "$EXTRACTED_ROOT" "$KAGEHA_HOME"
+        ln -sf "$KAGEHA_HOME/bin/kageha-loop" "$INSTALL_DIR/kageha-loop"
+        say "    Installed Kageha bundle -> $KAGEHA_HOME"
+        say "    Linked kageha-loop -> $INSTALL_DIR/kageha-loop"
+      else
+        say "    Downloaded Kageha archive did not contain bin/kageha-loop; skipping."
+      fi
+    else
+      say "    No prebuilt Kageha tarball found for $OS/$ARCH yet."
+      say "    Install Kageha from https://github.com/$KAGEHA_REPO or point Yori to an existing KAGEHA_URL during \`yori init\`."
     fi
   else
-    say "    No prebuilt kageha-loop tarball found for $TARGET yet."
+    say "==> No prebuilt Kageha bundle for $OS/$ARCH."
     say "    Install Kageha from https://github.com/$KAGEHA_REPO or point Yori to an existing KAGEHA_URL during \`yori init\`."
   fi
 fi

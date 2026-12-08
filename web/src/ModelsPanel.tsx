@@ -7,10 +7,17 @@ interface ProviderSetup {
   models?: Array<{ id: string; display_name?: string; provider?: string; ready?: boolean }>;
   default_model?: string;
   roles?: { default?: string; planner?: string; worker?: string };
+  search?: {
+    configured?: string;
+    label?: string;
+    options?: Array<{ id: string; label: string; ready?: boolean }>;
+  };
+  gemini_images?: { ready?: boolean; configured?: boolean };
 }
 
 interface Props {
   kagehaReachable: boolean;
+  channelModels?: string[];
   onUpdated: () => Promise<void> | void;
   onNotice: (msg: string) => void;
   onError: (msg: string) => void;
@@ -32,7 +39,7 @@ const PRESETS = [
 const post = <T = any>(subpath: string, body: unknown = {}) =>
   api<T>(`/api/desk/kageha/provider-setup/${subpath}`, { method: "POST", body: JSON.stringify(body) });
 
-export function ModelsPanel({ kagehaReachable, onUpdated, onNotice, onError }: Props) {
+export function ModelsPanel({ kagehaReachable, channelModels = [], onUpdated, onNotice, onError }: Props) {
   const [setup, setSetup] = useState<ProviderSetup | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [roles, setRoles] = useState({ default: "", planner: "", worker: "" });
@@ -48,10 +55,23 @@ export function ModelsPanel({ kagehaReachable, onUpdated, onNotice, onError }: P
   });
   const [discovered, setDiscovered] = useState<string[]>([]);
   const [codexUrl, setCodexUrl] = useState<string | null>(null);
+  const [searchBackend, setSearchBackend] = useState("auto");
+  const [geminiImgKey, setGeminiImgKey] = useState("");
+  const [skills, setSkills] = useState<Array<{ name?: string; id?: string }>>([]);
 
-  async function run(tag: string, fn: () => Promise<void>) {
+  function applySetup(data: ProviderSetup) {
+    setSetup(data);
+    const def = data.roles?.default || data.default_model || "";
+    const planner = data.roles?.planner && data.roles.planner !== def ? data.roles.planner : "";
+    const worker = data.roles?.worker && data.roles.worker !== def ? data.roles.worker : "";
+    setRoles({ default: def, planner, worker });
+    if (data.search?.configured) setSearchBackend(data.search.configured);
+  }
+
+  async function run(tag: string, fn: () => Promise<void>, keepNotice = false) {
     setBusy(tag);
     onError("");
+    if (!keepNotice) onNotice("");
     try {
       await fn();
     } catch (err: any) {
@@ -61,17 +81,21 @@ export function ModelsPanel({ kagehaReachable, onUpdated, onNotice, onError }: P
     }
   }
 
-  async function loadSetup() {
+  async function loadSetup(keepNotice = false) {
     if (!kagehaReachable) return;
-    await run("load", async () => {
-      const data = await api<ProviderSetup>("/api/desk/kageha/provider-setup");
-      setSetup(data);
-      setRoles({
-        default: data.roles?.default || data.default_model || "",
-        planner: data.roles?.planner || "",
-        worker: data.roles?.worker || "",
-      });
-    });
+    await run(
+      "load",
+      async () => {
+        const [data, sk] = await Promise.all([
+          api<ProviderSetup>("/api/desk/kageha/provider-setup"),
+          api<any>("/api/desk/kageha/extensions/skills").catch(() => null),
+        ]);
+        applySetup(data);
+        const list = Array.isArray(sk) ? sk : sk?.skills || sk?.items || [];
+        setSkills(list);
+      },
+      keepNotice
+    );
   }
 
   useEffect(() => {
@@ -91,7 +115,7 @@ export function ModelsPanel({ kagehaReachable, onUpdated, onNotice, onError }: P
   const isReady = (id: string) =>
     Boolean(setup?.connections?.some((c) => c.id === id && c.ready) || readyModels.some((m) => m.provider === id));
   const refresh = async () => {
-    await loadSetup();
+    await loadSetup(true);
     await onUpdated();
   };
 
@@ -120,10 +144,21 @@ export function ModelsPanel({ kagehaReachable, onUpdated, onNotice, onError }: P
         </div>
       )}
 
+      {channelModels.length > 0 && (
+        <div className="card" style={{ borderColor: "var(--warn)" }}>
+          <strong>Channel Model Override Active</strong>
+          <p className="muted" style={{ margin: "6px 0 0" }}>
+            <code>YORI_CHANNEL_MODELS={channelModels.join(",")}</code> is set in your environment /{" "}
+            <code>.env</code> and overrides the Default Model below for channel turns. Remove it from{" "}
+            <code>~/.yori/.env</code> and restart Yori to manage models solely from Owner Desk.
+          </p>
+        </div>
+      )}
+
       <div className="card">
         <div className="between" style={{ marginBottom: 10 }}>
           <h2 style={{ margin: 0 }}>Active AI Models ({readyModels.length} ready)</h2>
-          <button type="button" onClick={loadSetup} disabled={busy !== null}>
+          <button type="button" onClick={() => loadSetup(false)} disabled={busy !== null}>
             {busy === "load" ? "Loading…" : "Reload"}
           </button>
         </div>
@@ -134,7 +169,11 @@ export function ModelsPanel({ kagehaReachable, onUpdated, onNotice, onError }: P
             onSubmit={(e) => {
               e.preventDefault();
               run("roles", async () => {
-                await post("roles", roles);
+                await post("roles", {
+                  default: roles.default,
+                  planner: roles.planner,
+                  worker: roles.worker,
+                });
                 onNotice("Saved model roles. Applies to new runs.");
                 await refresh();
               });
@@ -173,8 +212,12 @@ export function ModelsPanel({ kagehaReachable, onUpdated, onNotice, onError }: P
                 disabled={busy !== null}
                 onClick={() =>
                   run("test", async () => {
-                    const res = await post("test", { model_id: roles.default, make_default: Boolean(roles.default) });
-                    onNotice(`Model test OK: ${res.model_id || roles.default} replied "${res.message || "OK"}".`);
+                    const targetModel = roles.default || readyModels[0]?.id || "";
+                    const res = await post("test", { model_id: targetModel, make_default: Boolean(targetModel) });
+                    if (targetModel && !roles.planner && !roles.worker) {
+                      await post("roles", { default: targetModel, planner: "", worker: "" }).catch(() => {});
+                    }
+                    onNotice(`Model test OK: ${res.model_id || targetModel} replied "${res.message || "OK"}".`);
                     await refresh();
                   })
                 }
@@ -208,7 +251,20 @@ export function ModelsPanel({ kagehaReachable, onUpdated, onNotice, onError }: P
               });
               setApiKey("");
               const extra = Array.isArray(res.model_ids) ? ` (${res.model_ids.length} models verified)` : "";
-              onNotice(`Saved ${PROVIDERS[provider].label} key into Kageha's vault${extra}.`);
+              let autoSelected = "";
+              if (provider === "gemini" && !roles.default) {
+                const fresh = await api<ProviderSetup>("/api/desk/kageha/provider-setup").catch(() => null);
+                const freshReady = (fresh?.models || []).filter((m) => m.ready && m.provider === "gemini");
+                const preferred =
+                  freshReady.find((m) => m.id === "gemini-hydrogen") ||
+                  freshReady.find((m) => m.id === "gemini-flash") ||
+                  freshReady[0];
+                if (preferred?.id) {
+                  await post("roles", { default: preferred.id, planner: "", worker: "" }).catch(() => {});
+                  autoSelected = ` Default set to ${preferred.display_name || preferred.id}.`;
+                }
+              }
+              onNotice(`Saved ${PROVIDERS[provider].label} key into Kageha's vault${extra}.${autoSelected}`);
               await refresh();
             });
           }}
@@ -357,6 +413,8 @@ export function ModelsPanel({ kagehaReachable, onUpdated, onNotice, onError }: P
                     setCodexUrl(res.authorization_url);
                     window.open(res.authorization_url, "_blank", "noopener,noreferrer");
                     onNotice("Opened ChatGPT Codex sign-in. Click Refresh once finished.");
+                  } else {
+                    onNotice("Codex sign-in started on the Kageha host. Click Refresh once complete.");
                   }
                 })
               }
@@ -368,7 +426,7 @@ export function ModelsPanel({ kagehaReachable, onUpdated, onNotice, onError }: P
               disabled={busy !== null}
               onClick={() =>
                 run("codex", async () => {
-                  setSetup(await post<ProviderSetup>("codex/refresh"));
+                  applySetup(await post<ProviderSetup>("codex/refresh"));
                   setCodexUrl(null);
                   onNotice("Refreshed Codex models.");
                   await onUpdated();
@@ -377,12 +435,88 @@ export function ModelsPanel({ kagehaReachable, onUpdated, onNotice, onError }: P
             >
               Refresh
             </button>
+            {codexUrl && (
+              <button
+                type="button"
+                disabled={busy !== null}
+                onClick={() =>
+                  run("codex", async () => {
+                    await api("/api/desk/kageha/provider-setup/codex/login", { method: "DELETE" });
+                    setCodexUrl(null);
+                    onNotice("Cancelled Codex sign-in.");
+                  })
+                }
+              >
+                Cancel
+              </button>
+            )}
           </div>
         </div>
         {codexUrl && (
           <p className="muted" style={{ margin: "10px 0 0" }}>
             <a href={codexUrl} target="_blank" rel="noreferrer">Open ChatGPT Codex Authorization</a>
           </p>
+        )}
+      </div>
+
+      <div className="card">
+        <h2>Web Search, Image Generation &amp; Skills</h2>
+        {setup?.search?.options && (
+          <form
+            className="row"
+            style={{ marginBottom: 12 }}
+            onSubmit={(e) => {
+              e.preventDefault();
+              run("search", async () => {
+                await post("search", { backend: searchBackend });
+                onNotice(`Web search backend saved (${searchBackend}).`);
+                await loadSetup(true);
+              });
+            }}
+          >
+            <select style={{ flex: 1 }} value={searchBackend} onChange={(e) => setSearchBackend(e.target.value)}>
+              {setup.search.options.map((o) => (
+                <option key={o.id} value={o.id}>
+                  {o.label}{o.ready ? " ✓" : ""}
+                </option>
+              ))}
+            </select>
+            <button type="submit" disabled={busy !== null}>Save Search</button>
+          </form>
+        )}
+        <form
+          className="row"
+          style={{ marginBottom: 12 }}
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (!geminiImgKey.trim()) return;
+            run("gemini-img", async () => {
+              await post("gemini-images", { api_key: geminiImgKey.trim() });
+              setGeminiImgKey("");
+              onNotice("Saved Gemini Image Generation key in Kageha.");
+              await loadSetup(true);
+            });
+          }}
+        >
+          <input
+            style={{ flex: 1 }}
+            type="password"
+            autoComplete="off"
+            value={geminiImgKey}
+            onChange={(e) => setGeminiImgKey(e.target.value)}
+            placeholder={
+              setup?.gemini_images?.ready || setup?.gemini_images?.configured
+                ? "Gemini Images connected ✓ (paste new key to rotate)"
+                : "Gemini Images API key (optional)"
+            }
+          />
+          <button type="submit" disabled={busy !== null || !geminiImgKey.trim()}>Save Image Key</button>
+        </form>
+        {skills.length > 0 && (
+          <div className="muted">
+            <strong>Kageha Skills ({skills.length}):</strong>{" "}
+            {skills.map((s) => s.name || s.id).filter(Boolean).slice(0, 12).join(", ")}
+          </div>
         )}
       </div>
     </>

@@ -8,13 +8,14 @@ use crate::db::{self, Db};
 use crate::kageha::KagehaClient;
 use crate::router::{self, ChannelQueues};
 use axum::body::Bytes;
-use axum::extract::{Path, Query, State};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::extract::{ConnectInfo, Path, Query, State};
+use axum::http::{header, Extensions, HeaderMap, StatusCode, Uri};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{any, delete, get, post, put};
 use axum::{Json, Router};
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::sync::broadcast;
 
@@ -34,6 +35,7 @@ pub struct AppState {
     pub http: reqwest::Client,
     pub local_bootstrap_token: String,
     pub events: broadcast::Sender<DeskEvent>,
+    pub tunnel: Arc<crate::tunnel::TunnelManager>,
 }
 
 impl AppState {
@@ -58,6 +60,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/desk/stream", get(desk::event_stream))
         .route("/api/desk/send", post(desk::send_message))
         .route("/api/desk/approvals", post(desk::decide_approval))
+        .route("/api/desk/questions", post(desk::answer_question))
         .route("/api/desk/threads/{id}/control", post(desk::thread_control))
         .route("/api/desk/profile", get(desk::get_profile))
         .route("/api/desk/profile", put(desk::put_profile))
@@ -70,11 +73,32 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/desk/schedules", post(desk::create_schedule))
         .route("/api/desk/schedules/{id}", delete(desk::delete_schedule))
         .route("/api/desk/channels", get(desk::channels_status))
+        .route("/api/desk/channels/linq", put(desk::update_linq_channel))
+        .route(
+            "/api/desk/channels/linq/pending",
+            post(desk::resolve_linq_pending),
+        )
         .route("/api/desk/channels/test", post(desk::test_channel))
+        .route("/api/desk/tunnel", get(desk::tunnel_status))
+        .route("/api/desk/tunnel/start", post(desk::tunnel_start))
+        .route("/api/desk/tunnel/stop", post(desk::tunnel_stop))
         .route("/api/desk/settings", put(desk::update_tenant_settings))
         .route("/api/desk/kageha", put(desk::update_kageha_connection))
         .route("/api/desk/integrations", get(desk::list_integrations))
+        .route(
+            "/api/desk/integrations/{provider}/apply-defaults",
+            post(desk::apply_oauth_defaults),
+        )
         .route("/api/desk/kageha/{*path}", any(desk::proxy_kageha))
+        // Public OAuth callbacks & signed provider webhooks proxied strictly to Kageha
+        .route(
+            "/api/integrations/{*path}",
+            any(desk::public_integration_proxy),
+        )
+        .route(
+            "/t/{tenant}/api/integrations/{*path}",
+            any(desk::public_tenant_integration_proxy),
+        )
         .route("/api/desk/files", get(desk::list_files))
         .route("/api/desk/files", post(desk::upload_file))
         .route("/api/desk/files/{token}", get(desk::download_file))
@@ -182,7 +206,114 @@ fn session_cookie_header(raw_token: &str, secure: bool) -> String {
     )
 }
 
-async fn auth_local_login(State(st): State<AppState>, Json(body): Json<Value>) -> Response {
+fn has_proxy_headers(headers: &HeaderMap) -> bool {
+    [
+        "x-forwarded-for",
+        "x-forwarded-host",
+        "x-forwarded-proto",
+        "forwarded",
+        "cf-connecting-ip",
+        "cf-ray",
+        "x-real-ip",
+        "true-client-ip",
+        "via",
+    ]
+    .iter()
+    .any(|h| headers.contains_key(*h))
+}
+
+fn is_loopback_origin_url(val: &str) -> bool {
+    let trimmed = val.trim();
+    let Some(rest) = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+    else {
+        return false;
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    let host_only = if authority.starts_with('[') {
+        authority
+            .split(']')
+            .next()
+            .unwrap_or("")
+            .trim_start_matches('[')
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    matches!(host_only, "127.0.0.1" | "localhost" | "::1")
+}
+
+fn is_loopback_host(headers: &HeaderMap) -> bool {
+    if has_proxy_headers(headers) {
+        return false;
+    }
+    let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let host_only = if host.starts_with('[') {
+        host.split(']').next().unwrap_or("").trim_start_matches('[')
+    } else {
+        host.split(':').next().unwrap_or("")
+    };
+    if !matches!(host_only, "127.0.0.1" | "localhost" | "::1") {
+        return false;
+    }
+    if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+        if !is_loopback_origin_url(origin) {
+            return false;
+        }
+    }
+    if let Some(referer) = headers.get(header::REFERER).and_then(|v| v.to_str().ok()) {
+        if !is_loopback_origin_url(referer) {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_https_request(st: &AppState, headers: &HeaderMap) -> bool {
+    if headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|p| p.eq_ignore_ascii_case("https"))
+    {
+        return true;
+    }
+    !is_loopback_host(headers) && st.cfg.public_url.starts_with("https://")
+}
+
+fn enqueue_inbound_error(db: &Db, cfg: &Config, msg: &crate::channels::InboundMessage, err: &str) {
+    let short: String = err.chars().take(180).collect();
+    let body =
+        format!("I couldn't complete that right now: {short}. Check Owner Desk for details.");
+    if let Ok(conn) = db.lock() {
+        if let Ok(Some(tenant)) = db::get_tenant(&conn, &msg.tenant_id) {
+            let _ = crate::outbound_gate::enqueue_gated(
+                &conn,
+                &crate::outbound_gate::OutboundRequest {
+                    tenant: &tenant,
+                    channel_id: &msg.channel_id,
+                    peer_id: &msg.peer_id,
+                    thread_id: None,
+                    category: crate::outbound_gate::MessageCategory::Reply,
+                    dedupe_key: None,
+                    body: &body,
+                    media: &[],
+                    source_due_at: None,
+                    proactive_cap_per_hour: cfg.proactive_cap_per_hour,
+                },
+                db::now_ms(),
+            );
+        }
+    }
+}
+
+async fn auth_local_login(
+    State(st): State<AppState>,
+    extensions: Extensions,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
     if st.cfg.mode != crate::config::Mode::Local {
         return (
             StatusCode::FORBIDDEN,
@@ -191,10 +322,22 @@ async fn auth_local_login(State(st): State<AppState>, Json(body): Json<Value>) -
             .into_response();
     }
     let token = body["token"].as_str().unwrap_or("");
-    if !token.is_empty() && !auth::ct_eq(token.as_bytes(), st.local_bootstrap_token.as_bytes()) {
+    if !token.is_empty() {
+        if !auth::ct_eq(token.as_bytes(), st.local_bootstrap_token.as_bytes()) {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({"error": "Invalid local token"})),
+            )
+                .into_response();
+        }
+    } else if !is_loopback_host(&headers)
+        || extensions
+            .get::<ConnectInfo<SocketAddr>>()
+            .is_some_and(|ConnectInfo(addr)| !addr.ip().is_loopback())
+    {
         return (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({"error": "Invalid local token"})),
+            StatusCode::FORBIDDEN,
+            Json(json!({"error": "Local sign-in requires localhost or a valid bootstrap token"})),
         )
             .into_response();
     }
@@ -211,7 +354,7 @@ async fn auth_local_login(State(st): State<AppState>, Json(body): Json<Value>) -
         },
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
-    let secure = st.cfg.public_url.starts_with("https://");
+    let secure = is_https_request(&st, &headers);
     (
         StatusCode::OK,
         [(header::SET_COOKIE, session_cookie_header(&raw, secure))],
@@ -220,7 +363,11 @@ async fn auth_local_login(State(st): State<AppState>, Json(body): Json<Value>) -
         .into_response()
 }
 
-async fn auth_magic_exchange(State(st): State<AppState>, Json(body): Json<Value>) -> Response {
+async fn auth_magic_exchange(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
     let token = body["token"].as_str().unwrap_or("");
     let Some(tenant_id) = auth::verify_magic_token(&st.cfg.auth_secret, token, db::now_ms()) else {
         return (
@@ -242,7 +389,7 @@ async fn auth_magic_exchange(State(st): State<AppState>, Json(body): Json<Value>
         },
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
-    let secure = st.cfg.public_url.starts_with("https://");
+    let secure = is_https_request(&st, &headers);
     (
         StatusCode::OK,
         [(header::SET_COOKIE, session_cookie_header(&raw, secure))],
@@ -251,7 +398,11 @@ async fn auth_magic_exchange(State(st): State<AppState>, Json(body): Json<Value>
         .into_response()
 }
 
-async fn auth_invite_redeem(State(st): State<AppState>, Json(body): Json<Value>) -> Response {
+async fn auth_invite_redeem(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
     let code = body["code"].as_str().unwrap_or("");
     let tenant_id = match st.db.lock() {
         Ok(conn) => match auth::redeem_invite(&conn, code) {
@@ -286,7 +437,7 @@ async fn auth_invite_redeem(State(st): State<AppState>, Json(body): Json<Value>)
         },
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
-    let secure = st.cfg.public_url.starts_with("https://");
+    let secure = is_https_request(&st, &headers);
     (
         StatusCode::OK,
         [(header::SET_COOKIE, session_cookie_header(&raw, secure))],
@@ -346,8 +497,11 @@ async fn hook_telegram(
                 tenant_id: tid.clone(),
                 kind: "inbound",
             });
-            if let Err(e) = router::handle_inbound(db, cfg, queues, msg).await {
+            if let Err(e) =
+                router::handle_inbound(db.clone(), cfg.clone(), queues, msg.clone()).await
+            {
                 eprintln!("Telegram hook error: {e}");
+                enqueue_inbound_error(&db, &cfg, &msg, &e);
             }
             let _ = events.send(DeskEvent {
                 tenant_id: tid,
@@ -364,55 +518,89 @@ async fn hook_linq(
     Query(q): Query<HashMap<String, String>>,
     body: Bytes,
 ) -> StatusCode {
-    if let Some(secret) = st.cfg.linq.webhook_secret.as_deref() {
-        let sig = headers
-            .get("x-webhook-signature")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        let ts = headers
-            .get("x-webhook-timestamp")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        if !auth::verify_linq_signature(secret, ts, &body, sig) {
-            return StatusCode::UNAUTHORIZED;
-        }
-    }
-    let Ok(payload) = serde_json::from_slice::<Value>(&body) else {
-        return StatusCode::BAD_REQUEST;
-    };
     let tenant_id = q
         .get("tenant")
         .map(String::as_str)
         .unwrap_or(db::DEFAULT_TENANT);
-    if let Some(msg) = linq::parse_webhook(&payload, tenant_id) {
-        // Best-effort subtle tapback ack on receipt when Linq API token is configured
-        if st.cfg.linq.api_token.is_some() {
-            if let Some(ext_id) = msg.external_msg_id.clone() {
-                let http = st.http.clone();
-                let linq_cfg = st.cfg.linq.clone();
-                tokio::spawn(async move {
-                    let _ = linq::send_tapback(&http, &linq_cfg, &ext_id, "like").await;
-                });
+    let linq_cfg = st
+        .db
+        .lock()
+        .map(|conn| db::resolve_linq_config(&conn, tenant_id, &st.cfg.linq).0)
+        .unwrap_or_else(|_| st.cfg.linq.clone());
+
+    let Some(secret) = linq_cfg
+        .webhook_secret
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return StatusCode::UNAUTHORIZED;
+    };
+    let sig = headers
+        .get("x-webhook-signature")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let ts = headers
+        .get("x-webhook-timestamp")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if !auth::verify_linq_signature(secret, ts, &body, sig) {
+        return StatusCode::UNAUTHORIZED;
+    }
+    let Ok(payload) = serde_json::from_slice::<Value>(&body) else {
+        return StatusCode::BAD_REQUEST;
+    };
+    match linq::parse_webhook(&payload, tenant_id, &linq_cfg.allowed_senders) {
+        linq::LinqWebhookOutcome::Ignored => {}
+        linq::LinqWebhookOutcome::PendingSender {
+            sender,
+            chat_id,
+            preview,
+        } => {
+            if let Ok(conn) = st.db.lock() {
+                let _ = db::record_pending_linq_sender(
+                    &conn,
+                    tenant_id,
+                    &sender,
+                    chat_id.as_deref(),
+                    &preview,
+                );
             }
+            st.notify(tenant_id, "update");
         }
-        let db = st.db.clone();
-        let cfg = st.cfg.clone();
-        let queues = st.queues.clone();
-        let events = st.events.clone();
-        let tid = msg.tenant_id.clone();
-        tokio::spawn(async move {
-            let _ = events.send(DeskEvent {
-                tenant_id: tid.clone(),
-                kind: "inbound",
-            });
-            if let Err(e) = router::handle_inbound(db, cfg, queues, msg).await {
-                eprintln!("Linq hook error: {e}");
+        linq::LinqWebhookOutcome::Accepted(msg) => {
+            // Best-effort subtle tapback ack on receipt when Linq API token is configured
+            if linq_cfg.api_token.is_some() {
+                if let Some(ext_id) = msg.external_msg_id.clone() {
+                    let http = st.http.clone();
+                    let cfg_clone = linq_cfg.clone();
+                    tokio::spawn(async move {
+                        let _ = linq::send_tapback(&http, &cfg_clone, &ext_id, "like").await;
+                    });
+                }
             }
-            let _ = events.send(DeskEvent {
-                tenant_id: tid,
-                kind: "update",
+            let db = st.db.clone();
+            let cfg = st.cfg.clone();
+            let queues = st.queues.clone();
+            let events = st.events.clone();
+            let tid = msg.tenant_id.clone();
+            tokio::spawn(async move {
+                let _ = events.send(DeskEvent {
+                    tenant_id: tid.clone(),
+                    kind: "inbound",
+                });
+                if let Err(e) =
+                    router::handle_inbound(db.clone(), cfg.clone(), queues, msg.clone()).await
+                {
+                    eprintln!("Linq hook error: {e}");
+                    enqueue_inbound_error(&db, &cfg, &msg, &e);
+                }
+                let _ = events.send(DeskEvent {
+                    tenant_id: tid,
+                    kind: "update",
+                });
             });
-        });
+        }
     }
     StatusCode::OK
 }
@@ -427,12 +615,13 @@ fn parse_form_urlencoded(bytes: &[u8]) -> HashMap<String, String> {
 
 fn verify_twilio_req(
     st: &AppState,
+    tenant_id: &str,
     headers: &HeaderMap,
-    path: &str,
+    uri: &Uri,
     form: &HashMap<String, String>,
 ) -> bool {
     let Some(token) = st.cfg.twilio.auth_token.as_deref() else {
-        return true;
+        return false;
     };
     let sig = headers
         .get("x-twilio-signature")
@@ -441,24 +630,36 @@ fn verify_twilio_req(
     let mut pairs: Vec<(String, String)> =
         form.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
     pairs.sort_by(|a, b| a.0.cmp(&b.0));
-    let full_url = format!("{}{}", st.cfg.public_url, path);
+    let path_and_query = uri
+        .path_and_query()
+        .map(|pq| pq.as_str())
+        .unwrap_or(uri.path());
+    let public_url = st
+        .db
+        .lock()
+        .ok()
+        .and_then(|conn| db::get_tenant(&conn, tenant_id).ok().flatten())
+        .map(|t| db::effective_public_url(&t, &st.cfg.public_url))
+        .unwrap_or_else(|| st.cfg.public_url.clone());
+    let full_url = format!("{public_url}{path_and_query}");
     auth::verify_twilio_signature(token, &full_url, &pairs, sig)
 }
 
 async fn hook_twilio_sms(
     State(st): State<AppState>,
     headers: HeaderMap,
+    uri: Uri,
     Query(q): Query<HashMap<String, String>>,
     body: Bytes,
 ) -> Response {
     let form = parse_form_urlencoded(&body);
-    if !verify_twilio_req(&st, &headers, "/hooks/twilio/sms", &form) {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
     let tenant_id = q
         .get("tenant")
         .map(String::as_str)
         .unwrap_or(db::DEFAULT_TENANT);
+    if !verify_twilio_req(&st, tenant_id, &headers, &uri, &form) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
     if let Some(msg) = twilio::parse_inbound_form(&form, tenant_id, false) {
         let db = st.db.clone();
         let cfg = st.cfg.clone();
@@ -470,8 +671,11 @@ async fn hook_twilio_sms(
                 tenant_id: tid.clone(),
                 kind: "inbound",
             });
-            if let Err(e) = router::handle_inbound(db, cfg, queues, msg).await {
+            if let Err(e) =
+                router::handle_inbound(db.clone(), cfg.clone(), queues, msg.clone()).await
+            {
                 eprintln!("Twilio SMS error: {e}");
+                enqueue_inbound_error(&db, &cfg, &msg, &e);
             }
             let _ = events.send(DeskEvent {
                 tenant_id: tid,
@@ -490,17 +694,18 @@ async fn hook_twilio_sms(
 async fn hook_twilio_whatsapp(
     State(st): State<AppState>,
     headers: HeaderMap,
+    uri: Uri,
     Query(q): Query<HashMap<String, String>>,
     body: Bytes,
 ) -> Response {
     let form = parse_form_urlencoded(&body);
-    if !verify_twilio_req(&st, &headers, "/hooks/twilio/whatsapp", &form) {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
     let tenant_id = q
         .get("tenant")
         .map(String::as_str)
         .unwrap_or(db::DEFAULT_TENANT);
+    if !verify_twilio_req(&st, tenant_id, &headers, &uri, &form) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
     if let Some(msg) = twilio::parse_inbound_form(&form, tenant_id, true) {
         let db = st.db.clone();
         let cfg = st.cfg.clone();
@@ -512,8 +717,11 @@ async fn hook_twilio_whatsapp(
                 tenant_id: tid.clone(),
                 kind: "inbound",
             });
-            if let Err(e) = router::handle_inbound(db, cfg, queues, msg).await {
+            if let Err(e) =
+                router::handle_inbound(db.clone(), cfg.clone(), queues, msg.clone()).await
+            {
                 eprintln!("Twilio WhatsApp error: {e}");
+                enqueue_inbound_error(&db, &cfg, &msg, &e);
             }
             let _ = events.send(DeskEvent {
                 tenant_id: tid,
@@ -532,27 +740,30 @@ async fn hook_twilio_whatsapp(
 async fn hook_twilio_voice(
     State(st): State<AppState>,
     headers: HeaderMap,
+    uri: Uri,
     Query(q): Query<HashMap<String, String>>,
     body: Bytes,
 ) -> Response {
     let form = parse_form_urlencoded(&body);
-    if !verify_twilio_req(&st, &headers, "/hooks/twilio/voice", &form) {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
     let tenant_id = q
         .get("tenant")
         .map(String::as_str)
         .unwrap_or(db::DEFAULT_TENANT);
-    let twiml = if let Some(msg) = twilio::parse_inbound_form(&form, tenant_id, false) {
+    if !verify_twilio_req(&st, tenant_id, &headers, &uri, &form) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let gather_action = uri
+        .path_and_query()
+        .map(|pq| pq.as_str())
+        .unwrap_or("/hooks/twilio/voice");
+    let twiml = if let Some(mut msg) = twilio::parse_inbound_form(&form, tenant_id, false) {
+        msg.channel_id = "twilio_voice".into();
         match router::handle_inbound(st.db.clone(), st.cfg.clone(), st.queues.clone(), msg).await {
-            Ok(reply) => twilio::voice_twiml(&reply, Some("/hooks/twilio/voice")),
+            Ok(reply) => twilio::voice_twiml(&reply, Some(gather_action)),
             Err(_) => twilio::voice_twiml("Sorry, I ran into an issue. Please try again.", None),
         }
     } else {
-        twilio::voice_twiml(
-            "Hi, this is Yori. How can I help?",
-            Some("/hooks/twilio/voice"),
-        )
+        twilio::voice_twiml("Hi, this is Yori. How can I help?", Some(gather_action))
     };
     (
         StatusCode::OK,
@@ -592,8 +803,11 @@ async fn hook_whatsapp_qr(
                 tenant_id: tid.clone(),
                 kind: "inbound",
             });
-            if let Err(e) = router::handle_inbound(db, cfg, queues, msg).await {
+            if let Err(e) =
+                router::handle_inbound(db.clone(), cfg.clone(), queues, msg.clone()).await
+            {
                 eprintln!("WhatsApp QR error: {e}");
+                enqueue_inbound_error(&db, &cfg, &msg, &e);
             }
             let _ = events.send(DeskEvent {
                 tenant_id: tid,
