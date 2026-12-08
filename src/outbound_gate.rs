@@ -324,7 +324,10 @@ pub fn claim_due_outbox(
 }
 
 pub fn mark_sent(conn: &Connection, row: &OutboxRow) -> rusqlite::Result<()> {
-    conn.execute("UPDATE outbox SET status='sent' WHERE id=?1", [&row.id])?;
+    conn.execute(
+        "UPDATE outbox SET status='sent', suppression_reason=NULL WHERE id=?1",
+        [&row.id],
+    )?;
     record_proactive_dispatch(
         conn,
         &row.tenant_id,

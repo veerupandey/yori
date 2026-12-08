@@ -577,11 +577,121 @@ impl KagehaClient {
     }
 }
 
-/// Optional local child-process supervisor for `kageha-loop` when running in single-owner local mode.
+/// Optional local child-process supervisor for `kageha-loop` (and sibling `kageha-browser`)
+/// when running in single-owner local mode.
 pub struct KagehaSupervisor {
     child: Child,
+    browser_child: Option<Child>,
     pub url: String,
     pub token: String,
+}
+
+fn discover_sibling_browser_bin(loop_bin: &std::path::Path) -> Option<PathBuf> {
+    if let Ok(explicit) = std::env::var("KAGEHA_BROWSER_BIN") {
+        let p = PathBuf::from(explicit.trim());
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let mut parents = Vec::new();
+    if let Some(p) = loop_bin.parent() {
+        parents.push(p.to_path_buf());
+    }
+    if let Ok(canon) = std::fs::canonicalize(loop_bin) {
+        if let Some(p) = canon.parent() {
+            if !parents.iter().any(|existing| existing == p) {
+                parents.push(p.to_path_buf());
+            }
+        }
+    }
+    for dir in parents {
+        let candidate = dir.join("kageha-browser");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn discover_chromium_bin() -> Option<PathBuf> {
+    if let Ok(explicit) = std::env::var("KAGEHA_CHROMIUM_BIN") {
+        let p = PathBuf::from(explicit.trim());
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let candidates = [
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        "/Applications/Chromium.app/Contents/MacOS/Chromium",
+        "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+        "/usr/bin/google-chrome",
+        "/usr/bin/chromium",
+        "/usr/bin/chromium-browser",
+    ];
+    candidates
+        .iter()
+        .map(PathBuf::from)
+        .find(|p| p.is_file())
+}
+
+async fn maybe_spawn_browser(
+    loop_bin: &std::path::Path,
+    data_dir: &std::path::Path,
+) -> (Option<Child>, Option<PathBuf>) {
+    if std::env::var_os("KAGEHA_BROWSER_STATE_DIR").is_some() {
+        return (None, None);
+    }
+    let Some(browser_bin) = discover_sibling_browser_bin(loop_bin) else {
+        return (None, None);
+    };
+    let state_dir = data_dir.join("browser-standalone");
+    if std::fs::create_dir_all(&state_dir).is_err() {
+        return (None, None);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700));
+    }
+    let daemon_json = state_dir.join("daemon.json");
+    let _ = std::fs::remove_file(&daemon_json);
+
+    let mut bcmd = Command::new(&browser_bin);
+    bcmd.arg("--state-dir")
+        .arg(&state_dir)
+        .arg("--instance-id")
+        .arg("yori")
+        .arg("--application-id")
+        .arg("yori")
+        .arg("--standalone")
+        .arg("on")
+        .stdout(std::process::Stdio::null())
+        .kill_on_drop(true);
+    if let Some(chrome) = discover_chromium_bin() {
+        bcmd.arg("--chromium").arg(chrome);
+    }
+    if std::path::Path::new("/usr/bin/curl").is_file() {
+        bcmd.arg("--curl").arg("/usr/bin/curl");
+    }
+
+    let Ok(mut child) = bcmd.spawn() else {
+        return (None, None);
+    };
+    for _ in 0..40 {
+        if daemon_json.is_file() {
+            return (Some(child), Some(state_dir));
+        }
+        if let Ok(Some(_)) = child.try_wait() {
+            return (None, None);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    eprintln!(
+        "Warning: kageha-browser ({}) did not write daemon.json in time; continuing without managed browser.",
+        browser_bin.display()
+    );
+    let _ = child.kill().await;
+    (None, None)
 }
 
 impl KagehaSupervisor {
@@ -597,6 +707,8 @@ impl KagehaSupervisor {
         let ready_file = data_dir.join(format!("kageha-ready-{}.txt", std::process::id()));
         let _ = std::fs::remove_file(&ready_file);
 
+        let (browser_child, browser_state_dir) = maybe_spawn_browser(&bin, &data_dir).await;
+
         let state_dir = data_dir.join("kageha-state");
         std::fs::create_dir_all(&state_dir).map_err(|e| e.to_string())?;
         let mut cmd = Command::new(&bin);
@@ -607,6 +719,9 @@ impl KagehaSupervisor {
             .env("KAGEHA_SERVER_TOKEN", &token)
             .env("KAGEHA_LOCAL_READY_FILE", &ready_file)
             .kill_on_drop(true);
+        if let Some(bdir) = browser_state_dir {
+            cmd.env("KAGEHA_BROWSER_STATE_DIR", bdir);
+        }
         if let Some(res_dir) = resource_dir {
             cmd.env("KAGEHA_RESOURCE_DIR", &res_dir)
                 .env("KAGEHA_RESOURCE_ROOT", &res_dir);
@@ -637,15 +752,26 @@ impl KagehaSupervisor {
                     } else {
                         format!("http://{addr}")
                     };
-                    return Ok(Self { child, url, token });
+                    return Ok(Self {
+                        child,
+                        browser_child,
+                        url,
+                        token,
+                    });
                 }
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        if let Some(mut b) = browser_child {
+            let _ = b.kill().await;
         }
         Err("Timed out waiting for local kageha-loop to become ready".into())
     }
 
     pub async fn shutdown(mut self) {
         let _ = self.child.kill().await;
+        if let Some(mut b) = self.browser_child.take() {
+            let _ = b.kill().await;
+        }
     }
 }

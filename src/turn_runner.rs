@@ -141,15 +141,15 @@ fn normalized_autonomy(raw: &str) -> &'static str {
 
 fn build_personal_context(db: &Db, tenant: &Tenant, thread: &ThreadRow, autonomy: &str) -> Value {
     let style_guide = if thread.channel_id != "desk" {
-        "Write like a warm, sharp human assistant texting someone you know well: natural, direct, concise plain text (no **bold**, headings, pipe tables, or 'Download ...' labels). Lead with the result, skip filler and raw hashes. Yori automatically attaches generated images, slides, and videos, so include any caption text inline."
+        "Write like a warm, sharp human assistant texting someone you know well: natural, direct, concise plain text (no **bold**, headings, pipe tables, or 'Download ...' labels). Lead with the result, skip filler and raw hashes. The user is texting from a phone and has no desktop Computer panel — never ask them to 'return control in the Computer panel'. Yori automatically attaches generated deliverables (images, slides, videos, PDFs, Office docs, CSV, ICS, JSON, etc.), so include any caption text inline."
     } else {
-        "Write like a warm, sharp human assistant: clear, natural, and concise. Lead with the outcome; Yori renders attached images, slides, and videos inline."
+        "Write like a warm, sharp human assistant: clear, natural, and concise. Lead with the outcome; Yori renders attached images, slides, videos, and documents inline."
     };
 
     let autonomy_guide = if autonomy == "full" {
-        "Full autonomy is active via Kageha's native tools (write_file, edit_file, shell, generate_image, generate_video, render_carousel, view_image, view_video). Never assume read-only without calling native tools. Finish tasks end-to-end, save deliverables as registered artifacts, use recent_artifacts directly in this session instead of asking the user to re-attach files, avoid unnecessary ask_human pauses, and stay honest about what was actually verified or published."
+        "Full autonomy is active via Kageha's native tools (write_file, edit_file, shell, generate_image, generate_video, render_carousel, view_image, view_video). Never assume read-only without calling native tools. Finish tasks end-to-end, save deliverables as registered artifacts, use recent_artifacts directly in this session instead of asking the user to re-attach files, avoid unnecessary ask_human pauses, and stay honest about what was actually verified or published. If an interactive browser is unavailable or blocked, automatically fall back to direct web fetch/search/HTTP tools so live lookups still succeed without stalling."
     } else {
-        "Use Kageha's native tools to execute thoroughly and verify outputs. Request approval before external sends or transactions."
+        "Use Kageha's native tools to execute thoroughly and verify outputs. Request approval before external sends or transactions. If an interactive browser is unavailable, fall back to direct web fetch/search tools."
     };
 
     let recent_artifacts = load_recent_thread_artifacts(db, &tenant.id, &thread.id);
@@ -753,17 +753,134 @@ fn is_visual_or_deliverable(name: &str, mime: &str) -> bool {
     if mime.starts_with("image/")
         || mime.starts_with("video/")
         || mime.starts_with("audio/")
-        || mime == "application/pdf"
+        || matches!(
+            mime,
+            "application/pdf" | "text/calendar" | "text/csv" | "application/json"
+        )
     {
         return true;
     }
     let lower = name.to_ascii_lowercase();
     [
-        ".png", ".jpg", ".jpeg", ".webp", ".gif", ".mp4", ".mov", ".webm", ".pdf", ".pptx",
-        ".docx", ".xlsx", ".csv", ".mp3", ".wav", ".m4a",
+        ".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg", ".mp4", ".mov", ".webm", ".pdf",
+        ".pptx", ".docx", ".xlsx", ".csv", ".ics", ".vcf", ".json", ".txt", ".md", ".html",
+        ".xml", ".yaml", ".yml", ".zip", ".mp3", ".wav", ".m4a",
     ]
     .iter()
     .any(|ext| lower.ends_with(ext))
+}
+
+fn infer_mime_for_filename(filename: &str, reported_mime: &str) -> String {
+    let lower = filename.to_ascii_lowercase();
+    let by_ext = if lower.ends_with(".png") {
+        Some("image/png")
+    } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+        Some("image/jpeg")
+    } else if lower.ends_with(".webp") {
+        Some("image/webp")
+    } else if lower.ends_with(".gif") {
+        Some("image/gif")
+    } else if lower.ends_with(".svg") {
+        Some("image/svg+xml")
+    } else if lower.ends_with(".mp4") {
+        Some("video/mp4")
+    } else if lower.ends_with(".mov") {
+        Some("video/quicktime")
+    } else if lower.ends_with(".webm") {
+        Some("video/webm")
+    } else if lower.ends_with(".pdf") {
+        Some("application/pdf")
+    } else if lower.ends_with(".csv") {
+        Some("text/csv")
+    } else if lower.ends_with(".ics") {
+        Some("text/calendar")
+    } else if lower.ends_with(".vcf") {
+        Some("text/vcard")
+    } else if lower.ends_with(".json") {
+        Some("application/json")
+    } else if lower.ends_with(".md") {
+        Some("text/markdown")
+    } else if lower.ends_with(".html") || lower.ends_with(".htm") {
+        Some("text/html")
+    } else if lower.ends_with(".txt") {
+        Some("text/plain")
+    } else if lower.ends_with(".xlsx") {
+        Some("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+    } else if lower.ends_with(".docx") {
+        Some("application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+    } else if lower.ends_with(".pptx") {
+        Some("application/vnd.openxmlformats-officedocument.presentationml.presentation")
+    } else if lower.ends_with(".zip") {
+        Some("application/zip")
+    } else if lower.ends_with(".mp3") {
+        Some("audio/mpeg")
+    } else if lower.ends_with(".wav") {
+        Some("audio/wav")
+    } else if lower.ends_with(".m4a") {
+        Some("audio/mp4")
+    } else {
+        None
+    };
+
+    let clean_reported = reported_mime
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if let Some(ext_mime) = by_ext {
+        // Override generic/empty MIME types (e.g. `application/octet-stream` for .xlsx/.docx/.pptx/.ics
+        // or `text/plain` for .csv/.ics/.json/.md) with the exact standard MIME type.
+        if clean_reported.is_empty()
+            || clean_reported == "application/octet-stream"
+            || (clean_reported == "text/plain" && ext_mime != "text/plain")
+        {
+            return ext_mime.to_string();
+        }
+    }
+    if clean_reported.is_empty() {
+        "application/octet-stream".to_string()
+    } else {
+        clean_reported
+    }
+}
+
+/// Extracts relative session artifact/workspace paths linked in markdown (`[label](workspace/outputs/foo.ics)`
+/// or `[label](artifacts/bar.png)`) so resend replies referencing existing files actually attach them.
+fn extract_linked_session_paths(answer: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let bytes = answer.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'[' {
+            if let Some(rel_close) = answer[i + 1..].find(']') {
+                let close_bracket = i + 1 + rel_close;
+                if close_bracket + 1 < bytes.len() && bytes[close_bracket + 1] == b'(' {
+                    if let Some(rel_paren) = answer[close_bracket + 2..].find(')') {
+                        let close_paren = close_bracket + 2 + rel_paren;
+                        let target = answer[close_bracket + 2..close_paren].trim();
+                        if !target.is_empty()
+                            && !target.starts_with("http://")
+                            && !target.starts_with("https://")
+                            && !target.starts_with('#')
+                            && !target.contains("..")
+                            && (target.starts_with("workspace/")
+                                || target.starts_with("artifacts/")
+                                || target.starts_with("outputs/"))
+                            && !out.iter().any(|p| p == target)
+                        {
+                            out.push(target.to_string());
+                        }
+                        i = close_paren + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        let ch = answer[i..].chars().next().unwrap();
+        i += ch.len_utf8();
+    }
+    out
 }
 
 fn ext_for_mime(mime: &str) -> &'static str {
@@ -841,6 +958,7 @@ async fn stage_turn_artifacts(
             .filter(|s| !s.is_empty())
             .map(sanitize_filename)
             .unwrap_or_else(|| clean_artifact_filename(kpath));
+        let mime = infer_mime_for_filename(&filename, &mime);
         let token = format!("fil_{}", auth::random_token(16));
         let disk_path = media_dir.join(&token);
         if tokio::fs::write(&disk_path, &bytes).await.is_err() {
@@ -939,17 +1057,24 @@ async fn finish_turn(
     answer: &str,
     raw_media: &[Value],
 ) -> Result<String, String> {
-    let staged_media = stage_turn_artifacts(db, cfg, tenant, kageha, thread, raw_media).await;
-    // For phone channels (Linq/SMS/WhatsApp), attach visual/deliverable files (images, videos, PDFs).
-    let channel_media: Vec<Value> = staged_media
-        .iter()
-        .filter(|m| {
-            let name = m["name"].as_str().unwrap_or("");
-            let mime = m["mime_type"].as_str().unwrap_or("");
-            is_visual_or_deliverable(name, mime)
-        })
-        .cloned()
-        .collect();
+    // Merge explicit turn artifacts with any session paths linked in the answer text (handles resends).
+    let mut combined_raw: Vec<Value> = raw_media.to_vec();
+    for linked_path in extract_linked_session_paths(answer) {
+        push_unique_artifact(&mut combined_raw, &linked_path, &Value::Null);
+    }
+    let staged_media = stage_turn_artifacts(db, cfg, tenant, kageha, thread, &combined_raw).await;
+    // For phone channels (Linq/SMS/WhatsApp), attach visual/deliverable files.
+    let mut channel_media = Vec::new();
+    let mut skipped_names = Vec::new();
+    for m in &staged_media {
+        let name = m["name"].as_str().unwrap_or("");
+        let mime = m["mime_type"].as_str().unwrap_or("");
+        if is_visual_or_deliverable(name, mime) {
+            channel_media.push(m.clone());
+        } else if !name.is_empty() {
+            skipped_names.push(name.to_string());
+        }
+    }
 
     let public_url = db::effective_public_url(tenant, &cfg.public_url);
     let linq_is_local_test = thread.channel_id == "linq"
@@ -976,6 +1101,12 @@ async fn finish_turn(
         ));
         Vec::new()
     } else {
+        if !skipped_names.is_empty() && thread.channel_id != "desk" {
+            reply_text.push_str(&format!(
+                "\n\nSaved {} to Owner Desk -> Files.",
+                skipped_names.join(", ")
+            ));
+        }
         channel_media
     };
 
@@ -1066,4 +1197,60 @@ pub fn desk_link(
         link.push_str(s);
     }
     link
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deliverable_formats_and_mime_inference_cover_office_calendar_and_data_files() {
+        for name in [
+            "uji-tea-day.ics",
+            "kyoto-itinerary.json",
+            "kyoto-budget.csv",
+            "kyoto-budget.xlsx",
+            "card.docx",
+            "deck.pptx",
+            "notes.md",
+        ] {
+            assert!(
+                is_visual_or_deliverable(name, "application/octet-stream"),
+                "{name} should be deliverable"
+            );
+        }
+        assert_eq!(infer_mime_for_filename("budget.csv", "text/plain"), "text/csv");
+        assert_eq!(
+            infer_mime_for_filename("uji.ics", "application/octet-stream"),
+            "text/calendar"
+        );
+        assert_eq!(
+            infer_mime_for_filename("budget.xlsx", "application/octet-stream"),
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        );
+        assert_eq!(
+            infer_mime_for_filename("card.docx", "application/octet-stream"),
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        );
+        assert_eq!(
+            infer_mime_for_filename("deck.pptx", "application/octet-stream"),
+            "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+        );
+    }
+
+    #[test]
+    fn extracts_markdown_linked_session_paths_for_resends() {
+        let answer = "Here are the two missing files again:\n\n\
+            1. [Uji Tea Day calendar event](workspace/outputs/uji-tea-day.ics)\n\
+            2. [Three-day Kyoto itinerary](workspace/outputs/kyoto-itinerary.json)\n\
+            See also [Site](https://kageha.ca) and [Escape](../secret.txt).";
+        let paths = extract_linked_session_paths(answer);
+        assert_eq!(
+            paths,
+            vec![
+                "workspace/outputs/uji-tea-day.ics".to_string(),
+                "workspace/outputs/kyoto-itinerary.json".to_string(),
+            ]
+        );
+    }
 }

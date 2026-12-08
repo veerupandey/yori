@@ -294,34 +294,79 @@ fn strip_italic_stars(s: &str) -> String {
     out
 }
 
+fn is_heading_or_leadin(paragraph: &str) -> bool {
+    let trimmed = paragraph.trim();
+    if trimmed.is_empty() || trimmed.contains('\n') {
+        return false;
+    }
+    let char_len = trimmed.chars().count();
+    if char_len > 90 {
+        return false;
+    }
+    if trimmed.ends_with(':') {
+        return true;
+    }
+    // Short single-line section title (e.g. `2. Kyoto and Uji transport`, `Budget breakdown`)
+    // that does not end a complete sentence with `.`, `!`, or `?`.
+    let ends_sentence = trimmed.ends_with('.') || trimmed.ends_with('!') || trimmed.ends_with('?');
+    if !ends_sentence && !trimmed.starts_with('•') && !trimmed.starts_with('{') {
+        return true;
+    }
+    false
+}
+
 fn split_chunks(text: &str, max_chars: usize) -> Vec<String> {
     if text.chars().count() <= max_chars {
         return vec![text.to_string()];
     }
 
+    let paragraphs: Vec<&str> = text.split("\n\n").collect();
     let mut chunks = Vec::new();
     let mut current = String::new();
 
-    for paragraph in text.split("\n\n") {
+    for (idx, paragraph) in paragraphs.iter().enumerate() {
         let para_len = paragraph.chars().count();
         let cur_len = current.chars().count();
         if !current.is_empty() && cur_len + 2 + para_len <= max_chars {
-            current.push_str("\n\n");
-            current.push_str(paragraph);
-            continue;
-        }
-        if !current.is_empty() {
-            chunks.push(std::mem::take(&mut current));
+            // Keep headings and lead-in lines glued to the paragraph/list that follows them
+            // rather than leaving an orphaned heading at the bottom of the previous bubble.
+            let would_orphan = is_heading_or_leadin(paragraph)
+                && paragraphs.get(idx + 1).is_some_and(|next| {
+                    cur_len + 2 + para_len + 2 + next.chars().count() > max_chars
+                });
+            if !would_orphan {
+                current.push_str("\n\n");
+                current.push_str(paragraph);
+                continue;
+            }
         }
         if para_len <= max_chars {
+            if !current.is_empty() {
+                chunks.push(std::mem::take(&mut current));
+            }
             current.push_str(paragraph);
         } else {
+            // If `current` is a standalone heading, keep it glued to the start of the long paragraph.
+            let mut slice_buf = if !current.is_empty()
+                && is_heading_or_leadin(&current)
+                && current.chars().count() + 20 < max_chars
+            {
+                let mut h = std::mem::take(&mut current);
+                h.push_str("\n\n");
+                h
+            } else {
+                if !current.is_empty() {
+                    chunks.push(std::mem::take(&mut current));
+                }
+                String::new()
+            };
             // Split long paragraph at whitespace boundaries safely across Unicode chars
-            let mut slice_buf = String::new();
             for word in paragraph.split_whitespace() {
                 let wlen = word.chars().count();
                 let blen = slice_buf.chars().count();
-                if !slice_buf.is_empty() && blen + 1 + wlen > max_chars {
+                let needs_space = !slice_buf.is_empty() && !slice_buf.ends_with('\n');
+                let sep = if needs_space { 1 } else { 0 };
+                if !slice_buf.is_empty() && blen + sep + wlen > max_chars {
                     chunks.push(std::mem::take(&mut slice_buf));
                 }
                 if wlen > max_chars {
@@ -338,7 +383,7 @@ fn split_chunks(text: &str, max_chars: usize) -> Vec<String> {
                         }
                     }
                 } else {
-                    if !slice_buf.is_empty() {
+                    if !slice_buf.is_empty() && !slice_buf.ends_with('\n') {
                         slice_buf.push(' ');
                     }
                     slice_buf.push_str(word);
@@ -412,5 +457,33 @@ Each slide is **1080 × 1350 pixels** (scale 2 * 3) with *warm* lighting.\n\n\
         assert!(out.contains("Docs (https://example.com/guide)"));
         assert!(out.contains("Slide · Focus"));
         assert!(out.contains("1 · Hero"));
+    }
+
+    #[test]
+    fn keeps_section_headings_and_leadins_attached_to_following_body() {
+        let text = format!(
+            "{}\n\n2. Kyoto and Uji transport\n\n{}\n\nA workable budget for two:\n\n• Hotel: $600\n• Meals: $360\n• Tea: $200",
+            "Intro paragraph about November foliage. ".repeat(4),
+            "Take the JR or Keihan line to Uji and walk along the river. ".repeat(4),
+        );
+        let rendered = render_with_limits(&text, 220, 5);
+        for chunk in &rendered.chunks {
+            assert!(
+                !chunk.trim_end().ends_with("2. Kyoto and Uji transport"),
+                "section heading should not be orphaned at chunk end: {chunk}"
+            );
+            assert!(
+                !chunk.trim_end().ends_with("A workable budget for two:"),
+                "lead-in heading should not be orphaned at chunk end: {chunk}"
+            );
+        }
+        assert!(rendered
+            .chunks
+            .iter()
+            .any(|c| c.contains("2. Kyoto and Uji transport\n\nTake the JR")));
+        assert!(rendered
+            .chunks
+            .iter()
+            .any(|c| c.contains("A workable budget for two:\n\n• Hotel: $600")));
     }
 }

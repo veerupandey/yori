@@ -164,35 +164,13 @@ fn normalize_phone_or_handle(peer_id: &str) -> String {
     }
 }
 
-pub async fn send(
+async fn post_linq_parts(
     http: &reqwest::Client,
     cfg: &LinqConfig,
+    token: &str,
     peer_id: &str,
-    body: &str,
-    media: &[Value],
-) -> Result<Option<String>, String> {
-    let token = cfg
-        .api_token
-        .as_deref()
-        .ok_or_else(|| "LINQ_API_TOKEN is not configured".to_string())?;
-
-    let mut parts = Vec::new();
-    if !body.trim().is_empty() {
-        parts.push(json!({ "type": "text", "value": body }));
-    }
-    let allow_local_media = cfg.api_base.starts_with("http://127.0.0.1")
-        || cfg.api_base.starts_with("http://localhost");
-    for item in media {
-        if let Some(url) = item["url"].as_str() {
-            if url.starts_with("https://") || (allow_local_media && url.starts_with("http://")) {
-                parts.push(json!({ "type": "media", "url": url }));
-            }
-        }
-    }
-    if parts.is_empty() {
-        return Ok(None);
-    }
-
+    parts: &[Value],
+) -> Result<Option<String>, (Option<u16>, String)> {
     let use_existing_chat = is_linq_chat_id(peer_id);
     let endpoint = if use_existing_chat {
         format!("{}/chats/{}/messages", cfg.api_base, peer_id.trim())
@@ -213,7 +191,8 @@ pub async fn send(
         p
     };
 
-    // Retry up to 3 attempts on transient network / 5xx errors
+    // Retry up to 3 attempts on transient network / 5xx / 429 errors
+    let mut last_status = None;
     let mut last_err = String::new();
     for attempt in 1..=3 {
         let res = http
@@ -235,12 +214,14 @@ pub async fn send(
             Ok(r) => {
                 let status = r.status();
                 let txt = r.text().await.unwrap_or_default();
+                last_status = Some(status.as_u16());
                 last_err = format!("Linq HTTP {status}: {txt}");
                 if !status.is_server_error() && status.as_u16() != 429 {
-                    return Err(last_err);
+                    return Err((last_status, last_err));
                 }
             }
             Err(e) => {
+                last_status = None;
                 last_err = format!("Linq network error: {e}");
             }
         }
@@ -248,7 +229,127 @@ pub async fn send(
             tokio::time::sleep(std::time::Duration::from_millis(400 * attempt)).await;
         }
     }
-    Err(last_err)
+    Err((last_status, last_err))
+}
+
+pub async fn send(
+    http: &reqwest::Client,
+    cfg: &LinqConfig,
+    peer_id: &str,
+    body: &str,
+    media: &[Value],
+) -> Result<Option<String>, String> {
+    let token = cfg
+        .api_token
+        .as_deref()
+        .ok_or_else(|| "LINQ_API_TOKEN is not configured".to_string())?;
+
+    let mut parts = Vec::new();
+    let trimmed_body = body.trim();
+    if !trimmed_body.is_empty() {
+        parts.push(json!({ "type": "text", "value": body }));
+    }
+    let allow_local_media = cfg.api_base.starts_with("http://127.0.0.1")
+        || cfg.api_base.starts_with("http://localhost");
+    let mut media_items: Vec<(String, String)> = Vec::new();
+    for item in media {
+        if let Some(url) = item["url"].as_str() {
+            if url.starts_with("https://") || (allow_local_media && url.starts_with("http://")) {
+                let name = item["name"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("attachment")
+                    .to_string();
+                media_items.push((name, url.to_string()));
+                parts.push(json!({ "type": "media", "url": url }));
+            }
+        }
+    }
+    if parts.is_empty() {
+        return Ok(None);
+    }
+
+    match post_linq_parts(http, cfg, token, peer_id, &parts).await {
+        Ok(msg_id) => Ok(msg_id),
+        Err((Some(code), err))
+            if (400..500).contains(&code) && code != 429 && !media_items.is_empty() =>
+        {
+            eprintln!("Linq rejected media bundle ({err}); falling back to honest per-item/text delivery");
+            if media_items.len() == 1 {
+                let failed_name = &media_items[0].0;
+                let fallback_text = if trimmed_body.is_empty() {
+                    format!(
+                        "I couldn't attach {failed_name} directly in iMessage right now — it's saved in Owner Desk -> Files."
+                    )
+                } else {
+                    format!(
+                        "{body}\n\n(Couldn't attach {failed_name} directly in iMessage right now — it's saved in Owner Desk -> Files.)"
+                    )
+                };
+                return post_linq_parts(
+                    http,
+                    cfg,
+                    token,
+                    peer_id,
+                    &[json!({ "type": "text", "value": fallback_text })],
+                )
+                .await
+                .map_err(|(_, e)| e);
+            }
+
+            // Multiple media items: send text first so the reply is never lost, then try each file individually.
+            let mut primary_id = None;
+            if !trimmed_body.is_empty() {
+                primary_id = post_linq_parts(
+                    http,
+                    cfg,
+                    token,
+                    peer_id,
+                    &[json!({ "type": "text", "value": body })],
+                )
+                .await
+                .map_err(|(_, e)| e)?;
+            }
+            let mut failed_names = Vec::new();
+            for (name, url) in &media_items {
+                match post_linq_parts(
+                    http,
+                    cfg,
+                    token,
+                    peer_id,
+                    &[json!({ "type": "media", "url": url })],
+                )
+                .await
+                {
+                    Ok(id) => {
+                        if primary_id.is_none() {
+                            primary_id = id;
+                        }
+                    }
+                    Err((_, item_err)) => {
+                        eprintln!("Linq rejected individual media {name}: {item_err}");
+                        failed_names.push(name.clone());
+                    }
+                }
+            }
+            if !failed_names.is_empty() {
+                let note = format!(
+                    "Couldn't attach {} directly in iMessage — saved in Owner Desk -> Files.",
+                    failed_names.join(", ")
+                );
+                let _ = post_linq_parts(
+                    http,
+                    cfg,
+                    token,
+                    peer_id,
+                    &[json!({ "type": "text", "value": note })],
+                )
+                .await;
+            }
+            Ok(primary_id)
+        }
+        Err((_, err)) => Err(err),
+    }
 }
 
 pub async fn send_tapback(

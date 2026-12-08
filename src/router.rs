@@ -400,23 +400,24 @@ async fn execute_control(
             Ok(None)
         }
         ControlCommand::ListReminders => {
-            let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
-            let mut stmt = conn
-                .prepare(
-                    "SELECT id, title, due_at FROM reminders
-                     WHERE tenant_id=?1 AND status='pending'
-                     ORDER BY due_at ASC LIMIT 20",
-                )
-                .map_err(|e| e.to_string())?;
-            let rows: Vec<(String, String, i64)> = stmt
-                .query_map([&tenant.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-                .map_err(|e| e.to_string())?
-                .collect::<rusqlite::Result<Vec<_>>>()
-                .map_err(|e| e.to_string())?;
-            if rows.is_empty() {
-                return Ok(Some("You have no pending reminders.".into()));
-            }
-            let lines: Vec<String> = rows
+            let local_rows: Vec<(String, String, i64)> = {
+                let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT id, title, due_at FROM reminders
+                         WHERE tenant_id=?1 AND status='pending'
+                         ORDER BY due_at ASC LIMIT 20",
+                    )
+                    .map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map([&tenant.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                    .map_err(|e| e.to_string())?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .map_err(|e| e.to_string())?;
+                rows
+            };
+
+            let mut lines: Vec<String> = local_rows
                 .iter()
                 .map(|(_, title, due)| {
                     format!(
@@ -426,6 +427,45 @@ async fn execute_control(
                     )
                 })
                 .collect();
+
+            // Also include active Kageha-managed reminders (`kind == "reminder"`) so reminders created
+            // conversationally via Kageha `/api/schedules` never vanish from `reminders`.
+            if let Ok(v) = kageha.list_schedules().await {
+                let items = v["jobs"]
+                    .as_array()
+                    .or_else(|| v["schedules"].as_array())
+                    .or_else(|| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                for s in items.iter().take(20) {
+                    let active = s["active"].as_bool().unwrap_or(true);
+                    let is_reminder = s["kind"]
+                        .as_str()
+                        .is_some_and(|k| k.eq_ignore_ascii_case("reminder"));
+                    if !active || !is_reminder {
+                        continue;
+                    }
+                    let name = s["name"]
+                        .as_str()
+                        .or_else(|| s["instruction"].as_str())
+                        .or_else(|| s["id"].as_str())
+                        .unwrap_or("reminder");
+                    let when = s["next_run"]
+                        .as_str()
+                        .and_then(|raw| raw.parse::<jiff::Timestamp>().ok())
+                        .map(|ts| format_local_time(ts.as_millisecond(), &tenant.timezone))
+                        .or_else(|| s["next_run"].as_str().map(str::to_string));
+                    let entry = match when {
+                        Some(w) if !w.is_empty() => format!("• {name} — {w}"),
+                        _ => format!("• {name}"),
+                    };
+                    lines.push(entry);
+                }
+            }
+
+            if lines.is_empty() {
+                return Ok(Some("You have no pending reminders.".into()));
+            }
             Ok(Some(format!("Pending reminders:\n{}", lines.join("\n"))))
         }
         ControlCommand::CancelReminder(query) => {
