@@ -100,7 +100,10 @@ pub fn build_router(state: AppState) -> Router {
             any(desk::public_tenant_integration_proxy),
         )
         .route("/api/desk/files", get(desk::list_files))
-        .route("/api/desk/files", post(desk::upload_file))
+        .route(
+            "/api/desk/files",
+            post(desk::upload_file).layer(axum::extract::DefaultBodyLimit::max(18 * 1024 * 1024)),
+        )
         .route("/api/desk/files/{token}", get(desk::download_file))
         .route("/api/desk/files/{token}", delete(desk::delete_file))
         // Signed public media URLs for channel attachments (Linq iMessage, Twilio, Telegram)
@@ -824,6 +827,18 @@ async fn hook_whatsapp_qr(
     StatusCode::OK
 }
 
+pub(crate) fn content_disposition(filename: &str, mime_type: &str) -> String {
+    let is_inline = mime_type.starts_with("image/")
+        || mime_type.starts_with("video/")
+        || mime_type.starts_with("audio/")
+        || mime_type == "application/pdf";
+    format!(
+        "{}; filename=\"{}\"",
+        if is_inline { "inline" } else { "attachment" },
+        filename.replace('"', "")
+    )
+}
+
 async fn serve_signed_media(
     State(st): State<AppState>,
     Path((token, sig, _filename)): Path<(String, String, String)>,
@@ -851,7 +866,7 @@ async fn serve_signed_media(
     let Ok(bytes) = tokio::fs::read(&path).await else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let disp = format!("inline; filename=\"{}\"", filename.replace('"', ""));
+    let disp = content_disposition(&filename, &mime_type);
     (
         StatusCode::OK,
         [

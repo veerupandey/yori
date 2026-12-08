@@ -593,45 +593,33 @@ fn discover_sibling_browser_bin(loop_bin: &std::path::Path) -> Option<PathBuf> {
             return Some(p);
         }
     }
-    let mut parents = Vec::new();
-    if let Some(p) = loop_bin.parent() {
-        parents.push(p.to_path_buf());
-    }
-    if let Ok(canon) = std::fs::canonicalize(loop_bin) {
-        if let Some(p) = canon.parent() {
-            if !parents.iter().any(|existing| existing == p) {
-                parents.push(p.to_path_buf());
-            }
-        }
-    }
-    for dir in parents {
-        let candidate = dir.join("kageha-browser");
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    None
+    let canon = std::fs::canonicalize(loop_bin).ok();
+    let found = [loop_bin.parent(), canon.as_deref().and_then(|p| p.parent())]
+        .into_iter()
+        .flatten()
+        .map(|dir| dir.join("kageha-browser"))
+        .find(|p| p.is_file());
+    found
 }
 
 fn discover_chromium_bin() -> Option<PathBuf> {
-    if let Ok(explicit) = std::env::var("KAGEHA_CHROMIUM_BIN") {
-        let p = PathBuf::from(explicit.trim());
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    let candidates = [
-        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-        "/Applications/Chromium.app/Contents/MacOS/Chromium",
-        "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
-        "/usr/bin/google-chrome",
-        "/usr/bin/chromium",
-        "/usr/bin/chromium-browser",
-    ];
-    candidates
-        .iter()
-        .map(PathBuf::from)
-        .find(|p| p.is_file())
+    std::env::var("KAGEHA_CHROMIUM_BIN")
+        .ok()
+        .map(|s| PathBuf::from(s.trim()))
+        .filter(|p| p.is_file())
+        .or_else(|| {
+            [
+                "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+                "/Applications/Chromium.app/Contents/MacOS/Chromium",
+                "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+                "/usr/bin/google-chrome",
+                "/usr/bin/chromium",
+                "/usr/bin/chromium-browser",
+            ]
+            .into_iter()
+            .map(PathBuf::from)
+            .find(|p| p.is_file())
+        })
 }
 
 async fn maybe_spawn_browser(

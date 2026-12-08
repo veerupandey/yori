@@ -2,6 +2,16 @@
 
 All notable changes to **Yori** are documented in this file.
 
+## [0.3.1] - 2026-12-08
+
+End-to-end iMessage hardening, full archive/video/document format support, managed local browser supervision, and unified reminders.
+
+### Highlights
+- **Full Inbound & Outbound File Format Support (16 MiB Aligned):** Table-driven MIME and extension handling for images (`.png`, `.jpg`, `.heic`, `.webp`, `.svg`), video (`.mp4`, `.mov`, `.webm`, `.mkv`), audio, documents (`.pdf`, `.docx`, `.xlsx`, `.pptx`, `.csv`, `.md`, `.html`, `.txt`), calendar/data (`.ics`, `.vcf`, `.json`, `.yaml`), and archives (`.zip`, `.tar.gz`, `.tgz`, `.tar`, `.gz`, `.7z`). Aligns Owner Desk (`DefaultBodyLimit` raised to 18 MiB / 16 MiB file cap) and remote inbound downloads with Kageha's 16 MiB session upload limit, and surfaces explicit errors instead of silently dropping oversized or failed inbound attachments.
+- **Resilient Linq Media Delivery & Resends:** Falls back to honest text + per-item attachment delivery when Linq returns `4xx` on a media bundle, clears stale `outbox.suppression_reason` upon delivery success, and extracts markdown-linked session paths (`workspace/...`, `artifacts/...`) so file resends actually re-attach files.
+- **Managed Local `kageha-browser` Supervision:** Automatically discovers and supervises sibling `kageha-browser` (with a `0700` `browser-standalone` state directory and detected Chrome/Chromium) alongside local `kageha-loop`, enabling live browser navigation and inline screenshot delivery over iMessage.
+- **Unified `reminders` & Orphan-Free Phone Chunking:** Merges active Kageha `kind="reminder"` schedules into Yori's deterministic `reminders` command, and keeps section headings and `:` lead-ins attached to their following paragraph/list across multi-bubble phone splits.
+
 ## [0.3.0] - 2026-10-12
 
 Full autonomy, end-to-end creative media delivery, and human-friendly messaging release.

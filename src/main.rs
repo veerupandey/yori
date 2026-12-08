@@ -1130,6 +1130,26 @@ mod integration_tests {
             .await
             .unwrap();
         assert_eq!(after.status(), StatusCode::NOT_FOUND);
+
+        // Upload >2 MiB .tar.gz archive (proves Axum DefaultBodyLimit was raised above 2 MiB
+        // and archive MIME type is normalized from application/octet-stream -> application/gzip).
+        let big_payload = vec![0x1fu8; 3 * 1024 * 1024];
+        let big_part = reqwest::multipart::Part::bytes(big_payload)
+            .file_name("bundle.tar.gz")
+            .mime_str("application/octet-stream")
+            .unwrap();
+        let big_form = reqwest::multipart::Form::new().part("file", big_part);
+        let big_res = client
+            .post(format!("http://{addr}/api/desk/files"))
+            .bearer_auth("owner-local-tok")
+            .multipart(big_form)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(big_res.status(), StatusCode::OK);
+        let big_json: Value = big_res.json().await.unwrap();
+        assert_eq!(big_json["files"][0]["mime_type"], "application/gzip");
+        assert_eq!(big_json["files"][0]["size_bytes"], 3 * 1024 * 1024);
     }
 
     #[tokio::test]

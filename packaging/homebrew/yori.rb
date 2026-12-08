@@ -2,7 +2,7 @@ class Yori < Formula
   desc "Lean, single-binary Rust personal assistant runtime powered by Kageha"
   homepage "https://github.com/veerupandey/yori"
   url "https://github.com/veerupandey/yori.git", branch: "main"
-  version "0.3.0"
+  version "0.3.1"
   license "MIT"
 
   depends_on "node" => :build

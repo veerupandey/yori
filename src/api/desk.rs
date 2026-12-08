@@ -20,7 +20,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-const MAX_UPLOAD_BYTES: usize = 10 * 1024 * 1024;
+const MAX_UPLOAD_BYTES: usize = 16 * 1024 * 1024;
 const MEDIA_TTL_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 
 struct SseStream(tokio::sync::mpsc::Receiver<Result<Event, Infallible>>);
@@ -1069,16 +1069,17 @@ pub async fn upload_file(
         } else {
             filename.trim().to_string()
         };
-        let mime_type = field
+        let raw_mime = field
             .content_type()
             .unwrap_or("application/octet-stream")
             .to_string();
+        let mime_type = turn_runner::infer_mime_for_filename(&filename, &raw_mime);
         let bytes = match field.bytes().await {
             Ok(b) if b.len() <= MAX_UPLOAD_BYTES => b,
             Ok(_) => {
                 return (
                     StatusCode::PAYLOAD_TOO_LARGE,
-                    Json(json!({ "error": "File exceeds 10 MB limit" })),
+                    Json(json!({ "error": "File exceeds 16 MB limit" })),
                 )
                     .into_response()
             }
@@ -1165,15 +1166,7 @@ pub async fn download_file(
     let Ok(bytes) = tokio::fs::read(&path).await else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let is_inline = mime_type.starts_with("image/")
-        || mime_type.starts_with("video/")
-        || mime_type.starts_with("audio/")
-        || mime_type == "application/pdf";
-    let disp = format!(
-        "{}; filename=\"{}\"",
-        if is_inline { "inline" } else { "attachment" },
-        filename.replace('"', "")
-    );
+    let disp = crate::api::content_disposition(&filename, &mime_type);
     (
         StatusCode::OK,
         [

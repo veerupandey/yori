@@ -11,7 +11,7 @@ use std::time::Duration;
 const POLL_INTERVAL_MS: u64 = 450;
 const MAX_POLL_DURATION_SECS: u64 = 180;
 const MAX_BG_POLL_DURATION_SECS: u64 = 900;
-const MAX_INBOUND_REMOTE_BYTES: usize = 15 * 1024 * 1024;
+const MAX_INBOUND_REMOTE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_OUTBOUND_ARTIFACTS: usize = 10;
 const MEDIA_TTL_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 
@@ -31,6 +31,7 @@ pub async fn run_turn(
         .await;
 
     let mut kageha_attachments: Vec<Value> = Vec::new();
+    let mut inbound_warnings: Vec<String> = Vec::new();
     let has_remote_url = media.iter().any(|item| {
         item["url"]
             .as_str()
@@ -38,7 +39,7 @@ pub async fn run_turn(
     });
     let http = has_remote_url.then(|| {
         reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
+            .timeout(Duration::from_secs(60))
             .build()
             .unwrap_or_default()
     });
@@ -63,29 +64,44 @@ pub async fn run_turn(
                 .ok()
             });
             if let Some((filename, mime, path)) = meta {
-                if let Ok(bytes) = tokio::fs::read(&path).await {
-                    if let Ok(pinned) = kageha
-                        .upload_session_file(&thread.kageha_session_id, &filename, &mime, bytes)
-                        .await
-                    {
-                        kageha_attachments.push(json!(pinned));
+                match tokio::fs::read(&path).await {
+                    Ok(bytes) => {
+                        let norm_mime = infer_mime_for_filename(&filename, &mime);
+                        match kageha
+                            .upload_session_file(
+                                &thread.kageha_session_id,
+                                &filename,
+                                &norm_mime,
+                                bytes,
+                            )
+                            .await
+                        {
+                            Ok(pinned) => kageha_attachments.push(json!(pinned)),
+                            Err(e) => inbound_warnings.push(format!("{filename}: {e}")),
+                        }
                     }
+                    Err(_) => inbound_warnings
+                        .push(format!("{filename}: file could not be read from disk")),
                 }
+            } else {
+                inbound_warnings.push("attached file could not be found".into());
             }
         } else if let Some(url) = item["url"]
             .as_str()
             .filter(|u| u.starts_with("https://") || u.starts_with("http://"))
         {
             if let Some(client) = http.as_ref() {
-                if let Some((bytes, mime, filename)) =
-                    download_inbound_media(client, url, item, linq_token.as_deref()).await
-                {
-                    if let Ok(pinned) = kageha
-                        .upload_session_file(&thread.kageha_session_id, &filename, &mime, bytes)
-                        .await
-                    {
-                        kageha_attachments.push(json!(pinned));
+                match download_inbound_media(client, url, item, linq_token.as_deref()).await {
+                    Ok((bytes, mime, filename)) => {
+                        match kageha
+                            .upload_session_file(&thread.kageha_session_id, &filename, &mime, bytes)
+                            .await
+                        {
+                            Ok(pinned) => kageha_attachments.push(json!(pinned)),
+                            Err(e) => inbound_warnings.push(format!("{filename}: {e}")),
+                        }
                     }
+                    Err(e) => inbound_warnings.push(e),
                 }
             }
         } else if let Some(path) = item["path"].as_str().or_else(|| item.as_str()) {
@@ -93,12 +109,31 @@ pub async fn run_turn(
         }
     }
 
+    // Never silently drop failed/oversized inbound attachments.
+    if !inbound_warnings.is_empty() && kageha_attachments.is_empty() && prompt.trim().is_empty() {
+        let honest_reply = format!(
+            "I couldn't ingest that attachment: {}. Please resend a file under 16 MB or upload it in Owner Desk -> Files.",
+            inbound_warnings.join("; ")
+        );
+        return finish_turn(&db, &cfg, &tenant, &kageha, &thread, &honest_reply, &[]).await;
+    }
+
+    let effective_prompt = if inbound_warnings.is_empty() {
+        prompt
+    } else {
+        format!(
+            "[Attachment ingestion notice: {}]\n\n{}",
+            inbound_warnings.join("; "),
+            prompt
+        )
+    };
+
     let personal_context = build_personal_context(&db, &tenant, &thread, autonomy);
 
     let send_resp = kageha
         .send_chat(
             &thread.kageha_session_id,
-            &prompt,
+            &effective_prompt,
             &cfg.channel_models,
             cfg.media_model.as_deref(),
             &kageha_attachments,
@@ -224,27 +259,52 @@ async fn download_inbound_media(
     url: &str,
     item: &Value,
     bearer_token: Option<&str>,
-) -> Option<(Vec<u8>, String, String)> {
+) -> Result<(Vec<u8>, String, String), String> {
+    let label = item["name"]
+        .as_str()
+        .filter(|s| !s.is_empty() && *s != "attachment")
+        .or_else(|| {
+            url.split('?')
+                .next()
+                .and_then(|p| p.rsplit('/').next())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or("attachment");
+
     let mut req = http.get(url);
     if let Some(tok) = bearer_token {
         if url.contains("linqapp.com") {
             req = req.bearer_auth(tok);
         }
     }
-    let res = req.send().await.ok()?;
+    let res = req
+        .send()
+        .await
+        .map_err(|e| format!("{label}: download failed ({e})"))?;
     if !res.status().is_success() {
-        return None;
+        return Err(format!("{label}: download HTTP {}", res.status()));
+    }
+    if let Some(cl) = res.content_length() {
+        if cl as usize > MAX_INBOUND_REMOTE_BYTES {
+            return Err(format!("{label} exceeds the 16 MB upload limit"));
+        }
     }
     let header_mime = res
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .map(|s| s.split(';').next().unwrap_or(s).trim().to_string());
-    let bytes = res.bytes().await.ok()?;
-    if bytes.is_empty() || bytes.len() > MAX_INBOUND_REMOTE_BYTES {
-        return None;
+    let bytes = res
+        .bytes()
+        .await
+        .map_err(|e| format!("{label}: failed reading body ({e})"))?;
+    if bytes.is_empty() {
+        return Err(format!("{label}: file is empty"));
     }
-    let mime = item["mime_type"]
+    if bytes.len() > MAX_INBOUND_REMOTE_BYTES {
+        return Err(format!("{label} exceeds the 16 MB upload limit"));
+    }
+    let raw_mime = item["mime_type"]
         .as_str()
         .filter(|s| !s.is_empty() && *s != "application/octet-stream")
         .map(str::to_string)
@@ -261,8 +321,10 @@ async fn download_inbound_media(
                 .filter(|s| !s.is_empty() && s.contains('.'))
                 .map(str::to_string)
         })
-        .unwrap_or_else(|| format!("attachment.{}", ext_for_mime(&mime)));
-    Some((bytes.to_vec(), mime, sanitize_filename(&raw_name)))
+        .unwrap_or_else(|| format!("attachment.{}", ext_for_mime(&raw_mime)));
+    let clean_name = sanitize_filename(&raw_name);
+    let mime = infer_mime_for_filename(&clean_name, &raw_mime);
+    Ok((bytes.to_vec(), mime, clean_name))
 }
 
 /// Polls Kageha session events with `include_live=decisions` until a turn finishes or pauses
@@ -749,78 +811,75 @@ fn sanitize_filename(raw: &str) -> String {
     }
 }
 
+const MEDIA_EXT_MIME: &[(&str, &str)] = &[
+    (".tar.gz", "application/gzip"),
+    (".tgz", "application/gzip"),
+    (".gz", "application/gzip"),
+    (".tar", "application/x-tar"),
+    (".zip", "application/zip"),
+    (".7z", "application/x-7z-compressed"),
+    (".bz2", "application/x-bzip2"),
+    (".xz", "application/x-xz"),
+    (".png", "image/png"),
+    (".jpg", "image/jpeg"),
+    (".jpeg", "image/jpeg"),
+    (".webp", "image/webp"),
+    (".gif", "image/gif"),
+    (".svg", "image/svg+xml"),
+    (".heic", "image/heic"),
+    (".heif", "image/heic"),
+    (".mp4", "video/mp4"),
+    (".mov", "video/quicktime"),
+    (".webm", "video/webm"),
+    (".mkv", "video/x-matroska"),
+    (".avi", "video/x-msvideo"),
+    (".pdf", "application/pdf"),
+    (".csv", "text/csv"),
+    (".ics", "text/calendar"),
+    (".vcf", "text/vcard"),
+    (".json", "application/json"),
+    (".md", "text/markdown"),
+    (".html", "text/html"),
+    (".htm", "text/html"),
+    (".txt", "text/plain"),
+    (".xml", "application/xml"),
+    (".yaml", "application/yaml"),
+    (".yml", "application/yaml"),
+    (
+        ".xlsx",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    ),
+    (
+        ".docx",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    ),
+    (
+        ".pptx",
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    ),
+    (".mp3", "audio/mpeg"),
+    (".wav", "audio/wav"),
+    (".m4a", "audio/mp4"),
+    (".aac", "audio/aac"),
+    (".ogg", "audio/ogg"),
+];
+
 fn is_visual_or_deliverable(name: &str, mime: &str) -> bool {
-    if mime.starts_with("image/")
-        || mime.starts_with("video/")
-        || mime.starts_with("audio/")
-        || matches!(
-            mime,
-            "application/pdf" | "text/calendar" | "text/csv" | "application/json"
-        )
-    {
+    if mime.starts_with("image/") || mime.starts_with("video/") || mime.starts_with("audio/") {
         return true;
     }
     let lower = name.to_ascii_lowercase();
-    [
-        ".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg", ".mp4", ".mov", ".webm", ".pdf",
-        ".pptx", ".docx", ".xlsx", ".csv", ".ics", ".vcf", ".json", ".txt", ".md", ".html",
-        ".xml", ".yaml", ".yml", ".zip", ".mp3", ".wav", ".m4a",
-    ]
-    .iter()
-    .any(|ext| lower.ends_with(ext))
+    MEDIA_EXT_MIME.iter().any(|(ext, m)| {
+        lower.ends_with(ext) || (!mime.is_empty() && (*m == mime || mime == "application/x-gzip"))
+    })
 }
 
-fn infer_mime_for_filename(filename: &str, reported_mime: &str) -> String {
+pub(crate) fn infer_mime_for_filename(filename: &str, reported_mime: &str) -> String {
     let lower = filename.to_ascii_lowercase();
-    let by_ext = if lower.ends_with(".png") {
-        Some("image/png")
-    } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
-        Some("image/jpeg")
-    } else if lower.ends_with(".webp") {
-        Some("image/webp")
-    } else if lower.ends_with(".gif") {
-        Some("image/gif")
-    } else if lower.ends_with(".svg") {
-        Some("image/svg+xml")
-    } else if lower.ends_with(".mp4") {
-        Some("video/mp4")
-    } else if lower.ends_with(".mov") {
-        Some("video/quicktime")
-    } else if lower.ends_with(".webm") {
-        Some("video/webm")
-    } else if lower.ends_with(".pdf") {
-        Some("application/pdf")
-    } else if lower.ends_with(".csv") {
-        Some("text/csv")
-    } else if lower.ends_with(".ics") {
-        Some("text/calendar")
-    } else if lower.ends_with(".vcf") {
-        Some("text/vcard")
-    } else if lower.ends_with(".json") {
-        Some("application/json")
-    } else if lower.ends_with(".md") {
-        Some("text/markdown")
-    } else if lower.ends_with(".html") || lower.ends_with(".htm") {
-        Some("text/html")
-    } else if lower.ends_with(".txt") {
-        Some("text/plain")
-    } else if lower.ends_with(".xlsx") {
-        Some("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
-    } else if lower.ends_with(".docx") {
-        Some("application/vnd.openxmlformats-officedocument.wordprocessingml.document")
-    } else if lower.ends_with(".pptx") {
-        Some("application/vnd.openxmlformats-officedocument.presentationml.presentation")
-    } else if lower.ends_with(".zip") {
-        Some("application/zip")
-    } else if lower.ends_with(".mp3") {
-        Some("audio/mpeg")
-    } else if lower.ends_with(".wav") {
-        Some("audio/wav")
-    } else if lower.ends_with(".m4a") {
-        Some("audio/mp4")
-    } else {
-        None
-    };
+    let by_ext = MEDIA_EXT_MIME
+        .iter()
+        .find(|(ext, _)| lower.ends_with(ext))
+        .map(|(_, mime)| *mime);
 
     let clean_reported = reported_mime
         .split(';')
@@ -829,8 +888,6 @@ fn infer_mime_for_filename(filename: &str, reported_mime: &str) -> String {
         .trim()
         .to_ascii_lowercase();
     if let Some(ext_mime) = by_ext {
-        // Override generic/empty MIME types (e.g. `application/octet-stream` for .xlsx/.docx/.pptx/.ics
-        // or `text/plain` for .csv/.ics/.json/.md) with the exact standard MIME type.
         if clean_reported.is_empty()
             || clean_reported == "application/octet-stream"
             || (clean_reported == "text/plain" && ext_mime != "text/plain")
@@ -859,11 +916,7 @@ fn extract_linked_session_paths(answer: &str) -> Vec<String> {
                     if let Some(rel_paren) = answer[close_bracket + 2..].find(')') {
                         let close_paren = close_bracket + 2 + rel_paren;
                         let target = answer[close_bracket + 2..close_paren].trim();
-                        if !target.is_empty()
-                            && !target.starts_with("http://")
-                            && !target.starts_with("https://")
-                            && !target.starts_with('#')
-                            && !target.contains("..")
+                        if !target.contains("..")
                             && (target.starts_with("workspace/")
                                 || target.starts_with("artifacts/")
                                 || target.starts_with("outputs/"))
@@ -877,25 +930,22 @@ fn extract_linked_session_paths(answer: &str) -> Vec<String> {
                 }
             }
         }
-        let ch = answer[i..].chars().next().unwrap();
-        i += ch.len_utf8();
+        i += answer[i..].chars().next().unwrap().len_utf8();
     }
     out
 }
 
 fn ext_for_mime(mime: &str) -> &'static str {
-    match mime {
-        "image/png" => "png",
-        "image/jpeg" => "jpg",
-        "image/webp" => "webp",
-        "image/gif" => "gif",
-        "video/mp4" => "mp4",
-        "video/quicktime" => "mov",
-        "application/pdf" => "pdf",
-        "audio/mpeg" => "mp3",
-        "audio/wav" => "wav",
-        _ => "bin",
-    }
+    let normalized = match mime {
+        "application/x-gzip" => "application/gzip",
+        "image/heif" => "image/heic",
+        other => other,
+    };
+    MEDIA_EXT_MIME
+        .iter()
+        .find(|(_, m)| *m == normalized)
+        .map(|(ext, _)| ext.trim_start_matches('.'))
+        .unwrap_or("bin")
 }
 
 /// Downloads Kageha-generated session artifacts over HTTP, persists them into Yori's tenant-scoped
@@ -1213,13 +1263,41 @@ mod tests {
             "card.docx",
             "deck.pptx",
             "notes.md",
+            "bundle.zip",
+            "archive.tar.gz",
+            "backup.tgz",
+            "raw.tar",
+            "clip.mp4",
+            "photo.heic",
         ] {
             assert!(
                 is_visual_or_deliverable(name, "application/octet-stream"),
                 "{name} should be deliverable"
             );
         }
-        assert_eq!(infer_mime_for_filename("budget.csv", "text/plain"), "text/csv");
+        assert_eq!(
+            infer_mime_for_filename("budget.csv", "text/plain"),
+            "text/csv"
+        );
+        assert_eq!(
+            infer_mime_for_filename("archive.tar.gz", "application/octet-stream"),
+            "application/gzip"
+        );
+        assert_eq!(
+            infer_mime_for_filename("bundle.zip", "application/octet-stream"),
+            "application/zip"
+        );
+        assert_eq!(
+            infer_mime_for_filename("raw.tar", "application/octet-stream"),
+            "application/x-tar"
+        );
+        assert_eq!(
+            infer_mime_for_filename("photo.heic", "application/octet-stream"),
+            "image/heic"
+        );
+        assert_eq!(ext_for_mime("application/zip"), "zip");
+        assert_eq!(ext_for_mime("application/gzip"), "tar.gz");
+        assert_eq!(ext_for_mime("video/mp4"), "mp4");
         assert_eq!(
             infer_mime_for_filename("uji.ics", "application/octet-stream"),
             "text/calendar"
@@ -1252,5 +1330,75 @@ mod tests {
                 "workspace/outputs/kyoto-itinerary.json".to_string(),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn inbound_media_download_reports_http_and_size_errors_honestly() {
+        use axum::{http::StatusCode, routing::get, Router};
+
+        let app = Router::new()
+            .route("/missing.pdf", get(|| async { StatusCode::NOT_FOUND }))
+            .route(
+                "/huge.mp4",
+                get(|| async {
+                    (
+                        StatusCode::OK,
+                        [("content-type", "video/mp4")],
+                        vec![0u8; MAX_INBOUND_REMOTE_BYTES + 1],
+                    )
+                }),
+            )
+            .route(
+                "/sample.tar.gz",
+                get(|| async {
+                    (
+                        StatusCode::OK,
+                        [("content-type", "application/octet-stream")],
+                        vec![0x1fu8, 0x8b, 0x08, 0x00],
+                    )
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let http = reqwest::Client::new();
+        let err_404 = download_inbound_media(
+            &http,
+            &format!("http://{addr}/missing.pdf"),
+            &json!({"name": "missing.pdf"}),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err_404.contains("404"),
+            "expected 404 error, got: {err_404}"
+        );
+
+        let err_big = download_inbound_media(
+            &http,
+            &format!("http://{addr}/huge.mp4"),
+            &json!({"name": "huge.mp4"}),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err_big.contains("16 MB"),
+            "expected 16 MB limit error, got: {err_big}"
+        );
+
+        let (bytes, mime, name) = download_inbound_media(
+            &http,
+            &format!("http://{addr}/sample.tar.gz"),
+            &json!({"name": "sample.tar.gz", "mime_type": "application/octet-stream"}),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(bytes.len(), 4);
+        assert_eq!(mime, "application/gzip");
+        assert_eq!(name, "sample.tar.gz");
     }
 }
