@@ -1035,6 +1035,41 @@ pub fn resolve_linq_config(
     (cfg, pending)
 }
 
+pub fn resolve_telegram_config(
+    conn: &Connection,
+    tenant_id: &str,
+    fallback: &crate::config::TelegramConfig,
+) -> (crate::config::TelegramConfig, Option<String>) {
+    let mut cfg = fallback.clone();
+    let mut bot_username = None;
+    if let Ok(Some(saved)) = get_channel_config(conn, tenant_id, "telegram") {
+        if let Some(tok) = saved["bot_token"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            cfg.bot_token = Some(tok.to_string());
+        }
+        if let Some(sec) = saved["webhook_secret"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            cfg.webhook_secret = Some(sec.to_string());
+        }
+        if let Some(arr) = saved["allowed_chat_ids"].as_array() {
+            cfg.allowed_chat_ids = arr
+                .iter()
+                .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
+                .map(str::to_string)
+                .collect();
+        }
+        if let Some(poll) = saved["poll"].as_bool() {
+            cfg.poll = poll;
+        } else if cfg.bot_token.is_some() {
+            cfg.poll = true;
+        }
+        bot_username = saved["bot_username"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+    }
+    (cfg, bot_username)
+}
+
 pub fn record_pending_linq_sender(
     conn: &Connection,
     tenant_id: &str,

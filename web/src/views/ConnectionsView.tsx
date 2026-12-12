@@ -49,7 +49,7 @@ const DRAWER_META: Record<string, [string, string]> = {
   verify_link: ["Link a Private Channel", "One-time proof-of-possession verification"],
   tunnel: ["Public HTTPS & Tunnel", "Required for webhooks and non-localhost OAuth"],
   linq: ["iMessage over Linq", "Live webhook, API token, and sender allowlist"],
-  telegram: ["Telegram", "Test and verify Telegram bot delivery"],
+  telegram: ["Telegram", "Live BotFather token, polling, and 1-tap verification"],
   twilio_sms: ["Twilio SMS & Voice", "Test SMS delivery and carrier settings"],
   whatsapp_qr: ["WhatsApp", "Scan QR code or send a test ping"],
   mac_bridge: ["Mac Messages Bridge", "Relay macOS Messages.app to Yori"],
@@ -77,7 +77,7 @@ export function ConnectionsView({
     shopVer: "2026-07", shopMode: "oauth", shopScopes: ["read_products", "read_inventory", "read_orders"],
     mcpTransport: "http",
   });
-  const [challenge, setChallenge] = useState<{ code: string; instruction: string; expires_at: number } | null>(null);
+  const [challenge, setChallenge] = useState<{ code: string; instruction: string; expires_at: number; deep_link?: string | null } | null>(null);
   const [pingResult, setPingResult] = useState<Record<string, any>>({});
   const [tunnel, setTunnel] = useState<TunnelInfo | null>(null);
   const [bridgeToken, setBridgeToken] = useState<string | null>(null);
@@ -101,6 +101,7 @@ export function ConnectionsView({
   );
 
   const linq = channels.linq || {};
+  const tg = channels.telegram || {};
   const gmail = integrations.providers?.gmail || {};
   const emailCmd = integrations.email_commands || {};
   const igSetup = integrations.instagram_setup || {};
@@ -124,6 +125,8 @@ export function ConnectionsView({
       publicUrl: publicUrl,
       linqFrom: linq.from_number || p.linqFrom || "",
       linqAllowed: Array.isArray(linq.allowed_senders) ? linq.allowed_senders.join(", ") : p.linqAllowed || "",
+      tgAllowed: Array.isArray(tg.allowed_chat_ids) ? tg.allowed_chat_ids.join(", ") : p.tgAllowed || "",
+      tgPoll: tg.polling !== undefined ? Boolean(tg.polling) : p.tgPoll ?? true,
       pairMailbox: p.pairMailbox || emailCmd.mailbox || "",
       pairOwner: p.pairOwner || emailCmd.owner || "",
       igClientId: p.igClientId || igSetup.client_id || "",
@@ -134,7 +137,7 @@ export function ConnectionsView({
       shopVer: shopSetup.api_version || p.shopVer || "2026-07",
       shopMode: shopSetup.mode || p.shopMode || "oauth",
     }));
-  }, [publicUrl, linq.from_number, emailCmd.mailbox, igSetup.client_id, metaSetup.client_id, shopSetup.client_id]);
+  }, [publicUrl, linq.from_number, tg.bot_username, tg.polling, emailCmd.mailbox, igSetup.client_id, metaSetup.client_id, shopSetup.client_id]);
 
   useEffect(() => {
     if (mode === "local") api<TunnelInfo>("/api/desk/tunnel").then(setTunnel).catch(() => {});
@@ -178,7 +181,7 @@ export function ConnectionsView({
 
   const channelTiles = [
     { id: "linq", name: "iMessage (Linq)", desc: linq.from_number ? `From ${linq.from_number}` : "Native iMessage webhook & allowlist", ready: Boolean(linq.configured), alert: pendingSenders.length, icon: <MessageCircle size={18} /> },
-    { id: "telegram", name: "Telegram", desc: "Private bot chat & instant commands", ready: Boolean(channels.telegram?.configured || channels.telegram?.connected), alert: 0, icon: <Send size={18} /> },
+    { id: "telegram", name: "Telegram", desc: tg.bot_username ? `@${tg.bot_username} · ${tg.polling ? "live polling" : "webhook"}` : "Private bot chat & instant commands", ready: Boolean(tg.configured || tg.connected), alert: 0, icon: <Send size={18} /> },
     { id: "twilio_sms", name: "SMS & Voice (Twilio)", desc: "Programmable SMS & delegated voice", ready: Boolean(channels.twilio_sms?.configured || channels.twilio_sms?.connected), alert: 0, icon: <Phone size={18} /> },
     { id: "whatsapp_qr", name: "WhatsApp", desc: "Linked-device QR bridge", ready: Boolean(channels.whatsapp_qr?.connected || channels.whatsapp_qr?.configured), alert: 0, icon: <MessageSquare size={18} /> },
     { id: "mac_bridge", name: "Mac Messages Bridge", desc: "Relay Messages.app from macOS", ready: Boolean(channels.mac_imessage?.local_enabled || channels.mac_imessage?.configured), alert: 0, icon: <Smartphone size={18} /> },
@@ -485,10 +488,15 @@ export function ConnectionsView({
               <button type="submit" className="btn primary" disabled={busy !== null}>Generate Verification Code</button>
             </form>
             {challenge && (
-              <div className="subcard" style={{ borderColor: "var(--accent)" }}>
-                <div className="subtle" style={{ marginBottom: 6 }}>Reply from your private chat:</div>
+              <div className="subcard stack" style={{ borderColor: "var(--accent)", gap: 8 }}>
+                {challenge.deep_link && (
+                  <a className="btn primary" href={challenge.deep_link} target="_blank" rel="noreferrer" style={{ justifyContent: "center" }}>
+                    <Send size={14} /> Open in Telegram (1-Tap Verify)
+                  </a>
+                )}
+                <div className="subtle">Or reply from your private chat:</div>
                 {copyRow(`verify ${challenge.code}`, "verification command", true)}
-                <div className="subtle" style={{ marginTop: 6 }}>Single-use · expires {new Date(challenge.expires_at).toLocaleTimeString()}</div>
+                <div className="subtle">Single-use · expires {new Date(challenge.expires_at).toLocaleTimeString()}</div>
               </div>
             )}
           </div>
@@ -561,14 +569,61 @@ export function ConnectionsView({
           </div>
         )}
 
-        {(drawer === "telegram" || drawer === "twilio_sms" || drawer === "whatsapp_qr") && (
+        {drawer === "telegram" && (
+          <div className="stack">
+            <div className="subcard between">
+              <div>
+                <strong>{tg.bot_username ? `@${tg.bot_username}` : "Telegram Bot"}</strong>
+                <div className="subtle">{tg.polling ? "Long-polling active (no tunnel needed)" : "Polling paused"}</div>
+              </div>
+              <span className={`pill ${tg.configured ? "ok" : ""}`}>{tg.configured ? "Connected" : "Not set up"}</span>
+            </div>
+            <form className="stack" onSubmit={(e) => {
+              e.preventDefault();
+              void run("tg_save", async () => {
+                const r = await api<any>("/api/desk/channels/telegram", {
+                  method: "PUT",
+                  body: JSON.stringify({
+                    bot_token: val("tgTok").trim() || undefined,
+                    allowed_chat_ids: val("tgAllowed"),
+                    poll: Boolean(f.tgPoll ?? true),
+                  }),
+                });
+                set("tgTok", "");
+                onNotice(r.bot_username ? `Connected @${r.bot_username} live (no restart needed).` : "Saved Telegram settings live.");
+              });
+            }}>
+              <div className="field" style={{ marginBottom: 0 }}>
+                <label>BotFather Token {tg.has_bot_token && <span className="pill ok">Saved</span>}</label>
+                <input type="password" placeholder={tg.has_bot_token ? "Leave blank to keep saved token" : "123456:ABC-DEF... from @BotFather"} {...inp("tgTok")} />
+              </div>
+              <div className="field" style={{ marginBottom: 0 }}>
+                <label>Allowed Chat IDs (optional, comma-separated)</label>
+                <input placeholder="e.g. 6747089457 (blank allows verification from any private chat)" {...inp("tgAllowed")} />
+              </div>
+              <label className="row" style={{ fontSize: 13, cursor: "pointer" }}>
+                <input type="checkbox" checked={Boolean(f.tgPoll ?? true)} onChange={(e) => set("tgPoll", e.target.checked)} style={{ width: "auto" }} />
+                Enable instant long-polling (recommended — works on localhost with zero tunnel)
+              </label>
+              <button type="submit" className="btn primary" disabled={busy !== null}>Save &amp; Activate Telegram</button>
+            </form>
+            {tg.configured && (
+              <div className="subcard row">
+                <input style={{ flex: 1 }} placeholder="Telegram Chat ID (optional if set above)" {...inp("ping_telegram")} />
+                <button type="button" className="btn sm" disabled={busy !== null} onClick={() => run("p_telegram", async () => { const r = await api<any>("/api/desk/channels/test", { method: "POST", body: JSON.stringify({ channel: "telegram", to: val("ping_telegram") }) }); onNotice(r.message || "Test ping sent via Telegram."); })}>Test Ping</button>
+              </div>
+            )}
+          </div>
+        )}
+
+        {(drawer === "twilio_sms" || drawer === "whatsapp_qr") && (
           <div className="stack">
             <div className="subcard between">
               <span>Status</span>
               <span className={`pill ${channels[drawer]?.configured || channels[drawer]?.connected ? "ok" : ""}`}>{channels[drawer]?.connected ? "Connected" : channels[drawer]?.configured ? "Configured" : "Not configured"}</span>
             </div>
             {drawer === "whatsapp_qr" && channels.whatsapp_qr?.qrDataUrl && <div className="subcard" style={{ textAlign: "center" }}><img src={channels.whatsapp_qr.qrDataUrl} alt="WhatsApp QR" style={{ maxWidth: 220, borderRadius: 10 }} /></div>}
-            <input placeholder={drawer === "telegram" ? "Chat ID (optional)" : "+15551234567"} {...inp(`ping_${drawer}`)} />
+            <input placeholder="+15551234567" {...inp(`ping_${drawer}`)} />
             <button type="button" className="btn primary" disabled={busy !== null} onClick={() => run(`p_${drawer}`, async () => { const r = await api<any>("/api/desk/channels/test", { method: "POST", body: JSON.stringify({ channel: drawer, to: val(`ping_${drawer}`) }) }); onNotice(r.message || `Test ping sent via ${channelLabel(drawer)}.`); })}>Send Test Ping</button>
           </div>
         )}

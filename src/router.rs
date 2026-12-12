@@ -127,7 +127,7 @@ pub fn parse_control(text: &str) -> Option<ControlCommand> {
     if let Some(id) = single_arg_after(trimmed, &lower, &["deny "]) {
         return Some(ControlCommand::Deny(Some(id)));
     }
-    if let Some(code) = single_arg_after(trimmed, &lower, &["verify ", "/verify "]) {
+    if let Some(code) = single_arg_after(trimmed, &lower, &["verify ", "/verify ", "/start verify_"]) {
         return Some(ControlCommand::VerifyLink(code));
     }
     None
@@ -1420,6 +1420,14 @@ mod tests {
         assert_eq!(
             parse_control("approve"),
             Some(ControlCommand::Approve(None))
+        );
+        assert_eq!(
+            parse_control("verify ABCD-1234"),
+            Some(ControlCommand::VerifyLink("ABCD-1234".into()))
+        );
+        assert_eq!(
+            parse_control("/start verify_ABCD-1234"),
+            Some(ControlCommand::VerifyLink("ABCD-1234".into()))
         );
         assert_eq!(parse_control("book dinner at 7pm"), None);
     }

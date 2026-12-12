@@ -646,11 +646,23 @@ pub async fn delete_schedule(
 pub async fn channels_status(State(st): State<AppState>, headers: HeaderMap) -> Response {
     let tenant = require_tenant!(st, headers);
     let public_url = db::effective_public_url(&tenant, &st.cfg.public_url);
-    let (linq_cfg, pending_senders) = st
+    let ((linq_cfg, pending_senders), (tg_cfg, mut tg_username)) = st
         .db
         .lock()
-        .map(|conn| db::resolve_linq_config(&conn, &tenant.id, &st.cfg.linq))
-        .unwrap_or_else(|_| (st.cfg.linq.clone(), Vec::new()));
+        .map(|conn| {
+            (
+                db::resolve_linq_config(&conn, &tenant.id, &st.cfg.linq),
+                db::resolve_telegram_config(&conn, &tenant.id, &st.cfg.telegram),
+            )
+        })
+        .unwrap_or_else(|_| ((st.cfg.linq.clone(), Vec::new()), (st.cfg.telegram.clone(), None)));
+    if tg_username.is_none() {
+        if let Some(tok) = tg_cfg.bot_token.as_deref() {
+            if let Ok((_, Some(uname))) = telegram::get_me(&st.http, tok).await {
+                tg_username = Some(uname);
+            }
+        }
+    }
     let wa = whatsapp_qr::status(&st.http, &st.cfg.whatsapp_qr).await;
     Json(json!({
         "public_url": public_url,
@@ -666,12 +678,112 @@ pub async fn channels_status(State(st): State<AppState>, headers: HeaderMap) -> 
                 "pending_senders": pending_senders,
                 "webhook_url": format!("{public_url}/hooks/linq"),
             },
-            "telegram": { "configured": st.cfg.telegram.bot_token.is_some(), "polling": st.cfg.telegram.poll },
+            "telegram": {
+                "configured": tg_cfg.bot_token.is_some(),
+                "has_bot_token": tg_cfg.bot_token.is_some(),
+                "has_webhook_secret": tg_cfg.webhook_secret.is_some(),
+                "bot_username": tg_username.unwrap_or_default(),
+                "polling": tg_cfg.poll,
+                "allowed_chat_ids": tg_cfg.allowed_chat_ids,
+                "webhook_url": format!("{public_url}/hooks/telegram"),
+            },
             "twilio_sms": { "configured": st.cfg.twilio.account_sid.is_some() && st.cfg.twilio.sms_from.is_some() },
             "twilio_whatsapp": { "configured": st.cfg.twilio.account_sid.is_some() && st.cfg.twilio.whatsapp_from.is_some() },
             "twilio_voice": { "configured": st.cfg.twilio.voice_configured(), "from": st.cfg.twilio.effective_voice_from().unwrap_or("") },
             "whatsapp_qr": wa,
         }
+    }))
+    .into_response()
+}
+
+pub async fn update_telegram_channel(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    let tenant = require_tenant!(st, headers);
+    let mut saved = {
+        let conn = lock_db!(st);
+        db::get_channel_config(&conn, &tenant.id, "telegram")
+            .ok()
+            .flatten()
+            .filter(|v| v.is_object())
+            .unwrap_or_else(|| json!({}))
+    };
+
+    for (field, clear_key) in [("bot_token", "clear_bot_token"), ("webhook_secret", "clear_webhook_secret")] {
+        if let Some(val) = body[field].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            saved[field] = json!(val);
+        }
+        if body[clear_key].as_bool() == Some(true) {
+            if let Some(m) = saved.as_object_mut() {
+                m.remove(field);
+                if field == "bot_token" {
+                    m.remove("bot_username");
+                }
+            }
+        }
+    }
+    if let Some(poll) = body["poll"].as_bool() {
+        saved["poll"] = json!(poll);
+    } else if saved.get("poll").is_none() {
+        saved["poll"] = json!(true);
+    }
+    if let Some(chats_val) = body.get("allowed_chat_ids") {
+        let parsed: Vec<String> = if let Some(arr) = chats_val.as_array() {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
+                .map(str::to_string)
+                .collect()
+        } else if let Some(csv) = chats_val.as_str() {
+            csv.split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        saved["allowed_chat_ids"] = json!(parsed);
+    }
+
+    let effective_tok = saved["bot_token"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| st.cfg.telegram.bot_token.clone());
+    if let Some(tok) = effective_tok.as_deref() {
+        match telegram::get_me(&st.http, tok).await {
+            Ok((bot_id, bot_username)) => {
+                saved["bot_id"] = json!(bot_id);
+                if let Some(u) = bot_username {
+                    saved["bot_username"] = json!(u);
+                }
+                if saved["poll"].as_bool().unwrap_or(true) {
+                    telegram::delete_webhook(&st.http, tok).await;
+                }
+            }
+            Err(e) => return err_json(StatusCode::BAD_REQUEST, e),
+        }
+    }
+
+    let (resolved, bot_username) = {
+        let conn = lock_db!(st);
+        if let Err(e) = db::upsert_channel_config(&conn, &tenant.id, "telegram", &saved) {
+            return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+        }
+        db::resolve_telegram_config(&conn, &tenant.id, &st.cfg.telegram)
+    };
+    st.notify(&tenant.id, "update");
+    Json(json!({
+        "ok": true,
+        "configured": resolved.bot_token.is_some(),
+        "has_bot_token": resolved.bot_token.is_some(),
+        "has_webhook_secret": resolved.webhook_secret.is_some(),
+        "bot_username": bot_username.unwrap_or_default(),
+        "polling": resolved.poll,
+        "allowed_chat_ids": resolved.allowed_chat_ids,
     }))
     .into_response()
 }
@@ -1481,20 +1593,20 @@ pub async fn test_channel(
     let mut delivery_message = format!("Test ping accepted by {channel}.");
     let res: Result<Option<String>, String> = match channel {
         "telegram" => {
+            let tg_cfg = st
+                .db
+                .lock()
+                .map(|conn| db::resolve_telegram_config(&conn, &tenant.id, &st.cfg.telegram).0)
+                .unwrap_or_else(|_| st.cfg.telegram.clone());
             let chat = if !target.is_empty() {
                 target.to_string()
             } else {
-                st.cfg
-                    .telegram
-                    .allowed_chat_ids
-                    .first()
-                    .cloned()
-                    .unwrap_or_default()
+                tg_cfg.allowed_chat_ids.first().cloned().unwrap_or_default()
             };
             if chat.is_empty() {
-                Err("Specify a Telegram chat ID or set TELEGRAM_ALLOWED_CHAT_IDS".into())
+                Err("Specify a Telegram chat ID or configure Allowed Chat IDs".into())
             } else {
-                telegram::send(&st.http, &st.cfg.telegram, &chat, ping, &[])
+                telegram::send(&st.http, &tg_cfg, &chat, ping, &[])
                     .await
                     .map_err(|e| e.into_message())
             }
@@ -1621,25 +1733,47 @@ pub async fn issue_channel_link_challenge(
     let ttl_ms = body["ttl_ms"]
         .as_i64()
         .unwrap_or(crate::auth::LINK_CHALLENGE_TTL_MS);
-    let conn = lock_db!(st);
-    match crate::auth::issue_channel_link_challenge(
-        &conn,
-        &st.cfg.auth_secret,
-        &tenant.id,
-        channel_id,
-        provider_account,
-        peer_id,
-        conversation_kind,
-        "owner",
-        ttl_ms,
-    ) {
-        Ok((code, expires_at)) => Json(json!({
-            "ok": true,
-            "code": code,
-            "expires_at": expires_at,
-            "instruction": format!("Send `verify {code}` from your private {channel_id} chat to complete linking."),
-        }))
-        .into_response(),
+    let (issued, tg_cfg, mut tg_username) = {
+        let conn = lock_db!(st);
+        let res = crate::auth::issue_channel_link_challenge(
+            &conn,
+            &st.cfg.auth_secret,
+            &tenant.id,
+            channel_id,
+            provider_account,
+            peer_id,
+            conversation_kind,
+            "owner",
+            ttl_ms,
+        );
+        let (tc, tu) = if channel_id == "telegram" {
+            db::resolve_telegram_config(&conn, &tenant.id, &st.cfg.telegram)
+        } else {
+            (st.cfg.telegram.clone(), None)
+        };
+        (res, tc, tu)
+    };
+    if channel_id == "telegram" && tg_username.is_none() {
+        if let Some(tok) = tg_cfg.bot_token.as_deref() {
+            if let Ok((_, Some(u))) = telegram::get_me(&st.http, tok).await {
+                tg_username = Some(u);
+            }
+        }
+    }
+    match issued {
+        Ok((code, expires_at)) => {
+            let deep_link = (channel_id == "telegram")
+                .then(|| tg_username.as_deref().map(|u| format!("https://t.me/{u}?start=verify_{code}")))
+                .flatten();
+            Json(json!({
+                "ok": true,
+                "code": code,
+                "expires_at": expires_at,
+                "deep_link": deep_link,
+                "instruction": format!("Send `verify {code}` from your private {channel_id} chat to complete linking."),
+            }))
+            .into_response()
+        }
         Err(e) => err_json(StatusCode::BAD_REQUEST, e),
     }
 }

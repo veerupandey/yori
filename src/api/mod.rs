@@ -75,6 +75,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/desk/schedules/{id}", delete(desk::delete_schedule))
         .route("/api/desk/channels", get(desk::channels_status))
         .route("/api/desk/channels/linq", put(desk::update_linq_channel))
+        .route("/api/desk/channels/telegram", put(desk::update_telegram_channel))
         .route(
             "/api/desk/channels/linq/pending",
             post(desk::resolve_linq_pending),
@@ -504,7 +505,13 @@ async fn hook_telegram(
     Query(q): Query<HashMap<String, String>>,
     Json(payload): Json<Value>,
 ) -> StatusCode {
-    if let Some(secret) = st.cfg.telegram.webhook_secret.as_deref() {
+    let tenant_id = q.get("tenant").map(String::as_str).unwrap_or(db::DEFAULT_TENANT);
+    let tg_cfg = st
+        .db
+        .lock()
+        .map(|conn| db::resolve_telegram_config(&conn, tenant_id, &st.cfg.telegram).0)
+        .unwrap_or_else(|_| st.cfg.telegram.clone());
+    if let Some(secret) = tg_cfg.webhook_secret.as_deref() {
         let provided = headers
             .get("x-telegram-bot-api-secret-token")
             .and_then(|v| v.to_str().ok());
@@ -512,19 +519,16 @@ async fn hook_telegram(
             return StatusCode::UNAUTHORIZED;
         }
     }
-    let tenant_id = q
-        .get("tenant")
-        .map(String::as_str)
-        .unwrap_or(db::DEFAULT_TENANT);
-    if let Some(mut msg) =
-        telegram::parse_update(&payload, tenant_id, &st.cfg.telegram.allowed_chat_ids)
-    {
+    if let Some(mut msg) = telegram::parse_update(&payload, tenant_id, &tg_cfg.allowed_chat_ids) {
         if let Some(uid) = payload["update_id"].as_i64() {
             msg.external_msg_id = Some(format!("upd:{uid}"));
         }
-        let account = st
-            .cfg
-            .telegram
+        if !msg.media.is_empty() {
+            if let Some(tok) = tg_cfg.bot_token.as_deref() {
+                telegram::resolve_media_urls(&st.http, tok, &mut msg.media).await;
+            }
+        }
+        let account = tg_cfg
             .bot_token
             .as_deref()
             .and_then(|t| t.split(':').next())

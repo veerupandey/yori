@@ -231,7 +231,11 @@ async fn dispatch_one(
     let media: Vec<Value> = serde_json::from_str(&row.media_json).unwrap_or_default();
     match row.channel_id.as_str() {
         "telegram" => {
-            telegram::send(http, &cfg.telegram, &row.peer_id, &row.body, &media)
+            let tg_cfg = db
+                .lock()
+                .map(|conn| crate::db::resolve_telegram_config(&conn, &row.tenant_id, &cfg.telegram).0)
+                .unwrap_or_else(|_| cfg.telegram.clone());
+            telegram::send(http, &tg_cfg, &row.peer_id, &row.body, &media)
                 .await
                 .into()
         }
