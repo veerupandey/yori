@@ -1567,6 +1567,8 @@ pub fn allowed_kageha_proxy_path(subpath: &str) -> bool {
         || clean.starts_with("monitoring/")
         || clean == "continuity"
         || clean.starts_with("continuity/")
+        || clean == "allowance"
+        || clean.starts_with("allowance/")
         || clean == "extensions/skills"
         || clean == "media-providers"
         || clean.starts_with("media-providers/")

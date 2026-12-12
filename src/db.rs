@@ -320,7 +320,34 @@ fn init(conn: &Connection) -> rusqlite::Result<()> {
              tenant_id TEXT PRIMARY KEY REFERENCES tenants(id) ON DELETE CASCADE,
              preferred_link_id TEXT REFERENCES verified_channel_links(id),
              updated_at INTEGER NOT NULL
-         );",
+         );
+
+         CREATE TABLE IF NOT EXISTS tenant_provisioning_ops (
+             id TEXT PRIMARY KEY,
+             tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+             invite_code_hash TEXT NOT NULL UNIQUE,
+             redeemer_id TEXT NOT NULL,
+             state TEXT NOT NULL DEFAULT 'reserved',
+             runtime_version TEXT NOT NULL DEFAULT '',
+             worker_data_dir TEXT NOT NULL DEFAULT '',
+             assigned_email TEXT,
+             attempts INTEGER NOT NULL DEFAULT 1,
+             last_error TEXT,
+             created_at INTEGER NOT NULL,
+             updated_at INTEGER NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_provisioning_ops_tenant
+             ON tenant_provisioning_ops(tenant_id, state, updated_at DESC);
+
+         CREATE TABLE IF NOT EXISTS managed_gateway_tokens (
+             token_hash TEXT PRIMARY KEY,
+             tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+             scope TEXT NOT NULL DEFAULT 'deliver',
+             revoked_at INTEGER,
+             created_at INTEGER NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_gateway_tokens_tenant
+             ON managed_gateway_tokens(tenant_id, revoked_at);",
     )?;
     // Idempotent migrations for existing databases.
     let cols: Vec<String> = conn
@@ -337,6 +364,19 @@ fn init(conn: &Connection) -> rusqlite::Result<()> {
             [],
         )?;
     }
+    if !cols.iter().any(|col| col == "status") {
+        conn.execute(
+            "ALTER TABLE tenants ADD COLUMN status TEXT NOT NULL DEFAULT 'active'",
+            [],
+        )?;
+    }
+    if !cols.iter().any(|col| col == "assigned_email") {
+        conn.execute("ALTER TABLE tenants ADD COLUMN assigned_email TEXT", [])?;
+    }
+    conn.execute_batch(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_tenants_assigned_email
+         ON tenants(assigned_email) WHERE assigned_email IS NOT NULL;",
+    )?;
 
     let outbox_cols: Vec<String> = conn
         .prepare("PRAGMA table_info(outbox)")?
@@ -433,6 +473,30 @@ pub struct Tenant {
     pub public_url: Option<String>,
     pub autonomy: String,
     pub created_at: i64,
+    #[serde(default = "default_active_status")]
+    pub status: String,
+    #[serde(default)]
+    pub assigned_email: Option<String>,
+}
+
+fn default_active_status() -> String {
+    "active".into()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProvisioningOpRow {
+    pub id: String,
+    pub tenant_id: String,
+    pub invite_code_hash: String,
+    pub redeemer_id: String,
+    pub state: String,
+    pub runtime_version: String,
+    pub worker_data_dir: String,
+    pub assigned_email: Option<String>,
+    pub attempts: i64,
+    pub last_error: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -650,7 +714,7 @@ pub fn ensure_default_tenant(
 
 pub fn get_tenant(conn: &Connection, id: &str) -> rusqlite::Result<Option<Tenant>> {
     conn.query_row(
-        "SELECT id, slug, kageha_url, kageha_token, timezone, quiet_start, quiet_end, digest_hour, public_url, autonomy, created_at
+        "SELECT id, slug, kageha_url, kageha_token, timezone, quiet_start, quiet_end, digest_hour, public_url, autonomy, created_at, status, assigned_email
          FROM tenants WHERE id=?1",
         [id],
         |r| {
@@ -666,15 +730,32 @@ pub fn get_tenant(conn: &Connection, id: &str) -> rusqlite::Result<Option<Tenant
                 public_url: r.get(8)?,
                 autonomy: r.get::<_, Option<String>>(9)?.unwrap_or_else(|| "full".into()),
                 created_at: r.get(10)?,
+                status: r.get::<_, Option<String>>(11)?.unwrap_or_else(|| "active".into()),
+                assigned_email: r.get(12).ok().flatten(),
             })
         },
     )
     .optional()
 }
 
+pub fn get_tenant_by_email(conn: &Connection, email: &str) -> rusqlite::Result<Option<Tenant>> {
+    let clean = email.trim().to_ascii_lowercase();
+    let tid: Option<String> = conn
+        .query_row(
+            "SELECT id FROM tenants WHERE LOWER(assigned_email)=?1 LIMIT 1",
+            [clean],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match tid {
+        Some(id) => get_tenant(conn, &id),
+        None => Ok(None),
+    }
+}
+
 pub fn list_tenants(conn: &Connection) -> rusqlite::Result<Vec<Tenant>> {
     let mut stmt = conn.prepare(
-        "SELECT id, slug, kageha_url, kageha_token, timezone, quiet_start, quiet_end, digest_hour, public_url, autonomy, created_at
+        "SELECT id, slug, kageha_url, kageha_token, timezone, quiet_start, quiet_end, digest_hour, public_url, autonomy, created_at, status, assigned_email
          FROM tenants ORDER BY created_at ASC",
     )?;
     let rows = stmt.query_map([], |r| {
@@ -692,9 +773,81 @@ pub fn list_tenants(conn: &Connection) -> rusqlite::Result<Vec<Tenant>> {
                 .get::<_, Option<String>>(9)?
                 .unwrap_or_else(|| "full".into()),
             created_at: r.get(10)?,
+            status: r
+                .get::<_, Option<String>>(11)?
+                .unwrap_or_else(|| "active".into()),
+            assigned_email: r.get(12).ok().flatten(),
         })
     })?;
     rows.collect()
+}
+
+pub fn set_tenant_status(conn: &Connection, tenant_id: &str, status: &str) -> rusqlite::Result<bool> {
+    let changed = conn.execute(
+        "UPDATE tenants SET status=?1 WHERE id=?2",
+        params![status, tenant_id],
+    )?;
+    Ok(changed == 1)
+}
+
+pub fn teardown_tenant_access(conn: &mut Connection, tenant_id: &str) -> rusqlite::Result<usize> {
+    let now = now_ms();
+    let tx = conn.transaction()?;
+    let changed = tx.execute(
+        "UPDATE tenants SET status='teardown', bridge_token_hash=NULL WHERE id=?1",
+        [tenant_id],
+    )?;
+    if changed == 0 {
+        return Ok(0);
+    }
+    let _ = tx.execute(
+        "UPDATE verified_channel_links SET status='revoked', revoked_at=COALESCE(revoked_at, ?1), updated_at=?1
+         WHERE tenant_id=?2 AND status='active'",
+        params![now, tenant_id],
+    );
+    let _ = tx.execute(
+        "UPDATE channel_link_challenges SET revoked_at=COALESCE(revoked_at, ?1)
+         WHERE tenant_id=?2 AND used_at IS NULL",
+        params![now, tenant_id],
+    );
+    let _ = tx.execute(
+        "UPDATE managed_gateway_tokens SET revoked_at=COALESCE(revoked_at, ?1)
+         WHERE tenant_id=?2 AND revoked_at IS NULL",
+        params![now, tenant_id],
+    );
+    let held = tx.execute(
+        "UPDATE outbox SET delivery_state='held', status='held', suppression_reason='tenant_teardown'
+         WHERE tenant_id=?1 AND delivery_state='queued'",
+        [tenant_id],
+    )?;
+    tx.commit()?;
+    Ok(held)
+}
+
+pub fn get_provisioning_op(conn: &Connection, op_id: &str) -> rusqlite::Result<Option<ProvisioningOpRow>> {
+    conn.query_row(
+        "SELECT id, tenant_id, invite_code_hash, redeemer_id, state, runtime_version,
+                worker_data_dir, assigned_email, attempts, last_error, created_at, updated_at
+         FROM tenant_provisioning_ops WHERE id=?1",
+        [op_id],
+        |r| {
+            Ok(ProvisioningOpRow {
+                id: r.get(0)?,
+                tenant_id: r.get(1)?,
+                invite_code_hash: r.get(2)?,
+                redeemer_id: r.get(3)?,
+                state: r.get(4)?,
+                runtime_version: r.get(5)?,
+                worker_data_dir: r.get(6)?,
+                assigned_email: r.get(7)?,
+                attempts: r.get(8)?,
+                last_error: r.get(9)?,
+                created_at: r.get(10)?,
+                updated_at: r.get(11)?,
+            })
+        },
+    )
+    .optional()
 }
 
 pub fn effective_public_url(tenant: &Tenant, fallback: &str) -> String {

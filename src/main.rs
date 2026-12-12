@@ -3146,4 +3146,132 @@ mod integration_tests {
         assert_eq!(ping["ok"], false, "unconfigured Telegram token must NEVER report delivered");
         assert_eq!(ping["delivery_state"], "failed");
     }
+
+    #[tokio::test]
+    async fn m4_managed_provisioning_concurrency_isolation_and_teardown() {
+        let kageha_url = spawn_mock_kageha().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let db = db::open_memory().unwrap();
+        let mut cfg_raw = Config::from_env();
+        cfg_raw.mode = config::Mode::Hub;
+        cfg_raw.admin_token = Some("adm-secret-m4".into());
+        cfg_raw.data_dir = tmp.path().to_path_buf();
+        let cfg = Arc::new(cfg_raw);
+        let (events, _) = tokio::sync::broadcast::channel(32);
+        let state = AppState {
+            db: db.clone(),
+            cfg: cfg.clone(),
+            queues: Arc::new(ChannelQueues::default()),
+            http: reqwest::Client::new(),
+            events,
+            tunnel: Arc::new(tunnel::TunnelManager::new()),
+            local_bootstrap_token: String::new(),
+        };
+        let app = api::build_router(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::new();
+
+        // 1. Create two isolated tenants with single-use invites.
+        let t_a: Value = client
+            .post(format!("http://{addr}/api/hub/tenants"))
+            .bearer_auth("adm-secret-m4")
+            .json(&json!({"slug": "alice", "kageha_url": kageha_url}))
+            .send().await.unwrap().json().await.unwrap();
+        let t_b: Value = client
+            .post(format!("http://{addr}/api/hub/tenants"))
+            .bearer_auth("adm-secret-m4")
+            .json(&json!({"slug": "bob", "kageha_url": kageha_url}))
+            .send().await.unwrap().json().await.unwrap();
+        let invite_a = t_a["invite_code"].as_str().unwrap().to_string();
+        let invite_b = t_b["invite_code"].as_str().unwrap().to_string();
+        let tid_a = t_a["tenant_id"].as_str().unwrap().to_string();
+        let tid_b = t_b["tenant_id"].as_str().unwrap().to_string();
+
+        // 2. Interrupt Alice midway, reject conflicting redeemer on Alice's invite, and retry Alice cleanly!
+        let inter = client
+            .post(format!("http://{addr}/api/hub/provision/redeem"))
+            .json(&json!({"code": invite_a, "redeemer_id": "alice-device-1", "simulate_interrupt": true}))
+            .send().await.unwrap();
+        assert_eq!(inter.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let inter_body: Value = inter.json().await.unwrap();
+        let op_a = inter_body["operation"]["id"].as_str().unwrap().to_string();
+
+        // Competing redeemer on same single-use invite MUST be rejected with 409 Conflict!
+        let conflict = client
+            .post(format!("http://{addr}/api/hub/provision/redeem"))
+            .json(&json!({"code": invite_a, "redeemer_id": "attacker-device"}))
+            .send().await.unwrap();
+        assert_eq!(conflict.status(), StatusCode::CONFLICT);
+
+        // Retry interrupted op -> completes cleanly & issues tenant-bound gateway token!
+        let active_a: Value = client
+            .post(format!("http://{addr}/api/hub/provision/{op_a}/retry"))
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(active_a["ok"], true);
+        let gw_a = active_a["gateway_token"].as_str().unwrap().to_string();
+        let email_a = active_a["assigned_email"].as_str().unwrap().to_string();
+
+        // Provision Bob concurrently / independently.
+        let active_b: Value = client
+            .post(format!("http://{addr}/api/hub/provision/redeem"))
+            .json(&json!({"code": invite_b, "redeemer_id": "bob-device-1"}))
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(active_b["ok"], true);
+        assert_ne!(active_a["assigned_email"], active_b["assigned_email"]);
+
+        // 3. Cross-tenant gateway delivery spoofing MUST be rejected (403); own verified link succeeds!
+        let spoof = client
+            .post(format!("http://{addr}/api/hub/gateway/deliver"))
+            .bearer_auth(&gw_a)
+            .json(&json!({"tenant_id": tid_b, "channel_id": "telegram", "peer_id": "p1", "body": "hijack"}))
+            .send().await.unwrap();
+        assert_eq!(spoof.status(), StatusCode::FORBIDDEN);
+
+        // Verify Alice's email sender link; unverified sender to Alice's assigned email is rejected!
+        let unverified_email: Value = client
+            .post(format!("http://{addr}/api/hub/email/inbound"))
+            .bearer_auth("adm-secret-m4")
+            .json(&json!({"to": email_a, "from": "stranger@evil.test", "body": "schedules"}))
+            .send().await.unwrap().json().await.unwrap();
+        assert!(unverified_email["reply"].as_str().unwrap().contains("not verified yet"));
+
+        let link_a = {
+            let mut conn = db.lock().unwrap();
+            let (code, _) = auth::issue_channel_link_challenge(
+                &conn, &cfg.auth_secret, &tid_a, "email", &email_a, "alice@real.test", "private", "owner", 600_000,
+            ).unwrap();
+            auth::verify_channel_link_from_channel(
+                &mut conn, &cfg.auth_secret, "email", &email_a, "alice@real.test", "private", &code, "alice email",
+            ).unwrap()
+        };
+        let verified_email: Value = client
+            .post(format!("http://{addr}/api/hub/email/inbound"))
+            .bearer_auth("adm-secret-m4")
+            .json(&json!({"to": email_a, "from": "alice@real.test", "body": "Hello from email"}))
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(verified_email["reply"], "Echo from Kageha: Hello from email");
+
+        // 4. Teardown revokes Alice's gateway token, verified links, and pauses routing immediately!
+        let td: Value = client
+            .post(format!("http://{addr}/api/hub/tenants/{tid_a}/teardown"))
+            .bearer_auth("adm-secret-m4")
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(td["status"], "teardown");
+
+        let post_td_gw = client
+            .post(format!("http://{addr}/api/hub/gateway/deliver"))
+            .bearer_auth(&gw_a)
+            .json(&json!({"tenant_id": tid_a, "channel_id": "email", "provider_account": email_a, "peer_id": "alice@real.test", "destination_link_id": link_a.id, "body": "after teardown"}))
+            .send().await.unwrap();
+        assert_eq!(post_td_gw.status(), StatusCode::UNAUTHORIZED);
+
+        let post_td_email = client
+            .post(format!("http://{addr}/api/hub/email/inbound"))
+            .bearer_auth("adm-secret-m4")
+            .json(&json!({"to": email_a, "from": "alice@real.test", "body": "still there?"}))
+            .send().await.unwrap();
+        assert_eq!(post_td_email.status(), StatusCode::FORBIDDEN);
+    }
 }

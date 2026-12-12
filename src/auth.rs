@@ -133,27 +133,157 @@ pub fn create_invite(conn: &Connection, tenant_id: &str, ttl_ms: i64) -> rusqlit
     Ok(code)
 }
 
+/// Atomically redeems a single-use invite so concurrent redemptions can NEVER both succeed.
 pub fn redeem_invite(conn: &Connection, code: &str) -> rusqlite::Result<Option<String>> {
     let hash = sha256_hex(code);
     let now = now_ms();
-    let row: Option<(String, i64, Option<i64>)> = conn
-        .query_row(
-            "SELECT tenant_id, expires_at, used_at FROM invites WHERE code_hash=?1",
-            [&hash],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .optional()?;
-    let Some((tenant_id, expires_at, used_at)) = row else {
-        return Ok(None);
-    };
-    if used_at.is_some() || expires_at < now {
-        return Ok(None);
-    }
-    conn.execute(
-        "UPDATE invites SET used_at=?1 WHERE code_hash=?2",
+    let changed = conn.execute(
+        "UPDATE invites SET used_at=?1 WHERE code_hash=?2 AND used_at IS NULL AND expires_at >= ?1",
         params![now, &hash],
     )?;
-    Ok(Some(tenant_id))
+    if changed == 0 {
+        return Ok(None);
+    }
+    conn.query_row(
+        "SELECT tenant_id FROM invites WHERE code_hash=?1",
+        [&hash],
+        |r| r.get(0),
+    )
+    .optional()
+}
+
+#[derive(Debug, Clone)]
+pub enum ProvisionClaimOutcome {
+    Created(crate::db::ProvisioningOpRow),
+    IdempotentExisting(crate::db::ProvisioningOpRow),
+    Conflict(String),
+    InvalidOrExpired,
+}
+
+/// Atomically claims a single-use invite and creates (or returns idempotently for the same
+/// `redeemer_id`) a durable `tenant_provisioning_ops` record. Concurrent claims by a different
+/// redeemer are rejected with `Conflict`.
+pub fn claim_invite_for_provisioning(
+    conn: &mut Connection,
+    code: &str,
+    redeemer_id: &str,
+    runtime_version: &str,
+    worker_data_root: &std::path::Path,
+    email_domain: &str,
+) -> Result<ProvisionClaimOutcome, String> {
+    let hash = sha256_hex(code.trim());
+    let now = now_ms();
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+
+    // Check if an op already exists for this invite code hash (idempotent retry vs conflict).
+    let existing_id: Option<(String, String)> = tx
+        .query_row(
+            "SELECT id, redeemer_id FROM tenant_provisioning_ops WHERE invite_code_hash=?1",
+            [&hash],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    if let Some((op_id, prev_redeemer)) = existing_id {
+        if prev_redeemer == redeemer_id {
+            let op = crate::db::get_provisioning_op(&tx, &op_id)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| "Provisioning op disappeared".to_string())?;
+            tx.commit().map_err(|e| e.to_string())?;
+            return Ok(ProvisionClaimOutcome::IdempotentExisting(op));
+        }
+        return Ok(ProvisionClaimOutcome::Conflict(
+            "This invitation code has already been claimed by another redeemer".into(),
+        ));
+    }
+
+    // Atomically mark invite used if unexpired and unused.
+    let changed = tx
+        .execute(
+            "UPDATE invites SET used_at=?1 WHERE code_hash=?2 AND used_at IS NULL AND expires_at >= ?1",
+            params![now, &hash],
+        )
+        .map_err(|e| e.to_string())?;
+    if changed == 0 {
+        return Ok(ProvisionClaimOutcome::InvalidOrExpired);
+    }
+    let tenant_id: String = tx
+        .query_row(
+            "SELECT tenant_id FROM invites WHERE code_hash=?1",
+            [&hash],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    let slug: String = tx
+        .query_row("SELECT slug FROM tenants WHERE id=?1", [&tenant_id], |r| {
+            r.get(0)
+        })
+        .map_err(|e| e.to_string())?;
+
+    let op_id = format!("prov_{}", uuid::Uuid::new_v4().simple());
+    let worker_dir = worker_data_root
+        .join("tenants")
+        .join(&tenant_id)
+        .to_string_lossy()
+        .to_string();
+    let assigned_email = format!("{slug}@{email_domain}");
+    tx.execute(
+        "INSERT INTO tenant_provisioning_ops(
+            id, tenant_id, invite_code_hash, redeemer_id, state, runtime_version,
+            worker_data_dir, assigned_email, attempts, created_at, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, 'reserved', ?5, ?6, ?7, 1, ?8, ?8)",
+        params![
+            op_id,
+            tenant_id,
+            hash,
+            redeemer_id,
+            runtime_version,
+            worker_dir,
+            assigned_email,
+            now
+        ],
+    )
+    .map_err(|e| e.to_string())?;
+    let _ = tx.execute(
+        "UPDATE tenants SET assigned_email=COALESCE(assigned_email, ?1) WHERE id=?2",
+        params![assigned_email, tenant_id],
+    );
+    let op = crate::db::get_provisioning_op(&tx, &op_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "Provisioning op creation failed".to_string())?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(ProvisionClaimOutcome::Created(op))
+}
+
+pub fn issue_gateway_token(
+    conn: &Connection,
+    tenant_id: &str,
+    scope: &str,
+) -> rusqlite::Result<String> {
+    let token = format!("yori_gw_{}", random_token(24));
+    let hash = sha256_hex(&token);
+    conn.execute(
+        "INSERT INTO managed_gateway_tokens(token_hash, tenant_id, scope, created_at)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![hash, tenant_id, scope, now_ms()],
+    )?;
+    Ok(token)
+}
+
+pub fn verify_gateway_token(
+    conn: &Connection,
+    bearer: &str,
+    required_scope: &str,
+) -> rusqlite::Result<Option<String>> {
+    let hash = sha256_hex(bearer);
+    conn.query_row(
+        "SELECT g.tenant_id FROM managed_gateway_tokens g
+         JOIN tenants t ON t.id = g.tenant_id
+         WHERE g.token_hash=?1 AND g.scope=?2 AND g.revoked_at IS NULL AND t.status='active'",
+        params![hash, required_scope],
+        |r| r.get(0),
+    )
+    .optional()
 }
 
 pub fn issue_bridge_token(conn: &Connection, tenant_id: &str) -> rusqlite::Result<String> {

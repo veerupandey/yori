@@ -382,6 +382,19 @@ pub async fn handle_durable_inbound(
                 .map_err(|e| e.to_string())?
                 .ok_or_else(|| format!("Unknown tenant {effective_tenant_id}"))?
         };
+        if tenant.status != "active" {
+            let reply = "This assistant environment is currently paused or torn down.".to_string();
+            if let Ok(conn) = db.lock() {
+                let _ = conn.execute(
+                    "UPDATE inbound_requests
+                     SET admission_state='rejected', result_status='rejected', result_summary=?1,
+                         lease_owner=NULL, lease_expires_at=0, updated_at=?2
+                     WHERE id=?3",
+                    rusqlite::params![reply, now, req.id],
+                );
+            }
+            return Ok(reply);
+        }
 
         let kageha = KagehaClient::new(&tenant.kageha_url, &tenant.kageha_token);
         // Verified owners carry responsibilities across all their verified channels.
