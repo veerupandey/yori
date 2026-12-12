@@ -3274,4 +3274,70 @@ mod integration_tests {
             .send().await.unwrap();
         assert_eq!(post_td_email.status(), StatusCode::FORBIDDEN);
     }
+
+    #[tokio::test]
+    async fn m5_voice_outbound_gate_and_verified_messaging_fallback() {
+        let db = db::open_memory().unwrap();
+        let cfg = Arc::new(Config::from_env());
+        let (tenant, voice_row) = {
+            let mut conn = db.lock().unwrap();
+            let tenant = db::ensure_default_tenant(&conn, "http://127.0.0.1:1", "", "UTC", 22, 8).unwrap();
+            let (code, _) = auth::issue_channel_link_challenge(
+                &conn, &cfg.auth_secret, "default", "telegram", "", "tg_voice_owner", "private", "owner", 600_000,
+            ).unwrap();
+            auth::verify_channel_link_from_channel(
+                &mut conn, &cfg.auth_secret, "telegram", "", "tg_voice_owner", "private", &code, "tg:owner",
+            ).unwrap();
+
+            // 1. Quiet hours (23:00 UTC) defers proactive voice calls through outbound_gate.rs!
+            let quiet_ms = "2026-07-15T23:15:00Z".parse::<jiff::Timestamp>().unwrap().as_millisecond();
+            let quiet_dec = outbound_gate::authorize_proactive_voice_call(&conn, &tenant, 3, quiet_ms).unwrap();
+            assert!(matches!(quiet_dec, outbound_gate::GateDecision::Defer { reason: "quiet_hours", .. }));
+
+            // Daytime (14:00 UTC) allows up to rolling 3/hr cap, then defers!
+            let day_ms = "2026-07-15T14:00:00Z".parse::<jiff::Timestamp>().unwrap().as_millisecond();
+            for i in 0..3 {
+                let d = outbound_gate::authorize_proactive_voice_call(&conn, &tenant, 3, day_ms + i * 1000).unwrap();
+                assert_eq!(d, outbound_gate::GateDecision::Allow);
+            }
+            let capped = outbound_gate::authorize_proactive_voice_call(&conn, &tenant, 3, day_ms + 5000).unwrap();
+            assert!(matches!(capped, outbound_gate::GateDecision::Defer { reason: "proactive_hourly_cap", .. }));
+
+            // 2. Delayed `twilio_voice` outbox row MUST reroute to verified messaging destination instead of claiming voice sent!
+            let row = outbound_gate::enqueue_gated(
+                &conn,
+                &outbound_gate::OutboundRequest {
+                    tenant: &tenant,
+                    channel_id: "twilio_voice",
+                    peer_id: "+14165550100",
+                    thread_id: None,
+                    category: outbound_gate::MessageCategory::Reply,
+                    dedupe_key: Some("voice-delayed-1"),
+                    body: "Hotel offered $45 for late checkout; reply approve or deny.",
+                    media: &[],
+                    source_due_at: None,
+                    proactive_cap_per_hour: 3,
+                },
+                day_ms,
+            )
+            .unwrap()
+            .unwrap();
+            (tenant, row)
+        };
+        let _ = tenant;
+        let http = reqwest::Client::new();
+        let outcome = channels::dispatch_claimed_row(&http, &db, &cfg, &voice_row).await;
+        assert!(matches!(outcome, channels::DispatchOutcome::Held("rerouted_to_verified_messaging_destination")));
+        let conn = db.lock().unwrap();
+        let (fb_ch, fb_peer, fb_state): (String, String, String) = conn
+            .query_row(
+                "SELECT channel_id, peer_id, delivery_state FROM outbox WHERE result_ref=?1",
+                [&voice_row.id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(fb_ch, "telegram");
+        assert_eq!(fb_peer, "tg_voice_owner");
+        assert_eq!(fb_state, "queued");
+    }
 }

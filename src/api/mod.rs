@@ -83,6 +83,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/desk/links/challenge", post(desk::issue_channel_link_challenge))
         .route("/api/desk/links/{id}/revoke", post(desk::revoke_channel_link))
         .route("/api/desk/links/{id}/test-ping", post(desk::test_verified_link))
+        .route("/api/desk/voice/calls", post(desk::start_delegated_voice_call))
         .route("/api/desk/preferences", put(desk::update_owner_preferences))
         .route("/api/desk/tunnel", get(desk::tunnel_status))
         .route("/api/desk/tunnel/start", post(desk::tunnel_start))

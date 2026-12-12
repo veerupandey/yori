@@ -101,6 +101,7 @@ pub enum MessageCategory {
     Event,
     Digest,
     VerifyReply,
+    VoiceCall,
 }
 
 impl MessageCategory {
@@ -113,11 +114,15 @@ impl MessageCategory {
             Self::Event => "event",
             Self::Digest => "digest",
             Self::VerifyReply => "verify_reply",
+            Self::VoiceCall => "voice_call",
         }
     }
 
     pub fn is_proactive(self) -> bool {
-        matches!(self, Self::Reminder | Self::Event | Self::Digest)
+        matches!(
+            self,
+            Self::Reminder | Self::Event | Self::Digest | Self::VoiceCall
+        )
     }
 }
 
@@ -314,6 +319,38 @@ pub fn enqueue_gated_with_meta(
         map_outbox,
     )
     .map(Some)
+}
+
+/// Authorizes a proactive or delegated outbound voice call through Yori's single safety gate
+/// (`outbound_gate.rs`: quiet hours, rolling hourly cap, active tenant, and verified owner link).
+pub fn authorize_proactive_voice_call(
+    conn: &Connection,
+    tenant: &Tenant,
+    proactive_cap_per_hour: usize,
+    now_millis: i64,
+) -> rusqlite::Result<GateDecision> {
+    if tenant.status != "active" {
+        return Ok(GateDecision::Suppress {
+            reason: "tenant_not_active",
+        });
+    }
+    let decision = evaluate_policy(
+        conn,
+        tenant,
+        "twilio_voice",
+        MessageCategory::VoiceCall,
+        Some(now_millis),
+        proactive_cap_per_hour,
+        now_millis,
+    )?;
+    if decision == GateDecision::Allow {
+        conn.execute(
+            "INSERT INTO outbound_policy_log(tenant_id, channel_id, category, dispatched_at)
+             VALUES (?1, 'twilio_voice', 'voice_call', ?2)",
+            params![tenant.id, now_millis],
+        )?;
+    }
+    Ok(decision)
 }
 
 pub fn record_proactive_dispatch(

@@ -1569,6 +1569,8 @@ pub fn allowed_kageha_proxy_path(subpath: &str) -> bool {
         || clean.starts_with("continuity/")
         || clean == "allowance"
         || clean.starts_with("allowance/")
+        || clean == "voice"
+        || clean.starts_with("voice/")
         || clean == "extensions/skills"
         || clean == "media-providers"
         || clean.starts_with("media-providers/")
@@ -2112,6 +2114,88 @@ pub async fn test_verified_link(
             Json(json!({ "ok": false, "error": "Could not verify delivery receipt" })),
         )
             .into_response(),
+    }
+}
+
+pub async fn start_delegated_voice_call(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    let tenant = match tenant_for(&st, &headers) {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    let now = db::now_ms();
+    let gate = {
+        let Ok(conn) = st.db.lock() else {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        };
+        outbound_gate::authorize_proactive_voice_call(
+            &conn,
+            &tenant,
+            st.cfg.proactive_cap_per_hour,
+            now,
+        )
+    };
+    match gate {
+        Ok(outbound_gate::GateDecision::Allow) => {}
+        Ok(outbound_gate::GateDecision::Defer {
+            next_attempt_at,
+            reason,
+        }) => {
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(json!({
+                    "ok": false,
+                    "deferred": true,
+                    "reason": reason,
+                    "next_attempt_at": next_attempt_at,
+                })),
+            )
+                .into_response();
+        }
+        Ok(outbound_gate::GateDecision::Suppress { reason }) => {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({
+                    "ok": false,
+                    "suppressed": true,
+                    "reason": reason,
+                })),
+            )
+                .into_response();
+        }
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": e.to_string() })),
+            )
+                .into_response();
+        }
+    }
+    let kageha = KagehaClient::new(&tenant.kageha_url, &tenant.kageha_token);
+    let payload = serde_json::to_vec(&body).unwrap_or_default();
+    match kageha
+        .proxy_raw(
+            reqwest::Method::POST,
+            "voice/calls",
+            None,
+            payload,
+            Some("application/json"),
+        )
+        .await
+    {
+        Ok((status, ct, _, bytes)) => {
+            let code = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
+            let mut b = Response::builder().status(code);
+            if let Some(c) = ct {
+                b = b.header(header::CONTENT_TYPE, c);
+            }
+            b.body(axum::body::Body::from(bytes))
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+        }
+        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": e }))).into_response(),
     }
 }
 

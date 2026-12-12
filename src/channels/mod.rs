@@ -214,7 +214,7 @@ async fn dispatch_one(
 ) -> DispatchOutcome {
     // Revalidate exact destination link immediately before each external send (fail-closed)
     // so revoking a link after outbox claim stops every subsequent delivery.
-    if row.channel_id != "desk" && row.category != "verify_reply" {
+    if row.channel_id != "desk" && row.channel_id != "twilio_voice" && row.category != "verify_reply" {
         let now = crate::db::now_ms();
         let authorized = match db.lock() {
             Ok(conn) => outbound_gate::is_destination_authorized(&conn, row, now),
@@ -254,10 +254,52 @@ async fn dispatch_one(
                 .await
                 .into()
         }
-        // Delayed voice outbox rows cannot claim carrier delivery without a voice gateway receipt.
-        "twilio_voice" => DispatchOutcome::Unconfirmed(
-            "voice_outbox_requires_verified_messaging_or_carrier_receipt".into(),
-        ),
+        // Delayed voice outbox rows NEVER report success without a carrier receipt:
+        // route delayed replies cleanly to the owner's verified messaging destination through the gate!
+        "twilio_voice" => {
+            if let Ok(conn) = db.lock() {
+                let now = crate::db::now_ms();
+                if let Ok(Some(tenant)) = crate::db::get_tenant(&conn, &row.tenant_id) {
+                    if let Ok(crate::proactive::ProactiveDest::Verified {
+                        channel_id,
+                        peer_id,
+                        link_id,
+                        provider_account,
+                        ..
+                    }) = crate::proactive::resolve_proactive_destination(&conn, &tenant, None, now)
+                    {
+                        if channel_id != "twilio_voice" {
+                            let fallback_key = format!("voice-fallback:{}:{}", tenant.id, row.id);
+                            let _ = outbound_gate::enqueue_gated_with_meta(
+                                &conn,
+                                &outbound_gate::OutboundRequest {
+                                    tenant: &tenant,
+                                    channel_id: &channel_id,
+                                    peer_id: &peer_id,
+                                    thread_id: row.thread_id.as_deref(),
+                                    category: outbound_gate::MessageCategory::Reply,
+                                    dedupe_key: Some(&fallback_key),
+                                    body: &row.body,
+                                    media: &[],
+                                    source_due_at: row.source_due_at,
+                                    proactive_cap_per_hour: cfg.proactive_cap_per_hour,
+                                },
+                                &outbound_gate::DeliveryMeta {
+                                    result_ref: Some(&row.id),
+                                    part_index: 0,
+                                    notification_created_at: row.notification_created_at,
+                                    destination_link_id: link_id.as_deref(),
+                                    provider_account: &provider_account,
+                                },
+                                now,
+                            );
+                            return DispatchOutcome::Held("rerouted_to_verified_messaging_destination");
+                        }
+                    }
+                }
+            }
+            DispatchOutcome::Held("voice_outbox_requires_verified_messaging_or_carrier_receipt")
+        }
         "whatsapp_qr" => {
             whatsapp_qr::send(http, &cfg.whatsapp_qr, &row.peer_id, &row.body, &media)
                 .await
