@@ -1,11 +1,11 @@
-use crate::api::{extract_session, AppState};
+use crate::api::{bearer_token, err_json as json_err, extract_session, AppState};
 use crate::auth;
 use crate::channels::InboundMessage;
 use crate::db;
 use crate::outbound_gate;
 use crate::router;
 use axum::extract::State;
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use rusqlite::params;
@@ -28,18 +28,27 @@ macro_rules! require_admin_guard {
     };
 }
 
-fn json_err(code: StatusCode, msg: impl Into<String>) -> Response {
-    (code, Json(json!({ "error": msg.into() }))).into_response()
+macro_rules! require_bridge_guard {
+    ($st:expr, $headers:expr) => {
+        match require_bridge(&$st, &$headers) {
+            Ok(t) => t,
+            Err(code) => return code.into_response(),
+        }
+    };
+}
+
+fn set_op_state(db: &db::Db, op_id: &str, state: &str, last_error: Option<&str>) {
+    if let Ok(conn) = db.lock() {
+        let _ = conn.execute(
+            "UPDATE tenant_provisioning_ops SET state=?1, last_error=?2, updated_at=?3 WHERE id=?4",
+            params![state, last_error, db::now_ms(), op_id],
+        );
+    }
 }
 
 fn require_admin(st: &AppState, headers: &HeaderMap) -> Result<(), StatusCode> {
     if let Some(admin) = st.cfg.admin_token.as_deref() {
-        let provided = headers
-            .get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.strip_prefix("Bearer "))
-            .map(str::trim)
-            .unwrap_or("");
+        let provided = bearer_token(headers).unwrap_or("");
         if auth::ct_eq(admin.as_bytes(), provided.as_bytes()) {
             return Ok(());
         }
@@ -53,12 +62,7 @@ fn require_admin(st: &AppState, headers: &HeaderMap) -> Result<(), StatusCode> {
 }
 
 fn require_bridge(st: &AppState, headers: &HeaderMap) -> Result<String, StatusCode> {
-    let bearer = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.strip_prefix("Bearer "))
-        .map(str::trim)
-        .ok_or(StatusCode::UNAUTHORIZED)?;
+    let bearer = bearer_token(headers).ok_or(StatusCode::UNAUTHORIZED)?;
     let conn = st
         .db
         .lock()
@@ -153,10 +157,7 @@ pub async fn bridge_inbound(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    let tenant_id = match require_bridge(&st, &headers) {
-        Ok(t) => t,
-        Err(code) => return code.into_response(),
-    };
+    let tenant_id = require_bridge_guard!(st, headers);
     let peer_id = body["peer_id"].as_str().unwrap_or("").trim().to_string();
     let text = body["text"].as_str().unwrap_or("").trim().to_string();
     if peer_id.is_empty() || text.is_empty() {
@@ -238,10 +239,7 @@ pub async fn bridge_inbound(
 }
 
 pub async fn bridge_outbox(State(st): State<AppState>, headers: HeaderMap) -> Response {
-    let tenant_id = match require_bridge(&st, &headers) {
-        Ok(t) => t,
-        Err(code) => return code.into_response(),
-    };
+    let tenant_id = require_bridge_guard!(st, headers);
     let conn = lock_db!(st);
     let rows = outbound_gate::claim_due_outbox_with_cap(
         &conn,
@@ -272,10 +270,7 @@ pub async fn bridge_ack(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    let tenant_id = match require_bridge(&st, &headers) {
-        Ok(t) => t,
-        Err(code) => return code.into_response(),
-    };
+    let tenant_id = require_bridge_guard!(st, headers);
     let id = body["id"].as_str().unwrap_or("");
     let ok = body["ok"].as_bool().unwrap_or(false);
     let err = body["error"]
@@ -384,20 +379,10 @@ async fn advance_provisioning_op(
         .into_response();
     }
     // 1. Transition to `provisioning` and create isolated per-tenant storage directory.
-    if let Ok(conn) = st.db.lock() {
-        let _ = conn.execute(
-            "UPDATE tenant_provisioning_ops SET state='provisioning', last_error=NULL, updated_at=?1 WHERE id=?2",
-            params![db::now_ms(), op.id],
-        );
-    }
+    set_op_state(&st.db, &op.id, "provisioning", None);
     let worker_path = std::path::Path::new(&op.worker_data_dir);
     if let Err(e) = std::fs::create_dir_all(worker_path.join("kageha")) {
-        if let Ok(conn) = st.db.lock() {
-            let _ = conn.execute(
-                "UPDATE tenant_provisioning_ops SET state='failed', last_error=?1, updated_at=?2 WHERE id=?3",
-                params![e.to_string(), db::now_ms(), op.id],
-            );
-        }
+        set_op_state(&st.db, &op.id, "failed", Some(&e.to_string()));
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": e.to_string(), "operation_id": op.id })),
@@ -405,12 +390,7 @@ async fn advance_provisioning_op(
             .into_response();
     }
     if simulate_interrupt {
-        if let Ok(conn) = st.db.lock() {
-            let _ = conn.execute(
-                "UPDATE tenant_provisioning_ops SET state='provisioning', last_error='interrupted_mid_setup', updated_at=?1 WHERE id=?2",
-                params![db::now_ms(), op.id],
-            );
-        }
+        set_op_state(&st.db, &op.id, "provisioning", Some("interrupted_mid_setup"));
         op.state = "provisioning".into();
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -466,12 +446,7 @@ async fn advance_provisioning_op(
         }
     }
     if let Err(e) = health {
-        if let Ok(conn) = st.db.lock() {
-            let _ = conn.execute(
-                "UPDATE tenant_provisioning_ops SET state='failed', last_error=?1, updated_at=?2 WHERE id=?3",
-                params![e, db::now_ms(), op.id],
-            );
-        }
+        set_op_state(&st.db, &op.id, "failed", Some(&e));
         return (
             StatusCode::BAD_GATEWAY,
             Json(json!({
@@ -592,12 +567,7 @@ pub async fn gateway_deliver(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    let bearer = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.strip_prefix("Bearer "))
-        .map(str::trim)
-        .unwrap_or("");
+    let bearer = bearer_token(&headers).unwrap_or("");
     let auth_tenant_id = {
         let conn = lock_db!(st);
         match auth::verify_gateway_token(&conn, bearer, "deliver") {

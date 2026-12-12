@@ -1,4 +1,4 @@
-use crate::api::{extract_session, AppState};
+use crate::api::{bearer_token, err_json, extract_session, serve_blob_response, AppState};
 use crate::auth;
 use crate::channels::{linq, mac_messages, telegram, twilio, whatsapp_qr, InboundMessage};
 use crate::db::{self, Tenant};
@@ -96,12 +96,61 @@ macro_rules! lock_db {
     };
 }
 
-fn err_json(code: StatusCode, msg: impl Into<String>) -> Response {
-    (code, Json(json!({ "ok": false, "error": msg.into() }))).into_response()
-}
-
 fn kageha_for(t: &Tenant) -> KagehaClient {
     KagehaClient::new(&t.kageha_url, &t.kageha_token)
+}
+
+fn json_or_err(res: Result<Value, String>, err_status: StatusCode) -> Response {
+    match res {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => err_json(err_status, e),
+    }
+}
+
+fn resume_thread_after_decision(
+    st: &AppState,
+    tenant: Tenant,
+    thread_id: Option<&str>,
+    kind: &str,
+    decision_id: &str,
+    status: &str,
+    record_answer: Option<&str>,
+) {
+    let resumed_thread = thread_id.and_then(|tid| {
+        let conn = st.db.lock().ok()?;
+        let t = db::get_thread(&conn, tid).ok()??;
+        if t.tenant_id != tenant.id {
+            return None;
+        }
+        let _ = db::resolve_pending_decision(&conn, &tenant.id, &t.kageha_session_id, kind, decision_id, status);
+        let _ = conn.execute(
+            "UPDATE inbound_requests
+             SET admission_state='accepted', waiting_for=NULL, waiting_id=NULL,
+                 lease_owner=NULL, lease_expires_at=0, next_check_at=?1, updated_at=?1
+             WHERE tenant_id=?2 AND thread_id=?3 AND admission_state='waiting'",
+            rusqlite::params![db::now_ms(), tenant.id, tid],
+        );
+        let _ = db::update_thread_state(&conn, tid, "working", None, t.last_turn_id.as_deref());
+        if let Some(ans) = record_answer.filter(|s| !s.is_empty()) {
+            let _ = db::record_message(&conn, &tenant.id, tid, "desk", None, "in", ans, &[], None);
+        }
+        Some(t)
+    });
+    st.notify(&tenant.id, "update");
+    if let Some(t) = resumed_thread {
+        let db_c = st.db.clone();
+        let cfg_c = st.cfg.clone();
+        let ev_c = st.events.clone();
+        let tid_owner = tenant.id.clone();
+        let kageha = kageha_for(&tenant);
+        tokio::spawn(async move {
+            let _ = turn_runner::poll_until_settled(
+                db_c, cfg_c, tenant, kageha, t.clone(), None, t.last_turn_id.clone(), t.last_event_seq,
+            )
+            .await;
+            let _ = ev_c.send(crate::api::DeskEvent { tenant_id: tid_owner, kind: "update" });
+        });
+    }
 }
 
 fn tenant_for(st: &AppState, headers: &HeaderMap) -> Result<Tenant, Response> {
@@ -355,66 +404,16 @@ pub async fn decide_approval(
     let tenant = require_tenant!(st, headers);
     let approval_id = body["approval_id"].as_str().unwrap_or("");
     let decision = body["decision"].as_str().unwrap_or("");
-    let session_id = body["session_id"].as_str();
-    let thread_id = body["thread_id"].as_str();
     if approval_id.is_empty() || !matches!(decision, "approve" | "deny") {
         return err_json(StatusCode::BAD_REQUEST, "approval_id and decision (approve|deny) required");
     }
     let kageha = kageha_for(&tenant);
-    match kageha
-        .submit_approval(approval_id, decision, session_id)
-        .await
-    {
+    match kageha.submit_approval(approval_id, decision, body["session_id"].as_str()).await {
         Ok(val) => {
-            let resumed_thread = thread_id.and_then(|tid| {
-                let conn = st.db.lock().ok()?;
-                let t = db::get_thread(&conn, tid).ok()??;
-                if t.tenant_id != tenant.id {
-                    return None;
-                }
-                let _ = db::resolve_pending_decision(
-                    &conn,
-                    &tenant.id,
-                    &t.kageha_session_id,
-                    "approval",
-                    approval_id,
-                    if decision == "approve" { "approved" } else { "denied" },
-                );
-                let _ = conn.execute(
-                    "UPDATE inbound_requests
-                     SET admission_state='accepted', waiting_for=NULL, waiting_id=NULL,
-                         lease_owner=NULL, lease_expires_at=0, next_check_at=?1, updated_at=?1
-                     WHERE tenant_id=?2 AND thread_id=?3 AND admission_state='waiting'",
-                    rusqlite::params![db::now_ms(), tenant.id, tid],
-                );
-                let _ =
-                    db::update_thread_state(&conn, tid, "working", None, t.last_turn_id.as_deref());
-                Some(t)
-            });
-            st.notify(&tenant.id, "update");
-            if let Some(t) = resumed_thread {
-                let db_c = st.db.clone();
-                let cfg_c = st.cfg.clone();
-                let ev_c = st.events.clone();
-                let tid_owner = tenant.id.clone();
-                tokio::spawn(async move {
-                    let _ = turn_runner::poll_until_settled(
-                        db_c,
-                        cfg_c,
-                        tenant,
-                        kageha,
-                        t.clone(),
-                        None,
-                        t.last_turn_id.clone(),
-                        t.last_event_seq,
-                    )
-                    .await;
-                    let _ = ev_c.send(crate::api::DeskEvent {
-                        tenant_id: tid_owner,
-                        kind: "update",
-                    });
-                });
-            }
+            let status = if decision == "approve" { "approved" } else { "denied" };
+            resume_thread_after_decision(
+                &st, tenant, body["thread_id"].as_str(), "approval", approval_id, status, None,
+            );
             Json(json!({ "ok": true, "result": val })).into_response()
         }
         Err(e) => err_json(StatusCode::BAD_GATEWAY, e),
@@ -429,83 +428,17 @@ pub async fn answer_question(
     let tenant = require_tenant!(st, headers);
     let question_id = body["question_id"].as_str().unwrap_or("").trim();
     let session_id = body["session_id"].as_str().unwrap_or("").trim();
-    let thread_id = body["thread_id"].as_str();
     let skip = body["skip"].as_bool().unwrap_or(false);
     let answer = body["answer"].as_str().map(str::trim);
-    if question_id.is_empty()
-        || session_id.is_empty()
-        || (!skip && answer.is_none_or(str::is_empty))
-    {
+    if question_id.is_empty() || session_id.is_empty() || (!skip && answer.is_none_or(str::is_empty)) {
         return err_json(StatusCode::BAD_REQUEST, "question_id, session_id, and answer (or skip=true) required");
     }
     let kageha = kageha_for(&tenant);
-    match kageha
-        .answer_question(session_id, question_id, answer, skip)
-        .await
-    {
+    match kageha.answer_question(session_id, question_id, answer, skip).await {
         Ok(val) => {
-            let resumed_thread = thread_id.and_then(|tid| {
-                let conn = st.db.lock().ok()?;
-                let t = db::get_thread(&conn, tid).ok()??;
-                if t.tenant_id != tenant.id {
-                    return None;
-                }
-                let _ = db::resolve_pending_decision(
-                    &conn,
-                    &tenant.id,
-                    &t.kageha_session_id,
-                    "question",
-                    question_id,
-                    "resolved",
-                );
-                let _ = conn.execute(
-                    "UPDATE inbound_requests
-                     SET admission_state='accepted', waiting_for=NULL, waiting_id=NULL,
-                         lease_owner=NULL, lease_expires_at=0, next_check_at=?1, updated_at=?1
-                     WHERE tenant_id=?2 AND thread_id=?3 AND admission_state='waiting'",
-                    rusqlite::params![db::now_ms(), tenant.id, tid],
-                );
-                let _ =
-                    db::update_thread_state(&conn, tid, "working", None, t.last_turn_id.as_deref());
-                if let Some(ans) = answer.filter(|s| !s.is_empty()) {
-                    let _ = db::record_message(
-                        &conn,
-                        &tenant.id,
-                        tid,
-                        "desk",
-                        None,
-                        "in",
-                        ans,
-                        &[],
-                        None,
-                    );
-                }
-                Some(t)
-            });
-            st.notify(&tenant.id, "update");
-            if let Some(t) = resumed_thread {
-                let db_c = st.db.clone();
-                let cfg_c = st.cfg.clone();
-                let ev_c = st.events.clone();
-                let tid_owner = tenant.id.clone();
-                tokio::spawn(async move {
-                    let _ = turn_runner::poll_until_settled(
-                        db_c,
-                        cfg_c,
-                        tenant,
-                        kageha,
-                        t.clone(),
-                        None,
-                        t.last_turn_id.clone(),
-                        t.last_event_seq,
-                    )
-                    .await;
-                    let _ = ev_c.send(crate::api::DeskEvent {
-                        tenant_id: tid_owner,
-                        kind: "update",
-                    });
-                });
-            }
+            resume_thread_after_decision(
+                &st, tenant, body["thread_id"].as_str(), "question", question_id, "resolved", answer,
+            );
             Json(json!({ "ok": true, "result": val })).into_response()
         }
         Err(e) => err_json(StatusCode::BAD_GATEWAY, e),
@@ -551,11 +484,7 @@ pub async fn thread_control(
 
 pub async fn get_profile(State(st): State<AppState>, headers: HeaderMap) -> Response {
     let tenant = require_tenant!(st, headers);
-    let kageha = kageha_for(&tenant);
-    match kageha.get_owner_profile().await {
-        Ok(v) => Json(v).into_response(),
-        Err(e) => err_json(StatusCode::BAD_GATEWAY, e),
-    }
+    json_or_err(kageha_for(&tenant).get_owner_profile().await, StatusCode::BAD_GATEWAY)
 }
 
 pub async fn put_profile(
@@ -611,17 +540,12 @@ pub async fn delete_profile(State(st): State<AppState>, headers: HeaderMap) -> R
 pub async fn list_reminders(State(st): State<AppState>, headers: HeaderMap) -> Response {
     let tenant = require_tenant!(st, headers);
     let conn = lock_db!(st);
-    let mut stmt = match conn.prepare(
+    let items = query_json_rows(
+        &conn,
         "SELECT id, channel_id, peer_id, title, due_at, status, created_at
          FROM reminders WHERE tenant_id=?1 ORDER BY due_at ASC LIMIT 100",
-    ) {
-        Ok(s) => s,
-        Err(e) => {
-            return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
-        }
-    };
-    let items: Vec<Value> = stmt
-        .query_map([&tenant.id], |r| {
+        &tenant.id,
+        |r| {
             Ok(json!({
                 "id": r.get::<_, String>(0)?,
                 "channel_id": r.get::<_, String>(1)?,
@@ -631,10 +555,8 @@ pub async fn list_reminders(State(st): State<AppState>, headers: HeaderMap) -> R
                 "status": r.get::<_, String>(5)?,
                 "created_at": r.get::<_, i64>(6)?,
             }))
-        })
-        .ok()
-        .map(|rows| rows.flatten().collect())
-        .unwrap_or_default();
+        },
+    );
     Json(json!({ "reminders": items })).into_response()
 }
 
@@ -696,11 +618,7 @@ pub async fn import_ics(
 
 pub async fn list_schedules(State(st): State<AppState>, headers: HeaderMap) -> Response {
     let tenant = require_tenant!(st, headers);
-    let kageha = kageha_for(&tenant);
-    match kageha.list_schedules().await {
-        Ok(v) => Json(v).into_response(),
-        Err(e) => err_json(StatusCode::BAD_GATEWAY, e),
-    }
+    json_or_err(kageha_for(&tenant).list_schedules().await, StatusCode::BAD_GATEWAY)
 }
 
 pub async fn create_schedule(
@@ -709,11 +627,7 @@ pub async fn create_schedule(
     Json(body): Json<Value>,
 ) -> Response {
     let tenant = require_tenant!(st, headers);
-    let kageha = kageha_for(&tenant);
-    match kageha.create_schedule(&body).await {
-        Ok(v) => Json(v).into_response(),
-        Err(e) => err_json(StatusCode::BAD_REQUEST, e),
-    }
+    json_or_err(kageha_for(&tenant).create_schedule(&body).await, StatusCode::BAD_REQUEST)
 }
 
 pub async fn delete_schedule(
@@ -775,21 +689,15 @@ pub async fn update_linq_channel(
         .filter(|v| v.is_object())
         .unwrap_or_else(|| json!({}));
 
-    if let Some(tok) = body["api_token"].as_str().map(str::trim) {
-        if !tok.is_empty() {
-            saved["api_token"] = json!(tok);
+    for (field, clear_key) in [("api_token", "clear_api_token"), ("webhook_secret", "clear_webhook_secret")] {
+        if let Some(val) = body[field].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            saved[field] = json!(val);
         }
-    }
-    if body["clear_api_token"].as_bool() == Some(true) {
-        saved.as_object_mut().map(|m| m.remove("api_token"));
-    }
-    if let Some(sec) = body["webhook_secret"].as_str().map(str::trim) {
-        if !sec.is_empty() {
-            saved["webhook_secret"] = json!(sec);
+        if body[clear_key].as_bool() == Some(true) {
+            if let Some(m) = saved.as_object_mut() {
+                m.remove(field);
+            }
         }
-    }
-    if body["clear_webhook_secret"].as_bool() == Some(true) {
-        saved.as_object_mut().map(|m| m.remove("webhook_secret"));
     }
     if let Some(from) = body["from_number"].as_str() {
         saved["from_number"] = json!(from.trim());
@@ -867,9 +775,7 @@ pub async fn resolve_linq_pending(
 }
 
 pub async fn tunnel_status(State(st): State<AppState>, headers: HeaderMap) -> Response {
-    if let Err(r) = tenant_for(&st, &headers) {
-        return r;
-    }
+    let _ = require_tenant!(st, headers);
     Json(st.tunnel.status().await).into_response()
 }
 
@@ -996,11 +902,7 @@ pub async fn update_kageha_connection(
     let tenant = require_tenant!(st, headers);
     if st.cfg.mode == crate::config::Mode::Hub {
         let is_admin = st.cfg.admin_token.as_deref().is_some_and(|admin| {
-            headers
-                .get(header::AUTHORIZATION)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.strip_prefix("Bearer "))
-                .is_some_and(|tok| auth::ct_eq(tok.trim().as_bytes(), admin.as_bytes()))
+            bearer_token(&headers).is_some_and(|tok| auth::ct_eq(tok.as_bytes(), admin.as_bytes()))
         });
         if !is_admin {
             return err_json(StatusCode::FORBIDDEN, "Only Hub administrators can change tenant Kageha URLs");
@@ -1040,17 +942,12 @@ pub async fn update_kageha_connection(
 pub async fn list_files(State(st): State<AppState>, headers: HeaderMap) -> Response {
     let tenant = require_tenant!(st, headers);
     let conn = lock_db!(st);
-    let mut stmt = match conn.prepare(
+    let files = query_json_rows(
+        &conn,
         "SELECT token, filename, mime_type, size_bytes, expires_at
          FROM media_blobs WHERE tenant_id=?1 ORDER BY expires_at DESC LIMIT 50",
-    ) {
-        Ok(s) => s,
-        Err(e) => {
-            return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
-        }
-    };
-    let files: Vec<Value> = stmt
-        .query_map([&tenant.id], |r| {
+        &tenant.id,
+        |r| {
             let token = r.get::<_, String>(0)?;
             Ok(json!({
                 "token": token,
@@ -1060,10 +957,8 @@ pub async fn list_files(State(st): State<AppState>, headers: HeaderMap) -> Respo
                 "size_bytes": r.get::<_, i64>(3)?,
                 "expires_at": r.get::<_, i64>(4)?,
             }))
-        })
-        .ok()
-        .map(|rows| rows.flatten().collect())
-        .unwrap_or_default();
+        },
+    );
     Json(json!({ "files": files })).into_response()
 }
 
@@ -1165,17 +1060,7 @@ pub async fn download_file(
     let Ok(bytes) = tokio::fs::read(&path).await else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let disp = crate::api::content_disposition(&filename, &mime_type);
-    (
-        StatusCode::OK,
-        [
-            (header::CONTENT_TYPE, mime_type),
-            (header::CONTENT_DISPOSITION, disp),
-            (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
-        ],
-        bytes,
-    )
-        .into_response()
+    serve_blob_response(&filename, mime_type, bytes, None)
 }
 
 pub async fn delete_file(
@@ -1273,23 +1158,13 @@ pub async fn list_integrations(State(st): State<AppState>, headers: HeaderMap) -
         })
         .unwrap_or_default();
 
-    let mut oauth_defaults_available = serde_json::Map::new();
-    for key in [
-        "gmail",
-        "google-calendar",
-        "google-drive",
-        "instagram",
-        "meta",
-        "shopify",
-        "github",
-        "linkedin",
-        "twitter",
-    ] {
-        oauth_defaults_available.insert(
-            key.to_string(),
-            json!(st.cfg.oauth_defaults.contains_key(key)),
-        );
-    }
+    let oauth_defaults_available: serde_json::Map<String, Value> = [
+        "gmail", "google-calendar", "google-drive", "instagram",
+        "meta", "shopify", "github", "linkedin", "twitter",
+    ]
+    .into_iter()
+    .map(|k| (k.to_string(), json!(st.cfg.oauth_defaults.contains_key(k))))
+    .collect();
 
     let integration_callback_base = tenant_integration_base(st.cfg.mode, &public_url, &tenant.id);
     Json(json!({
@@ -1340,37 +1215,29 @@ pub async fn apply_oauth_defaults(
     let integration_base = tenant_integration_base(st.cfg.mode, &public_url, &tenant.id);
     let redirect_uri = format!("{integration_base}/{provider}/callback");
     let kageha = kageha_for(&tenant);
-    let mut payload = match provider.as_str() {
-        "shopify" => json!({
-            "client_id": def.client_id,
-            "client_secret": def.client_secret,
-            "redirect_uri": redirect_uri,
-            "api_version": "2026-07",
-            "mode": "oauth",
-            "scopes": ["read_products", "read_inventory", "read_orders"],
-        }),
-        "instagram" => json!({
-            "client_id": def.client_id,
-            "client_secret": def.client_secret,
-            "redirect_uri": redirect_uri,
-            "api_version": "v25.0",
-            "features": ["read", "publish", "comments", "messages", "insights"],
-            "webhook_verify_token": def.webhook_verify_token.clone().unwrap_or_default(),
-        }),
-        "meta" => json!({
-            "client_id": def.client_id,
-            "client_secret": def.client_secret,
-            "config_id": def.config_id.clone().unwrap_or_default(),
-            "redirect_uri": redirect_uri,
-            "api_version": "v25.0",
-            "webhook_verify_token": def.webhook_verify_token.clone().unwrap_or_default(),
-        }),
-        _ => json!({
-            "client_id": def.client_id,
-            "client_secret": def.client_secret,
-            "redirect_uri": redirect_uri,
-        }),
-    };
+    let mut payload = json!({
+        "client_id": def.client_id,
+        "client_secret": def.client_secret,
+        "redirect_uri": redirect_uri,
+    });
+    match provider.as_str() {
+        "shopify" => {
+            payload["api_version"] = json!("2026-07");
+            payload["mode"] = json!("oauth");
+            payload["scopes"] = json!(["read_products", "read_inventory", "read_orders"]);
+        }
+        "instagram" => {
+            payload["api_version"] = json!("v25.0");
+            payload["features"] = json!(["read", "publish", "comments", "messages", "insights"]);
+            payload["webhook_verify_token"] = json!(def.webhook_verify_token.clone().unwrap_or_default());
+        }
+        "meta" => {
+            payload["config_id"] = json!(def.config_id.clone().unwrap_or_default());
+            payload["api_version"] = json!("v25.0");
+            payload["webhook_verify_token"] = json!(def.webhook_verify_token.clone().unwrap_or_default());
+        }
+        _ => {}
+    }
     if provider == "twitter" {
         if let Ok(existing) = kageha.get_json("/api/integrations/twitter/setup", 8).await {
             if let Some(rev) = existing["revision"].as_u64() {

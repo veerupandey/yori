@@ -189,6 +189,14 @@ async fn health(State(st): State<AppState>) -> Json<Value> {
     }))
 }
 
+pub(crate) fn bearer_token(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+        .map(str::trim)
+}
+
 pub fn extract_session(
     st: &AppState,
     headers: &HeaderMap,
@@ -204,26 +212,21 @@ pub fn extract_session(
             }
         }
     }
-    if let Some(auth_hdr) = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-    {
-        if let Some(token) = auth_hdr.strip_prefix("Bearer ").map(str::trim) {
-            if st.cfg.mode == crate::config::Mode::Local
-                && auth::ct_eq(token.as_bytes(), st.local_bootstrap_token.as_bytes())
-            {
-                return Ok(auth::SessionAuth {
-                    tenant_id: db::DEFAULT_TENANT.into(),
-                    role: "owner".into(),
-                });
-            }
-            let conn = st
-                .db
-                .lock()
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-            if let Ok(Some(sess)) = auth::verify_and_slide_session(&conn, token) {
-                return Ok(sess);
-            }
+    if let Some(token) = bearer_token(headers) {
+        if st.cfg.mode == crate::config::Mode::Local
+            && auth::ct_eq(token.as_bytes(), st.local_bootstrap_token.as_bytes())
+        {
+            return Ok(auth::SessionAuth {
+                tenant_id: db::DEFAULT_TENANT.into(),
+                role: "owner".into(),
+            });
+        }
+        let conn = st
+            .db
+            .lock()
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        if let Ok(Some(sess)) = auth::verify_and_slide_session(&conn, token) {
+            return Ok(sess);
         }
     }
     Err(StatusCode::UNAUTHORIZED)
@@ -650,7 +653,7 @@ fn verify_twilio_req(
     auth::verify_twilio_signature(token, &full_url, &pairs, sig)
 }
 
-fn err_json(code: StatusCode, msg: impl Into<String>) -> Response {
+pub(crate) fn err_json(code: StatusCode, msg: impl Into<String>) -> Response {
     (code, Json(json!({ "ok": false, "error": msg.into() }))).into_response()
 }
 
@@ -663,6 +666,29 @@ fn xml_ok(body: impl Into<String>) -> Response {
         .into_response()
 }
 
+fn verified_twilio_form<'a>(
+    st: &AppState,
+    headers: &HeaderMap,
+    uri: &Uri,
+    q: &'a HashMap<String, String>,
+    body: &[u8],
+) -> Result<(HashMap<String, String>, &'a str), Response> {
+    let form = parse_form_urlencoded(body);
+    let tenant_id = q.get("tenant").map(String::as_str).unwrap_or(db::DEFAULT_TENANT);
+    if !verify_twilio_req(st, tenant_id, headers, uri, &form) {
+        return Err(StatusCode::UNAUTHORIZED.into_response());
+    }
+    Ok((form, tenant_id))
+}
+
+fn load_tenant_or_404(st: &AppState, tenant_id: &str) -> Result<db::Tenant, Response> {
+    st.db
+        .lock()
+        .ok()
+        .and_then(|conn| db::get_tenant(&conn, tenant_id).ok().flatten())
+        .ok_or_else(|| StatusCode::NOT_FOUND.into_response())
+}
+
 fn hook_twilio_messaging(
     st: &AppState,
     headers: &HeaderMap,
@@ -671,11 +697,10 @@ fn hook_twilio_messaging(
     body: &[u8],
     whatsapp: bool,
 ) -> Response {
-    let form = parse_form_urlencoded(body);
-    let tenant_id = q.get("tenant").map(String::as_str).unwrap_or(db::DEFAULT_TENANT);
-    if !verify_twilio_req(st, tenant_id, headers, uri, &form) {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
+    let (form, tenant_id) = match verified_twilio_form(st, headers, uri, q, body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
     if let Some(msg) = twilio::parse_inbound_form(&form, tenant_id, whatsapp) {
         let account = st.cfg.twilio.account_sid.as_deref().unwrap_or("");
         if let Err(code) = persist_webhook_inbound(st, msg, account) {
@@ -712,14 +737,10 @@ async fn hook_twilio_voice(
     Query(q): Query<HashMap<String, String>>,
     body: Bytes,
 ) -> Response {
-    let form = parse_form_urlencoded(&body);
-    let tenant_id = q
-        .get("tenant")
-        .map(String::as_str)
-        .unwrap_or(db::DEFAULT_TENANT);
-    if !verify_twilio_req(&st, tenant_id, &headers, &uri, &form) {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
+    let (form, tenant_id) = match verified_twilio_form(&st, &headers, &uri, &q, &body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
     let gather_action = uri
         .path_and_query()
         .map(|pq| pq.as_str())
@@ -765,21 +786,13 @@ async fn hook_twilio_delegated_voice(
     Query(q): Query<HashMap<String, String>>,
     body: Bytes,
 ) -> Response {
-    let form = parse_form_urlencoded(&body);
-    let tenant_id = q
-        .get("tenant")
-        .map(String::as_str)
-        .unwrap_or(db::DEFAULT_TENANT);
-    if !verify_twilio_req(&st, tenant_id, &headers, &uri, &form) {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
-    let Some(tenant) = st
-        .db
-        .lock()
-        .ok()
-        .and_then(|conn| db::get_tenant(&conn, tenant_id).ok().flatten())
-    else {
-        return StatusCode::NOT_FOUND.into_response();
+    let (form, tenant_id) = match verified_twilio_form(&st, &headers, &uri, &q, &body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let tenant = match load_tenant_or_404(&st, tenant_id) {
+        Ok(t) => t,
+        Err(resp) => return resp,
     };
     let kageha = KagehaClient::new(&tenant.kageha_url, &tenant.kageha_token);
     let call = match kageha
@@ -922,21 +935,13 @@ async fn hook_twilio_voice_status(
     Query(q): Query<HashMap<String, String>>,
     body: Bytes,
 ) -> Response {
-    let form = parse_form_urlencoded(&body);
-    let tenant_id = q
-        .get("tenant")
-        .map(String::as_str)
-        .unwrap_or(db::DEFAULT_TENANT);
-    if !verify_twilio_req(&st, tenant_id, &headers, &uri, &form) {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
-    let Some(tenant) = st
-        .db
-        .lock()
-        .ok()
-        .and_then(|conn| db::get_tenant(&conn, tenant_id).ok().flatten())
-    else {
-        return StatusCode::NOT_FOUND.into_response();
+    let (form, tenant_id) = match verified_twilio_form(&st, &headers, &uri, &q, &body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let tenant = match load_tenant_or_404(&st, tenant_id) {
+        Ok(t) => t,
+        Err(resp) => return resp,
     };
     let call_sid = form.get("CallSid").map(String::as_str).unwrap_or("call");
     let raw_status = form
@@ -1008,6 +1013,25 @@ pub(crate) fn content_disposition(filename: &str, mime_type: &str) -> String {
     )
 }
 
+pub(crate) fn serve_blob_response(
+    filename: &str,
+    mime_type: String,
+    bytes: Vec<u8>,
+    cache_control: Option<&str>,
+) -> Response {
+    let mut builder = Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, &mime_type)
+        .header(header::CONTENT_DISPOSITION, content_disposition(filename, &mime_type))
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff");
+    if let Some(cc) = cache_control {
+        builder = builder.header(header::CACHE_CONTROL, cc);
+    }
+    builder
+        .body(axum::body::Body::from(bytes))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
 async fn serve_signed_media(
     State(st): State<AppState>,
     Path((token, sig, _filename)): Path<(String, String, String)>,
@@ -1035,18 +1059,7 @@ async fn serve_signed_media(
     let Ok(bytes) = tokio::fs::read(&path).await else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let disp = content_disposition(&filename, &mime_type);
-    (
-        StatusCode::OK,
-        [
-            (header::CONTENT_TYPE, mime_type),
-            (header::CONTENT_DISPOSITION, disp),
-            (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
-            (header::CACHE_CONTROL, "private, max-age=3600".to_string()),
-        ],
-        bytes,
-    )
-        .into_response()
+    serve_blob_response(&filename, mime_type, bytes, Some("private, max-age=3600"))
 }
 
 async fn serve_desk_index() -> Response {
