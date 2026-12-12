@@ -369,15 +369,66 @@ pub fn issue_channel_link_challenge(
     Ok((full_code, expires_at))
 }
 
+/// Matches an owner-entered identity (e.g. phone `+1 (236) 978-0550` or chat ID) against
+/// the channel-reported `peer_id` or `sender_id`.
+fn identity_matches(expected: &str, actual: &str) -> bool {
+    let e = expected.trim();
+    let a = actual.trim();
+    if e.is_empty() || a.is_empty() {
+        return false;
+    }
+    if e.eq_ignore_ascii_case(a) {
+        return true;
+    }
+    let norm_phone = |s: &str| -> Option<String> {
+        let digits: String = s.chars().filter(|c| c.is_ascii_digit()).collect();
+        let non_phone = s
+            .chars()
+            .any(|c| !c.is_ascii_digit() && !matches!(c, '+' | '-' | '(' | ')' | ' ' | '.'));
+        (!non_phone && digits.len() >= 7).then_some(digits)
+    };
+    matches!((norm_phone(e), norm_phone(a)), (Some(ed), Some(ad)) if ed == ad)
+}
+
 /// Verifies a challenge arriving directly from the actual channel `(channel_id, provider_account, peer_id)`.
 /// Enforces single-use atomic consumption, attempt limits, expiry, private conversation binding,
 /// and cross-tenant uniqueness.
+#[allow(clippy::too_many_arguments)]
 pub fn verify_channel_link_from_channel(
     conn: &mut Connection,
     secret: &str,
     channel_id: &str,
     provider_account: &str,
     peer_id: &str,
+    conversation_kind: &str,
+    code: &str,
+    display_label: &str,
+) -> Result<crate::db::VerifiedChannelLink, String> {
+    verify_channel_link_from_channel_with_sender(
+        conn,
+        secret,
+        channel_id,
+        provider_account,
+        peer_id,
+        None,
+        conversation_kind,
+        code,
+        display_label,
+    )
+}
+
+/// Same as `verify_channel_link_from_channel`, also matching `sender_id` when the channel's
+/// `peer_id` is an opaque conversation UUID (e.g., Linq iMessage `chat_id`) while the owner
+/// entered their phone number/handle in Owner Desk, and binding optional empty `provider_account`
+/// on the challenge to the actual inbound provider account.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_channel_link_from_channel_with_sender(
+    conn: &mut Connection,
+    secret: &str,
+    channel_id: &str,
+    provider_account: &str,
+    peer_id: &str,
+    sender_id: Option<&str>,
     conversation_kind: &str,
     code: &str,
     display_label: &str,
@@ -389,13 +440,22 @@ pub fn verify_channel_link_from_channel(
     let hash = keyed_challenge_hash(secret, code);
     let tx = conn.transaction().map_err(|e| e.to_string())?;
 
-    // Check attempt limit on any open challenge for this binding on wrong code too.
-    let found: Option<(String, String, i64, i64, i64, Option<i64>, Option<i64>)> = tx
+    let found: Option<(
+        String,
+        String,
+        String,
+        String,
+        i64,
+        i64,
+        i64,
+        Option<i64>,
+        Option<i64>,
+    )> = tx
         .query_row(
-            "SELECT tenant_id, conversation_kind, attempts, max_attempts, expires_at, used_at, revoked_at
+            "SELECT tenant_id, provider_account, peer_id, conversation_kind, attempts, max_attempts, expires_at, used_at, revoked_at
              FROM channel_link_challenges
-             WHERE code_hash=?1 AND channel_id=?2 AND provider_account=?3 AND peer_id=?4",
-            params![hash, channel_id, provider_account, peer_id],
+             WHERE code_hash=?1 AND channel_id=?2",
+            params![hash, channel_id],
             |r| {
                 Ok((
                     r.get(0)?,
@@ -405,22 +465,36 @@ pub fn verify_channel_link_from_channel(
                     r.get(4)?,
                     r.get(5)?,
                     r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
                 ))
             },
         )
         .optional()
         .map_err(|e| e.to_string())?;
 
-    let Some((tenant_id, kind, attempts, max_attempts, expires_at, used_at, revoked_at)) = found
+    let matched = found.filter(|(_, ch_acct, ch_peer, _, _, _, _, _, _)| {
+        let acct_ok = ch_acct.trim().is_empty()
+            || ch_acct.trim().eq_ignore_ascii_case(provider_account.trim());
+        let peer_ok = identity_matches(ch_peer, peer_id)
+            || sender_id.is_some_and(|s| identity_matches(ch_peer, s));
+        acct_ok && peer_ok
+    });
+
+    let Some((tenant_id, _, _, kind, attempts, max_attempts, expires_at, used_at, revoked_at)) =
+        matched
     else {
-        // Increment attempt counter on any active challenge for this peer to rate-limit brute force.
+        // Increment attempt counter on any active challenge for this peer/sender to rate-limit brute force.
+        let sender_val = sender_id.unwrap_or("");
         let _ = tx.execute(
             "UPDATE channel_link_challenges
              SET attempts = attempts + 1,
                  revoked_at = CASE WHEN attempts + 1 >= max_attempts THEN ?1 ELSE revoked_at END
-             WHERE channel_id=?2 AND provider_account=?3 AND peer_id=?4
+             WHERE channel_id=?2
+               AND (provider_account=?3 OR provider_account='')
+               AND (peer_id=?4 OR (?5 != '' AND peer_id=?5))
                AND used_at IS NULL AND revoked_at IS NULL AND expires_at >= ?1",
-            params![now, channel_id, provider_account, peer_id],
+            params![now, channel_id, provider_account, peer_id, sender_val],
         );
         let _ = tx.commit();
         return Err("Invalid or expired verification code".into());
@@ -471,6 +545,16 @@ pub fn verify_channel_link_from_channel(
         params![now, tenant_id, channel_id, provider_account, peer_id],
     );
 
+    let bound_sender = sender_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(peer_id);
+    let label = if bound_sender != peer_id {
+        format!("{channel_id}:{bound_sender}")
+    } else {
+        display_label.to_string()
+    };
+
     let link_id = format!("lnk_{}", uuid::Uuid::new_v4().simple());
     tx.execute(
         "INSERT INTO verified_channel_links(
@@ -483,9 +567,9 @@ pub fn verify_channel_link_from_channel(
             channel_id,
             provider_account,
             peer_id,
-            display_label,
+            label,
             now,
-            peer_id,
+            bound_sender,
         ],
     )
     .map_err(|e| e.to_string())?;
@@ -703,5 +787,59 @@ mod tests {
         // Telegram secret token
         assert!(verify_telegram_secret("tg-sec", Some("tg-sec")));
         assert!(!verify_telegram_secret("tg-sec", Some("wrong")));
+    }
+
+    #[test]
+    fn linq_channel_verify_matches_sender_phone_and_binds_chat_uuid_and_bot_account() {
+        let db = db::open_memory().unwrap();
+        let mut conn = db.lock().unwrap();
+        db::ensure_default_tenant(&conn, "http://127.0.0.1:8787", "", "UTC", 22, 8).unwrap();
+
+        // Owner issues challenge with phone number & empty optional provider_account
+        let (code, _) = issue_channel_link_challenge(
+            &conn,
+            "sec",
+            "default",
+            "linq",
+            "",
+            "+1 (236) 978-0550",
+            "private",
+            "owner",
+            LINK_CHALLENGE_TTL_MS,
+        )
+        .unwrap();
+
+        // Wrong sender must fail closed
+        assert!(verify_channel_link_from_channel_with_sender(
+            &mut conn,
+            "sec",
+            "linq",
+            "+12054015445",
+            "6c1b1405-chat-uuid",
+            Some("+19995550000"),
+            "private",
+            &code,
+            "linq:6c1b1405-chat-uuid",
+        )
+        .is_err());
+
+        // Real Linq webhook with opaque chat UUID peer_id, matching E.164 sender_id, and bot provider_account succeeds
+        let link = verify_channel_link_from_channel_with_sender(
+            &mut conn,
+            "sec",
+            "linq",
+            "+12054015445",
+            "6c1b1405-chat-uuid",
+            Some("+12369780550"),
+            "private",
+            &code,
+            "linq:6c1b1405-chat-uuid",
+        )
+        .unwrap();
+        assert_eq!(link.channel_id, "linq");
+        assert_eq!(link.provider_account, "+12054015445");
+        assert_eq!(link.peer_id, "6c1b1405-chat-uuid");
+        assert_eq!(link.sender_id, "+12369780550");
+        assert_eq!(link.display_label, "linq:+12369780550");
     }
 }

@@ -221,44 +221,35 @@ pub async fn handle_durable_inbound(
                 || msg.peer_id.starts_with('-')
                 || msg.peer_id.contains("@g.us");
             let conv_kind = if is_group_peer { "group" } else { "private" };
+            let actual_sender = msg
+                .sender_id
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .or_else(|| (!req.sender_id.is_empty()).then_some(req.sender_id.as_str()));
             let verify_res = {
                 let mut conn = db.lock().map_err(|_| "db poisoned".to_string())?;
-                crate::auth::verify_channel_link_from_channel(
+                crate::auth::verify_channel_link_from_channel_with_sender(
                     &mut conn,
                     &cfg.auth_secret,
                     &msg.channel_id,
                     &req.provider_account,
                     &msg.peer_id,
+                    actual_sender,
                     conv_kind,
                     &code,
                     &format!("{}:{}", msg.channel_id, msg.peer_id),
                 )
             };
             let (reply, result_status, resolved_tenant_id, link_id_opt) = match verify_res {
-                Ok(link) => {
-                    // Bind the verified sender_id from the channel adapter onto the verified link!
-                    let actual_sender = msg
-                        .sender_id
-                        .as_deref()
-                        .filter(|s| !s.is_empty())
-                        .or_else(|| (!req.sender_id.is_empty()).then_some(req.sender_id.as_str()))
-                        .unwrap_or(&msg.peer_id);
-                    if let Ok(conn) = db.lock() {
-                        let _ = conn.execute(
-                            "UPDATE verified_channel_links SET sender_id=?1 WHERE id=?2",
-                            rusqlite::params![actual_sender, link.id],
-                        );
-                    }
-                    (
-                        format!(
-                            "Verified! This {} conversation is now linked to your Yori assistant (link {}).",
-                            link.channel_id, link.id
-                        ),
-                        "verified",
-                        link.tenant_id,
-                        Some(link.id),
-                    )
-                }
+                Ok(link) => (
+                    format!(
+                        "Verified! This {} conversation is now linked to your Yori assistant (link {}).",
+                        link.channel_id, link.id
+                    ),
+                    "verified",
+                    link.tenant_id,
+                    Some(link.id),
+                ),
                 Err(err) => (
                     format!("Could not verify this channel: {err}"),
                     "rejected",
