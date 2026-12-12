@@ -170,7 +170,7 @@ async fn post_linq_parts(
     token: &str,
     peer_id: &str,
     parts: &[Value],
-) -> Result<Option<String>, (Option<u16>, String)> {
+) -> Result<Option<String>, (Option<u16>, crate::channels::ChannelSendError)> {
     let use_existing_chat = is_linq_chat_id(peer_id);
     let endpoint = if use_existing_chat {
         format!("{}/chats/{}/messages", cfg.api_base, peer_id.trim())
@@ -191,10 +191,9 @@ async fn post_linq_parts(
         p
     };
 
-    // Retry up to 3 attempts on transient network / 5xx / 429 errors
-    let mut last_status = None;
-    let mut last_err = String::new();
-    for attempt in 1..=3 {
+    // Retry ONLY proven pre-acceptance failures (TCP connect error or HTTP 429 rate limit).
+    // Never blindly retry 5xx or mid-flight network timeouts where Linq may already have accepted the send.
+    for attempt in 1..=2 {
         let res = http
             .post(&endpoint)
             .bearer_auth(token)
@@ -212,24 +211,33 @@ async fn post_linq_parts(
                 return Ok(msg_id);
             }
             Ok(r) => {
-                let status = r.status();
+                let status = r.status().as_u16();
                 let txt = r.text().await.unwrap_or_default();
-                last_status = Some(status.as_u16());
-                last_err = format!("Linq HTTP {status}: {txt}");
-                if !status.is_server_error() && status.as_u16() != 429 {
-                    return Err((last_status, last_err));
+                if status == 429 && attempt < 2 {
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                    continue;
                 }
+                return Err((
+                    Some(status),
+                    crate::channels::classify_http_status("Linq", status, &txt),
+                ));
             }
             Err(e) => {
-                last_status = None;
-                last_err = format!("Linq network error: {e}");
+                let classified = crate::channels::classify_reqwest_error("Linq network error", e);
+                if matches!(classified, crate::channels::ChannelSendError::Retryable(_))
+                    && attempt < 2
+                {
+                    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                    continue;
+                }
+                return Err((None, classified));
             }
         }
-        if attempt < 3 {
-            tokio::time::sleep(std::time::Duration::from_millis(400 * attempt)).await;
-        }
     }
-    Err((last_status, last_err))
+    Err((
+        None,
+        crate::channels::ChannelSendError::Retryable("Linq request did not complete".into()),
+    ))
 }
 
 pub async fn send(
@@ -238,11 +246,10 @@ pub async fn send(
     peer_id: &str,
     body: &str,
     media: &[Value],
-) -> Result<Option<String>, String> {
-    let token = cfg
-        .api_token
-        .as_deref()
-        .ok_or_else(|| "LINQ_API_TOKEN is not configured".to_string())?;
+) -> Result<Option<String>, crate::channels::ChannelSendError> {
+    let token = cfg.api_token.as_deref().ok_or_else(|| {
+        crate::channels::ChannelSendError::Permanent("LINQ_API_TOKEN is not configured".to_string())
+    })?;
 
     let mut parts = Vec::new();
     let trimmed_body = body.trim();
@@ -271,11 +278,11 @@ pub async fn send(
 
     match post_linq_parts(http, cfg, token, peer_id, &parts).await {
         Ok(msg_id) => Ok(msg_id),
-        Err((Some(code), err))
+        Err((Some(code), _err))
             if (400..500).contains(&code) && code != 429 && !media_items.is_empty() =>
         {
             eprintln!(
-                "Linq rejected media bundle ({err}); falling back to honest per-item/text delivery"
+                "Linq rejected media bundle (HTTP {code}); falling back to honest per-item/text delivery"
             );
             if media_items.len() == 1 {
                 let failed_name = &media_items[0].0;
@@ -329,7 +336,10 @@ pub async fn send(
                         }
                     }
                     Err((_, item_err)) => {
-                        eprintln!("Linq rejected individual media {name}: {item_err}");
+                        eprintln!(
+                            "Linq rejected individual media {name}: {}",
+                            item_err.into_message()
+                        );
                         failed_names.push(name.clone());
                     }
                 }

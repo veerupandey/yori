@@ -475,6 +475,56 @@ async fn auth_me(State(st): State<AppState>, headers: HeaderMap) -> Response {
     }
 }
 
+fn persist_webhook_inbound(
+    st: &AppState,
+    msg: crate::channels::InboundMessage,
+    provider_account: &str,
+) -> Result<(), StatusCode> {
+    let intake = {
+        let Ok(conn) = st.db.lock() else {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        };
+        db::record_inbound_request(
+            &conn,
+            &msg.tenant_id,
+            &msg.channel_id,
+            provider_account,
+            &msg.peer_id,
+            msg.external_msg_id.as_deref(),
+            &msg.text,
+            &msg.media,
+            msg.reply_to_external_id.as_deref(),
+            msg.received_at,
+        )
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+    };
+    if let db::IntakeOutcome::Created(req_row) = intake {
+        let db = st.db.clone();
+        let cfg = st.cfg.clone();
+        let queues = st.queues.clone();
+        let events = st.events.clone();
+        let tid = msg.tenant_id.clone();
+        tokio::spawn(async move {
+            let _ = events.send(DeskEvent {
+                tenant_id: tid.clone(),
+                kind: "inbound",
+            });
+            if let Err(e) =
+                router::handle_durable_inbound(db.clone(), cfg.clone(), queues, req_row, msg.clone())
+                    .await
+            {
+                eprintln!("{} hook error: {e}", msg.channel_id);
+                enqueue_inbound_error(&db, &cfg, &msg, &e);
+            }
+            let _ = events.send(DeskEvent {
+                tenant_id: tid,
+                kind: "update",
+            });
+        });
+    }
+    Ok(())
+}
+
 async fn hook_telegram(
     State(st): State<AppState>,
     headers: HeaderMap,
@@ -493,30 +543,22 @@ async fn hook_telegram(
         .get("tenant")
         .map(String::as_str)
         .unwrap_or(db::DEFAULT_TENANT);
-    if let Some(msg) =
+    if let Some(mut msg) =
         telegram::parse_update(&payload, tenant_id, &st.cfg.telegram.allowed_chat_ids)
     {
-        let db = st.db.clone();
-        let cfg = st.cfg.clone();
-        let queues = st.queues.clone();
-        let events = st.events.clone();
-        let tid = msg.tenant_id.clone();
-        tokio::spawn(async move {
-            let _ = events.send(DeskEvent {
-                tenant_id: tid.clone(),
-                kind: "inbound",
-            });
-            if let Err(e) =
-                router::handle_inbound(db.clone(), cfg.clone(), queues, msg.clone()).await
-            {
-                eprintln!("Telegram hook error: {e}");
-                enqueue_inbound_error(&db, &cfg, &msg, &e);
-            }
-            let _ = events.send(DeskEvent {
-                tenant_id: tid,
-                kind: "update",
-            });
-        });
+        if let Some(uid) = payload["update_id"].as_i64() {
+            msg.external_msg_id = Some(format!("upd:{uid}"));
+        }
+        let account = st
+            .cfg
+            .telegram
+            .bot_token
+            .as_deref()
+            .and_then(|t| t.split(':').next())
+            .unwrap_or("bot");
+        if let Err(code) = persist_webhook_inbound(&st, msg, account) {
+            return code;
+        }
     }
     StatusCode::OK
 }
@@ -578,9 +620,14 @@ async fn hook_linq(
             st.notify(tenant_id, "update");
         }
         linq::LinqWebhookOutcome::Accepted(msg) => {
+            let account = linq_cfg.from_number.as_deref().unwrap_or("");
+            let ext_for_tapback = msg.external_msg_id.clone();
+            if let Err(code) = persist_webhook_inbound(&st, msg, account) {
+                return code;
+            }
             // Best-effort subtle tapback ack on receipt when Linq API token is configured
             if linq_cfg.api_token.is_some() {
-                if let Some(ext_id) = msg.external_msg_id.clone() {
+                if let Some(ext_id) = ext_for_tapback {
                     let http = st.http.clone();
                     let cfg_clone = linq_cfg.clone();
                     tokio::spawn(async move {
@@ -588,27 +635,6 @@ async fn hook_linq(
                     });
                 }
             }
-            let db = st.db.clone();
-            let cfg = st.cfg.clone();
-            let queues = st.queues.clone();
-            let events = st.events.clone();
-            let tid = msg.tenant_id.clone();
-            tokio::spawn(async move {
-                let _ = events.send(DeskEvent {
-                    tenant_id: tid.clone(),
-                    kind: "inbound",
-                });
-                if let Err(e) =
-                    router::handle_inbound(db.clone(), cfg.clone(), queues, msg.clone()).await
-                {
-                    eprintln!("Linq hook error: {e}");
-                    enqueue_inbound_error(&db, &cfg, &msg, &e);
-                }
-                let _ = events.send(DeskEvent {
-                    tenant_id: tid,
-                    kind: "update",
-                });
-            });
         }
     }
     StatusCode::OK
@@ -670,27 +696,10 @@ async fn hook_twilio_sms(
         return StatusCode::UNAUTHORIZED.into_response();
     }
     if let Some(msg) = twilio::parse_inbound_form(&form, tenant_id, false) {
-        let db = st.db.clone();
-        let cfg = st.cfg.clone();
-        let queues = st.queues.clone();
-        let events = st.events.clone();
-        let tid = msg.tenant_id.clone();
-        tokio::spawn(async move {
-            let _ = events.send(DeskEvent {
-                tenant_id: tid.clone(),
-                kind: "inbound",
-            });
-            if let Err(e) =
-                router::handle_inbound(db.clone(), cfg.clone(), queues, msg.clone()).await
-            {
-                eprintln!("Twilio SMS error: {e}");
-                enqueue_inbound_error(&db, &cfg, &msg, &e);
-            }
-            let _ = events.send(DeskEvent {
-                tenant_id: tid,
-                kind: "update",
-            });
-        });
+        let account = st.cfg.twilio.account_sid.as_deref().unwrap_or("");
+        if let Err(code) = persist_webhook_inbound(&st, msg, account) {
+            return code.into_response();
+        }
     }
     (
         StatusCode::OK,
@@ -716,27 +725,10 @@ async fn hook_twilio_whatsapp(
         return StatusCode::UNAUTHORIZED.into_response();
     }
     if let Some(msg) = twilio::parse_inbound_form(&form, tenant_id, true) {
-        let db = st.db.clone();
-        let cfg = st.cfg.clone();
-        let queues = st.queues.clone();
-        let events = st.events.clone();
-        let tid = msg.tenant_id.clone();
-        tokio::spawn(async move {
-            let _ = events.send(DeskEvent {
-                tenant_id: tid.clone(),
-                kind: "inbound",
-            });
-            if let Err(e) =
-                router::handle_inbound(db.clone(), cfg.clone(), queues, msg.clone()).await
-            {
-                eprintln!("Twilio WhatsApp error: {e}");
-                enqueue_inbound_error(&db, &cfg, &msg, &e);
-            }
-            let _ = events.send(DeskEvent {
-                tenant_id: tid,
-                kind: "update",
-            });
-        });
+        let account = st.cfg.twilio.account_sid.as_deref().unwrap_or("");
+        if let Err(code) = persist_webhook_inbound(&st, msg, account) {
+            return code.into_response();
+        }
     }
     (
         StatusCode::OK,
@@ -767,6 +759,22 @@ async fn hook_twilio_voice(
         .unwrap_or("/hooks/twilio/voice");
     let twiml = if let Some(mut msg) = twilio::parse_inbound_form(&form, tenant_id, false) {
         msg.channel_id = "twilio_voice".into();
+        // Voice calls share one CallSid across multiple turns; build a stable per-turn event ID
+        // so webhook retries deduplicate while distinct turns within the same call remain distinct.
+        let call_sid = form.get("CallSid").map(String::as_str).unwrap_or("call");
+        let seq = form
+            .get("SequenceNumber")
+            .or_else(|| form.get("CallDuration"))
+            .map(String::as_str)
+            .unwrap_or("0");
+        let turn_digest = auth::sha256_hex(&format!(
+            "{}:{}:{}:{}",
+            call_sid,
+            seq,
+            form.get("Digits").map(String::as_str).unwrap_or(""),
+            msg.text
+        ));
+        msg.external_msg_id = Some(format!("voice:{call_sid}:{}", &turn_digest[..16]));
         match router::handle_inbound(st.db.clone(), st.cfg.clone(), st.queues.clone(), msg).await {
             Ok(reply) => twilio::voice_twiml(&reply, Some(gather_action)),
             Err(_) => twilio::voice_twiml("Sorry, I ran into an issue. Please try again.", None),
@@ -802,27 +810,9 @@ async fn hook_whatsapp_qr(
         .map(String::as_str)
         .unwrap_or(db::DEFAULT_TENANT);
     if let Some(msg) = whatsapp_qr::parse_webhook(&payload, tenant_id) {
-        let db = st.db.clone();
-        let cfg = st.cfg.clone();
-        let queues = st.queues.clone();
-        let events = st.events.clone();
-        let tid = msg.tenant_id.clone();
-        tokio::spawn(async move {
-            let _ = events.send(DeskEvent {
-                tenant_id: tid.clone(),
-                kind: "inbound",
-            });
-            if let Err(e) =
-                router::handle_inbound(db.clone(), cfg.clone(), queues, msg.clone()).await
-            {
-                eprintln!("WhatsApp QR error: {e}");
-                enqueue_inbound_error(&db, &cfg, &msg, &e);
-            }
-            let _ = events.send(DeskEvent {
-                tenant_id: tid,
-                kind: "update",
-            });
-        });
+        if let Err(code) = persist_webhook_inbound(&st, msg, "sidecar") {
+            return code;
+        }
     }
     StatusCode::OK
 }

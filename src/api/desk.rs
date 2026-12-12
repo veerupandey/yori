@@ -207,12 +207,18 @@ pub async fn send_message(
             .into_response();
     }
     let tid = tenant.id.clone();
+    let client_send_id = body["client_send_id"]
+        .as_str()
+        .or_else(|| body["idempotency_key"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     let msg = InboundMessage {
         tenant_id: tenant.id,
         channel_id: "desk".into(),
         peer_id: "owner".into(),
         text,
-        external_msg_id: None,
+        external_msg_id: client_send_id,
         reply_to_external_id: body["reply_to"].as_str().map(str::to_string),
         media: body["media"].as_array().cloned().unwrap_or_default(),
         received_at: db::now_ms(),
@@ -258,6 +264,21 @@ pub async fn decide_approval(
                 if t.tenant_id != tenant.id {
                     return None;
                 }
+                let _ = db::resolve_pending_decision(
+                    &conn,
+                    &tenant.id,
+                    &t.kageha_session_id,
+                    "approval",
+                    approval_id,
+                    if decision == "approve" { "approved" } else { "denied" },
+                );
+                let _ = conn.execute(
+                    "UPDATE inbound_requests
+                     SET admission_state='accepted', waiting_for=NULL, waiting_id=NULL,
+                         lease_owner=NULL, lease_expires_at=0, next_check_at=?1, updated_at=?1
+                     WHERE tenant_id=?2 AND thread_id=?3 AND admission_state='waiting'",
+                    rusqlite::params![db::now_ms(), tenant.id, tid],
+                );
                 let _ =
                     db::update_thread_state(&conn, tid, "working", None, t.last_turn_id.as_deref());
                 Some(t)
@@ -275,6 +296,7 @@ pub async fn decide_approval(
                         tenant,
                         kageha,
                         t.clone(),
+                        None,
                         t.last_turn_id.clone(),
                         t.last_event_seq,
                     )
@@ -327,6 +349,21 @@ pub async fn answer_question(
                 if t.tenant_id != tenant.id {
                     return None;
                 }
+                let _ = db::resolve_pending_decision(
+                    &conn,
+                    &tenant.id,
+                    &t.kageha_session_id,
+                    "question",
+                    question_id,
+                    "resolved",
+                );
+                let _ = conn.execute(
+                    "UPDATE inbound_requests
+                     SET admission_state='accepted', waiting_for=NULL, waiting_id=NULL,
+                         lease_owner=NULL, lease_expires_at=0, next_check_at=?1, updated_at=?1
+                     WHERE tenant_id=?2 AND thread_id=?3 AND admission_state='waiting'",
+                    rusqlite::params![db::now_ms(), tenant.id, tid],
+                );
                 let _ =
                     db::update_thread_state(&conn, tid, "working", None, t.last_turn_id.as_deref());
                 if let Some(ans) = answer.filter(|s| !s.is_empty()) {
@@ -357,6 +394,7 @@ pub async fn answer_question(
                         tenant,
                         kageha,
                         t.clone(),
+                        None,
                         t.last_turn_id.clone(),
                         t.last_event_seq,
                     )
@@ -1433,7 +1471,8 @@ pub fn allowed_kageha_proxy_path(subpath: &str) -> bool {
     if has_unsafe_path_chars(clean) {
         return false;
     }
-    clean == "mcp"
+    clean == "meta"
+        || clean == "mcp"
         || clean.starts_with("mcp/")
         || clean == "models"
         || clean.starts_with("models/")
@@ -1664,9 +1703,9 @@ pub async fn test_channel(
     let channel = body["channel"].as_str().unwrap_or("");
     let target = body["to"].as_str().unwrap_or("").trim();
     let ping = "Yori test ping — your channel is connected and working.";
-    let mut delivery_status = "sent";
-    let mut delivery_message = format!("Test ping sent via {channel}.");
-    let res = match channel {
+    let mut delivery_status = "accepted";
+    let mut delivery_message = format!("Test ping accepted by {channel}.");
+    let res: Result<Option<String>, String> = match channel {
         "telegram" => {
             let chat = if !target.is_empty() {
                 target.to_string()
@@ -1681,7 +1720,9 @@ pub async fn test_channel(
             if chat.is_empty() {
                 Err("Specify a Telegram chat ID or set TELEGRAM_ALLOWED_CHAT_IDS".into())
             } else {
-                telegram::send(&st.http, &st.cfg.telegram, &chat, ping, &[]).await
+                telegram::send(&st.http, &st.cfg.telegram, &chat, ping, &[])
+                    .await
+                    .map_err(|e| e.into_message())
             }
         }
         "linq" => {
@@ -1695,28 +1736,34 @@ pub async fn test_channel(
                     .unwrap_or_else(|_| st.cfg.linq.clone());
                 linq::send(&st.http, &linq_cfg, target, ping, &[])
                     .await
-                    .map(|_| ())
+                    .map_err(|e| e.into_message())
             }
         }
         "twilio_sms" => {
             if target.is_empty() {
                 Err("Specify a destination phone number in `to`".into())
             } else {
-                twilio::send(&st.http, &st.cfg.twilio, false, target, ping, &[]).await
+                twilio::send(&st.http, &st.cfg.twilio, false, target, ping, &[])
+                    .await
+                    .map_err(|e| e.into_message())
             }
         }
         "twilio_whatsapp" => {
             if target.is_empty() {
                 Err("Specify a destination WhatsApp number in `to`".into())
             } else {
-                twilio::send(&st.http, &st.cfg.twilio, true, target, ping, &[]).await
+                twilio::send(&st.http, &st.cfg.twilio, true, target, ping, &[])
+                    .await
+                    .map_err(|e| e.into_message())
             }
         }
         "whatsapp_qr" => {
             if target.is_empty() {
                 Err("Specify a WhatsApp phone/JID in `to`".into())
             } else {
-                whatsapp_qr::send(&st.http, &st.cfg.whatsapp_qr, target, ping, &[]).await
+                whatsapp_qr::send(&st.http, &st.cfg.whatsapp_qr, target, ping, &[])
+                    .await
+                    .map_err(|e| e.into_message())
             }
         }
         "mac_imessage" => {
@@ -1728,7 +1775,9 @@ pub async fn test_channel(
             if handle.is_empty() {
                 Err("Specify an iMessage handle in `to` or set YORI_MAC_ALLOWED_HANDLE".into())
             } else if st.cfg.mac_messages_local {
-                mac_messages::send_local_applescript(&handle, ping, &[]).await
+                mac_messages::send_local_applescript(&handle, ping, &[])
+                    .await
+                    .map(|()| None)
             } else {
                 delivery_status = "queued";
                 delivery_message =
@@ -1753,17 +1802,18 @@ pub async fn test_channel(
                     },
                     db::now_ms(),
                 )
-                .map(|_| ())
+                .map(|_| None)
                 .map_err(|e| e.to_string())
             }
         }
         _ => Err("Unsupported channel (use telegram, linq, twilio_sms, twilio_whatsapp, whatsapp_qr, or mac_imessage)".into()),
     };
     match res {
-        Ok(()) => Json(json!({
+        Ok(receipt) => Json(json!({
             "ok": true,
             "channel": channel,
             "status": delivery_status,
+            "receipt": receipt,
             "message": delivery_message,
         }))
         .into_response(),

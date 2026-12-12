@@ -70,12 +70,14 @@ pub async fn send(
     chat_id: &str,
     body: &str,
     media: &[Value],
-) -> Result<(), String> {
-    let token = cfg
-        .bot_token
-        .as_deref()
-        .ok_or_else(|| "TELEGRAM_BOT_TOKEN is not configured".to_string())?;
+) -> Result<Option<String>, crate::channels::ChannelSendError> {
+    let token = cfg.bot_token.as_deref().ok_or_else(|| {
+        crate::channels::ChannelSendError::Permanent(
+            "TELEGRAM_BOT_TOKEN is not configured".to_string(),
+        )
+    })?;
     let base = format!("https://api.telegram.org/bot{token}");
+    let mut receipt: Option<String> = None;
 
     if !body.trim().is_empty() {
         let res = http
@@ -87,10 +89,20 @@ pub async fn send(
             }))
             .send()
             .await
-            .map_err(|e| format!("Telegram sendMessage failed: {e}"))?;
+            .map_err(|e| crate::channels::classify_reqwest_error("Telegram sendMessage", e))?;
         if !res.status().is_success() {
+            let code = res.status().as_u16();
             let txt = res.text().await.unwrap_or_default();
-            return Err(format!("Telegram sendMessage error: {txt}"));
+            return Err(crate::channels::classify_http_status(
+                "Telegram sendMessage",
+                code,
+                &txt,
+            ));
+        }
+        if let Ok(v) = res.json::<Value>().await {
+            if let Some(mid) = v["result"]["message_id"].as_i64() {
+                receipt = Some(mid.to_string());
+            }
         }
     }
 
@@ -104,14 +116,33 @@ pub async fn send(
             } else {
                 ("sendDocument", "document")
             };
-            let _ = http
+            let res = http
                 .post(format!("{base}/{}", method.0))
                 .json(&json!({ "chat_id": chat_id, method.1: url }))
                 .send()
-                .await;
+                .await
+                .map_err(|e| {
+                    crate::channels::classify_reqwest_error(&format!("Telegram {}", method.0), e)
+                })?;
+            if !res.status().is_success() {
+                let code = res.status().as_u16();
+                let txt = res.text().await.unwrap_or_default();
+                return Err(crate::channels::classify_http_status(
+                    &format!("Telegram {}", method.0),
+                    code,
+                    &txt,
+                ));
+            }
+            if receipt.is_none() {
+                if let Ok(v) = res.json::<Value>().await {
+                    if let Some(mid) = v["result"]["message_id"].as_i64() {
+                        receipt = Some(mid.to_string());
+                    }
+                }
+            }
         }
     }
-    Ok(())
+    Ok(receipt)
 }
 
 pub fn spawn_poller(db: Db, cfg: Arc<Config>, queues: Arc<ChannelQueues>) {
@@ -124,7 +155,16 @@ pub fn spawn_poller(db: Db, cfg: Arc<Config>, queues: Arc<ChannelQueues>) {
             .build()
             .expect("telegram poller http");
         let token = cfg.telegram.bot_token.clone().unwrap();
-        let mut offset: i64 = 0;
+        let account_key = token.split(':').next().unwrap_or("bot").to_string();
+        let mut offset: i64 = db
+            .lock()
+            .ok()
+            .and_then(|conn| {
+                crate::db::get_channel_cursor(&conn, DEFAULT_TENANT, "telegram", &account_key)
+                    .ok()
+                    .flatten()
+            })
+            .unwrap_or(0);
 
         loop {
             let url = format!(
@@ -135,24 +175,81 @@ pub fn spawn_poller(db: Db, cfg: Arc<Config>, queues: Arc<ChannelQueues>) {
                     if let Ok(v) = resp.json::<Value>().await {
                         if let Some(arr) = v["result"].as_array() {
                             for upd in arr {
-                                if let Some(uid) = upd["update_id"].as_i64() {
-                                    offset = offset.max(uid + 1);
-                                }
-                                if let Some(msg) = parse_update(
+                                let uid = upd["update_id"].as_i64();
+                                if let Some(mut msg) = parse_update(
                                     upd,
                                     DEFAULT_TENANT,
                                     &cfg.telegram.allowed_chat_ids,
                                 ) {
-                                    let db_c = db.clone();
-                                    let cfg_c = cfg.clone();
-                                    let q_c = queues.clone();
-                                    tokio::spawn(async move {
-                                        if let Err(e) =
-                                            router::handle_inbound(db_c, cfg_c, q_c, msg).await
-                                        {
-                                            eprintln!("Telegram inbound error: {e}");
+                                    // Prefer Telegram's globally monotonic update_id when present so
+                                    // deduplication is resilient across chats and retries.
+                                    if let Some(u) = uid {
+                                        msg.external_msg_id = Some(format!("upd:{u}"));
+                                    }
+                                    // Persist durable intake BEFORE advancing poll offset; stop advancing
+                                    // on the first persistence failure so updates are never skipped.
+                                    let intake = match db.lock() {
+                                        Ok(conn) => crate::db::record_inbound_request(
+                                            &conn,
+                                            &msg.tenant_id,
+                                            &msg.channel_id,
+                                            &account_key,
+                                            &msg.peer_id,
+                                            msg.external_msg_id.as_deref(),
+                                            &msg.text,
+                                            &msg.media,
+                                            msg.reply_to_external_id.as_deref(),
+                                            msg.received_at,
+                                        ),
+                                        Err(_) => break,
+                                    };
+                                    let Ok(outcome) = intake else {
+                                        eprintln!("Telegram durable intake failed; halting cursor advance");
+                                        break;
+                                    };
+                                    if let Some(u) = uid {
+                                        let next_offset = offset.max(u + 1);
+                                        if let Ok(conn) = db.lock() {
+                                            if crate::db::set_channel_cursor(
+                                                &conn,
+                                                DEFAULT_TENANT,
+                                                "telegram",
+                                                &account_key,
+                                                next_offset,
+                                            )
+                                            .is_err()
+                                            {
+                                                break;
+                                            }
                                         }
-                                    });
+                                        offset = next_offset;
+                                    }
+                                    if let crate::db::IntakeOutcome::Created(req_row) = outcome {
+                                        let db_c = db.clone();
+                                        let cfg_c = cfg.clone();
+                                        let q_c = queues.clone();
+                                        tokio::spawn(async move {
+                                            if let Err(e) = router::handle_durable_inbound(
+                                                db_c, cfg_c, q_c, req_row, msg,
+                                            )
+                                            .await
+                                            {
+                                                eprintln!("Telegram inbound error: {e}");
+                                            }
+                                        });
+                                    }
+                                } else if let Some(u) = uid {
+                                    let next_offset = offset.max(u + 1);
+                                    if let Ok(conn) = db.lock() {
+                                        let _ = crate::db::set_channel_cursor(
+                                            &conn,
+                                            DEFAULT_TENANT,
+                                            "telegram",
+                                            &account_key,
+                                            next_offset,
+                                        );
+                                    }
+                                    offset = next_offset;
                                 }
                             }
                         }

@@ -11,7 +11,9 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use tokio::sync::Mutex as AsyncMutex;
 
-/// Per-(tenant, channel, peer) serialized FIFO queue preventing concurrent routing races.
+/// Per-(tenant, channel, peer) routing lock (released before Kageha polling)
+/// plus per-(tenant, session) submission lock so concurrent writes to one Kageha
+/// session serialize cleanly without blocking controls or unrelated tasks.
 #[derive(Default)]
 pub struct ChannelQueues {
     locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
@@ -24,7 +26,15 @@ impl ChannelQueues {
         channel_id: &str,
         peer_id: &str,
     ) -> Arc<AsyncMutex<()>> {
-        let key = format!("{tenant_id}:{channel_id}:{peer_id}");
+        let key = format!("peer:{tenant_id}:{channel_id}:{peer_id}");
+        let mut map = self.locks.lock().unwrap();
+        map.entry(key)
+            .or_insert_with(|| Arc::new(AsyncMutex::new(())))
+            .clone()
+    }
+
+    pub fn session_lock(&self, tenant_id: &str, session_id: &str) -> Arc<AsyncMutex<()>> {
+        let key = format!("sess:{tenant_id}:{session_id}");
         let mut map = self.locks.lock().unwrap();
         map.entry(key)
             .or_insert_with(|| Arc::new(AsyncMutex::new(())))
@@ -124,92 +134,154 @@ pub async fn handle_inbound(
     queues: Arc<ChannelQueues>,
     msg: InboundMessage,
 ) -> Result<String, String> {
-    let lock = queues.lock_for(&msg.tenant_id, &msg.channel_id, &msg.peer_id);
-    let _guard = lock.lock().await;
-
-    let tenant = {
+    let intake = {
         let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
-        db::get_tenant(&conn, &msg.tenant_id)
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| format!("Unknown tenant {}", msg.tenant_id))?
-    };
-
-    let kageha = KagehaClient::new(&tenant.kageha_url, &tenant.kageha_token);
-    let threads = {
-        let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
-        db::list_threads_for_peer(&conn, &tenant.id, &msg.channel_id, &msg.peer_id, 12)
-            .map_err(|e| e.to_string())?
-    };
-
-    // 1. Deterministic controls (no model call needed)
-    if let Some(cmd) = parse_control(&msg.text) {
-        if let Some(reply) =
-            execute_control(&db, &cfg, &tenant, &kageha, &msg, &threads, cmd).await?
-        {
-            record_desk_exchange(&db, &tenant, &msg, threads.first(), &reply);
-            enqueue_reply(&db, &cfg, &tenant, &msg, None, &reply)?;
-            return Ok(reply);
-        }
-    }
-
-    // 1b. Natural-language reminder creation ("remind me in 20m to..." or via Kageha /api/decide)
-    if looks_like_reminder_ask(&msg.text) {
-        if let Some(reply) = try_schedule_nl_reminder(&db, &cfg, &tenant, &kageha, &msg).await? {
-            record_desk_exchange(&db, &tenant, &msg, threads.first(), &reply);
-            enqueue_reply(&db, &cfg, &tenant, &msg, None, &reply)?;
-            return Ok(reply);
-        }
-    }
-
-    // 2. Choose thread: quoted reply -> active approval/question -> single active or `/api/decide`
-    let (thread, prompt_text) =
-        match choose_thread(&db, &cfg, &tenant, &kageha, &msg, &threads).await? {
-            RouteChoice::Existing(t) => (*t, msg.text.clone()),
-            RouteChoice::New { title, message } => {
-                let session_id = kageha.create_session(None).await?;
-                let _ = kageha
-                    .set_session_permissions(&session_id, &tenant.autonomy)
-                    .await;
-                let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
-                let created = db::create_thread(
-                    &conn,
-                    &tenant.id,
-                    &msg.channel_id,
-                    &msg.peer_id,
-                    &session_id,
-                    &title,
-                )
-                .map_err(|e| e.to_string())?;
-                (created, message)
-            }
-        };
-
-    {
-        let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
-        db::record_message(
+        db::record_inbound_request(
             &conn,
-            &tenant.id,
-            &thread.id,
+            &msg.tenant_id,
             &msg.channel_id,
+            "",
+            &msg.peer_id,
             msg.external_msg_id.as_deref(),
-            "in",
-            &prompt_text,
+            &msg.text,
             &msg.media,
             msg.reply_to_external_id.as_deref(),
+            msg.received_at,
         )
-        .map_err(|e| e.to_string())?;
-        db::update_thread_state(&conn, &thread.id, "working", None, None)
-            .map_err(|e| e.to_string())?;
+        .map_err(|e| e.to_string())?
+    };
+    match intake {
+        db::IntakeOutcome::Duplicate(existing) => {
+            if let Some(summary) = existing.result_summary.filter(|s| !s.is_empty()) {
+                return Ok(summary);
+            }
+            return Ok(String::new());
+        }
+        db::IntakeOutcome::Created(req) => {
+            handle_durable_inbound(db, cfg, queues, req, msg).await
+        }
     }
+}
+
+pub async fn handle_durable_inbound(
+    db: Db,
+    cfg: Arc<Config>,
+    queues: Arc<ChannelQueues>,
+    req: db::InboundRequestRow,
+    msg: InboundMessage,
+) -> Result<String, String> {
+    // Hold the per-peer lock ONLY during fast control handling and thread routing,
+    // then release it before Kageha polling so stop/pause/approve and unrelated tasks stay fast.
+    let (tenant, kageha, thread, prompt_text, answer_question_id) = {
+        let peer_lock = queues.lock_for(&msg.tenant_id, &msg.channel_id, &msg.peer_id);
+        let _guard = peer_lock.lock().await;
+
+        let tenant = {
+            let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
+            db::get_tenant(&conn, &msg.tenant_id)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("Unknown tenant {}", msg.tenant_id))?
+        };
+
+        let kageha = KagehaClient::new(&tenant.kageha_url, &tenant.kageha_token);
+        let threads = {
+            let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
+            db::list_threads_for_peer(&conn, &tenant.id, &msg.channel_id, &msg.peer_id, 12)
+                .map_err(|e| e.to_string())?
+        };
+
+        // 1. Deterministic controls (no model call needed)
+        if let Some(cmd) = parse_control(&msg.text) {
+            if let Some(reply) =
+                execute_control(&db, &cfg, &tenant, &kageha, &msg, &threads, cmd).await?
+            {
+                {
+                    let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
+                    let _ = conn.execute(
+                        "UPDATE inbound_requests
+                         SET admission_state='finished', result_status='verified', result_summary=?1,
+                             lease_owner=NULL, lease_expires_at=0, updated_at=?2
+                         WHERE id=?3",
+                        rusqlite::params![reply, db::now_ms(), req.id],
+                    );
+                }
+                record_desk_exchange(&db, &tenant, &msg, threads.first(), &reply);
+                let dedupe = format!("ctrl:{}:{}", tenant.id, req.id);
+                enqueue_reply_deduped(&db, &cfg, &tenant, &msg, None, Some(&dedupe), &reply)?;
+                return Ok(reply);
+            }
+        }
+
+        // Natural requests (including conditional reminders) flow intact to Kageha so the
+        // agent retains full Yohaku-style autonomy without brittle regex interception.
+
+        // 2. Choose thread: quoted reply -> active question -> single recent or `/api/decide`
+        let (thread, prompt_text) =
+            match choose_thread(&db, &cfg, &tenant, &kageha, &msg, &threads).await? {
+                RouteChoice::Existing(t) => (*t, msg.text.clone()),
+                RouteChoice::New { title, message } => {
+                    let session_id = kageha.create_session(None).await?;
+                    let _ = kageha
+                        .set_session_permissions(&session_id, &tenant.autonomy)
+                        .await;
+                    let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
+                    let created = db::create_thread(
+                        &conn,
+                        &tenant.id,
+                        &msg.channel_id,
+                        &msg.peer_id,
+                        &session_id,
+                        &title,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    (created, message)
+                }
+            };
+
+        let answer_question_id = thread
+            .waiting_for
+            .as_deref()
+            .and_then(|w| w.strip_prefix("question:"))
+            .filter(|id| !id.is_empty() && *id != "pending")
+            .map(str::to_string);
+
+        {
+            let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
+            let local_msg_id = db::record_message(
+                &conn,
+                &tenant.id,
+                &thread.id,
+                &msg.channel_id,
+                msg.external_msg_id.as_deref(),
+                "in",
+                &prompt_text,
+                &msg.media,
+                msg.reply_to_external_id.as_deref(),
+            )
+            .map_err(|e| e.to_string())?;
+            let _ = conn.execute(
+                "UPDATE inbound_requests
+                 SET local_message_id=?1, thread_id=?2, kageha_session_id=?3,
+                     admission_state='routing', updated_at=?4
+                 WHERE id=?5",
+                rusqlite::params![
+                    local_msg_id,
+                    thread.id,
+                    thread.kageha_session_id,
+                    db::now_ms(),
+                    req.id
+                ],
+            );
+            db::update_thread_state(&conn, &thread.id, "working", None, None)
+                .map_err(|e| e.to_string())?;
+        }
+
+        (tenant, kageha, thread, prompt_text, answer_question_id)
+    };
 
     // 2b. If the chosen thread is waiting on a Kageha `ask_human` question, answer it directly
     // via POST /api/sessions/{sid}/questions/{qid} and resume polling the turn.
-    if let Some(qid) = thread
-        .waiting_for
-        .as_deref()
-        .and_then(|w| w.strip_prefix("question:"))
-        .filter(|id| !id.is_empty() && *id != "pending")
-    {
+    if let Some(qid) = answer_question_id {
         let skip = matches!(
             prompt_text.trim().to_ascii_lowercase().as_str(),
             "skip" | "/skip"
@@ -217,17 +289,48 @@ pub async fn handle_inbound(
         kageha
             .answer_question(
                 &thread.kageha_session_id,
-                qid,
+                &qid,
                 if skip { None } else { Some(&prompt_text) },
                 skip,
             )
             .await?;
+        let lease = {
+            let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
+            let _ = db::resolve_pending_decision(
+                &conn,
+                &tenant.id,
+                &thread.kageha_session_id,
+                "question",
+                &qid,
+                "resolved",
+            );
+            let _ = conn.execute(
+                "UPDATE inbound_requests
+                 SET admission_state='accepted', turn_id=COALESCE(?1, turn_id),
+                     last_event_seq=MAX(last_event_seq, ?2), updated_at=?3
+                 WHERE id=?4",
+                rusqlite::params![
+                    thread.last_turn_id.as_deref(),
+                    thread.last_event_seq,
+                    db::now_ms(),
+                    req.id
+                ],
+            );
+            db::claim_inbound_request_lease(&conn, &req.id, "inline-question", 240_000, db::now_ms())
+                .ok()
+                .flatten()
+                .map(|r| turn_runner::RequestLease {
+                    request_id: r.id,
+                    lease_generation: r.lease_generation,
+                })
+        };
         let outcome = turn_runner::poll_until_settled(
             db.clone(),
             cfg.clone(),
             tenant.clone(),
             kageha,
             thread.clone(),
+            lease,
             thread.last_turn_id.clone(),
             thread.last_event_seq,
         )
@@ -235,13 +338,16 @@ pub async fn handle_inbound(
         return Ok(outcome);
     }
 
-    // 3. Dispatch turn on Kageha and deliver outcome cleanly
-    let outcome = turn_runner::run_turn(
+    // 3. Serialize admission per Kageha session while dispatching durable turn
+    let _sess_lock = queues.session_lock(&tenant.id, &thread.kageha_session_id);
+    let _sess_guard = _sess_lock.lock().await;
+    let outcome = turn_runner::run_durable_turn(
         db.clone(),
         cfg.clone(),
         tenant.clone(),
         kageha,
         thread.clone(),
+        req,
         prompt_text,
         msg.media.clone(),
     )
@@ -311,6 +417,21 @@ async fn execute_control(
             let _ = kageha.cancel_chat(&t.kageha_session_id).await;
             let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
             db::update_thread_state(&conn, &t.id, "done", None, None).map_err(|e| e.to_string())?;
+            let now = db::now_ms();
+            let _ = conn.execute(
+                "UPDATE inbound_requests
+                 SET admission_state='cancelled', result_status='cancelled',
+                     waiting_for=NULL, waiting_id=NULL,
+                     lease_owner=NULL, lease_expires_at=0, updated_at=?1
+                 WHERE tenant_id=?2 AND thread_id=?3
+                   AND admission_state IN ('received','routing','submitting','accepted','waiting','uncertain')",
+                rusqlite::params![now, tenant.id, t.id],
+            );
+            let _ = conn.execute(
+                "UPDATE pending_decisions SET status='cancelled', updated_at=?1
+                 WHERE tenant_id=?2 AND thread_id=?3 AND status='pending'",
+                rusqlite::params![now, tenant.id, t.id],
+            );
             Ok(Some(format!("Stopped \"{}\".", display_title(t))))
         }
         ControlCommand::Pause => {
@@ -419,9 +540,9 @@ async fn execute_control(
 
             let mut lines: Vec<String> = local_rows
                 .iter()
-                .map(|(_, title, due)| {
+                .map(|(id, title, due)| {
                     format!(
-                        "• {} — {}",
+                        "• [local {id}] {} — {}",
                         title,
                         format_local_time(*due, &tenant.timezone)
                     )
@@ -445,6 +566,7 @@ async fn execute_control(
                     if !active || !is_reminder {
                         continue;
                     }
+                    let sid = s["id"].as_str().unwrap_or("sched");
                     let name = s["name"]
                         .as_str()
                         .or_else(|| s["instruction"].as_str())
@@ -456,8 +578,8 @@ async fn execute_control(
                         .map(|ts| format_local_time(ts.as_millisecond(), &tenant.timezone))
                         .or_else(|| s["next_run"].as_str().map(str::to_string));
                     let entry = match when {
-                        Some(w) if !w.is_empty() => format!("• {name} — {w}"),
-                        _ => format!("• {name}"),
+                        Some(w) if !w.is_empty() => format!("• [kageha {sid}] {name} — {w}"),
+                        _ => format!("• [kageha {sid}] {name}"),
                     };
                     lines.push(entry);
                 }
@@ -469,20 +591,104 @@ async fn execute_control(
             Ok(Some(format!("Pending reminders:\n{}", lines.join("\n"))))
         }
         ControlCommand::CancelReminder(query) => {
-            let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
-            let pattern = format!("%{}%", query.to_lowercase());
-            let changed = conn
-                .execute(
-                    "UPDATE reminders SET status='cancelled'
-                     WHERE tenant_id=?1 AND status='pending' AND lower(title) LIKE ?2",
-                    rusqlite::params![tenant.id, pattern],
+            let trimmed_q = query.trim();
+            let lower_q = trimmed_q.to_lowercase();
+            let local_matches: Vec<(String, String)> = {
+                let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT id, title FROM reminders
+                         WHERE tenant_id=?1 AND status='pending'
+                           AND (id=?2 OR lower(title) LIKE ?3)
+                         ORDER BY due_at ASC",
+                    )
+                    .map_err(|e| e.to_string())?;
+                let pattern = format!("%{lower_q}%");
+                let rows = stmt
+                    .query_map(rusqlite::params![tenant.id, trimmed_q, pattern], |r| {
+                        Ok((r.get(0)?, r.get(1)?))
+                    })
+                    .map_err(|e| e.to_string())?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .map_err(|e| e.to_string())?;
+                rows
+            };
+
+            let mut kageha_matches: Vec<(String, String)> = Vec::new();
+            if let Ok(v) = kageha.list_schedules().await {
+                let items = v["jobs"]
+                    .as_array()
+                    .or_else(|| v["schedules"].as_array())
+                    .or_else(|| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                for s in items {
+                    if !s["active"].as_bool().unwrap_or(true) {
+                        continue;
+                    }
+                    let id = s["id"].as_str().unwrap_or("");
+                    let name = s["name"]
+                        .as_str()
+                        .or_else(|| s["instruction"].as_str())
+                        .unwrap_or(id);
+                    if id == trimmed_q || name.to_lowercase().contains(&lower_q) {
+                        kageha_matches.push((id.to_string(), name.to_string()));
+                    }
+                }
+            }
+
+            // Exact ID match always takes precedence and is unambiguous.
+            if let Some((id, title)) = local_matches.iter().find(|(id, _)| id == trimmed_q) {
+                let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
+                conn.execute(
+                    "UPDATE reminders SET status='cancelled' WHERE tenant_id=?1 AND id=?2",
+                    rusqlite::params![tenant.id, id],
                 )
                 .map_err(|e| e.to_string())?;
-            if changed == 0 {
-                Ok(Some(format!("No pending reminder matched \"{query}\".")))
-            } else {
+                return Ok(Some(format!(
+                    "Cancelled legacy local reminder \"{title}\" ({id})."
+                )));
+            }
+            if let Some((id, name)) = kageha_matches.iter().find(|(id, _)| id == trimmed_q) {
+                kageha.delete_schedule(id).await?;
+                return Ok(Some(format!(
+                    "Cancelled Kageha schedule \"{name}\" ({id})."
+                )));
+            }
+
+            let total = local_matches.len() + kageha_matches.len();
+            if total == 0 {
+                return Ok(Some(format!("No pending reminder matched \"{query}\".")));
+            }
+            if total > 1 {
+                let mut opts = Vec::new();
+                for (id, title) in &local_matches {
+                    opts.push(format!("• [local] {id}: {title}"));
+                }
+                for (id, name) in &kageha_matches {
+                    opts.push(format!("• [kageha] {id}: {name}"));
+                }
+                return Ok(Some(format!(
+                    "Multiple reminders matched \"{query}\" — reply with `cancel reminder <id>` so I cancel the exact one:\n{}",
+                    opts.join("\n")
+                )));
+            }
+
+            if let Some((id, title)) = local_matches.first() {
+                let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
+                conn.execute(
+                    "UPDATE reminders SET status='cancelled' WHERE tenant_id=?1 AND id=?2",
+                    rusqlite::params![tenant.id, id],
+                )
+                .map_err(|e| e.to_string())?;
                 Ok(Some(format!(
-                    "Cancelled {changed} reminder(s) matching \"{query}\"."
+                    "Cancelled legacy local reminder \"{title}\" ({id})."
+                )))
+            } else {
+                let (id, name) = &kageha_matches[0];
+                kageha.delete_schedule(id).await?;
+                Ok(Some(format!(
+                    "Cancelled Kageha schedule \"{name}\" ({id})."
                 )))
             }
         }
@@ -515,69 +721,201 @@ async fn execute_control(
             Err(e) => Ok(Some(format!("Couldn't fetch schedules from Kageha: {e}"))),
         },
         ControlCommand::Approve(explicit_id) => {
-            handle_approval_control(db, cfg, tenant, threads, kageha, true, explicit_id).await
+            handle_approval_control(db, cfg, tenant, msg, threads, kageha, true, explicit_id).await
         }
         ControlCommand::Deny(explicit_id) => {
-            handle_approval_control(db, cfg, tenant, threads, kageha, false, explicit_id).await
+            handle_approval_control(db, cfg, tenant, msg, threads, kageha, false, explicit_id).await
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_approval_control(
     db: &Db,
     cfg: &Config,
     tenant: &Tenant,
+    msg: &InboundMessage,
     threads: &[ThreadRow],
     kageha: &KagehaClient,
     is_approve: bool,
     explicit_id: Option<String>,
 ) -> Result<Option<String>, String> {
-    let focused = threads.first();
-    let Some(t) = threads
-        .iter()
-        .find(|t| {
+    let now = db::now_ms();
+    let pending_list = {
+        let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
+        db::list_pending_decisions_for_peer(
+            &conn,
+            &tenant.id,
+            &msg.channel_id,
+            &msg.peer_id,
+            Some("approval"),
+        )
+        .map_err(|e| e.to_string())?
+    };
+
+    // Resolve the single verified pending approval (strict binding; never guess when >1 pending).
+    let (target_thread, approval_id, request_id, expires_at) = if !pending_list.is_empty() {
+        let chosen = if let Some(ref eid) = explicit_id {
+            match pending_list.iter().find(|d| d.decision_id == *eid) {
+                Some(d) => d.clone(),
+                None => {
+                    return Ok(Some(format!(
+                        "No pending approval matched ID \"{eid}\"."
+                    )));
+                }
+            }
+        } else if pending_list.len() > 1 {
+            let lines: Vec<String> = pending_list
+                .iter()
+                .map(|d| format!("• {} — {}", d.decision_id, d.detail))
+                .collect();
+            return Ok(Some(format!(
+                "You have {} pending approvals — reply with `approve <id>` or `deny <id>` so I apply it to the right one:\n{}",
+                pending_list.len(),
+                lines.join("\n")
+            )));
+        } else {
+            pending_list[0].clone()
+        };
+
+        let thread = {
+            let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
+            db::get_thread(&conn, &chosen.thread_id)
+                .map_err(|e| e.to_string())?
+        };
+        let Some(thread) = thread else {
+            return Ok(Some("The thread for that pending approval no longer exists.".into()));
+        };
+        (thread, chosen.decision_id, chosen.request_id, chosen.expires_at)
+    } else {
+        // Legacy fallback for threads created before `pending_decisions` existed.
+        let legacy_waiting: Vec<&ThreadRow> = threads
+            .iter()
+            .filter(|t| {
+                t.waiting_for
+                    .as_deref()
+                    .map(|w| w.starts_with("approval:"))
+                    .unwrap_or(false)
+            })
+            .collect();
+        if explicit_id.is_none() && legacy_waiting.len() > 1 {
+            let lines: Vec<String> = legacy_waiting
+                .iter()
+                .filter_map(|t| {
+                    t.waiting_for
+                        .as_deref()
+                        .and_then(|w| w.strip_prefix("approval:"))
+                        .map(|id| format!("• {id} — {}", display_title(t)))
+                })
+                .collect();
+            return Ok(Some(format!(
+                "You have multiple pending approvals — reply with `approve <id>` or `deny <id>`:\n{}",
+                lines.join("\n")
+            )));
+        }
+        let target = if let Some(ref eid) = explicit_id {
+            let needle = format!("approval:{eid}");
+            legacy_waiting
+                .into_iter()
+                .find(|t| t.waiting_for.as_deref() == Some(needle.as_str()))
+                .or_else(|| threads.first())
+        } else {
+            legacy_waiting.first().copied()
+        };
+        let Some(t) = target else {
+            return Ok(Some("There is no pending approval right now.".into()));
+        };
+        let id = explicit_id.or_else(|| {
             t.waiting_for
                 .as_deref()
-                .map(|w| w.starts_with("approval:"))
-                .unwrap_or(false)
-        })
-        .or(focused)
-    else {
-        return Ok(Some("There is no pending approval right now.".into()));
+                .and_then(|w| w.strip_prefix("approval:"))
+                .map(str::to_string)
+        });
+        let Some(id) = id else {
+            return Ok(Some(
+                "No pending approval ID found on the current topic.".into(),
+            ));
+        };
+        (t.clone(), id, None, None)
     };
-    let approval_id = explicit_id.or_else(|| {
-        t.waiting_for
-            .as_deref()
-            .and_then(|w| w.strip_prefix("approval:"))
-            .map(str::to_string)
-    });
-    let Some(id) = approval_id else {
-        return Ok(Some(
-            "No pending approval ID found on the current topic.".into(),
-        ));
-    };
+
+    if let Some(exp) = expires_at {
+        let exp_ms = proactive::normalize_epoch_ms(exp, None);
+        if exp_ms > 0 && now > exp_ms {
+            let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
+            let _ = db::resolve_pending_decision(
+                &conn,
+                &tenant.id,
+                &target_thread.kageha_session_id,
+                "approval",
+                &approval_id,
+                "expired",
+            );
+            return Ok(Some(format!(
+                "Approval {approval_id} has expired and was not executed."
+            )));
+        }
+    }
+
     let decision = if is_approve { "approve" } else { "deny" };
     kageha
-        .submit_approval(&id, decision, Some(&t.kageha_session_id))
+        .submit_approval(&approval_id, decision, Some(&target_thread.kageha_session_id))
         .await?;
     {
         let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
-        db::update_thread_state(&conn, &t.id, "working", None, t.last_turn_id.as_deref())
-            .map_err(|e| e.to_string())?;
+        let _ = db::resolve_pending_decision(
+            &conn,
+            &tenant.id,
+            &target_thread.kageha_session_id,
+            "approval",
+            &approval_id,
+            if is_approve { "approved" } else { "denied" },
+        );
+        db::update_thread_state(
+            &conn,
+            &target_thread.id,
+            "working",
+            None,
+            target_thread.last_turn_id.as_deref(),
+        )
+        .map_err(|e| e.to_string())?;
+        if let Some(ref rid) = request_id {
+            let _ = conn.execute(
+                "UPDATE inbound_requests
+                 SET admission_state='accepted', waiting_for=NULL, waiting_id=NULL,
+                     lease_owner=NULL, lease_expires_at=0, next_check_at=?1, updated_at=?1
+                 WHERE id=?2",
+                rusqlite::params![db::now_ms(), rid],
+            );
+        }
     }
-    // Resume polling in background so the post-approval final reply is delivered cleanly
+
+    // Kick off immediate polling while durable `inbound_requests` guarantees recovery across restarts.
     let db_c = db.clone();
     let cfg_c = Arc::new(cfg.clone());
     let tenant_c = tenant.clone();
     let kageha_c = kageha.clone();
-    let thread_c = t.clone();
+    let thread_c = target_thread.clone();
+    let rid_c = request_id.clone();
     tokio::spawn(async move {
+        let lease = rid_c.and_then(|rid| {
+            db_c.lock().ok().and_then(|conn| {
+                db::claim_inbound_request_lease(&conn, &rid, "post-approval", 240_000, db::now_ms())
+                    .ok()
+                    .flatten()
+                    .map(|r| turn_runner::RequestLease {
+                        request_id: r.id,
+                        lease_generation: r.lease_generation,
+                    })
+            })
+        });
         let _ = turn_runner::poll_until_settled(
             db_c,
             cfg_c,
             tenant_c,
             kageha_c,
             thread_c.clone(),
+            lease,
             thread_c.last_turn_id.clone(),
             thread_c.last_event_seq,
         )
@@ -606,12 +944,17 @@ async fn choose_thread(
         });
     }
 
-    // 1. Quoted reply always binds directly to the quoted message's thread
+    // 1. Quoted reply always binds directly to the quoted message's thread (scoped to same peer)
     if let Some(ref reply_to) = msg.reply_to_external_id {
         let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
-        if let Some(found) =
-            db::find_thread_by_external_msg(&conn, &tenant.id, &msg.channel_id, reply_to)
-                .map_err(|e| e.to_string())?
+        if let Some(found) = db::find_thread_by_external_msg(
+            &conn,
+            &tenant.id,
+            &msg.channel_id,
+            &msg.peer_id,
+            reply_to,
+        )
+        .map_err(|e| e.to_string())?
         {
             return Ok(RouteChoice::Existing(Box::new(found)));
         }
@@ -625,20 +968,9 @@ async fn choose_thread(
         });
     }
 
-    // 3. Focused waiting question/approval binding (only when no unquoted attachment tries to hijack it)
-    let waiting: Vec<&ThreadRow> = threads
-        .iter()
-        .filter(|t| t.state == "waiting" && t.waiting_for.is_some())
-        .collect();
-    if waiting.len() == 1 && msg.media.is_empty() {
-        let target = waiting[0];
-        // 5-second clock-skew tolerance so a message sent before the question arrived isn't misbound
-        if msg.received_at + 5_000 >= target.updated_at {
-            return Ok(RouteChoice::Existing(Box::new(target.clone())));
-        }
-    }
-
-    // 4. Single active/recent thread -> keep it simple unless classifier is useful
+    // 3. Collect active/waiting candidates. Do NOT blindly hijack a waiting question, approval,
+    //    or browser handoff with arbitrary subsequent text — let `/api/decide` disambiguate
+    //    whether the owner is answering the pending question or starting a new unrelated task.
     let candidates: Vec<&ThreadRow> = threads
         .iter()
         .filter(|t| {
@@ -657,9 +989,9 @@ async fn choose_thread(
         });
     }
 
-    // Fast path: a single recently active thread (< 10 min) continues directly without an extra
+    // Fast path: a single recently active non-waiting thread (< 10 min) continues directly without an extra
     // `/api/decide` round-trip (avoids unnecessary multi-second latency on back-and-forth chats).
-    if candidates.len() == 1 {
+    if candidates.len() == 1 && candidates[0].state != "waiting" {
         let recent_window_ms = 10 * 60 * 1000;
         if msg.received_at.saturating_sub(candidates[0].updated_at) <= recent_window_ms {
             return Ok(RouteChoice::Existing(Box::new(candidates[0].clone())));
@@ -734,16 +1066,37 @@ async fn choose_thread(
         }
     }
 
-    // Safe fallback if classifier is unavailable: continue most recent active topic
+    // Safe fallback if classifier is unavailable: never blindly hijack ANY waiting thread
+    // (question, approval, or browser handoff) with unquoted text — open a fresh topic so the
+    // waiting task stays intact and recoverable via quoted reply or explicit control.
+    if candidates[0].state == "waiting" {
+        return Ok(RouteChoice::New {
+            title: summarize_title(&msg.text),
+            message: msg.text.clone(),
+        });
+    }
     Ok(RouteChoice::Existing(Box::new(candidates[0].clone())))
 }
 
+#[allow(dead_code)]
 pub fn enqueue_reply(
     db: &Db,
     cfg: &Config,
     tenant: &Tenant,
     msg: &InboundMessage,
     thread_id: Option<&str>,
+    text: &str,
+) -> Result<(), String> {
+    enqueue_reply_deduped(db, cfg, tenant, msg, thread_id, None, text)
+}
+
+pub fn enqueue_reply_deduped(
+    db: &Db,
+    cfg: &Config,
+    tenant: &Tenant,
+    msg: &InboundMessage,
+    thread_id: Option<&str>,
+    dedupe_prefix: Option<&str>,
     text: &str,
 ) -> Result<(), String> {
     let rendered = renderer::render_for_phone(text);
@@ -756,7 +1109,8 @@ pub fn enqueue_reply(
         .map_err(|e| e.to_string())?;
     }
     let now = db::now_ms();
-    for chunk in &rendered.chunks {
+    for (idx, chunk) in rendered.chunks.iter().enumerate() {
+        let dedupe_key = dedupe_prefix.map(|p| format!("{p}:part:{idx}"));
         outbound_gate::enqueue_gated(
             &conn,
             &OutboundRequest {
@@ -765,7 +1119,7 @@ pub fn enqueue_reply(
                 peer_id: &msg.peer_id,
                 thread_id,
                 category: MessageCategory::Reply,
-                dedupe_key: None,
+                dedupe_key: dedupe_key.as_deref(),
                 body: chunk,
                 media: &[],
                 source_due_at: None,
@@ -778,6 +1132,7 @@ pub fn enqueue_reply(
     Ok(())
 }
 
+#[allow(dead_code)]
 pub fn looks_like_reminder_ask(text: &str) -> bool {
     let lower = text.trim().to_lowercase();
     lower.starts_with("remind me ")
@@ -787,6 +1142,7 @@ pub fn looks_like_reminder_ask(text: &str) -> bool {
 }
 
 /// Fast deterministic parser for relative reminders like "remind me in 20 minutes to call Alex".
+#[allow(dead_code)]
 pub fn parse_relative_reminder(text: &str, now_millis: i64) -> Option<(String, i64)> {
     let trimmed = text.trim();
     let lower = trimmed.to_lowercase();
@@ -838,6 +1194,7 @@ pub fn parse_relative_reminder(text: &str, now_millis: i64) -> Option<(String, i
     Some((title, now_millis + qty * unit_ms))
 }
 
+#[allow(dead_code)]
 async fn try_schedule_nl_reminder(
     db: &Db,
     cfg: &Config,

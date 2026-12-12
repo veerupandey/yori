@@ -119,7 +119,13 @@ try {
   assert.ok(Array.isArray(setup.json?.models));
   const forbidden = await api("/api/desk/kageha/sessions");
   assert.equal(forbidden.status, 403);
-  console.log("PASS | Kageha integrations, provider-setup & allowlist");
+  const meta = await api("/api/desk/kageha/meta");
+  assert.equal(meta.status, 200);
+  assert.equal(meta.json?.capabilities?.request_lookup, true);
+  assert.equal(meta.json?.capabilities?.replay_protection, true);
+  assert.equal(meta.json?.capabilities?.saved_turns, true);
+  assert.equal(meta.json?.capabilities?.schedule_time_unit, "seconds");
+  console.log("PASS | Kageha integrations, provider-setup, capabilities & allowlist");
 
   // 3. Real multipart File upload -> download -> delete
   const form = new FormData();
@@ -134,24 +140,25 @@ try {
   assert.equal(del.status, 200);
   console.log("PASS | Files upload / download / delete");
 
-  // 4. Natural-language reminder from chat -> list -> cancel
-  const remSet = await api("/api/desk/send", {
+  // 4. Deterministic controls & Desk client_send_id idempotency (natural reminders flow to Kageha)
+  const ctrl1 = await api("/api/desk/send", {
     method: "POST",
-    body: JSON.stringify({ text: "remind me in 25 minutes to check oven" }),
+    body: JSON.stringify({ text: "status", client_send_id: "e2e-status-1" }),
   });
-  assert.equal(remSet.status, 200);
-  assert.match(remSet.json.reply, /Reminder set: "check oven"/);
+  assert.equal(ctrl1.status, 200);
+  assert.match(ctrl1.json.reply, /All clear|Active topics/i);
+  const ctrl1Dup = await api("/api/desk/send", {
+    method: "POST",
+    body: JSON.stringify({ text: "status", client_send_id: "e2e-status-1" }),
+  });
+  assert.equal(ctrl1Dup.status, 200);
+  assert.equal(ctrl1Dup.json.reply, ctrl1.json.reply);
   const remList = await api("/api/desk/send", {
     method: "POST",
     body: JSON.stringify({ text: "reminders" }),
   });
-  assert.match(remList.json.reply, /check oven/);
-  const remCancel = await api("/api/desk/send", {
-    method: "POST",
-    body: JSON.stringify({ text: "cancel reminder oven" }),
-  });
-  assert.match(remCancel.json.reply, /Cancelled 1 reminder/);
-  console.log("PASS | Natural-language reminder -> list -> cancel");
+  assert.equal(remList.status, 200);
+  console.log("PASS | Deterministic controls & Desk client_send_id deduplication");
 
   // 5. ICS timezone + EXDATE + CANCELLED
   const ics = [

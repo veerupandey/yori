@@ -35,9 +35,11 @@ pub async fn send(
     peer_id: &str,
     body: &str,
     media: &[Value],
-) -> Result<(), String> {
+) -> Result<Option<String>, crate::channels::ChannelSendError> {
     if !cfg.enabled {
-        return Err("WhatsApp QR sidecar is disabled".into());
+        return Err(crate::channels::ChannelSendError::Permanent(
+            "WhatsApp QR sidecar is disabled".into(),
+        ));
     }
     let mut req = http.post(format!("{}/send", cfg.sidecar_url)).json(&json!({
         "to": peer_id,
@@ -50,12 +52,22 @@ pub async fn send(
     let res = req
         .send()
         .await
-        .map_err(|e| format!("WhatsApp QR sidecar unreachable: {e}"))?;
+        .map_err(|e| crate::channels::classify_reqwest_error("WhatsApp QR sidecar", e))?;
     if !res.status().is_success() {
+        let code = res.status().as_u16();
         let txt = res.text().await.unwrap_or_default();
-        return Err(format!("WhatsApp QR send failed: {txt}"));
+        return Err(crate::channels::classify_http_status(
+            "WhatsApp QR",
+            code,
+            &txt,
+        ));
     }
-    Ok(())
+    let receipt = res
+        .json::<Value>()
+        .await
+        .ok()
+        .and_then(|v| v["id"].as_str().or_else(|| v["message_id"].as_str()).map(str::to_string));
+    Ok(receipt)
 }
 
 pub async fn status(http: &reqwest::Client, cfg: &WhatsappQrConfig) -> Value {

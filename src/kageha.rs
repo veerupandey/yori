@@ -11,6 +11,65 @@ pub struct KagehaClient {
     http: reqwest::Client,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct KagehaCapabilities {
+    #[serde(default)]
+    pub request_lookup: bool,
+    #[serde(default)]
+    pub replay_protection: bool,
+    #[serde(default)]
+    pub saved_turns: bool,
+    #[serde(default)]
+    pub chat_resume: bool,
+    #[serde(default)]
+    pub structured_conflicts: bool,
+    #[serde(default)]
+    pub schedule_time_unit: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub enum SendChatOutcome {
+    Accepted {
+        turn_id: Option<String>,
+        after_sequence: Option<i64>,
+        answer: Option<String>,
+        replayed: bool,
+        raw: Value,
+    },
+    Conflict {
+        code: String,
+        message: String,
+        pre_effect: Option<String>,
+    },
+    TransportError(String),
+    HttpError {
+        status: u16,
+        message: String,
+    },
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub enum RequestLookupOutcome {
+    Found(Value),
+    RequestNotFound {
+        session_exists: bool,
+        session_erased: bool,
+    },
+    SessionNotFound,
+    EndpointMissing,
+    Unavailable(String),
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub enum SavedTurnOutcome {
+    Found(Value),
+    NotFound,
+    Unavailable(String),
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DecideResponse {
     #[serde(default)]
@@ -58,6 +117,12 @@ impl KagehaClient {
             return Err(format!("Kageha status {}", res.status()));
         }
         res.json::<Value>().await.map_err(|e| e.to_string())
+    }
+
+    pub async fn capabilities(&self) -> Result<KagehaCapabilities, String> {
+        let meta = self.health_check().await?;
+        let caps = meta.get("capabilities").cloned().unwrap_or(Value::Null);
+        Ok(serde_json::from_value(caps).unwrap_or_default())
     }
 
     pub async fn create_session(&self, persona_id: Option<&str>) -> Result<String, String> {
@@ -156,16 +221,15 @@ impl KagehaClient {
         Ok((bytes, mime))
     }
 
-    pub async fn send_chat(
-        &self,
+    pub fn build_chat_payload(
         session_id: &str,
+        client_request_id: &str,
         message: &str,
         channel_models: &[String],
         media_model: Option<&str>,
         attachments: &[Value],
         personal_context: Option<Value>,
-    ) -> Result<Value, String> {
-        let client_request_id = format!("personal-{}", uuid::Uuid::new_v4().simple());
+    ) -> Value {
         let mut payload = json!({
             "session_id": session_id,
             "client_request_id": client_request_id,
@@ -193,19 +257,174 @@ impl KagehaClient {
         if let Some(ctx) = personal_context {
             payload["personal_context"] = ctx;
         }
-        let res = self
+        payload
+    }
+
+    pub async fn send_chat_payload(&self, payload: &Value) -> SendChatOutcome {
+        let res = match self
             .auth(self.http.post(format!("{}/api/chat/stream", self.base_url)))
-            .json(&payload)
+            .json(payload)
             .send()
             .await
-            .map_err(|e| format!("send_chat failed: {e}"))?;
-        let status = res.status();
+        {
+            Ok(r) => r,
+            Err(e) => return SendChatOutcome::TransportError(format!("send_chat failed: {e}")),
+        };
+        let status = res.status().as_u16();
         let v: Value = res.json().await.unwrap_or_else(|_| json!({}));
-        if !status.is_success() {
-            let err = v["error"].as_str().unwrap_or("Kageha chat request failed");
-            return Err(format!("send_chat HTTP {status}: {err}"));
+        if (200..300).contains(&status) {
+            let turn_id = v["turn_id"]
+                .as_str()
+                .or_else(|| v["id"].as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let after_sequence = v["after_sequence"].as_i64();
+            let answer = v["answer"]
+                .as_str()
+                .or_else(|| v["reply"].as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string);
+            let replayed = v["replayed"].as_bool().unwrap_or(false);
+            return SendChatOutcome::Accepted {
+                turn_id,
+                after_sequence,
+                answer,
+                replayed,
+                raw: v,
+            };
         }
-        Ok(v)
+        let message = v["error"]
+            .as_str()
+            .unwrap_or("Kageha chat request failed")
+            .to_string();
+        if status == 409 {
+            let code = v["code"]
+                .as_str()
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    let lower = message.to_ascii_lowercase();
+                    if lower.contains("already running") {
+                        "session_busy".into()
+                    } else if lower.contains("in progress") {
+                        "admission_in_progress".into()
+                    } else if lower.contains("interrupted") {
+                        "admission_interrupted".into()
+                    } else if lower.contains("already used") {
+                        "payload_conflict".into()
+                    } else if lower.contains("closed") {
+                        "session_closed".into()
+                    } else {
+                        "conflict".into()
+                    }
+                });
+            let pre_effect = v["pre_effect"].as_str().map(str::to_string);
+            return SendChatOutcome::Conflict {
+                code,
+                message,
+                pre_effect,
+            };
+        }
+        SendChatOutcome::HttpError { status, message }
+    }
+
+    pub async fn get_request_receipt(
+        &self,
+        session_id: &str,
+        request_id: &str,
+    ) -> RequestLookupOutcome {
+        let url = format!(
+            "{}/api/sessions/{session_id}/requests/{request_id}",
+            self.base_url
+        );
+        let res = match self
+            .auth(self.http.get(url))
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => return RequestLookupOutcome::Unavailable(format!("request lookup failed: {e}")),
+        };
+        let status = res.status().as_u16();
+        let v: Value = res.json().await.unwrap_or_else(|_| json!({}));
+        if (200..300).contains(&status) {
+            return RequestLookupOutcome::Found(v);
+        }
+        if status == 404 {
+            let code = v["code"].as_str().unwrap_or("");
+            let err = v["error"].as_str().unwrap_or("");
+            if code == "session_not_found" {
+                return RequestLookupOutcome::SessionNotFound;
+            }
+            if code == "request_not_found" || err == "Request not found" {
+                let session_exists = v["session_exists"].as_bool().unwrap_or(false);
+                let session_erased = v["session_erased"].as_bool().unwrap_or(false);
+                return RequestLookupOutcome::RequestNotFound {
+                    session_exists,
+                    session_erased,
+                };
+            }
+            return RequestLookupOutcome::EndpointMissing;
+        }
+        RequestLookupOutcome::Unavailable(format!(
+            "request lookup HTTP {status}: {}",
+            v["error"].as_str().unwrap_or("unavailable")
+        ))
+    }
+
+    pub async fn get_saved_turn(&self, session_id: &str, turn_id: &str) -> SavedTurnOutcome {
+        let url = format!(
+            "{}/api/sessions/{session_id}/turns/{turn_id}",
+            self.base_url
+        );
+        let res = match self
+            .auth(self.http.get(url))
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => return SavedTurnOutcome::Unavailable(format!("saved turn lookup failed: {e}")),
+        };
+        let status = res.status().as_u16();
+        let v: Value = res.json().await.unwrap_or_else(|_| json!({}));
+        if (200..300).contains(&status) {
+            return SavedTurnOutcome::Found(v);
+        }
+        if status == 404 {
+            return SavedTurnOutcome::NotFound;
+        }
+        SavedTurnOutcome::Unavailable(format!("saved turn HTTP {status}"))
+    }
+
+    #[allow(dead_code)]
+    pub async fn send_chat(
+        &self,
+        session_id: &str,
+        message: &str,
+        channel_models: &[String],
+        media_model: Option<&str>,
+        attachments: &[Value],
+        personal_context: Option<Value>,
+    ) -> Result<Value, String> {
+        let client_request_id = format!("personal-{}", uuid::Uuid::new_v4().simple());
+        let payload = Self::build_chat_payload(
+            session_id,
+            &client_request_id,
+            message,
+            channel_models,
+            media_model,
+            attachments,
+            personal_context,
+        );
+        match self.send_chat_payload(&payload).await {
+            SendChatOutcome::Accepted { raw, .. } => Ok(raw),
+            SendChatOutcome::Conflict { message, .. } => Err(format!("send_chat HTTP 409: {message}")),
+            SendChatOutcome::TransportError(e) => Err(e),
+            SendChatOutcome::HttpError { status, message } => {
+                Err(format!("send_chat HTTP {status}: {message}"))
+            }
+        }
     }
 
     pub async fn poll_events(

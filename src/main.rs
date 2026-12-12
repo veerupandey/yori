@@ -225,6 +225,7 @@ async fn run_serve(open_browser: bool) -> Result<(), String> {
 
     // Start background workers
     channels::spawn_outbox_dispatcher(db.clone(), cfg.clone());
+    turn_runner::spawn_recovery_loop(db.clone(), cfg.clone(), queues.clone());
     channels::telegram::spawn_poller(db.clone(), cfg.clone(), queues.clone());
     channels::mac_messages::spawn_local_watcher(db.clone(), cfg.clone(), queues.clone());
     proactive::spawn_proactive_loop(db.clone(), cfg.clone());
@@ -1272,36 +1273,47 @@ mod integration_tests {
             .unwrap();
         assert_eq!(test_resp["message"], "OK");
 
-        // 3. Natural-language reminders (relative + /api/decide absolute) + list + cancel
+        // 3. Natural & conditional reminder requests flow intact to Kageha (Yohaku-style autonomy),
+        //    while legacy local reminders remain listable and enforce unambiguous cancellation.
         let r1: Value = no_redir
             .post(format!("http://{addr}/api/desk/send"))
             .bearer_auth("desk-tok")
-            .json(&json!({"text": "remind me in 15 minutes to stretch"}))
+            .json(&json!({"text": "remind me if the supplier does not reply by Friday"}))
             .send()
             .await
             .unwrap()
             .json()
             .await
             .unwrap();
-        assert!(r1["reply"]
-            .as_str()
-            .unwrap()
-            .contains("Reminder set: \"stretch\""));
+        assert!(
+            r1["reply"].as_str().is_some_and(|s| !s.contains("Reminder set:")),
+            "conditional reminder should go to Kageha, not local regex: {r1}"
+        );
 
-        let r2: Value = no_redir
-            .post(format!("http://{addr}/api/desk/send"))
-            .bearer_auth("desk-tok")
-            .json(&json!({"text": "remind me tomorrow at 9am to call Mom"}))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
+        let (rem_a, rem_b) = {
+            let conn = db.lock().unwrap();
+            let a = proactive::create_reminder(
+                &conn,
+                db::DEFAULT_TENANT,
+                "desk",
+                "owner",
+                None,
+                "Call dentist",
+                db::now_ms() + 3_600_000,
+            )
             .unwrap();
-        assert!(r2["reply"]
-            .as_str()
-            .unwrap()
-            .contains("Reminder set: \"Call Mom\""));
+            let b = proactive::create_reminder(
+                &conn,
+                db::DEFAULT_TENANT,
+                "desk",
+                "owner",
+                None,
+                "Call Mom",
+                db::now_ms() + 7_200_000,
+            )
+            .unwrap();
+            (a.id, b.id)
+        };
 
         let list_r: Value = no_redir
             .post(format!("http://{addr}/api/desk/send"))
@@ -1314,7 +1326,32 @@ mod integration_tests {
             .await
             .unwrap();
         let list_txt = list_r["reply"].as_str().unwrap();
-        assert!(list_txt.contains("stretch") && list_txt.contains("Call Mom"));
+        assert!(list_txt.contains(&rem_a) && list_txt.contains(&rem_b));
+
+        // Ambiguous cancellation is rejected; exact ID cancels cleanly.
+        let ambig: Value = no_redir
+            .post(format!("http://{addr}/api/desk/send"))
+            .bearer_auth("desk-tok")
+            .json(&json!({"text": "cancel reminder call"}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(ambig["reply"].as_str().unwrap().contains("Multiple reminders matched"));
+
+        let exact: Value = no_redir
+            .post(format!("http://{addr}/api/desk/send"))
+            .bearer_auth("desk-tok")
+            .json(&json!({"text": format!("cancel reminder {rem_a}")}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(exact["reply"].as_str().unwrap().contains("Cancelled legacy local reminder"));
 
         // 4. PUT /api/desk/kageha validation + live check
         let bad_k = no_redir
@@ -1908,5 +1945,718 @@ mod integration_tests {
                 .status(),
             StatusCode::BAD_REQUEST
         );
+    }
+
+    #[test]
+    fn m1_durable_intake_dedupe_cross_peer_and_legacy_db_upgrade() {
+        // 1. Simulate a pre-M1 SQLite database and verify opening/upgrading it TWICE
+        //    preserves threads, messages, reminders, outbox rows, and backfills delivery_state.
+        let tmp = std::env::temp_dir().join(format!(
+            "yori-m1-upgrade-{}.sqlite",
+            uuid::Uuid::new_v4().simple()
+        ));
+        {
+            let conn = rusqlite::Connection::open(&tmp).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE tenants(id TEXT PRIMARY KEY, slug TEXT NOT NULL UNIQUE, kageha_url TEXT NOT NULL, kageha_token TEXT NOT NULL DEFAULT '', timezone TEXT NOT NULL DEFAULT 'UTC', quiet_start INTEGER NOT NULL DEFAULT 22, quiet_end INTEGER NOT NULL DEFAULT 8, digest_hour INTEGER, bridge_token_hash TEXT, created_at INTEGER NOT NULL);
+                 INSERT INTO tenants VALUES ('default','default','http://127.0.0.1:8787','', 'UTC',22,8,NULL,NULL,1000);
+                 CREATE TABLE threads(id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, channel_id TEXT NOT NULL, peer_id TEXT NOT NULL, kageha_session_id TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', state TEXT NOT NULL DEFAULT 'active', waiting_for TEXT, last_turn_id TEXT, last_event_seq INTEGER NOT NULL DEFAULT 0, pending_rest TEXT, updated_at INTEGER NOT NULL);
+                 INSERT INTO threads VALUES ('thr_legacy','default','telegram','100','sess_old','Old topic','active',NULL,'turn_1',4,NULL,2000);
+                 CREATE TABLE outbox(id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, channel_id TEXT NOT NULL, peer_id TEXT NOT NULL, thread_id TEXT, category TEXT NOT NULL, dedupe_key TEXT, body TEXT NOT NULL, media_json TEXT NOT NULL DEFAULT '[]', status TEXT NOT NULL DEFAULT 'queued', suppression_reason TEXT, attempts INTEGER NOT NULL DEFAULT 0, next_attempt_at INTEGER NOT NULL, created_at INTEGER NOT NULL);
+                 INSERT INTO outbox VALUES ('out_sent','default','telegram','100','thr_legacy','reply',NULL,'hi','[]','sent',NULL,1,2000,2000);
+                 INSERT INTO outbox VALUES ('out_claimed','default','telegram','100','thr_legacy','reply',NULL,'mid-send','[]','claimed',NULL,1,2000,2000);
+                 CREATE TABLE schedule_deliveries(tenant_id TEXT NOT NULL, schedule_id TEXT NOT NULL, due_at INTEGER NOT NULL, delivered_at INTEGER NOT NULL, PRIMARY KEY(tenant_id, schedule_id, due_at));",
+            )
+            .unwrap();
+        }
+        // Open and upgrade twice to confirm idempotency
+        let db1 = db::open(&tmp).unwrap();
+        drop(db1);
+        let db2 = db::open(&tmp).unwrap();
+        {
+            let conn = db2.lock().unwrap();
+            assert!(db::get_thread(&conn, "thr_legacy").unwrap().is_some());
+            let st_sent: String = conn
+                .query_row(
+                    "SELECT delivery_state FROM outbox WHERE id='out_sent'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(st_sent, "accepted");
+            let st_claimed: String = conn
+                .query_row(
+                    "SELECT delivery_state FROM outbox WHERE id='out_claimed'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(st_claimed, "unconfirmed");
+
+            // 2. Chat-scoped Telegram message_id does NOT falsely dedupe across different peers,
+            //    while identical (tenant, channel, account, peer, event_id) DOES dedupe.
+            let p1 = db::record_inbound_request(
+                &conn, "default", "telegram", "bot1", "chat_A", Some("42"), "hello", &[], None, 5000,
+            )
+            .unwrap();
+            assert!(matches!(p1, db::IntakeOutcome::Created(_)));
+            let p1_dup = db::record_inbound_request(
+                &conn, "default", "telegram", "bot1", "chat_A", Some("42"), "hello", &[], None, 5001,
+            )
+            .unwrap();
+            assert!(matches!(p1_dup, db::IntakeOutcome::Duplicate(_)));
+            let p2 = db::record_inbound_request(
+                &conn, "default", "telegram", "bot1", "chat_B", Some("42"), "hello", &[], None, 5002,
+            )
+            .unwrap();
+            assert!(matches!(p2, db::IntakeOutcome::Created(_)));
+
+            // Identical text without provider_event_id is two valid separate requests.
+            let t1 = db::record_inbound_request(
+                &conn, "default", "desk", "", "owner", None, "check status", &[], None, 5003,
+            )
+            .unwrap();
+            let t2 = db::record_inbound_request(
+                &conn, "default", "desk", "", "owner", None, "check status", &[], None, 5004,
+            )
+            .unwrap();
+            assert!(matches!(t1, db::IntakeOutcome::Created(_)));
+            assert!(matches!(t2, db::IntakeOutcome::Created(_)));
+        }
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[tokio::test]
+    async fn m1_crash_recovery_reattaches_without_duplicating_and_uses_saved_turn_honestly() {
+        use axum::{
+            extract::{Path, State},
+            routing::{get, post},
+            Json, Router,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Clone)]
+        struct MockState {
+            submit_calls: Arc<AtomicUsize>,
+            receipt_calls: Arc<AtomicUsize>,
+            saved_turn_calls: Arc<AtomicUsize>,
+        }
+
+        let st = MockState {
+            submit_calls: Arc::new(AtomicUsize::new(0)),
+            receipt_calls: Arc::new(AtomicUsize::new(0)),
+            saved_turn_calls: Arc::new(AtomicUsize::new(0)),
+        };
+
+        let mock = Router::new()
+            .route(
+                "/api/meta",
+                get(|| async {
+                    Json(json!({
+                        "brand": "Kageha",
+                        "capabilities": {
+                            "request_lookup": true,
+                            "replay_protection": true,
+                            "saved_turns": true,
+                            "schedule_time_unit": "seconds"
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/api/chat/stream",
+                post(|State(s): State<MockState>, Json(_body): Json<Value>| async move {
+                    s.submit_calls.fetch_add(1, Ordering::SeqCst);
+                    Json(json!({ "turn_id": "turn_dup", "after_sequence": 0 }))
+                }),
+            )
+            .route(
+                "/api/sessions/{sid}/requests/{rid}",
+                get(
+                    |State(s): State<MockState>, Path((_sid, rid)): Path<(String, String)>| async move {
+                        s.receipt_calls.fetch_add(1, Ordering::SeqCst);
+                        if rid == "req-crash-after-accept" {
+                            Json(json!({
+                                "receipt": {
+                                    "state": "finished",
+                                    "turn_id": "turn_recovered_1",
+                                    "result_status": "done"
+                                },
+                                "turn": {
+                                    "turn_id": "turn_recovered_1",
+                                    "status": "completed",
+                                    "phase": "done"
+                                }
+                            }))
+                        } else if rid == "req-empty-unverified" {
+                            Json(json!({
+                                "receipt": {
+                                    "state": "finished",
+                                    "turn_id": "turn_empty_1",
+                                    "result_status": "done"
+                                },
+                                "turn": {
+                                    "turn_id": "turn_empty_1",
+                                    "status": "completed",
+                                    "phase": "done"
+                                }
+                            }))
+                        } else {
+                            Json(json!({ "receipt": { "state": "interrupted", "turn_id": "", "result_status": "interrupted", "pre_effect": "browser_code_pending" } }))
+                        }
+                    },
+                ),
+            )
+            .route(
+                "/api/sessions/{sid}/events",
+                get(|Path(_sid): Path<String>| async move {
+                    // Simulate missing/pruned events so Yori must recover via GET /turns/{turn}.
+                    Json(json!({
+                        "events": [],
+                        "next_after": 15,
+                        "has_more": false,
+                        "turn": { "running": false, "native_status": "done", "status": "completed" },
+                        "live": {}
+                    }))
+                }),
+            )
+            .route(
+                "/api/sessions/{sid}/turns/{tid}",
+                get(
+                    |State(s): State<MockState>, Path((_sid, tid)): Path<(String, String)>| async move {
+                        s.saved_turn_calls.fetch_add(1, Ordering::SeqCst);
+                        if tid == "turn_recovered_1" {
+                            (
+                                axum::http::StatusCode::OK,
+                                Json(json!({
+                                    "answer": "Recovered application confirmation #APP-902.",
+                                    "files": []
+                                })),
+                            )
+                        } else {
+                            (
+                                axum::http::StatusCode::NOT_FOUND,
+                                Json(json!({"error": "Saved turn not found"})),
+                            )
+                        }
+                    },
+                ),
+            )
+            .with_state(st.clone());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+
+        let db = db::open_memory().unwrap();
+        let cfg = Config::from_env();
+        let (req1_id, req2_id) = {
+            let conn = db.lock().unwrap();
+            db::ensure_default_tenant(&conn, &format!("http://{mock_addr}"), "", "UTC", 22, 8)
+                .unwrap();
+            let thread =
+                db::create_thread(&conn, "default", "telegram", "77", "sess_rec", "Job app")
+                    .unwrap();
+            // Simulate crash right after POST /api/chat/stream was sent (status=uncertain, expired lease).
+            let now = db::now_ms();
+            conn.execute(
+                "INSERT INTO inbound_requests(
+                    id, tenant_id, channel_id, provider_account, peer_id, client_request_id,
+                    thread_id, kageha_session_id, raw_text, admission_state, lease_owner,
+                    lease_generation, lease_expires_at, next_check_at, attempts, received_at, created_at, updated_at
+                 ) VALUES ('req_rec_1','default','telegram','','77','req-crash-after-accept',?1,'sess_rec','apply','uncertain','dead-worker',1,1000,1000,1,?2,?2,?2)",
+                rusqlite::params![thread.id, now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO inbound_requests(
+                    id, tenant_id, channel_id, provider_account, peer_id, client_request_id,
+                    thread_id, kageha_session_id, raw_text, admission_state, lease_owner,
+                    lease_generation, lease_expires_at, next_check_at, attempts, received_at, created_at, updated_at
+                 ) VALUES ('req_rec_2','default','telegram','','77','req-empty-unverified',?1,'sess_rec','check','uncertain','dead-worker',1,1000,1000,1,?2,?2,?2)",
+                rusqlite::params![thread.id, now],
+            )
+            .unwrap();
+            ("req_rec_1".to_string(), "req_rec_2".to_string())
+        };
+
+        // Reconcile req1: must NOT resubmit to /api/chat/stream, must recover saved turn text & enqueue outbox once.
+        let recovered = turn_runner::reconcile_request_by_id(&db, &cfg, &req1_id)
+            .await
+            .unwrap();
+        assert_eq!(
+            recovered.as_deref(),
+            Some("Recovered application confirmation #APP-902.")
+        );
+        assert_eq!(
+            st.submit_calls.load(Ordering::SeqCst),
+            0,
+            "must never duplicate submission when Kageha receipt exists"
+        );
+        assert_eq!(st.receipt_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(st.saved_turn_calls.load(Ordering::SeqCst), 1);
+
+        // Reconcile req2 (no events and 404 saved turn): must NOT emit generic "All done." fallback!
+        let empty_outcome = turn_runner::reconcile_request_by_id(&db, &cfg, &req2_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            !empty_outcome.contains("All done."),
+            "generic fallback must be removed, got: {empty_outcome}"
+        );
+        let req2_status: String = db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT result_status FROM inbound_requests WHERE id=?1",
+                [&req2_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(req2_status, "unconfirmed");
+    }
+
+    #[tokio::test]
+    async fn m1_ambiguous_approvals_second_unrelated_request_and_stop_cancellation() {
+        use axum::{
+            extract::State,
+            routing::{get, post},
+            Json, Router,
+        };
+        use std::sync::Mutex as StdMutex;
+
+        let approved_ids: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
+        let app_ids = approved_ids.clone();
+
+        let mock = Router::new()
+            .route("/api/sessions", post(|| async { Json(json!({"session_id": "sess_video"})) }))
+            .route("/api/permissions", post(|| async { Json(json!({"ok": true})) }))
+            .route(
+                "/api/decide",
+                post(|| async {
+                    Json(json!({"ok": true, "value": {"action": "new", "title": "Product video"}}))
+                }),
+            )
+            .route(
+                "/api/chat/stream",
+                post(|| async {
+                    Json(json!({"turn_id": "turn_vid", "answer": "Started product video."}))
+                }),
+            )
+            .route("/api/chat/cancel", post(|| async { Json(json!({"ok": true})) }))
+            .route(
+                "/api/approvals",
+                post(
+                    |State(ids): State<Arc<StdMutex<Vec<String>>>>, Json(body): Json<Value>| async move {
+                        ids.lock()
+                            .unwrap()
+                            .push(body["approval_id"].as_str().unwrap_or("").to_string());
+                        Json(json!({"ok": true}))
+                    },
+                ),
+            )
+            .route(
+                "/api/sessions/{sid}/events",
+                get(|| async {
+                    Json(json!({
+                        "events": [{"sequence": 2, "kind": "done", "payload": {"message": "Approval executed."}}],
+                        "next_after": 2,
+                        "has_more": false,
+                        "turn": {"running": false, "native_status": "done"},
+                        "live": {}
+                    }))
+                }),
+            )
+            .with_state(app_ids);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+
+        let db = db::open_memory().unwrap();
+        let cfg = Arc::new(Config::from_env());
+        let queues = Arc::new(ChannelQueues::default());
+        let (t1_id, t2_id) = {
+            let conn = db.lock().unwrap();
+            db::ensure_default_tenant(&conn, &format!("http://{mock_addr}"), "", "UTC", 22, 8)
+                .unwrap();
+            let t1 = db::create_thread(&conn, "default", "telegram", "99", "sess_app", "Job app")
+                .unwrap();
+            let t2 =
+                db::create_thread(&conn, "default", "telegram", "99", "sess_hotel", "Hotel")
+                    .unwrap();
+            db::update_thread_state(&conn, &t1.id, "waiting", Some("browser_handoff"), Some("turn_app"))
+                .unwrap();
+            db::upsert_pending_decision(
+                &conn, "default", None, &t1.id, "sess_app", Some("turn_app"),
+                "approval", "apr_job_1", "Submit application", None,
+            )
+            .unwrap();
+            db::upsert_pending_decision(
+                &conn, "default", None, &t2.id, "sess_hotel", Some("turn_hotel"),
+                "approval", "apr_hotel_2", "Approve $45 fee", None,
+            )
+            .unwrap();
+            (t1.id, t2.id)
+        };
+
+        // 1. Bare `approve` with two simultaneous pending approvals MUST be rejected as ambiguous.
+        let ambig = router::handle_inbound(
+            db.clone(),
+            cfg.clone(),
+            queues.clone(),
+            channels::InboundMessage {
+                tenant_id: "default".into(),
+                channel_id: "telegram".into(),
+                peer_id: "99".into(),
+                text: "approve".into(),
+                external_msg_id: Some("m-ambig".into()),
+                reply_to_external_id: None,
+                media: vec![],
+                received_at: db::now_ms(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(ambig.contains("apr_job_1") && ambig.contains("apr_hotel_2"));
+        assert!(approved_ids.lock().unwrap().is_empty());
+
+        // 2. Explicit `approve apr_hotel_2` executes ONLY apr_hotel_2, leaving apr_job_1 pending.
+        let exact = router::handle_inbound(
+            db.clone(),
+            cfg.clone(),
+            queues.clone(),
+            channels::InboundMessage {
+                tenant_id: "default".into(),
+                channel_id: "telegram".into(),
+                peer_id: "99".into(),
+                text: "approve apr_hotel_2".into(),
+                external_msg_id: Some("m-exact".into()),
+                reply_to_external_id: None,
+                media: vec![],
+                received_at: db::now_ms(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(exact.contains("Approved"));
+        assert_eq!(approved_ids.lock().unwrap().as_slice(), &["apr_hotel_2"]);
+        let still_pending = db::list_pending_decisions(&db.lock().unwrap(), "default", Some("approval")).unwrap();
+        assert_eq!(still_pending.len(), 1);
+        assert_eq!(still_pending[0].decision_id, "apr_job_1");
+
+        // 3. Second unrelated request while t1 waits on browser_handoff opens a fresh topic
+        //    and leaves t1 untouched in waiting state.
+        let vid = router::handle_inbound(
+            db.clone(),
+            cfg.clone(),
+            queues.clone(),
+            channels::InboundMessage {
+                tenant_id: "default".into(),
+                channel_id: "telegram".into(),
+                peer_id: "99".into(),
+                text: "make a product video for Yori".into(),
+                external_msg_id: Some("m-vid".into()),
+                reply_to_external_id: None,
+                media: vec![],
+                received_at: db::now_ms(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(vid, "Started product video.");
+        let t1_after = db::get_thread(&db.lock().unwrap(), &t1_id).unwrap().unwrap();
+        assert_eq!(t1_after.state, "waiting");
+        assert_eq!(t1_after.waiting_for.as_deref(), Some("browser_handoff"));
+        let _ = t2_id;
+    }
+
+    #[test]
+    fn m1_outbox_crash_unconfirmed_and_kageha_notification_epoch_seconds() {
+        let db = db::open_memory().unwrap();
+        let cfg = Config::from_env();
+        let mut conn = db.lock().unwrap();
+        let tenant =
+            db::ensure_default_tenant(&conn, "http://127.0.0.1:8787", "", "UTC", 0, 0).unwrap();
+        let thread =
+            db::create_thread(&conn, "default", "telegram", "55", "sess_orig", "Flight").unwrap();
+
+        // 1. Kageha notification uses epoch seconds (due_at vs created_at):
+        //    must convert once to ms so a fresh notification is NOT falsely suppressed as >24h expired,
+        //    and a 3h-overdue reminder emits an honest "Missed reminder" notice.
+        let now_sec = db::now_ms() / 1000;
+        let now_ms = now_sec * 1000;
+        let items = vec![
+            json!({
+                "id": "notif_fresh_1",
+                "schedule_id": "sched_1",
+                "kind": "reminder",
+                "title": "Board flight",
+                "body": "Gate B12",
+                "origin_session_id": "sess_orig",
+                "created_at": now_sec - 5,
+                "due_at": now_sec - 30,
+            }),
+            json!({
+                "id": "notif_stale_2",
+                "schedule_id": "sched_2",
+                "kind": "reminder",
+                "title": "Take meds",
+                "body": "Morning dose",
+                "origin_session_id": "sess_orig",
+                "created_at": now_sec - 10,
+                "due_at": now_sec - 3 * 3600,
+            }),
+            json!({
+                "id": "notif_expired_3",
+                "schedule_id": "sched_3",
+                "kind": "reminder",
+                "title": "Old task",
+                "body": "Too late",
+                "origin_session_id": "sess_orig",
+                "created_at": now_sec - 10,
+                "due_at": now_sec - 30 * 3600,
+            }),
+        ];
+
+        let acked = proactive::ingest_kageha_notifications(
+            &mut conn,
+            &cfg,
+            &tenant,
+            &items,
+            Some("seconds"),
+            now_ms,
+        )
+        .unwrap();
+        assert_eq!(acked.len(), 3);
+
+        // Fresh -> queued (NOT suppressed!), routed to origin thread's peer
+        let (st1, peer1, body1, due1, created1): (String, String, String, Option<i64>, Option<i64>) =
+            conn.query_row(
+                "SELECT delivery_state, peer_id, body, source_due_at, notification_created_at
+                 FROM outbox WHERE result_ref='notif_fresh_1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .unwrap();
+        assert_eq!(st1, "queued");
+        assert_eq!(peer1, "55");
+        assert!(body1.contains("Board flight"));
+        assert_eq!(due1, Some((now_sec - 30) * 1000));
+        assert_eq!(created1, Some((now_sec - 5) * 1000));
+
+        // 3h overdue -> honest Missed reminder notice
+        let body2: String = conn
+            .query_row(
+                "SELECT body FROM outbox WHERE result_ref='notif_stale_2'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(body2.starts_with("Missed reminder"));
+
+        // 30h overdue -> suppressed, and schedule_deliveries records 'suppressed' (NOT delivered!)
+        let (st3, sd_state): (String, String) = conn
+            .query_row(
+                "SELECT o.delivery_state, sd.delivery_state
+                 FROM outbox o JOIN schedule_deliveries sd ON sd.outbox_id = o.id
+                 WHERE o.result_ref='notif_expired_3'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(st3, "suppressed");
+        assert_eq!(sd_state, "suppressed");
+
+        // 2. Crash during external send -> orphaned `sending` becomes `unconfirmed` (never blindly duplicated!)
+        let claimed =
+            outbound_gate::claim_due_outbox_with_cap(&conn, Some("telegram"), Some("default"), 1, 3)
+                .unwrap();
+        assert_eq!(claimed.len(), 1);
+        assert_eq!(claimed[0].delivery_state, "sending");
+        let crashed_id = claimed[0].id.clone();
+
+        outbound_gate::reconcile_orphaned_sending(&conn, now_ms + 1000, now_ms + 1000).unwrap();
+        let (after_crash, legacy_status): (String, String) = conn
+            .query_row(
+                "SELECT delivery_state, status FROM outbox WHERE id=?1",
+                [&crashed_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(after_crash, "unconfirmed");
+        assert_eq!(legacy_status, "unconfirmed");
+        let _ = thread;
+    }
+
+    #[tokio::test]
+    async fn m1_codex_hardening_cross_peer_isolation_otp_redaction_waiting_recovery_and_send_errors() {
+        use axum::{
+            extract::State,
+            routing::{get, post},
+            Json, Router,
+        };
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let db = db::open_memory().unwrap();
+        let cfg = Arc::new(Config::from_env());
+        let queues = Arc::new(ChannelQueues::default());
+
+        // 1. OTP redaction in SQLite storage (raw_text and messages.body never persist plaintext OTP).
+        {
+            let conn = db.lock().unwrap();
+            db::ensure_default_tenant(&conn, "http://127.0.0.1:9", "", "UTC", 0, 0).unwrap();
+            let t = db::create_thread(&conn, "default", "telegram", "peer_a", "sess_a", "Verify")
+                .unwrap();
+            let intake = db::record_inbound_request(
+                &conn, "default", "telegram", "bot1", "peer_a", Some("otp-ev-1"),
+                "482913", &[], None, db::now_ms(),
+            )
+            .unwrap();
+            let req = match intake {
+                db::IntakeOutcome::Created(r) => r,
+                _ => panic!("expected created"),
+            };
+            assert_eq!(req.raw_text, "[verification code redacted]");
+            let mid = db::record_message(
+                &conn, "default", &t.id, "telegram", Some("otp-ev-1"), "in", "482913", &[], None,
+            )
+            .unwrap();
+            let body: String = conn
+                .query_row("SELECT body FROM messages WHERE id=?1", [&mid], |r| r.get(0))
+                .unwrap();
+            assert_eq!(body, "[verification code redacted]");
+
+            // 2. Cross-peer approval & quoted-reply isolation:
+            //    peer_b cannot see peer_a's pending approval or bind to peer_a's external message ID.
+            db::upsert_pending_decision(
+                &conn, "default", None, &t.id, "sess_a", Some("turn_a"),
+                "approval", "apr_secret_a", "Send wire transfer", None,
+            )
+            .unwrap();
+            let peer_a_decs = db::list_pending_decisions_for_peer(
+                &conn, "default", "telegram", "peer_a", Some("approval"),
+            )
+            .unwrap();
+            assert_eq!(peer_a_decs.len(), 1);
+            let peer_b_decs = db::list_pending_decisions_for_peer(
+                &conn, "default", "telegram", "peer_b", Some("approval"),
+            )
+            .unwrap();
+            assert!(peer_b_decs.is_empty());
+            assert!(db::find_thread_by_external_msg(
+                &conn, "default", "telegram", "peer_b", "otp-ev-1"
+            )
+            .unwrap()
+            .is_none());
+            assert!(db::find_thread_by_external_msg(
+                &conn, "default", "telegram", "peer_a", "otp-ev-1"
+            )
+            .unwrap()
+            .is_some());
+        }
+
+        // 3. Typed ChannelSendError classification prevents duplicate sends on 5xx while retrying 429.
+        assert!(matches!(
+            channels::classify_http_status("Linq", 502, "bad gateway"),
+            channels::ChannelSendError::Uncertain(_)
+        ));
+        assert!(matches!(
+            channels::classify_http_status("Linq", 429, "rate limit"),
+            channels::ChannelSendError::Retryable(_)
+        ));
+        assert!(matches!(
+            channels::classify_http_status("Linq", 400, "bad request"),
+            channels::ChannelSendError::Permanent(_)
+        ));
+
+        // 4. Waiting browser_handoff request is reconciled by recovery loop:
+        //    while still waiting -> stays waiting with no duplicate notification;
+        //    once cleared externally -> resumes and finishes cleanly!
+        let cleared = Arc::new(AtomicBool::new(false));
+        let cleared_c = cleared.clone();
+        let mock = Router::new()
+            .route("/api/sessions", post(|| async { Json(json!({"session_id": "s"})) }))
+            .route(
+                "/api/sessions/{sid}/events",
+                get(|State(flag): State<Arc<AtomicBool>>| async move {
+                    if !flag.load(Ordering::SeqCst) {
+                        Json(json!({
+                            "events": [],
+                            "next_after": 3,
+                            "has_more": false,
+                            "turn": {"running": true, "native_status": "running"},
+                            "live": {"browser_handoffs": [{"id": "hf-1", "reason": "Sign in"}]}
+                        }))
+                    } else {
+                        // Even if a DIFFERENT unrelated decision exists, original `hf-1` cleared -> must resume!
+                        Json(json!({
+                            "events": [{"sequence": 4, "kind": "done", "payload": {"message": "Submitted application #77."}}],
+                            "next_after": 4,
+                            "has_more": false,
+                            "turn": {"running": false, "native_status": "done"},
+                            "live": {"browser_handoffs": [{"id": "hf-other-99", "reason": "Unrelated tab"}]}
+                        }))
+                    }
+                }),
+            )
+            .with_state(cleared_c);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+
+        let wait_req_id = {
+            let conn = db.lock().unwrap();
+            db::ensure_default_tenant(&conn, &format!("http://{mock_addr}"), "", "UTC", 0, 0)
+                .unwrap();
+            let t = db::create_thread(&conn, "default", "telegram", "peer_w", "sess_w", "App")
+                .unwrap();
+            let now = db::now_ms();
+            conn.execute(
+                "INSERT INTO inbound_requests(
+                    id, tenant_id, channel_id, provider_account, peer_id, client_request_id,
+                    thread_id, kageha_session_id, turn_id, raw_text, admission_state,
+                    waiting_for, waiting_id, last_event_seq, next_check_at, received_at, created_at, updated_at
+                 ) VALUES ('req_wait_1','default','telegram','','peer_w','cr-wait-1',?1,'sess_w','turn_w','apply','waiting','browser_handoff','hf-1',3,0,?2,?2,?2)",
+                rusqlite::params![t.id, now],
+            )
+            .unwrap();
+            "req_wait_1".to_string()
+        };
+
+        // Still waiting -> returns None and stays waiting with 0 new outbox rows.
+        let r_still = turn_runner::reconcile_request_by_id(&db, &cfg, &wait_req_id)
+            .await
+            .unwrap();
+        assert!(r_still.is_none());
+        let st_mid: String = db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT admission_state FROM inbound_requests WHERE id=?1",
+                [&wait_req_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(st_mid, "waiting");
+
+        // Owner resolves browser handoff externally -> recovery finishes the turn!
+        cleared.store(true, Ordering::SeqCst);
+        let r_done = turn_runner::reconcile_request_by_id(&db, &cfg, &wait_req_id)
+            .await
+            .unwrap();
+        assert_eq!(r_done.as_deref(), Some("Submitted application #77."));
+        let st_final: String = db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT admission_state FROM inbound_requests WHERE id=?1",
+                [&wait_req_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(st_final, "finished");
+        let _ = queues;
     }
 }

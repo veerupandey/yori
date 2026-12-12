@@ -1,20 +1,37 @@
 use crate::auth;
 use crate::config::Config;
-use crate::db::{self, Db, Tenant, ThreadRow};
-use crate::kageha::KagehaClient;
-use crate::outbound_gate::{self, MessageCategory, OutboundRequest};
+use crate::db::{self, Db, InboundRequestRow, Tenant, ThreadRow};
+use crate::kageha::{
+    KagehaClient, RequestLookupOutcome, SavedTurnOutcome, SendChatOutcome,
+};
+use crate::outbound_gate::{self, DeliveryMeta, MessageCategory, OutboundRequest};
 use crate::renderer;
+use rusqlite::params;
 use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::Duration;
 
 const POLL_INTERVAL_MS: u64 = 450;
 const MAX_POLL_DURATION_SECS: u64 = 180;
-const MAX_BG_POLL_DURATION_SECS: u64 = 900;
+const RECOVERY_SLICE_SECS: u64 = 6;
+const INLINE_LEASE_TTL_MS: i64 = 240_000;
+const RECOVERY_LEASE_TTL_MS: i64 = 60_000;
 const MAX_INBOUND_REMOTE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_OUTBOUND_ARTIFACTS: usize = 10;
 const MEDIA_TTL_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 
+#[derive(Debug, Clone)]
+pub struct RequestLease {
+    pub request_id: String,
+    pub lease_generation: i64,
+}
+
+fn is_otp_like(text: &str) -> bool {
+    let trimmed = text.trim();
+    (4..=8).contains(&trimmed.len()) && trimmed.bytes().all(|b| b.is_ascii_digit())
+}
+
+#[allow(dead_code)]
 pub async fn run_turn(
     db: Db,
     cfg: Arc<Config>,
@@ -24,6 +41,50 @@ pub async fn run_turn(
     prompt: String,
     media: Vec<Value>,
 ) -> Result<String, String> {
+    let req = {
+        let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
+        match db::record_inbound_request(
+            &conn,
+            &tenant.id,
+            &thread.channel_id,
+            "",
+            &thread.peer_id,
+            None,
+            &prompt,
+            &media,
+            None,
+            db::now_ms(),
+        )
+        .map_err(|e| e.to_string())?
+        {
+            db::IntakeOutcome::Created(r) | db::IntakeOutcome::Duplicate(r) => r,
+        }
+    };
+    run_durable_turn(db, cfg, tenant, kageha, thread, req, prompt, media).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_durable_turn(
+    db: Db,
+    cfg: Arc<Config>,
+    tenant: Tenant,
+    kageha: KagehaClient,
+    thread: ThreadRow,
+    req: InboundRequestRow,
+    prompt: String,
+    media: Vec<Value>,
+) -> Result<String, String> {
+    let leased = {
+        let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
+        db::claim_inbound_request_lease(&conn, &req.id, "inline", INLINE_LEASE_TTL_MS, db::now_ms())
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "Request is already leased by another worker".to_string())?
+    };
+    let lease = RequestLease {
+        request_id: leased.id.clone(),
+        lease_generation: leased.lease_generation,
+    };
+
     let autonomy = normalized_autonomy(&tenant.autonomy);
     // Ensure Kageha's session permission profile matches tenant autonomy (default: "full").
     let _ = kageha
@@ -115,11 +176,23 @@ pub async fn run_turn(
             "I couldn't ingest that attachment: {}. Please resend a file under 16 MB or upload it in Owner Desk -> Files.",
             inbound_warnings.join("; ")
         );
-        return finish_turn(&db, &cfg, &tenant, &kageha, &thread, &honest_reply, &[]).await;
+        return finish_turn(
+            &db,
+            &cfg,
+            &tenant,
+            &kageha,
+            &thread,
+            Some(&lease),
+            thread.last_event_seq,
+            "failed",
+            &honest_reply,
+            &[],
+        )
+        .await;
     }
 
     let effective_prompt = if inbound_warnings.is_empty() {
-        prompt
+        prompt.clone()
     } else {
         format!(
             "[Attachment ingestion notice: {}]\n\n{}",
@@ -129,41 +202,226 @@ pub async fn run_turn(
     };
 
     let personal_context = build_personal_context(&db, &tenant, &thread, autonomy);
+    let payload = KagehaClient::build_chat_payload(
+        &thread.kageha_session_id,
+        &leased.client_request_id,
+        &effective_prompt,
+        &cfg.channel_models,
+        cfg.media_model.as_deref(),
+        &kageha_attachments,
+        Some(personal_context),
+    );
+    // Exclude one-time codes from persisted replay envelopes so OTPs are never replayed blindly or stored as replayable secrets.
+    let persisted_payload = if is_otp_like(&prompt) {
+        None
+    } else {
+        Some(payload.to_string())
+    };
 
-    let send_resp = kageha
-        .send_chat(
-            &thread.kageha_session_id,
-            &effective_prompt,
-            &cfg.channel_models,
-            cfg.media_model.as_deref(),
-            &kageha_attachments,
-            Some(personal_context),
-        )
-        .await?;
-
-    let turn_id = send_resp["turn_id"]
-        .as_str()
-        .or_else(|| send_resp["id"].as_str())
-        .map(str::to_string);
-
+    // Persist chosen session, request ID, and frozen payload BEFORE network I/O.
     {
         let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
-        db::update_thread_state(&conn, &thread.id, "working", None, turn_id.as_deref())
+        let changed = conn
+            .execute(
+                "UPDATE inbound_requests
+                 SET thread_id=?1, kageha_session_id=?2, payload_json=?3,
+                     admission_state='submitting', attempts=attempts+1, updated_at=?4
+                 WHERE id=?5 AND lease_generation=?6",
+                params![
+                    thread.id,
+                    thread.kageha_session_id,
+                    persisted_payload,
+                    db::now_ms(),
+                    lease.request_id,
+                    lease.lease_generation
+                ],
+            )
             .map_err(|e| e.to_string())?;
+        if changed == 0 {
+            return Err("Request lease superseded before submission".into());
+        }
     }
 
-    if let Some(answer) = send_resp["answer"]
-        .as_str()
-        .or_else(|| send_resp["reply"].as_str())
-        .filter(|s| !s.trim().is_empty())
-    {
-        return finish_turn(&db, &cfg, &tenant, &kageha, &thread, answer, &[]).await;
+    match kageha.send_chat_payload(&payload).await {
+        SendChatOutcome::Accepted {
+            turn_id,
+            after_sequence,
+            answer,
+            ..
+        } => {
+            let after = after_sequence.unwrap_or(thread.last_event_seq);
+            {
+                let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
+                let _ = conn.execute(
+                    "UPDATE inbound_requests
+                     SET admission_state='accepted', turn_id=COALESCE(?1, turn_id),
+                         last_event_seq=?2, error_detail=NULL, updated_at=?3
+                     WHERE id=?4 AND lease_generation=?5",
+                    params![
+                        turn_id.as_deref(),
+                        after,
+                        db::now_ms(),
+                        lease.request_id,
+                        lease.lease_generation
+                    ],
+                );
+                db::update_thread_state(&conn, &thread.id, "working", None, turn_id.as_deref())
+                    .map_err(|e| e.to_string())?;
+            }
+            if let Some(ans) = answer {
+                return finish_turn(
+                    &db,
+                    &cfg,
+                    &tenant,
+                    &kageha,
+                    &thread,
+                    Some(&lease),
+                    after,
+                    "verified",
+                    &ans,
+                    &[],
+                )
+                .await;
+            }
+            poll_until_settled(
+                db,
+                cfg,
+                tenant,
+                kageha,
+                thread,
+                Some(lease),
+                turn_id,
+                after,
+            )
+            .await
+        }
+        SendChatOutcome::Conflict {
+            code,
+            message,
+            pre_effect,
+        } => match code.as_str() {
+            "admission_in_progress" | "session_busy" => {
+                let next_state = if code == "session_busy" {
+                    "received"
+                } else {
+                    "submitting"
+                };
+                if let Ok(conn) = db.lock() {
+                    let _ = conn.execute(
+                        "UPDATE inbound_requests
+                         SET admission_state=?1, error_detail=?2, lease_owner=NULL,
+                             lease_expires_at=0, next_check_at=?3, updated_at=?4
+                         WHERE id=?5 AND lease_generation=?6",
+                        params![
+                            next_state,
+                            message,
+                            db::now_ms() + 2_000,
+                            db::now_ms(),
+                            lease.request_id,
+                            lease.lease_generation
+                        ],
+                    );
+                }
+                Ok("Working on an earlier step in this chat — I'll pick this up automatically as soon as it's free.".into())
+            }
+            "admission_interrupted" => {
+                let detail = match pre_effect {
+                    Some(eff) => format!(
+                        "That request was interrupted during admission ({eff}). Check Owner Desk before repeating it so nothing runs twice."
+                    ),
+                    None => format!("That request was interrupted before running ({message}). Check Owner Desk to retry cleanly."),
+                };
+                finish_turn(
+                    &db,
+                    &cfg,
+                    &tenant,
+                    &kageha,
+                    &thread,
+                    Some(&lease),
+                    thread.last_event_seq,
+                    "interrupted",
+                    &detail,
+                    &[],
+                )
+                .await
+            }
+            _ => {
+                if let Ok(conn) = db.lock() {
+                    let _ = conn.execute(
+                        "UPDATE inbound_requests
+                         SET admission_state='rejected', result_status='rejected', error_detail=?1,
+                             lease_owner=NULL, lease_expires_at=0, updated_at=?2
+                         WHERE id=?3 AND lease_generation=?4",
+                        params![
+                            message,
+                            db::now_ms(),
+                            lease.request_id,
+                            lease.lease_generation
+                        ],
+                    );
+                }
+                Err(format!("send_chat HTTP 409 ({code}): {message}"))
+            }
+        },
+        SendChatOutcome::TransportError(err) => {
+            if let Ok(conn) = db.lock() {
+                let _ = conn.execute(
+                    "UPDATE inbound_requests
+                     SET admission_state='uncertain', error_detail=?1,
+                         lease_owner=NULL, lease_expires_at=0, next_check_at=?2, updated_at=?3
+                     WHERE id=?4 AND lease_generation=?5",
+                    params![
+                        err,
+                        db::now_ms() + 1_500,
+                        db::now_ms(),
+                        lease.request_id,
+                        lease.lease_generation
+                    ],
+                );
+            }
+            // Attempt one immediate reconciliation before handing off to the durable recovery loop.
+            if let Ok(Some(reply)) = reconcile_request_by_id(&db, &cfg, &lease.request_id).await {
+                return Ok(reply);
+            }
+            Ok("Connection hiccup while submitting to Kageha — I saved your request and will automatically reconcile it without repeating any actions.".into())
+        }
+        SendChatOutcome::HttpError { status, message } => {
+            if status >= 500 {
+                if let Ok(conn) = db.lock() {
+                    let _ = conn.execute(
+                        "UPDATE inbound_requests
+                         SET admission_state='uncertain', error_detail=?1,
+                             lease_owner=NULL, lease_expires_at=0, next_check_at=?2, updated_at=?3
+                         WHERE id=?4 AND lease_generation=?5",
+                        params![
+                            format!("HTTP {status}: {message}"),
+                            db::now_ms() + 3_000,
+                            db::now_ms(),
+                            lease.request_id,
+                            lease.lease_generation
+                        ],
+                    );
+                }
+                Ok("Kageha hit a temporary server error — I saved your request and will check whether it started before taking any next step.".into())
+            } else {
+                if let Ok(conn) = db.lock() {
+                    let _ = conn.execute(
+                        "UPDATE inbound_requests
+                         SET admission_state='rejected', result_status='rejected', error_detail=?1,
+                             lease_owner=NULL, lease_expires_at=0, updated_at=?2
+                         WHERE id=?3 AND lease_generation=?4",
+                        params![
+                            format!("HTTP {status}: {message}"),
+                            db::now_ms(),
+                            lease.request_id,
+                            lease.lease_generation
+                        ],
+                    );
+                }
+                Err(format!("send_chat HTTP {status}: {message}"))
+            }
+        }
     }
-
-    let after = send_resp["after_sequence"]
-        .as_i64()
-        .unwrap_or(thread.last_event_seq);
-    poll_until_settled(db, cfg, tenant, kageha, thread, turn_id, after).await
 }
 
 fn normalized_autonomy(raw: &str) -> &'static str {
@@ -328,13 +586,16 @@ async fn download_inbound_media(
 }
 
 /// Polls Kageha session events with `include_live=decisions` until a turn finishes or pauses
-/// for approval, question (`ask_human`), or browser handoff. Reused after approval/question replies.
+/// for approval, question (`ask_human`), or browser handoff. Reused after approval/question replies
+/// and by the durable startup recovery worker.
+#[allow(clippy::too_many_arguments)]
 pub async fn poll_until_settled(
     db: Db,
     cfg: Arc<Config>,
     tenant: Tenant,
     kageha: KagehaClient,
     thread: ThreadRow,
+    lease: Option<RequestLease>,
     turn_id: Option<String>,
     after: i64,
 ) -> Result<String, String> {
@@ -344,6 +605,7 @@ pub async fn poll_until_settled(
         &tenant,
         &kageha,
         &thread,
+        lease.as_ref(),
         turn_id.as_deref(),
         after,
         MAX_POLL_DURATION_SECS,
@@ -355,52 +617,62 @@ pub async fn poll_until_settled(
             let timeout_msg =
                 "Still working on this — I'll text you as soon as it's ready, or you can watch live in Owner Desk.";
             {
-                let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
-                let _ = conn.execute(
-                    "UPDATE threads SET last_event_seq=?1 WHERE id=?2",
-                    rusqlite::params![last_seq, thread.id],
-                );
-                let _ = db::record_message(
-                    &conn,
-                    &tenant.id,
-                    &thread.id,
-                    &thread.channel_id,
-                    None,
-                    "out",
-                    timeout_msg,
-                    &[],
-                    None,
-                );
-                let _ = outbound_gate::enqueue_gated(
-                    &conn,
-                    &OutboundRequest {
-                        tenant: &tenant,
-                        channel_id: &thread.channel_id,
-                        peer_id: &thread.peer_id,
-                        thread_id: Some(&thread.id),
-                        category: MessageCategory::Reply,
-                        dedupe_key: None,
-                        body: timeout_msg,
-                        media: &[],
-                        source_due_at: None,
-                        proactive_cap_per_hour: cfg.proactive_cap_per_hour,
-                    },
-                    db::now_ms(),
-                );
+                let mut conn = db.lock().map_err(|_| "db poisoned".to_string())?;
+                if let Ok(tx) = conn.transaction() {
+                    let _ = tx.execute(
+                        "UPDATE threads SET last_event_seq=MAX(last_event_seq, ?1) WHERE id=?2",
+                        rusqlite::params![last_seq, thread.id],
+                    );
+                    if let Some(ref l) = lease {
+                        let _ = tx.execute(
+                            "UPDATE inbound_requests
+                             SET last_event_seq=MAX(last_event_seq, ?1), lease_owner=NULL,
+                                 lease_expires_at=0, next_check_at=?2, updated_at=?3
+                             WHERE id=?4 AND lease_generation=?5",
+                            params![
+                                last_seq,
+                                db::now_ms() + 2_000,
+                                db::now_ms(),
+                                l.request_id,
+                                l.lease_generation
+                            ],
+                        );
+                    }
+                    let dedupe_key = lease
+                        .as_ref()
+                        .map(|l| format!("working:{}:{}", tenant.id, l.request_id));
+                    let _ = db::record_message(
+                        &tx,
+                        &tenant.id,
+                        &thread.id,
+                        &thread.channel_id,
+                        None,
+                        "out",
+                        timeout_msg,
+                        &[],
+                        None,
+                    );
+                    let _ = outbound_gate::enqueue_gated(
+                        &tx,
+                        &OutboundRequest {
+                            tenant: &tenant,
+                            channel_id: &thread.channel_id,
+                            peer_id: &thread.peer_id,
+                            thread_id: Some(&thread.id),
+                            category: MessageCategory::Reply,
+                            dedupe_key: dedupe_key.as_deref(),
+                            body: timeout_msg,
+                            media: &[],
+                            source_due_at: None,
+                            proactive_cap_per_hour: cfg.proactive_cap_per_hour,
+                        },
+                        db::now_ms(),
+                    );
+                    let _ = tx.commit();
+                };
             }
-            tokio::spawn(async move {
-                let _ = poll_with_budget(
-                    &db,
-                    &cfg,
-                    &tenant,
-                    &kageha,
-                    &thread,
-                    turn_id.as_deref(),
-                    last_seq,
-                    MAX_BG_POLL_DURATION_SECS,
-                )
-                .await;
-            });
+            // No fragile detached tokio::spawn needed when backed by inbound_requests:
+            // spawn_recovery_loop durably resumes polling across timeouts and restarts.
             Ok(timeout_msg.into())
         }
     }
@@ -418,6 +690,7 @@ async fn poll_with_budget(
     tenant: &Tenant,
     kageha: &KagehaClient,
     thread: &ThreadRow,
+    lease: Option<&RequestLease>,
     turn_id: Option<&str>,
     mut after: i64,
     max_secs: u64,
@@ -526,11 +799,15 @@ async fn poll_with_budget(
                             cfg,
                             tenant,
                             thread,
+                            lease,
                             turn_id,
                             after,
-                            &format!("question:{qid}"),
+                            "question",
+                            qid,
+                            q,
+                            None,
                             MessageCategory::Question,
-                            &format!("q:{qid}"),
+                            &format!("q:{}:{qid}", tenant.id),
                             &body,
                         )
                         .map(PollOutcome::Settled);
@@ -551,7 +828,13 @@ async fn poll_with_budget(
         }
 
         // Inspect live decisions (approvals, ask_human questions, and browser handoffs)
+        // ONLY when the turn has not already emitted a terminal `done` event and is still running.
+        let live_turn_running = page["turn"]["running"]
+            .as_bool()
+            .or_else(|| page["running"].as_bool())
+            .unwrap_or(true);
         let live = &page["live"];
+        if live_turn_running && !saw_done_event {
         if let Some(pending) = live.get("pending_approval").filter(|v| v.is_object()) {
             let aid = pending["approval_id"]
                 .as_str()
@@ -588,11 +871,15 @@ async fn poll_with_budget(
                     cfg,
                     tenant,
                     thread,
+                    lease,
                     turn_id,
                     after,
-                    &format!("question:{aid}"),
+                    "question",
+                    aid,
+                    q,
+                    pending["expires_at"].as_i64(),
                     MessageCategory::Question,
-                    &format!("q:{aid}"),
+                    &format!("q:{}:{aid}", tenant.id),
                     &body,
                 )
                 .map(PollOutcome::Settled);
@@ -609,18 +896,22 @@ async fn poll_with_budget(
                 None,
             );
             let body = format!(
-                "Approval needed: {detail}\nReply \"approve\" or \"deny\", or review in Owner Desk: {link}"
+                "Approval needed: {detail}\nReply \"approve\" or \"deny\" (ID: {aid}), or review in Owner Desk: {link}"
             );
             return emit_waiting(
                 db,
                 cfg,
                 tenant,
                 thread,
+                lease,
                 turn_id,
                 after,
-                &format!("approval:{aid}"),
+                "approval",
+                aid,
+                detail,
+                pending["expires_at"].as_i64(),
                 MessageCategory::Approval,
-                &format!("approval:{aid}"),
+                &format!("approval:{}:{aid}", tenant.id),
                 &body,
             )
             .map(PollOutcome::Settled);
@@ -631,6 +922,10 @@ async fn poll_with_budget(
             .and_then(|v| v.as_array())
             .and_then(|a| a.first())
         {
+            let handoff_id = first["id"]
+                .as_str()
+                .or_else(|| first["handoff_id"].as_str())
+                .unwrap_or("active");
             let reason = first["reason"]
                 .as_str()
                 .or_else(|| first["summary"].as_str())
@@ -648,11 +943,15 @@ async fn poll_with_budget(
                 cfg,
                 tenant,
                 thread,
+                lease,
                 turn_id,
                 after,
                 "browser_handoff",
+                handoff_id,
+                reason,
+                None,
                 MessageCategory::Question,
-                &format!("handoff:{}:{after}", thread.id),
+                &format!("handoff:{}:{}:{handoff_id}", tenant.id, thread.id),
                 &body,
             )
             .map(PollOutcome::Settled);
@@ -663,6 +962,10 @@ async fn poll_with_budget(
             .get("input_wait")
             .filter(|v| v.is_object() && v["state"].as_str() == Some("waiting"))
         {
+            let wait_id = wait["question_id"]
+                .as_str()
+                .or_else(|| wait["id"].as_str())
+                .unwrap_or("pending");
             let q = wait["question"]
                 .as_str()
                 .or_else(|| wait["prompt"].as_str())
@@ -680,14 +983,19 @@ async fn poll_with_budget(
                 cfg,
                 tenant,
                 thread,
+                lease,
                 turn_id,
                 after,
-                "question:pending",
+                "question",
+                wait_id,
+                q,
+                None,
                 MessageCategory::Question,
-                &format!("wait:{}:{after}", thread.id),
+                &format!("wait:{}:{}:{wait_id}", tenant.id, thread.id),
                 &body,
             )
             .map(PollOutcome::Settled);
+        }
         }
 
         let running = page["turn"]["running"]
@@ -729,34 +1037,76 @@ async fn poll_with_budget(
                 final_text = narrative_chunks.join("\n\n");
             }
             if final_text.is_empty() {
-                final_text = page["turn"]["answer"]
+                if let Some(ans) = page["turn"]["answer"]
                     .as_str()
                     .or_else(|| page["answer"].as_str())
-                    .map(str::to_string)
-                    .or_else(|| error_text.clone())
-                    .unwrap_or_else(|| match native_status {
-                        "cancelled" | "interrupted" => "Stopped that for you.".into(),
-                        "waiting_for_unlock" => {
-                            "Kageha needs its credential vault unlocked in Owner Desk -> Models before I can finish."
-                                .into()
-                        }
-                        "failed" | "error" => {
-                            "Hit a snag on that run — check Owner Desk for the full error details."
-                                .into()
-                        }
-                        _ => "All done.".into(),
-                    });
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    final_text = ans.to_string();
+                }
             }
-            {
-                let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
-                let _ = conn.execute(
-                    "UPDATE threads SET last_event_seq=?1 WHERE id=?2",
-                    rusqlite::params![after, thread.id],
-                );
+            // Recover saved result & verified artifacts via GET /api/sessions/{s}/turns/{t}
+            // when event output is missing or incomplete.
+            if (final_text.is_empty() || attachments.is_empty()) && turn_id.is_some() {
+                if let Some(tid) = turn_id {
+                    if let SavedTurnOutcome::Found(saved) =
+                        kageha.get_saved_turn(&thread.kageha_session_id, tid).await
+                    {
+                        if final_text.is_empty() {
+                            if let Some(txt) = saved["answer"]
+                                .as_str()
+                                .or_else(|| saved["summary"].as_str())
+                                .or_else(|| saved["message"].as_str())
+                                .filter(|s| !s.trim().is_empty())
+                            {
+                                final_text = txt.to_string();
+                            }
+                        }
+                        for key in ["files", "artifacts", "turn_artifacts"] {
+                            if let Some(arr) = saved[key].as_array() {
+                                for item in arr {
+                                    if item.get("available").and_then(|v| v.as_bool())
+                                        == Some(false)
+                                    {
+                                        continue;
+                                    }
+                                    if let Some(p) =
+                                        item.as_str().or_else(|| item["path"].as_str())
+                                    {
+                                        push_unique_artifact(&mut attachments, p, item);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
-            return finish_turn(db, cfg, tenant, kageha, thread, &final_text, &attachments)
-                .await
-                .map(PollOutcome::Settled);
+
+            let result_status = classify_terminal_status(
+                native_status,
+                status,
+                error_text.is_some(),
+                !final_text.trim().is_empty() || !attachments.is_empty(),
+            );
+            if final_text.trim().is_empty() {
+                final_text = error_text.clone().unwrap_or_else(|| {
+                    honest_empty_result_message(result_status).to_string()
+                });
+            }
+            return finish_turn(
+                db,
+                cfg,
+                tenant,
+                kageha,
+                thread,
+                lease,
+                after,
+                result_status,
+                &final_text,
+                &attachments,
+            )
+            .await
+            .map(PollOutcome::Settled);
         }
 
         tokio::time::sleep(Duration::from_millis(POLL_INTERVAL_MS)).await;
@@ -1047,29 +1397,135 @@ async fn stage_turn_artifacts(
     staged
 }
 
+fn classify_terminal_status(
+    native_status: &str,
+    status: &str,
+    has_error: bool,
+    has_evidence: bool,
+) -> &'static str {
+    match native_status {
+        "cancelled" => "cancelled",
+        "interrupted" => "interrupted",
+        "waiting_for_unlock" => "blocked",
+        "failed" | "error" => "failed",
+        "unverified" => "unconfirmed",
+        "partial" => "partial",
+        "done" | "completed" => {
+            if has_error {
+                "failed"
+            } else if has_evidence {
+                "verified"
+            } else {
+                "unconfirmed"
+            }
+        }
+        _ => match status {
+            "cancelled" => "cancelled",
+            "interrupted" => "interrupted",
+            "waiting_for_unlock" => "blocked",
+            "failed" | "error" => "failed",
+            "partial" => "partial",
+            "success" | "completed" | "done" => {
+                if has_error {
+                    "failed"
+                } else if has_evidence {
+                    "verified"
+                } else {
+                    "unconfirmed"
+                }
+            }
+            _ => {
+                if has_error {
+                    "failed"
+                } else {
+                    "unconfirmed"
+                }
+            }
+        },
+    }
+}
+
+fn honest_empty_result_message(result_status: &str) -> &'static str {
+    match result_status {
+        "cancelled" => "Stopped that for you.",
+        "interrupted" => "This run was interrupted before finishing — check Owner Desk to review what completed or continue.",
+        "blocked" => "Kageha needs its credential vault unlocked in Owner Desk -> Models before I can finish.",
+        "failed" => "Hit a snag on that run — check Owner Desk for the full error details.",
+        "partial" => "Finished partway through — check Owner Desk to review the partial result and next steps.",
+        _ => "Run finished without a confirmed result summary — check Owner Desk to inspect the details.",
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_waiting(
     db: &Db,
     cfg: &Config,
     tenant: &Tenant,
     thread: &ThreadRow,
+    lease: Option<&RequestLease>,
     turn_id: Option<&str>,
     after: i64,
-    waiting_for: &str,
+    decision_kind: &str,
+    decision_id: &str,
+    decision_detail: &str,
+    expires_at: Option<i64>,
     category: MessageCategory,
     dedupe_key: &str,
     body: &str,
 ) -> Result<String, String> {
+    let waiting_for = if decision_kind == "browser_handoff" {
+        "browser_handoff".to_string()
+    } else {
+        format!("{decision_kind}:{decision_id}")
+    };
     let clean_body = renderer::normalize_phone_text(body);
-    let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
-    db::update_thread_state(&conn, &thread.id, "waiting", Some(waiting_for), turn_id)
+    let mut conn = db.lock().map_err(|_| "db poisoned".to_string())?;
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    let now = db::now_ms();
+    if let Some(l) = lease {
+        let updated = tx
+            .execute(
+                "UPDATE inbound_requests
+                 SET admission_state='waiting', waiting_for=?1, waiting_id=?2,
+                     turn_id=COALESCE(?3, turn_id), last_event_seq=MAX(last_event_seq, ?4),
+                     lease_owner=NULL, lease_expires_at=0, next_check_at=?5, updated_at=?6
+                 WHERE id=?7 AND lease_generation=?8",
+                params![
+                    waiting_for,
+                    decision_id,
+                    turn_id,
+                    after,
+                    now + 10_000,
+                    now,
+                    l.request_id,
+                    l.lease_generation
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        if updated == 0 {
+            return Ok(clean_body);
+        }
+    }
+    let _ = db::upsert_pending_decision(
+        &tx,
+        &tenant.id,
+        lease.map(|l| l.request_id.as_str()),
+        &thread.id,
+        &thread.kageha_session_id,
+        turn_id,
+        decision_kind,
+        decision_id,
+        decision_detail,
+        expires_at,
+    );
+    db::update_thread_state(&tx, &thread.id, "waiting", Some(&waiting_for), turn_id)
         .map_err(|e| e.to_string())?;
-    let _ = conn.execute(
-        "UPDATE threads SET last_event_seq=?1 WHERE id=?2",
+    let _ = tx.execute(
+        "UPDATE threads SET last_event_seq=MAX(last_event_seq, ?1) WHERE id=?2",
         rusqlite::params![after, thread.id],
     );
     let _ = db::record_message(
-        &conn,
+        &tx,
         &tenant.id,
         &thread.id,
         &thread.channel_id,
@@ -1079,8 +1535,8 @@ fn emit_waiting(
         &[],
         None,
     );
-    let _ = outbound_gate::enqueue_gated(
-        &conn,
+    let _ = outbound_gate::enqueue_gated_with_meta(
+        &tx,
         &OutboundRequest {
             tenant,
             channel_id: &thread.channel_id,
@@ -1093,17 +1549,27 @@ fn emit_waiting(
             source_due_at: None,
             proactive_cap_per_hour: cfg.proactive_cap_per_hour,
         },
-        db::now_ms(),
+        &DeliveryMeta {
+            result_ref: lease.map(|l| l.request_id.as_str()),
+            part_index: 0,
+            notification_created_at: None,
+        },
+        now,
     );
+    tx.commit().map_err(|e| e.to_string())?;
     Ok(clean_body)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn finish_turn(
     db: &Db,
     cfg: &Config,
     tenant: &Tenant,
     kageha: &KagehaClient,
     thread: &ThreadRow,
+    lease: Option<&RequestLease>,
+    after: i64,
+    result_status: &str,
     answer: &str,
     raw_media: &[Value],
 ) -> Result<String, String> {
@@ -1162,15 +1628,48 @@ async fn finish_turn(
 
     let clean_text = renderer::normalize_phone_text(&reply_text);
     let rendered = renderer::render_for_phone(&clean_text);
-    let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
-    db::update_thread_state(&conn, &thread.id, "active", None, None).map_err(|e| e.to_string())?;
-    conn.execute(
-        "UPDATE threads SET pending_rest=?1 WHERE id=?2",
-        rusqlite::params![rendered.remainder, thread.id],
+
+    // Persist result, consumed event cursor, and per-part delivery intents atomically in ONE transaction.
+    let mut conn = db.lock().map_err(|_| "db poisoned".to_string())?;
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    let now = db::now_ms();
+    let final_admission_state = match result_status {
+        "cancelled" => "cancelled",
+        "interrupted" => "interrupted",
+        _ => "finished",
+    };
+    if let Some(l) = lease {
+        let updated = tx
+            .execute(
+                "UPDATE inbound_requests
+                 SET admission_state=?1, result_status=?2, result_summary=?3,
+                     waiting_for=NULL, waiting_id=NULL,
+                     last_event_seq=MAX(last_event_seq, ?4),
+                     lease_owner=NULL, lease_expires_at=0, updated_at=?5
+                 WHERE id=?6 AND lease_generation=?7",
+                params![
+                    final_admission_state,
+                    result_status,
+                    clean_text,
+                    after,
+                    now,
+                    l.request_id,
+                    l.lease_generation
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        if updated == 0 {
+            return Ok(clean_text);
+        }
+    }
+    db::update_thread_state(&tx, &thread.id, "active", None, None).map_err(|e| e.to_string())?;
+    tx.execute(
+        "UPDATE threads SET pending_rest=?1, last_event_seq=MAX(last_event_seq, ?2) WHERE id=?3",
+        rusqlite::params![rendered.remainder, after, thread.id],
     )
     .map_err(|e| e.to_string())?;
     db::record_message(
-        &conn,
+        &tx,
         &tenant.id,
         &thread.id,
         &thread.channel_id,
@@ -1182,52 +1681,762 @@ async fn finish_turn(
     )
     .map_err(|e| e.to_string())?;
 
-    let now = db::now_ms();
+    let result_ref = lease.map(|l| l.request_id.as_str());
+    let mut part_idx: i64 = 0;
+
     if rendered.chunks.is_empty() && !outbound_media.is_empty() {
-        outbound_gate::enqueue_gated(
-            &conn,
-            &OutboundRequest {
-                tenant,
-                channel_id: &thread.channel_id,
-                peer_id: &thread.peer_id,
-                thread_id: Some(&thread.id),
-                category: MessageCategory::Reply,
-                dedupe_key: None,
-                body: "",
-                media: &outbound_media,
-                source_due_at: None,
-                proactive_cap_per_hour: cfg.proactive_cap_per_hour,
-            },
-            now,
-        )
-        .map_err(|e| e.to_string())?;
-    } else {
-        for (idx, chunk) in rendered.chunks.iter().enumerate() {
-            let chunk_media = if idx == rendered.chunks.len() - 1 {
-                outbound_media.as_slice()
-            } else {
-                &[]
-            };
-            outbound_gate::enqueue_gated(
-                &conn,
+        for media_item in &outbound_media {
+            let dedupe_key = result_ref.map(|r| {
+                format!(
+                    "res:{}:{}:{}:{}:part:{}",
+                    tenant.id, r, thread.channel_id, thread.peer_id, part_idx
+                )
+            });
+            outbound_gate::enqueue_gated_with_meta(
+                &tx,
                 &OutboundRequest {
                     tenant,
                     channel_id: &thread.channel_id,
                     peer_id: &thread.peer_id,
                     thread_id: Some(&thread.id),
                     category: MessageCategory::Reply,
-                    dedupe_key: None,
+                    dedupe_key: dedupe_key.as_deref(),
+                    body: "",
+                    media: std::slice::from_ref(media_item),
+                    source_due_at: None,
+                    proactive_cap_per_hour: cfg.proactive_cap_per_hour,
+                },
+                &DeliveryMeta {
+                    result_ref,
+                    part_index: part_idx,
+                    notification_created_at: None,
+                },
+                now,
+            )
+            .map_err(|e| e.to_string())?;
+            part_idx += 1;
+        }
+    } else {
+        // Channels where text and media are separate provider API calls (Telegram, AppleScript, WhatsApp QR)
+        // must NEVER combine text + media into one outbox row, so a media retry can never duplicate accepted text.
+        let atomic_text_and_media = matches!(
+            thread.channel_id.as_str(),
+            "linq" | "twilio_sms" | "twilio_whatsapp" | "desk"
+        );
+        let single_media_attached_to_last = atomic_text_and_media && outbound_media.len() == 1;
+        for (idx, chunk) in rendered.chunks.iter().enumerate() {
+            let chunk_media: &[Value] =
+                if single_media_attached_to_last && idx == rendered.chunks.len() - 1 {
+                    outbound_media.as_slice()
+                } else {
+                    &[]
+                };
+            let dedupe_key = result_ref.map(|r| {
+                format!(
+                    "res:{}:{}:{}:{}:part:{}",
+                    tenant.id, r, thread.channel_id, thread.peer_id, part_idx
+                )
+            });
+            outbound_gate::enqueue_gated_with_meta(
+                &tx,
+                &OutboundRequest {
+                    tenant,
+                    channel_id: &thread.channel_id,
+                    peer_id: &thread.peer_id,
+                    thread_id: Some(&thread.id),
+                    category: MessageCategory::Reply,
+                    dedupe_key: dedupe_key.as_deref(),
                     body: chunk,
                     media: chunk_media,
                     source_due_at: None,
                     proactive_cap_per_hour: cfg.proactive_cap_per_hour,
                 },
+                &DeliveryMeta {
+                    result_ref,
+                    part_index: part_idx,
+                    notification_created_at: None,
+                },
                 now,
             )
             .map_err(|e| e.to_string())?;
+            part_idx += 1;
+        }
+        // Enqueue remaining media files as independent parts so each provider operation has its own receipt & retry.
+        if !single_media_attached_to_last && !outbound_media.is_empty() {
+            for media_item in &outbound_media {
+                let dedupe_key = result_ref.map(|r| {
+                    format!(
+                        "res:{}:{}:{}:{}:part:{}",
+                        tenant.id, r, thread.channel_id, thread.peer_id, part_idx
+                    )
+                });
+                outbound_gate::enqueue_gated_with_meta(
+                    &tx,
+                    &OutboundRequest {
+                        tenant,
+                        channel_id: &thread.channel_id,
+                        peer_id: &thread.peer_id,
+                        thread_id: Some(&thread.id),
+                        category: MessageCategory::Reply,
+                        dedupe_key: dedupe_key.as_deref(),
+                        body: "",
+                        media: std::slice::from_ref(media_item),
+                        source_due_at: None,
+                        proactive_cap_per_hour: cfg.proactive_cap_per_hour,
+                    },
+                    &DeliveryMeta {
+                        result_ref,
+                        part_index: part_idx,
+                        notification_created_at: None,
+                    },
+                    now,
+                )
+                .map_err(|e| e.to_string())?;
+                part_idx += 1;
+            }
         }
     }
+    tx.commit().map_err(|e| e.to_string())?;
     Ok(clean_text)
+}
+
+/// Durable background recovery loop: recovers expired leases on startup and reconciles
+/// in-flight, uncertain, and accepted requests against Kageha without repeating actions.
+pub fn spawn_recovery_loop(db: Db, cfg: Arc<Config>, queues: Arc<crate::router::ChannelQueues>) {
+    tokio::spawn(async move {
+        if let Ok(conn) = db.lock() {
+            let _ = db::recover_expired_inbound_leases(&conn, db::now_ms());
+        }
+        loop {
+            let due = {
+                if let Ok(conn) = db.lock() {
+                    db::claim_due_inbound_requests(
+                        &conn,
+                        "recovery",
+                        RECOVERY_LEASE_TTL_MS,
+                        10,
+                        db::now_ms(),
+                    )
+                    .unwrap_or_default()
+                } else {
+                    Vec::new()
+                }
+            };
+            for req in due {
+                if let Err(e) = reconcile_leased_request(&db, &cfg, &queues, req).await {
+                    eprintln!("Recovery reconcile error: {e}");
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    });
+}
+
+pub async fn reconcile_request_by_id(
+    db: &Db,
+    cfg: &Config,
+    request_id: &str,
+) -> Result<Option<String>, String> {
+    let claimed = {
+        let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
+        db::claim_inbound_request_lease(
+            &conn,
+            request_id,
+            "reconcile-inline",
+            RECOVERY_LEASE_TTL_MS,
+            db::now_ms(),
+        )
+        .map_err(|e| e.to_string())?
+    };
+    let Some(req) = claimed else {
+        return Ok(None);
+    };
+    let queues = Arc::new(crate::router::ChannelQueues::default());
+    reconcile_leased_request(db, cfg, &queues, req).await
+}
+
+async fn reconcile_leased_request(
+    db: &Db,
+    cfg: &Config,
+    queues: &Arc<crate::router::ChannelQueues>,
+    req: InboundRequestRow,
+) -> Result<Option<String>, String> {
+    let lease = RequestLease {
+        request_id: req.id.clone(),
+        lease_generation: req.lease_generation,
+    };
+    let tenant = {
+        let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
+        match db::get_tenant(&conn, &req.tenant_id).map_err(|e| e.to_string())? {
+            Some(t) => t,
+            None => return Ok(None),
+        }
+    };
+    let kageha = KagehaClient::new(&tenant.kageha_url, &tenant.kageha_token);
+
+    // Case 1: crashed right after durable intake before thread/session assignment
+    if matches!(req.admission_state.as_str(), "received" | "routing") {
+        if let (Some(tid), Some(sid)) = (req.thread_id.as_deref(), req.kageha_session_id.as_deref())
+        {
+            if let Some(payload_str) = req.payload_json.as_deref() {
+                if let Ok(payload) = serde_json::from_str::<Value>(payload_str) {
+                    let thread = {
+                        let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
+                        db::get_thread(&conn, tid).map_err(|e| e.to_string())?
+                    };
+                    if let Some(thread) = thread {
+                        let _session_guard = queues.session_lock(&tenant.id, sid);
+                        let _g = _session_guard.lock().await;
+                        return submit_or_reconcile_payload(
+                            db, cfg, &tenant, &kageha, &thread, &req, &lease, &payload,
+                        )
+                        .await;
+                    }
+                }
+            }
+        }
+        // Release lease so handle_durable_inbound can run full routing + submission
+        let msg = crate::channels::InboundMessage {
+            tenant_id: req.tenant_id.clone(),
+            channel_id: req.channel_id.clone(),
+            peer_id: req.peer_id.clone(),
+            text: req.raw_text.clone(),
+            external_msg_id: req.provider_event_id.clone(),
+            reply_to_external_id: req.reply_to_external_id.clone(),
+            media: serde_json::from_str(&req.media_json).unwrap_or_default(),
+            received_at: req.received_at,
+        };
+        if let Ok(conn) = db.lock() {
+            let _ = db::release_inbound_request_lease(&conn, &req.id, req.lease_generation, db::now_ms());
+        }
+        let reply = Box::pin(crate::router::handle_durable_inbound(
+            db.clone(),
+            Arc::new(cfg.clone()),
+            queues.clone(),
+            req,
+            msg,
+        ))
+        .await?;
+        return Ok(Some(reply));
+    }
+
+    let (Some(tid), Some(sid)) = (req.thread_id.as_deref(), req.kageha_session_id.as_deref()) else {
+        if let Ok(conn) = db.lock() {
+            let _ = db::release_inbound_request_lease(
+                &conn,
+                &req.id,
+                req.lease_generation,
+                db::now_ms() + 10_000,
+            );
+        }
+        return Ok(None);
+    };
+    let thread = {
+        let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
+        db::get_thread(&conn, tid).map_err(|e| e.to_string())?
+    };
+    let Some(thread) = thread else {
+        return Ok(None);
+    };
+
+    // Case 2: waiting (browser handoff / approval / question) -> check if resolved externally
+    // (e.g. Owner Desk or Kageha WebUI) without re-notifying while still waiting.
+    if req.admission_state == "waiting" {
+        match kageha
+            .poll_events(sid, req.turn_id.as_deref(), req.last_event_seq, 100)
+            .await
+        {
+            Ok(page) => {
+                let live = &page["live"];
+                let expected_id = req.waiting_id.as_deref();
+                let matching_approval = live.get("pending_approval").is_some_and(|v| {
+                    v.is_object()
+                        && match expected_id {
+                            Some(eid) => {
+                                v["approval_id"].as_str() == Some(eid)
+                                    || v["id"].as_str() == Some(eid)
+                            }
+                            None => true,
+                        }
+                });
+                let matching_handoff = live
+                    .get("browser_handoffs")
+                    .and_then(|v| v.as_array())
+                    .is_some_and(|arr| match expected_id {
+                        Some(eid) => arr.iter().any(|h| {
+                            h["id"].as_str() == Some(eid)
+                                || h["handoff_id"].as_str() == Some(eid)
+                                || (eid == "active"
+                                    && h.get("id").is_none()
+                                    && h.get("handoff_id").is_none())
+                        }),
+                        None => !arr.is_empty(),
+                    });
+                let matching_input_wait = page["turn"].get("input_wait").is_some_and(|v| {
+                    v.is_object()
+                        && v["state"].as_str() == Some("waiting")
+                        && match expected_id {
+                            Some(eid) => {
+                                v["question_id"].as_str() == Some(eid)
+                                    || v["id"].as_str() == Some(eid)
+                                    || (eid == "pending"
+                                        && v.get("question_id").is_none()
+                                        && v.get("id").is_none())
+                            }
+                            None => true,
+                        }
+                });
+                let still_waiting = matching_approval || matching_handoff || matching_input_wait;
+                if still_waiting {
+                    if let Ok(conn) = db.lock() {
+                        let _ = db::release_inbound_request_lease(
+                            &conn,
+                            &req.id,
+                            req.lease_generation,
+                            db::now_ms() + 10_000,
+                        );
+                    }
+                    return Ok(None);
+                }
+                // Wait cleared externally! Transition back to accepted and finish cleanly.
+                if let Ok(conn) = db.lock() {
+                    let now = db::now_ms();
+                    let changed = conn
+                        .execute(
+                            "UPDATE inbound_requests
+                             SET admission_state='accepted', waiting_for=NULL, waiting_id=NULL, updated_at=?1
+                             WHERE id=?2 AND lease_generation=?3",
+                            params![now, req.id, req.lease_generation],
+                        )
+                        .unwrap_or(0);
+                    if changed == 0 {
+                        return Ok(None);
+                    }
+                    if let Some(ref wid) = req.waiting_id {
+                        let _ = conn.execute(
+                            "UPDATE pending_decisions SET status='resolved', updated_at=?1
+                             WHERE tenant_id=?2 AND thread_id=?3 AND decision_id=?4 AND status='pending'",
+                            params![now, tenant.id, thread.id, wid],
+                        );
+                    }
+                    let _ = db::update_thread_state(
+                        &conn,
+                        &thread.id,
+                        "working",
+                        None,
+                        req.turn_id.as_deref(),
+                    );
+                }
+                return poll_recovery_slice(db, cfg, &tenant, &kageha, &thread, &req, &lease).await;
+            }
+            Err(_) => {
+                if let Ok(conn) = db.lock() {
+                    let _ = db::release_inbound_request_lease(
+                        &conn,
+                        &req.id,
+                        req.lease_generation,
+                        db::now_ms() + 10_000,
+                    );
+                }
+                return Ok(None);
+            }
+        }
+    }
+
+    // Case 2b: interrupted without a persisted summary -> inspect saved turn/receipt evidence
+    // and surface an honest interruption outcome (never silently stranding or duplicating effects).
+    if req.admission_state == "interrupted" && req.result_summary.is_none() {
+        let mut recovered_text = String::new();
+        let mut recovered_files: Vec<Value> = Vec::new();
+        if let Some(tid) = req.turn_id.as_deref() {
+            if let SavedTurnOutcome::Found(saved) = kageha.get_saved_turn(sid, tid).await {
+                if let Some(txt) = saved["answer"]
+                    .as_str()
+                    .or_else(|| saved["summary"].as_str())
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    recovered_text = txt.to_string();
+                }
+                for key in ["files", "artifacts", "turn_artifacts"] {
+                    if let Some(arr) = saved[key].as_array() {
+                        for item in arr {
+                            if item.get("available").and_then(|v| v.as_bool()) == Some(false) {
+                                continue;
+                            }
+                            if let Some(p) = item.as_str().or_else(|| item["path"].as_str()) {
+                                push_unique_artifact(&mut recovered_files, p, item);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if recovered_text.trim().is_empty() {
+            recovered_text = honest_empty_result_message("interrupted").to_string();
+        }
+        let reply = finish_turn(
+            db,
+            cfg,
+            &tenant,
+            &kageha,
+            &thread,
+            Some(&lease),
+            req.last_event_seq,
+            "interrupted",
+            &recovered_text,
+            &recovered_files,
+        )
+        .await?;
+        return Ok(Some(reply));
+    }
+
+    // Case 3: submitting or uncertain -> reconcile via GET /api/sessions/{s}/requests/{r} before ANY resubmit!
+    if matches!(req.admission_state.as_str(), "submitting" | "uncertain") {
+        match kageha.get_request_receipt(sid, &req.client_request_id).await {
+            RequestLookupOutcome::Found(val) => {
+                let receipt = &val["receipt"];
+                let state = receipt["state"].as_str().unwrap_or("");
+                let turn_id = receipt["turn_id"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| req.turn_id.clone());
+                let result_status = receipt["result_status"].as_str().unwrap_or("");
+                let pre_effect = receipt["pre_effect"].as_str();
+                match state {
+                    "received" => {
+                        // Pending admission (empty turn_id): keep polling with backoff, never duplicate.
+                        if let Ok(conn) = db.lock() {
+                            let _ = db::release_inbound_request_lease(
+                                &conn,
+                                &req.id,
+                                req.lease_generation,
+                                db::now_ms() + 2_000,
+                            );
+                        }
+                        return Ok(None);
+                    }
+                    "accepted" => {
+                        if let Ok(conn) = db.lock() {
+                            let _ = conn.execute(
+                                "UPDATE inbound_requests
+                                 SET admission_state='accepted', turn_id=COALESCE(?1, turn_id), updated_at=?2
+                                 WHERE id=?3 AND lease_generation=?4",
+                                params![turn_id.as_deref(), db::now_ms(), req.id, req.lease_generation],
+                            );
+                        }
+                    }
+                    "interrupted" => {
+                        let msg = if let Some(eff) = pre_effect {
+                            format!("This task was interrupted ({eff}) before confirmation. Check Owner Desk before retrying.")
+                        } else {
+                            "This task was interrupted before finishing — check Owner Desk to review what completed or continue.".into()
+                        };
+                        let reply = finish_turn(
+                            db,
+                            cfg,
+                            &tenant,
+                            &kageha,
+                            &thread,
+                            Some(&lease),
+                            req.last_event_seq,
+                            "interrupted",
+                            &msg,
+                            &[],
+                        )
+                        .await?;
+                        return Ok(Some(reply));
+                    }
+                    "finished" => {
+                        if turn_id.is_none() && result_status == "interrupted" {
+                            let msg = if let Some(eff) = pre_effect {
+                                format!("Admission was interrupted after {eff}. Check Owner Desk before repeating this action.")
+                            } else {
+                                "Admission was interrupted before execution — check Owner Desk to retry safely.".into()
+                            };
+                            let reply = finish_turn(
+                                db,
+                                cfg,
+                                &tenant,
+                                &kageha,
+                                &thread,
+                                Some(&lease),
+                                req.last_event_seq,
+                                "interrupted",
+                                &msg,
+                                &[],
+                            )
+                            .await?;
+                            return Ok(Some(reply));
+                        }
+                        if let Ok(conn) = db.lock() {
+                            let _ = conn.execute(
+                                "UPDATE inbound_requests
+                                 SET admission_state='accepted', turn_id=COALESCE(?1, turn_id), updated_at=?2
+                                 WHERE id=?3 AND lease_generation=?4",
+                                params![turn_id.as_deref(), db::now_ms(), req.id, req.lease_generation],
+                            );
+                        }
+                    }
+                    _ => {
+                        // Rejected or unknown receipt state
+                        if result_status == "rejected" || receipt["admission"].as_str() == Some("rejected") {
+                            let reason = receipt["message"]
+                                .as_str()
+                                .or_else(|| receipt["error"].as_str())
+                                .unwrap_or("Request was rejected by Kageha");
+                            if let Ok(conn) = db.lock() {
+                                let _ = conn.execute(
+                                    "UPDATE inbound_requests
+                                     SET admission_state='rejected', result_status='rejected', error_detail=?1,
+                                         lease_owner=NULL, lease_expires_at=0, updated_at=?2
+                                     WHERE id=?3 AND lease_generation=?4",
+                                    params![reason, db::now_ms(), req.id, req.lease_generation],
+                                );
+                            }
+                            return Ok(None);
+                        }
+                    }
+                }
+                // Fall through to event/turn polling below with resolved turn_id!
+                let mut updated_req = req.clone();
+                updated_req.turn_id = turn_id;
+                return poll_recovery_slice(db, cfg, &tenant, &kageha, &thread, &updated_req, &lease)
+                    .await;
+            }
+            RequestLookupOutcome::RequestNotFound {
+                session_exists,
+                session_erased,
+            } => {
+                // Only resubmit when Kageha explicitly confirms:
+                // 1) request_lookup + replay_protection capabilities,
+                // 2) session_exists == true && session_erased == false on this request lookup,
+                // 3) safe frozen payload present with bounded attempts.
+                let caps = kageha.capabilities().await.unwrap_or_default();
+                if caps.request_lookup
+                    && caps.replay_protection
+                    && session_exists
+                    && !session_erased
+                    && req.attempts < 2
+                {
+                    if let Some(payload_str) = req.payload_json.as_deref() {
+                        if let Ok(payload) = serde_json::from_str::<Value>(payload_str) {
+                            let _session_guard = queues.session_lock(&tenant.id, sid);
+                            let _g = _session_guard.lock().await;
+                            return submit_or_reconcile_payload(
+                                db, cfg, &tenant, &kageha, &thread, &req, &lease, &payload,
+                            )
+                            .await;
+                        }
+                    }
+                }
+                // Cannot safely prove non-admission: keep open/uncertain with backoff and never duplicate blindly.
+                let backoff = (5_000i64 * (1i64 << req.attempts.clamp(0, 5))).min(60_000);
+                if let Ok(conn) = db.lock() {
+                    let _ = db::release_inbound_request_lease(
+                        &conn,
+                        &req.id,
+                        req.lease_generation,
+                        db::now_ms() + backoff,
+                    );
+                }
+                return Ok(None);
+            }
+            RequestLookupOutcome::SessionNotFound => {
+                // Session does not exist or was erased: never auto-resubmit; mark rejected/uncertain honestly.
+                if let Ok(conn) = db.lock() {
+                    let _ = conn.execute(
+                        "UPDATE inbound_requests
+                         SET admission_state='rejected', result_status='unconfirmed',
+                             error_detail='Kageha session not found or erased during recovery',
+                             lease_owner=NULL, lease_expires_at=0, updated_at=?1
+                         WHERE id=?2 AND lease_generation=?3",
+                        params![db::now_ms(), req.id, req.lease_generation],
+                    );
+                }
+                return Ok(None);
+            }
+            RequestLookupOutcome::EndpointMissing | RequestLookupOutcome::Unavailable(_) => {
+                let backoff = (5_000i64 * (1i64 << req.attempts.clamp(0, 5))).min(60_000);
+                if let Ok(conn) = db.lock() {
+                    let _ = db::release_inbound_request_lease(
+                        &conn,
+                        &req.id,
+                        req.lease_generation,
+                        db::now_ms() + backoff,
+                    );
+                }
+                return Ok(None);
+            }
+        }
+    }
+
+    // Case 3: accepted -> poll a bounded slice and persist progress
+    poll_recovery_slice(db, cfg, &tenant, &kageha, &thread, &req, &lease).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn submit_or_reconcile_payload(
+    db: &Db,
+    cfg: &Config,
+    tenant: &Tenant,
+    kageha: &KagehaClient,
+    thread: &ThreadRow,
+    req: &InboundRequestRow,
+    lease: &RequestLease,
+    payload: &Value,
+) -> Result<Option<String>, String> {
+    {
+        let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
+        let changed = conn
+            .execute(
+                "UPDATE inbound_requests SET admission_state='submitting', attempts=attempts+1, updated_at=?1
+                 WHERE id=?2 AND lease_generation=?3",
+                params![db::now_ms(), req.id, req.lease_generation],
+            )
+            .map_err(|e| e.to_string())?;
+        if changed == 0 {
+            return Ok(None);
+        }
+    }
+    match kageha.send_chat_payload(payload).await {
+        SendChatOutcome::Accepted {
+            turn_id,
+            after_sequence,
+            answer,
+            ..
+        } => {
+            let after = after_sequence.unwrap_or(req.last_event_seq);
+            if let Ok(conn) = db.lock() {
+                let _ = conn.execute(
+                    "UPDATE inbound_requests
+                     SET admission_state='accepted', turn_id=COALESCE(?1, turn_id),
+                         last_event_seq=MAX(last_event_seq, ?2), error_detail=NULL, updated_at=?3
+                     WHERE id=?4 AND lease_generation=?5",
+                    params![turn_id.as_deref(), after, db::now_ms(), req.id, req.lease_generation],
+                );
+            }
+            if let Some(ans) = answer {
+                let reply = finish_turn(
+                    db,
+                    cfg,
+                    tenant,
+                    kageha,
+                    thread,
+                    Some(lease),
+                    after,
+                    "verified",
+                    &ans,
+                    &[],
+                )
+                .await?;
+                return Ok(Some(reply));
+            }
+            let mut next_req = req.clone();
+            next_req.turn_id = turn_id;
+            next_req.last_event_seq = after;
+            poll_recovery_slice(db, cfg, tenant, kageha, thread, &next_req, lease).await
+        }
+        SendChatOutcome::Conflict { code, message, .. }
+            if matches!(code.as_str(), "admission_in_progress" | "session_busy") =>
+        {
+            if let Ok(conn) = db.lock() {
+                let _ = db::release_inbound_request_lease(
+                    &conn,
+                    &req.id,
+                    req.lease_generation,
+                    db::now_ms() + 3_000,
+                );
+            }
+            let _ = message;
+            Ok(None)
+        }
+        SendChatOutcome::Conflict { message, .. } => {
+            if let Ok(conn) = db.lock() {
+                let _ = conn.execute(
+                    "UPDATE inbound_requests
+                     SET admission_state='rejected', result_status='rejected', error_detail=?1,
+                         lease_owner=NULL, lease_expires_at=0, updated_at=?2
+                     WHERE id=?3 AND lease_generation=?4",
+                    params![message, db::now_ms(), req.id, req.lease_generation],
+                );
+            }
+            Ok(None)
+        }
+        SendChatOutcome::TransportError(err) | SendChatOutcome::HttpError { message: err, .. } => {
+            if let Ok(conn) = db.lock() {
+                let _ = conn.execute(
+                    "UPDATE inbound_requests
+                     SET admission_state='uncertain', error_detail=?1,
+                         lease_owner=NULL, lease_expires_at=0, next_check_at=?2, updated_at=?3
+                     WHERE id=?4 AND lease_generation=?5",
+                    params![err, db::now_ms() + 5_000, db::now_ms(), req.id, req.lease_generation],
+                );
+            }
+            Ok(None)
+        }
+    }
+}
+
+async fn poll_recovery_slice(
+    db: &Db,
+    cfg: &Config,
+    tenant: &Tenant,
+    kageha: &KagehaClient,
+    thread: &ThreadRow,
+    req: &InboundRequestRow,
+    lease: &RequestLease,
+) -> Result<Option<String>, String> {
+    let start_seq = req.last_event_seq.max(thread.last_event_seq);
+    match poll_with_budget(
+        db,
+        cfg,
+        tenant,
+        kageha,
+        thread,
+        Some(lease),
+        req.turn_id.as_deref(),
+        start_seq,
+        RECOVERY_SLICE_SECS,
+    )
+    .await
+    {
+        Ok(PollOutcome::Settled(reply)) => Ok(Some(reply)),
+        Ok(PollOutcome::TimedOut(last_seq)) => {
+            if let Ok(conn) = db.lock() {
+                let _ = conn.execute(
+                    "UPDATE inbound_requests
+                     SET last_event_seq=MAX(last_event_seq, ?1), lease_owner=NULL,
+                         lease_expires_at=0, next_check_at=?2, updated_at=?3
+                     WHERE id=?4 AND lease_generation=?5",
+                    params![
+                        last_seq,
+                        db::now_ms() + 2_000,
+                        db::now_ms(),
+                        req.id,
+                        req.lease_generation
+                    ],
+                );
+                let _ = conn.execute(
+                    "UPDATE threads SET last_event_seq=MAX(last_event_seq, ?1) WHERE id=?2",
+                    params![last_seq, thread.id],
+                );
+            }
+            Ok(None)
+        }
+        Err(e) => {
+            if let Ok(conn) = db.lock() {
+                let _ = conn.execute(
+                    "UPDATE inbound_requests
+                     SET error_detail=?1, lease_owner=NULL, lease_expires_at=0,
+                         next_check_at=?2, updated_at=?3
+                     WHERE id=?4 AND lease_generation=?5",
+                    params![e, db::now_ms() + 5_000, db::now_ms(), req.id, req.lease_generation],
+                );
+            }
+            Ok(None)
+        }
+    }
 }
 
 pub fn desk_link(

@@ -1,4 +1,4 @@
-use crate::db::{map_outbox, now_ms, OutboxRow, Tenant};
+use crate::db::{map_outbox, now_ms, OutboxRow, Tenant, OUTBOX_SELECT_COLS};
 use jiff::tz::TimeZone;
 use jiff::Timestamp;
 use rusqlite::{params, Connection};
@@ -8,6 +8,26 @@ use serde_json::Value;
 pub const ONE_HOUR_MS: i64 = 60 * 60 * 1000;
 pub const STALE_REMINDER_MS: i64 = 2 * 60 * 60 * 1000; // >2h overdue => honest missed notice
 pub const EXPIRED_PROACTIVE_MS: i64 = 24 * 60 * 60 * 1000; // >24h overdue => suppress
+
+/// Maps the authoritative `delivery_state` to the legacy `outbox.status` column via one helper.
+pub fn legacy_status_for(delivery_state: &str) -> &'static str {
+    match delivery_state {
+        "queued" => "queued",
+        "sending" => "claimed",
+        "accepted" | "delivered" => "sent",
+        "unconfirmed" => "unconfirmed",
+        "suppressed" => "suppressed",
+        "failed" => "failed",
+        _ => "queued",
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DeliveryMeta<'a> {
+    pub result_ref: Option<&'a str>,
+    pub part_index: i64,
+    pub notification_created_at: Option<i64>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -148,6 +168,15 @@ pub fn enqueue_gated(
     req: &OutboundRequest<'_>,
     now_millis: i64,
 ) -> rusqlite::Result<Option<OutboxRow>> {
+    enqueue_gated_with_meta(conn, req, &DeliveryMeta::default(), now_millis)
+}
+
+pub fn enqueue_gated_with_meta(
+    conn: &Connection,
+    req: &OutboundRequest<'_>,
+    meta: &DeliveryMeta<'_>,
+    now_millis: i64,
+) -> rusqlite::Result<Option<OutboxRow>> {
     // Deduplicate before inserting
     if let Some(key) = req.dedupe_key {
         let exists: bool = conn.query_row(
@@ -170,7 +199,7 @@ pub fn enqueue_gated(
         now_millis,
     )?;
 
-    let (status, suppression_reason, next_attempt_at) = match decision {
+    let (delivery_state, suppression_reason, next_attempt_at) = match decision {
         GateDecision::Allow => ("queued", None, now_millis),
         GateDecision::Defer {
             next_attempt_at,
@@ -178,12 +207,17 @@ pub fn enqueue_gated(
         } => ("queued", Some(reason), next_attempt_at),
         GateDecision::Suppress { reason } => ("suppressed", Some(reason), now_millis),
     };
+    let status = legacy_status_for(delivery_state);
 
     let id = format!("out_{}", uuid::Uuid::new_v4().simple());
+    let provider_request_key = format!("yori-{id}");
     let media_json = serde_json::to_string(req.media).unwrap_or_else(|_| "[]".into());
     conn.execute(
-        "INSERT INTO outbox(id, tenant_id, channel_id, peer_id, thread_id, category, dedupe_key, body, media_json, status, suppression_reason, attempts, next_attempt_at, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, ?12, ?13)",
+        "INSERT INTO outbox(
+            id, tenant_id, channel_id, peer_id, thread_id, category, dedupe_key, body, media_json,
+            status, suppression_reason, attempts, next_attempt_at, created_at,
+            result_ref, part_index, provider_request_key, delivery_state, source_due_at, notification_created_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
         params![
             id,
             req.tenant.id,
@@ -197,14 +231,18 @@ pub fn enqueue_gated(
             status,
             suppression_reason,
             next_attempt_at,
-            now_millis
+            now_millis,
+            meta.result_ref,
+            meta.part_index,
+            provider_request_key,
+            delivery_state,
+            req.source_due_at,
+            meta.notification_created_at,
         ],
     )?;
 
     conn.query_row(
-        "SELECT id, tenant_id, channel_id, peer_id, thread_id, category, dedupe_key, body, media_json,
-                status, suppression_reason, attempts, next_attempt_at, created_at
-         FROM outbox WHERE id=?1",
+        &format!("SELECT {OUTBOX_SELECT_COLS} FROM outbox WHERE id=?1"),
         [&id],
         map_outbox,
     )
@@ -228,26 +266,61 @@ pub fn record_proactive_dispatch(
     Ok(())
 }
 
+/// Reconciles outbox rows orphaned in `sending` (e.g., crash between provider send and receipt save).
+/// Local `desk` rows are idempotent and re-queued; external channel sends become `unconfirmed`
+/// so Yori never blindly duplicates an outbound message whose provider acceptance is unknown.
+pub fn reconcile_orphaned_sending(conn: &Connection, now: i64, stale_before: i64) -> rusqlite::Result<usize> {
+    let local_requeued = conn.execute(
+        "UPDATE outbox
+         SET delivery_state='queued', status='queued', next_attempt_at=?1
+         WHERE delivery_state='sending' AND channel_id='desk' AND next_attempt_at <= ?2 AND attempts < 5",
+        params![now, stale_before],
+    )?;
+    let external_unconfirmed = conn.execute(
+        "UPDATE outbox
+         SET delivery_state='unconfirmed', status='unconfirmed',
+             suppression_reason='interrupted_during_send'
+         WHERE delivery_state='sending' AND channel_id != 'desk' AND next_attempt_at <= ?1",
+        params![stale_before],
+    )?;
+    if external_unconfirmed > 0 {
+        let _ = conn.execute(
+            "UPDATE delivery_attempts
+             SET outcome='unconfirmed', error_detail='interrupted_during_send', finished_at=?1
+             WHERE outcome='sending' AND outbox_id IN (
+                 SELECT id FROM outbox WHERE delivery_state='unconfirmed'
+             )",
+            params![now],
+        );
+    }
+    Ok(local_requeued + external_unconfirmed)
+}
+
+#[allow(dead_code)]
 pub fn claim_due_outbox(
     conn: &Connection,
     channel_filter: Option<&str>,
     tenant_filter: Option<&str>,
     limit: usize,
 ) -> rusqlite::Result<Vec<OutboxRow>> {
-    let now = now_ms();
-    // Recover rows orphaned in `claimed` (e.g. after a crash/restart) after 5 minutes
-    let stale_before = now - 5 * 60 * 1000;
-    let _ = conn.execute(
-        "UPDATE outbox SET status='queued', next_attempt_at=?1
-         WHERE status='claimed' AND next_attempt_at <= ?2 AND attempts < 5",
-        params![now, stale_before],
-    );
+    claim_due_outbox_with_cap(conn, channel_filter, tenant_filter, limit, 3)
+}
 
-    let mut sql = String::from(
-        "SELECT id, tenant_id, channel_id, peer_id, thread_id, category, dedupe_key, body, media_json,
-                status, suppression_reason, attempts, next_attempt_at, created_at
+pub fn claim_due_outbox_with_cap(
+    conn: &Connection,
+    channel_filter: Option<&str>,
+    tenant_filter: Option<&str>,
+    limit: usize,
+    proactive_cap_per_hour: usize,
+) -> rusqlite::Result<Vec<OutboxRow>> {
+    let now = now_ms();
+    let stale_before = now - 5 * 60 * 1000;
+    let _ = reconcile_orphaned_sending(conn, now, stale_before);
+
+    let mut sql = format!(
+        "SELECT {OUTBOX_SELECT_COLS}
          FROM outbox
-         WHERE status='queued' AND next_attempt_at <= ?1",
+         WHERE delivery_state='queued' AND next_attempt_at <= ?1"
     );
     if channel_filter.is_some() {
         sql.push_str(" AND channel_id = ?2");
@@ -259,7 +332,7 @@ pub fn claim_due_outbox(
             " AND tenant_id = ?2"
         });
     }
-    sql.push_str(" ORDER BY created_at ASC LIMIT ");
+    sql.push_str(" ORDER BY created_at ASC, part_index ASC LIMIT ");
     sql.push_str(&limit.max(1).to_string());
 
     let mut stmt = conn.prepare(&sql)?;
@@ -281,13 +354,14 @@ pub fn claim_due_outbox(
     let mut claimed = Vec::new();
     let mut batch_proactive: std::collections::HashMap<(String, String), usize> =
         std::collections::HashMap::new();
-    for row in rows {
+    for mut row in rows {
         let is_proactive = matches!(row.category.as_str(), "reminder" | "event" | "digest");
         if is_proactive {
-            // Re-enforce 24h expiry, quiet hours, and rolling hourly cap at dispatch time
-            if now - row.created_at > EXPIRED_PROACTIVE_MS {
+            // Re-enforce 24h expiry (using source_due_at when known), quiet hours, and rolling hourly cap at dispatch time
+            let reference_time = row.source_due_at.unwrap_or(row.created_at);
+            if now - reference_time > EXPIRED_PROACTIVE_MS {
                 let _ = conn.execute(
-                    "UPDATE outbox SET status='suppressed', suppression_reason='expired_over_24h' WHERE id=?1",
+                    "UPDATE outbox SET delivery_state='suppressed', status='suppressed', suppression_reason='expired_over_24h' WHERE id=?1",
                     [&row.id],
                 );
                 continue;
@@ -304,9 +378,9 @@ pub fn claim_due_outbox(
                     count_recent_proactive(conn, &tenant.id, &row.channel_id, now).unwrap_or(0);
                 let key = (tenant.id.clone(), row.channel_id.clone());
                 let inflight = *batch_proactive.get(&key).unwrap_or(&0);
-                if sent_recent + inflight >= 3 {
+                if sent_recent + inflight >= proactive_cap_per_hour {
                     let _ = conn.execute(
-                        "UPDATE outbox SET next_attempt_at=?1, suppression_reason='proactive_cap' WHERE id=?2",
+                        "UPDATE outbox SET next_attempt_at=?1, suppression_reason='proactive_hourly_cap' WHERE id=?2",
                         params![now + 15 * 60 * 1000, row.id],
                     );
                     continue;
@@ -314,27 +388,107 @@ pub fn claim_due_outbox(
                 *batch_proactive.entry(key).or_insert(0) += 1;
             }
         }
+        let next_attempt = row.attempts + 1;
+        let req_key = row
+            .provider_request_key
+            .clone()
+            .unwrap_or_else(|| format!("yori-{}", row.id));
         conn.execute(
-            "UPDATE outbox SET status='claimed', attempts=attempts+1, next_attempt_at=?1 WHERE id=?2",
-            params![now, row.id],
+            "UPDATE outbox
+             SET delivery_state='sending', status='claimed', attempts=?1, next_attempt_at=?2, provider_request_key=?3
+             WHERE id=?4",
+            params![next_attempt, now, req_key, row.id],
         )?;
+        let attempt_id = format!("att_{}", uuid::Uuid::new_v4().simple());
+        let _ = conn.execute(
+            "INSERT INTO delivery_attempts(id, tenant_id, outbox_id, attempt_no, provider_request_key, outcome, started_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'sending', ?6)",
+            params![attempt_id, row.tenant_id, row.id, next_attempt, req_key, now],
+        );
+        row.attempts = next_attempt;
+        row.delivery_state = "sending".into();
+        row.status = "claimed".into();
+        row.provider_request_key = Some(req_key);
         claimed.push(row);
     }
     Ok(claimed)
 }
 
+#[allow(dead_code)]
 pub fn mark_sent(conn: &Connection, row: &OutboxRow) -> rusqlite::Result<()> {
+    mark_accepted(conn, row, None)
+}
+
+pub fn mark_accepted(
+    conn: &Connection,
+    row: &OutboxRow,
+    provider_receipt: Option<&str>,
+) -> rusqlite::Result<()> {
+    let now = now_ms();
+    let state = if row.channel_id == "desk" {
+        "delivered"
+    } else {
+        "accepted"
+    };
+    let confirmed_at = if state == "delivered" { Some(now) } else { None };
     conn.execute(
-        "UPDATE outbox SET status='sent', suppression_reason=NULL WHERE id=?1",
-        [&row.id],
+        "UPDATE outbox
+         SET delivery_state=?1, status=?2, suppression_reason=NULL,
+             provider_receipt=COALESCE(?3, provider_receipt),
+             sent_at=COALESCE(sent_at, ?4),
+             confirmed_at=COALESCE(confirmed_at, ?5)
+         WHERE id=?6",
+        params![
+            state,
+            legacy_status_for(state),
+            provider_receipt,
+            now,
+            confirmed_at,
+            row.id
+        ],
     )?;
+    let _ = conn.execute(
+        "UPDATE delivery_attempts
+         SET outcome=?1, provider_receipt=COALESCE(?2, provider_receipt), finished_at=?3
+         WHERE outbox_id=?4 AND outcome='sending'",
+        params![state, provider_receipt, now, row.id],
+    );
+    let _ = conn.execute(
+        "UPDATE schedule_deliveries SET delivery_state=?1 WHERE outbox_id=?2",
+        params![state, row.id],
+    );
     record_proactive_dispatch(
         conn,
         &row.tenant_id,
         &row.channel_id,
         &row.category,
-        now_ms(),
+        now,
     )?;
+    Ok(())
+}
+
+pub fn mark_unconfirmed(
+    conn: &Connection,
+    row: &OutboxRow,
+    reason: &str,
+) -> rusqlite::Result<()> {
+    let now = now_ms();
+    conn.execute(
+        "UPDATE outbox
+         SET delivery_state='unconfirmed', status='unconfirmed', suppression_reason=?1
+         WHERE id=?2",
+        params![reason, row.id],
+    )?;
+    let _ = conn.execute(
+        "UPDATE delivery_attempts
+         SET outcome='unconfirmed', error_detail=?1, finished_at=?2
+         WHERE outbox_id=?3 AND outcome='sending'",
+        params![reason, now, row.id],
+    );
+    let _ = conn.execute(
+        "UPDATE schedule_deliveries SET delivery_state='unconfirmed' WHERE outbox_id=?1",
+        params![row.id],
+    );
     Ok(())
 }
 
@@ -344,16 +498,27 @@ pub fn mark_retry_or_fail(
     attempts: i64,
     reason: &str,
 ) -> rusqlite::Result<()> {
+    let now = now_ms();
+    let _ = conn.execute(
+        "UPDATE delivery_attempts
+         SET outcome='failed', error_detail=?1, finished_at=?2
+         WHERE outbox_id=?3 AND outcome='sending'",
+        params![reason, now, id],
+    );
     if attempts >= 5 {
         conn.execute(
-            "UPDATE outbox SET status='failed', suppression_reason=?1 WHERE id=?2",
+            "UPDATE outbox SET delivery_state='failed', status='failed', suppression_reason=?1 WHERE id=?2",
             params![reason, id],
         )?;
+        let _ = conn.execute(
+            "UPDATE schedule_deliveries SET delivery_state='failed' WHERE outbox_id=?1",
+            params![id],
+        );
     } else {
         let backoff_ms = 5_000 * (1i64 << attempts.min(5));
         conn.execute(
-            "UPDATE outbox SET status='queued', suppression_reason=?1, next_attempt_at=?2 WHERE id=?3",
-            params![reason, now_ms() + backoff_ms, id],
+            "UPDATE outbox SET delivery_state='queued', status='queued', suppression_reason=?1, next_attempt_at=?2 WHERE id=?3",
+            params![reason, now + backoff_ms, id],
         )?;
     }
     Ok(())

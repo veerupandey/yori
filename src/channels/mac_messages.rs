@@ -19,26 +19,68 @@ pub fn spawn_local_watcher(db: Db, cfg: Arc<Config>, queues: Arc<ChannelQueues>)
             return;
         };
         let chat_db_path = PathBuf::from(home).join("Library/Messages/chat.db");
-        let mut last_rowid = match read_max_rowid(&chat_db_path) {
-            Ok(id) => id,
-            Err(e) => {
-                eprintln!(
-                    "Mac Messages local watcher inactive (grant Full Disk Access to read chat.db): {e}"
-                );
-                return;
-            }
+        let saved_rowid = db
+            .lock()
+            .ok()
+            .and_then(|conn| {
+                crate::db::get_channel_cursor(&conn, DEFAULT_TENANT, "mac_imessage", "local")
+                    .ok()
+                    .flatten()
+            });
+        let mut last_rowid = match saved_rowid {
+            Some(id) if id > 0 => id,
+            _ => match read_max_rowid(&chat_db_path) {
+                Ok(id) => {
+                    if let Ok(conn) = db.lock() {
+                        let _ = crate::db::set_channel_cursor(
+                            &conn,
+                            DEFAULT_TENANT,
+                            "mac_imessage",
+                            "local",
+                            id,
+                        );
+                    }
+                    id
+                }
+                Err(e) => {
+                    eprintln!(
+                        "Mac Messages local watcher inactive (grant Full Disk Access to read chat.db): {e}"
+                    );
+                    return;
+                }
+            },
         };
         eprintln!("Mac Messages local watcher active (starting at Messages ROWID {last_rowid})");
         loop {
             if let Ok(rows) = read_new_messages(&chat_db_path, last_rowid) {
                 for row in rows {
-                    last_rowid = last_rowid.max(row.rowid);
+                    let next_rowid = last_rowid.max(row.rowid);
                     if let Some(ref allowed) = cfg.mac_allowed_handle {
                         if row.handle != *allowed {
+                            if let Ok(conn) = db.lock() {
+                                let _ = crate::db::set_channel_cursor(
+                                    &conn,
+                                    DEFAULT_TENANT,
+                                    "mac_imessage",
+                                    "local",
+                                    next_rowid,
+                                );
+                            }
+                            last_rowid = next_rowid;
                             continue;
                         }
                     }
                     if row.text.trim().is_empty() {
+                        if let Ok(conn) = db.lock() {
+                            let _ = crate::db::set_channel_cursor(
+                                &conn,
+                                DEFAULT_TENANT,
+                                "mac_imessage",
+                                "local",
+                                next_rowid,
+                            );
+                        }
+                        last_rowid = next_rowid;
                         continue;
                     }
                     let msg = InboundMessage {
@@ -51,14 +93,53 @@ pub fn spawn_local_watcher(db: Db, cfg: Arc<Config>, queues: Arc<ChannelQueues>)
                         media: vec![],
                         received_at: now_ms(),
                     };
-                    let db_c = db.clone();
-                    let cfg_c = cfg.clone();
-                    let q_c = queues.clone();
-                    tokio::spawn(async move {
-                        if let Err(e) = router::handle_inbound(db_c, cfg_c, q_c, msg).await {
-                            eprintln!("Mac Messages inbound error: {e}");
+                    // Durably persist intake BEFORE advancing ROWID cursor; halt on error so
+                    // contiguous updates are never skipped.
+                    let intake = match db.lock() {
+                        Ok(conn) => crate::db::record_inbound_request(
+                            &conn,
+                            &msg.tenant_id,
+                            &msg.channel_id,
+                            "local",
+                            &msg.peer_id,
+                            msg.external_msg_id.as_deref(),
+                            &msg.text,
+                            &msg.media,
+                            msg.reply_to_external_id.as_deref(),
+                            msg.received_at,
+                        ),
+                        Err(_) => break,
+                    };
+                    let Ok(outcome) = intake else {
+                        eprintln!("Mac Messages durable intake failed; halting cursor advance");
+                        break;
+                    };
+                    if let Ok(conn) = db.lock() {
+                        if crate::db::set_channel_cursor(
+                            &conn,
+                            DEFAULT_TENANT,
+                            "mac_imessage",
+                            "local",
+                            next_rowid,
+                        )
+                        .is_err()
+                        {
+                            break;
                         }
-                    });
+                    }
+                    last_rowid = next_rowid;
+                    if let crate::db::IntakeOutcome::Created(req_row) = outcome {
+                        let db_c = db.clone();
+                        let cfg_c = cfg.clone();
+                        let q_c = queues.clone();
+                        tokio::spawn(async move {
+                            if let Err(e) =
+                                router::handle_durable_inbound(db_c, cfg_c, q_c, req_row, msg).await
+                            {
+                                eprintln!("Mac Messages inbound error: {e}");
+                            }
+                        });
+                    }
                 }
             }
             tokio::time::sleep(Duration::from_secs(2)).await;

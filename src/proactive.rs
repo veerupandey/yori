@@ -2,7 +2,7 @@ use crate::config::Config;
 use crate::db::{self, Db, EventFollowRow, ReminderRow, Tenant};
 use crate::kageha::KagehaClient;
 use crate::outbound_gate::{
-    self, MessageCategory, OutboundRequest, EXPIRED_PROACTIVE_MS, STALE_REMINDER_MS,
+    self, DeliveryMeta, MessageCategory, OutboundRequest, EXPIRED_PROACTIVE_MS, STALE_REMINDER_MS,
 };
 use crate::router::format_local_time;
 use jiff::civil::DateTime;
@@ -481,6 +481,161 @@ fn primary_peer(conn: &Connection, tenant: &Tenant) -> rusqlite::Result<Option<(
     Ok(None)
 }
 
+/// Converts a documented epoch timestamp (seconds or milliseconds) to epoch milliseconds once.
+/// Kageha schedule/notification timestamps are epoch seconds; values below 1e11 are treated as seconds.
+pub fn normalize_epoch_ms(raw: i64, unit_hint: Option<&str>) -> i64 {
+    if raw <= 0 {
+        return raw;
+    }
+    match unit_hint {
+        Some("seconds") if raw < 100_000_000_000 => raw.saturating_mul(1000),
+        Some("milliseconds") => raw,
+        _ => {
+            if raw < 100_000_000_000 {
+                raw.saturating_mul(1000)
+            } else {
+                raw
+            }
+        }
+    }
+}
+
+fn origin_peer_for_session(
+    conn: &Connection,
+    tenant_id: &str,
+    origin_session_id: Option<&str>,
+) -> rusqlite::Result<Option<(String, String, Option<String>)>> {
+    let Some(sid) = origin_session_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let mut stmt = conn.prepare(
+        "SELECT channel_id, peer_id, id FROM threads
+         WHERE tenant_id=?1 AND kageha_session_id=?2
+         ORDER BY updated_at DESC LIMIT 1",
+    )?;
+    let mut rows = stmt.query(params![tenant_id, sid])?;
+    if let Some(row) = rows.next()? {
+        return Ok(Some((row.get(0)?, row.get(1)?, Some(row.get(2)?))));
+    }
+    Ok(None)
+}
+
+pub fn ingest_kageha_notifications(
+    conn: &mut Connection,
+    cfg: &Config,
+    tenant: &Tenant,
+    items: &[serde_json::Value],
+    unit_hint: Option<&str>,
+    now: i64,
+) -> rusqlite::Result<Vec<String>> {
+    let mut to_mark_read = Vec::new();
+    let fallback_peer = primary_peer(conn, tenant)?;
+    for item in items {
+        if item["read"].as_bool() == Some(true) || item["read_at"].is_i64() {
+            continue;
+        }
+        let nid = item["id"].as_str().unwrap_or("");
+        let summary = item["summary"]
+            .as_str()
+            .or_else(|| item["body"].as_str())
+            .or_else(|| item["message"].as_str())
+            .unwrap_or("")
+            .trim();
+        if nid.is_empty() || summary.is_empty() {
+            continue;
+        }
+        let origin_sid = item["origin_session_id"].as_str();
+        let target = origin_peer_for_session(conn, &tenant.id, origin_sid)?
+            .or_else(|| fallback_peer.clone().map(|(c, p)| (c, p, None)));
+        let Some((channel_id, peer_id, thread_id)) = target else {
+            continue;
+        };
+
+        let notif_created_at = item["created_at"]
+            .as_i64()
+            .map(|t| normalize_epoch_ms(t, unit_hint));
+        let due_at = item["due_at"]
+            .as_i64()
+            .map(|t| normalize_epoch_ms(t, unit_hint))
+            .or_else(|| {
+                item["scheduled_for"]
+                    .as_i64()
+                    .map(|t| normalize_epoch_ms(t, unit_hint))
+            })
+            .or(notif_created_at)
+            .unwrap_or(now);
+
+        let tx = conn.transaction()?;
+        let already: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM schedule_deliveries WHERE tenant_id=?1 AND schedule_id=?2 AND due_at=?3)",
+                params![tenant.id, nid, due_at],
+                |r| r.get(0),
+            )
+            .unwrap_or(true);
+        if already {
+            tx.commit()?;
+            to_mark_read.push(nid.to_string());
+            continue;
+        }
+        let title = item["title"]
+            .as_str()
+            .or_else(|| item["job_name"].as_str())
+            .unwrap_or("Scheduled check");
+        let kind = item["kind"].as_str().unwrap_or("schedule_run");
+        let category = if kind.eq_ignore_ascii_case("reminder") {
+            MessageCategory::Reminder
+        } else {
+            MessageCategory::Digest
+        };
+        let overdue = now - due_at;
+        let body = if category == MessageCategory::Reminder && overdue > STALE_REMINDER_MS {
+            format!(
+                "Missed reminder (was due {}): {}\n{}",
+                format_local_time(due_at, &tenant.timezone),
+                title,
+                summary
+            )
+        } else {
+            format!("{title}:\n{summary}")
+        };
+        let dedupe = format!("notif:{}:{}:{}:{}:part:0", tenant.id, nid, channel_id, peer_id);
+        let enqueued = outbound_gate::enqueue_gated_with_meta(
+            &tx,
+            &OutboundRequest {
+                tenant,
+                channel_id: &channel_id,
+                peer_id: &peer_id,
+                thread_id: thread_id.as_deref(),
+                category,
+                dedupe_key: Some(&dedupe),
+                body: &body,
+                media: &[],
+                source_due_at: Some(due_at),
+                proactive_cap_per_hour: cfg.proactive_cap_per_hour,
+            },
+            &DeliveryMeta {
+                result_ref: Some(nid),
+                part_index: 0,
+                notification_created_at: notif_created_at,
+            },
+            now,
+        )?;
+        let (outbox_id, delivery_state) = match enqueued {
+            Some(row) => (Some(row.id), row.delivery_state),
+            None => (None, "deduped".into()),
+        };
+        tx.execute(
+            "INSERT OR IGNORE INTO schedule_deliveries(tenant_id, schedule_id, due_at, delivered_at, outbox_id, delivery_state)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![tenant.id, nid, due_at, now, outbox_id, delivery_state],
+        )?;
+        tx.commit()?;
+        to_mark_read.push(nid.to_string());
+    }
+    Ok(to_mark_read)
+}
+
 async fn poll_kageha_schedules(db: &Db, cfg: &Config) {
     let tenants = match db.lock() {
         Ok(conn) => db::list_tenants(&conn).unwrap_or_default(),
@@ -488,6 +643,11 @@ async fn poll_kageha_schedules(db: &Db, cfg: &Config) {
     };
     for tenant in tenants {
         let client = KagehaClient::new(&tenant.kageha_url, &tenant.kageha_token);
+        let unit_hint = client
+            .capabilities()
+            .await
+            .ok()
+            .and_then(|c| c.schedule_time_unit);
         let Ok(resp) = client.list_notifications().await else {
             continue;
         };
@@ -498,73 +658,20 @@ async fn poll_kageha_schedules(db: &Db, cfg: &Config) {
         else {
             continue;
         };
-        let mut to_mark_read: Vec<String> = Vec::new();
-        {
-            let Ok(conn) = db.lock() else {
+        let to_mark_read = {
+            let Ok(mut conn) = db.lock() else {
                 continue;
             };
-            let Ok(Some((channel_id, peer_id))) = primary_peer(&conn, &tenant) else {
-                continue;
-            };
-            let now = db::now_ms();
-            for item in items {
-                if item["read"].as_bool() == Some(true) || item["read_at"].is_i64() {
-                    continue;
-                }
-                let nid = item["id"].as_str().unwrap_or("");
-                let summary = item["summary"]
-                    .as_str()
-                    .or_else(|| item["body"].as_str())
-                    .or_else(|| item["message"].as_str())
-                    .unwrap_or("")
-                    .trim();
-                if nid.is_empty() || summary.is_empty() {
-                    continue;
-                }
-                let due_at = item["created_at"]
-                    .as_i64()
-                    .or_else(|| item["scheduled_for"].as_i64())
-                    .unwrap_or(now);
-                let already: bool = conn
-                    .query_row(
-                        "SELECT EXISTS(SELECT 1 FROM schedule_deliveries WHERE tenant_id=?1 AND schedule_id=?2 AND due_at=?3)",
-                        params![tenant.id, nid, due_at],
-                        |r| r.get(0),
-                    )
-                    .unwrap_or(true);
-                if already {
-                    continue;
-                }
-                let title = item["title"]
-                    .as_str()
-                    .or_else(|| item["job_name"].as_str())
-                    .unwrap_or("Scheduled check");
-                let body = format!("{title}:\n{summary}");
-                let dedupe = format!("notif:{}:{}:{}", tenant.id, nid, due_at);
-                let _ = outbound_gate::enqueue_gated(
-                    &conn,
-                    &OutboundRequest {
-                        tenant: &tenant,
-                        channel_id: &channel_id,
-                        peer_id: &peer_id,
-                        thread_id: None,
-                        category: MessageCategory::Digest,
-                        dedupe_key: Some(&dedupe),
-                        body: &body,
-                        media: &[],
-                        source_due_at: Some(due_at),
-                        proactive_cap_per_hour: cfg.proactive_cap_per_hour,
-                    },
-                    now,
-                );
-                let _ = conn.execute(
-                    "INSERT OR IGNORE INTO schedule_deliveries(tenant_id, schedule_id, due_at, delivered_at)
-                     VALUES (?1, ?2, ?3, ?4)",
-                    params![tenant.id, nid, due_at, now],
-                );
-                to_mark_read.push(nid.to_string());
-            }
-        }
+            ingest_kageha_notifications(
+                &mut conn,
+                cfg,
+                &tenant,
+                items,
+                unit_hint.as_deref(),
+                db::now_ms(),
+            )
+            .unwrap_or_default()
+        };
         for nid in to_mark_read {
             let _ = client.mark_notification_read(&nid).await;
         }

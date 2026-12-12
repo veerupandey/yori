@@ -24,6 +24,63 @@ pub struct InboundMessage {
     pub received_at: i64,
 }
 
+#[derive(Debug, Clone)]
+pub enum ChannelSendError {
+    /// Proven non-acceptance before send or explicit rate-limit (429): safe to retry with backoff.
+    Retryable(String),
+    /// Request may already have been accepted (e.g., timeout after send, 5xx gateway error):
+    /// mark `unconfirmed` and NEVER blindly send a duplicate.
+    Uncertain(String),
+    /// Proven permanent rejection (config missing, 4xx bad request/auth): fail without retrying.
+    Permanent(String),
+}
+
+impl ChannelSendError {
+    pub fn into_message(self) -> String {
+        match self {
+            Self::Retryable(m) | Self::Uncertain(m) | Self::Permanent(m) => m,
+        }
+    }
+}
+
+pub fn classify_reqwest_error(prefix: &str, err: reqwest::Error) -> ChannelSendError {
+    let msg = format!("{prefix}: {err}");
+    if err.is_connect() {
+        ChannelSendError::Retryable(msg)
+    } else {
+        ChannelSendError::Uncertain(msg)
+    }
+}
+
+pub fn classify_http_status(prefix: &str, status: u16, body: &str) -> ChannelSendError {
+    let msg = format!("{prefix} HTTP {status}: {body}");
+    if status == 429 {
+        ChannelSendError::Retryable(msg)
+    } else if (400..500).contains(&status) {
+        ChannelSendError::Permanent(msg)
+    } else {
+        ChannelSendError::Uncertain(msg)
+    }
+}
+
+enum DispatchOutcome {
+    Accepted(Option<String>),
+    Unconfirmed(String),
+    Retryable(String),
+    Permanent(String),
+}
+
+impl From<Result<Option<String>, ChannelSendError>> for DispatchOutcome {
+    fn from(res: Result<Option<String>, ChannelSendError>) -> Self {
+        match res {
+            Ok(receipt) => Self::Accepted(receipt),
+            Err(ChannelSendError::Retryable(e)) => Self::Retryable(e),
+            Err(ChannelSendError::Uncertain(e)) => Self::Unconfirmed(e),
+            Err(ChannelSendError::Permanent(e)) => Self::Permanent(e),
+        }
+    }
+}
+
 /// Background worker that claims due outbox rows and dispatches them through the appropriate channel adapter.
 /// Note: `mac_imessage` rows are left queued for `yori mac-bridge` (or sent directly on macOS if `YORI_MAC_LOCAL_SEND=1`).
 pub fn spawn_outbox_dispatcher(db: Db, cfg: Arc<Config>) {
@@ -37,16 +94,33 @@ pub fn spawn_outbox_dispatcher(db: Db, cfg: Arc<Config>) {
                 .map(|v| matches!(v.as_str(), "1" | "true"))
                 .unwrap_or(false);
 
+        // On startup, any outbox row left in `sending` belonged to a crashed process:
+        // re-queue local desk rows and mark external channel sends `unconfirmed` instead of blindly duplicating.
+        if let Ok(conn) = db.lock() {
+            let now = crate::db::now_ms();
+            let _ = outbound_gate::reconcile_orphaned_sending(&conn, now, now);
+        }
+
         loop {
             let batch = {
                 if let Ok(conn) = db.lock() {
-                    let rows =
-                        outbound_gate::claim_due_outbox(&conn, None, None, 20).unwrap_or_default();
+                    let rows = outbound_gate::claim_due_outbox_with_cap(
+                        &conn,
+                        None,
+                        None,
+                        20,
+                        cfg.proactive_cap_per_hour,
+                    )
+                    .unwrap_or_default();
                     let mut active = Vec::new();
                     for row in rows {
                         if row.channel_id == "mac_imessage" && !local_mac_send {
                             let _ = conn.execute(
-                                "UPDATE outbox SET status='queued', attempts=MAX(0, attempts-1) WHERE id=?1",
+                                "UPDATE outbox SET delivery_state='queued', status='queued', attempts=MAX(0, attempts-1) WHERE id=?1",
+                                [&row.id],
+                            );
+                            let _ = conn.execute(
+                                "DELETE FROM delivery_attempts WHERE outbox_id=?1 AND outcome='sending'",
                                 [&row.id],
                             );
                         } else {
@@ -60,11 +134,12 @@ pub fn spawn_outbox_dispatcher(db: Db, cfg: Arc<Config>) {
             };
 
             for row in batch {
-                let res = dispatch_one(&http, &db, &cfg, &row).await;
+                let outcome = dispatch_one(&http, &db, &cfg, &row).await;
                 if let Ok(conn) = db.lock() {
-                    match res {
-                        Ok(ext_id) => {
-                            let _ = outbound_gate::mark_sent(&conn, &row);
+                    match outcome {
+                        DispatchOutcome::Accepted(ext_id) => {
+                            let _ =
+                                outbound_gate::mark_accepted(&conn, &row, ext_id.as_deref());
                             if let (Some(eid), Some(tid)) = (ext_id, row.thread_id.as_deref()) {
                                 let _ = conn.execute(
                                     "UPDATE messages SET external_msg_id=?1
@@ -78,9 +153,16 @@ pub fn spawn_outbox_dispatcher(db: Db, cfg: Arc<Config>) {
                                 );
                             }
                         }
-                        Err(err) => {
+                        DispatchOutcome::Unconfirmed(reason) => {
                             eprintln!(
-                                "Outbox dispatch failed ({} / {}): {}",
+                                "Outbox dispatch unconfirmed ({} / {}): {}",
+                                row.channel_id, row.id, reason
+                            );
+                            let _ = outbound_gate::mark_unconfirmed(&conn, &row, &reason);
+                        }
+                        DispatchOutcome::Retryable(err) => {
+                            eprintln!(
+                                "Outbox dispatch retryable failure ({} / {}): {}",
                                 row.channel_id, row.id, err
                             );
                             let _ = outbound_gate::mark_retry_or_fail(
@@ -89,6 +171,13 @@ pub fn spawn_outbox_dispatcher(db: Db, cfg: Arc<Config>) {
                                 row.attempts,
                                 &err,
                             );
+                        }
+                        DispatchOutcome::Permanent(err) => {
+                            eprintln!(
+                                "Outbox dispatch permanent failure ({} / {}): {}",
+                                row.channel_id, row.id, err
+                            );
+                            let _ = outbound_gate::mark_retry_or_fail(&conn, &row.id, 5, &err);
                         }
                     }
                 }
@@ -104,32 +193,48 @@ async fn dispatch_one(
     db: &Db,
     cfg: &Config,
     row: &OutboxRow,
-) -> Result<Option<String>, String> {
+) -> DispatchOutcome {
     let media: Vec<Value> = serde_json::from_str(&row.media_json).unwrap_or_default();
     match row.channel_id.as_str() {
-        "telegram" => telegram::send(http, &cfg.telegram, &row.peer_id, &row.body, &media)
-            .await
-            .map(|()| None),
+        "telegram" => {
+            telegram::send(http, &cfg.telegram, &row.peer_id, &row.body, &media)
+                .await
+                .into()
+        }
         "linq" => {
             let linq_cfg = db
                 .lock()
                 .map(|conn| crate::db::resolve_linq_config(&conn, &row.tenant_id, &cfg.linq).0)
                 .unwrap_or_else(|_| cfg.linq.clone());
-            linq::send(http, &linq_cfg, &row.peer_id, &row.body, &media).await
+            linq::send(http, &linq_cfg, &row.peer_id, &row.body, &media)
+                .await
+                .into()
         }
-        "twilio_sms" => twilio::send(http, &cfg.twilio, false, &row.peer_id, &row.body, &media)
-            .await
-            .map(|()| None),
-        "twilio_whatsapp" => twilio::send(http, &cfg.twilio, true, &row.peer_id, &row.body, &media)
-            .await
-            .map(|()| None),
-        "twilio_voice" => Ok(None), // Voice replies are spoken directly in the TwiML HTTP response
-        "whatsapp_qr" => whatsapp_qr::send(http, &cfg.whatsapp_qr, &row.peer_id, &row.body, &media)
-            .await
-            .map(|()| None),
-        "mac_imessage" => mac_messages::send_local_applescript(&row.peer_id, &row.body, &media)
-            .await
-            .map(|()| None),
+        "twilio_sms" => {
+            twilio::send(http, &cfg.twilio, false, &row.peer_id, &row.body, &media)
+                .await
+                .into()
+        }
+        "twilio_whatsapp" => {
+            twilio::send(http, &cfg.twilio, true, &row.peer_id, &row.body, &media)
+                .await
+                .into()
+        }
+        // Delayed voice outbox rows cannot claim carrier delivery without a voice gateway receipt.
+        "twilio_voice" => DispatchOutcome::Unconfirmed(
+            "voice_outbox_requires_verified_messaging_or_carrier_receipt".into(),
+        ),
+        "whatsapp_qr" => {
+            whatsapp_qr::send(http, &cfg.whatsapp_qr, &row.peer_id, &row.body, &media)
+                .await
+                .into()
+        }
+        "mac_imessage" => {
+            match mac_messages::send_local_applescript(&row.peer_id, &row.body, &media).await {
+                Ok(()) => DispatchOutcome::Accepted(None),
+                Err(e) => DispatchOutcome::Unconfirmed(e),
+            }
+        }
         "desk" => {
             // Record proactive alerts (reminders, events, digests) into `messages` so Owner Desk displays them.
             if matches!(row.category.as_str(), "reminder" | "event" | "digest") {
@@ -154,8 +259,8 @@ async fn dispatch_one(
                     }
                 }
             }
-            Ok(None)
+            DispatchOutcome::Accepted(None)
         }
-        other => Err(format!("Unsupported channel adapter: {other}")),
+        other => DispatchOutcome::Permanent(format!("Unsupported channel adapter: {other}")),
     }
 }

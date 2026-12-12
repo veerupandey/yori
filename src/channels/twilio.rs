@@ -65,23 +65,29 @@ pub async fn send(
     peer_id: &str,
     body: &str,
     media: &[Value],
-) -> Result<(), String> {
-    let sid = cfg
-        .account_sid
-        .as_deref()
-        .ok_or_else(|| "TWILIO_ACCOUNT_SID is not configured".to_string())?;
-    let auth = cfg
-        .auth_token
-        .as_deref()
-        .ok_or_else(|| "TWILIO_AUTH_TOKEN is not configured".to_string())?;
+) -> Result<Option<String>, crate::channels::ChannelSendError> {
+    let sid = cfg.account_sid.as_deref().ok_or_else(|| {
+        crate::channels::ChannelSendError::Permanent(
+            "TWILIO_ACCOUNT_SID is not configured".to_string(),
+        )
+    })?;
+    let auth = cfg.auth_token.as_deref().ok_or_else(|| {
+        crate::channels::ChannelSendError::Permanent(
+            "TWILIO_AUTH_TOKEN is not configured".to_string(),
+        )
+    })?;
     let from = if whatsapp {
-        cfg.whatsapp_from
-            .as_deref()
-            .ok_or_else(|| "TWILIO_WHATSAPP_FROM is not configured".to_string())?
+        cfg.whatsapp_from.as_deref().ok_or_else(|| {
+            crate::channels::ChannelSendError::Permanent(
+                "TWILIO_WHATSAPP_FROM is not configured".to_string(),
+            )
+        })?
     } else {
-        cfg.sms_from
-            .as_deref()
-            .ok_or_else(|| "TWILIO_SMS_FROM is not configured".to_string())?
+        cfg.sms_from.as_deref().ok_or_else(|| {
+            crate::channels::ChannelSendError::Permanent(
+                "TWILIO_SMS_FROM is not configured".to_string(),
+            )
+        })?
     };
 
     let to = if whatsapp && !peer_id.starts_with("whatsapp:") {
@@ -110,12 +116,18 @@ pub async fn send(
         .form(&form)
         .send()
         .await
-        .map_err(|e| format!("Twilio send error: {e}"))?;
+        .map_err(|e| crate::channels::classify_reqwest_error("Twilio send", e))?;
     if !res.status().is_success() {
+        let code = res.status().as_u16();
         let txt = res.text().await.unwrap_or_default();
-        return Err(format!("Twilio HTTP error: {txt}"));
+        return Err(crate::channels::classify_http_status("Twilio", code, &txt));
     }
-    Ok(())
+    let receipt = res
+        .json::<Value>()
+        .await
+        .ok()
+        .and_then(|v| v["sid"].as_str().map(str::to_string));
+    Ok(receipt)
 }
 
 pub fn voice_twiml(spoken: &str, gather_action: Option<&str>) -> String {

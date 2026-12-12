@@ -185,24 +185,46 @@ pub async fn bridge_inbound(
         media: body["media"].as_array().cloned().unwrap_or_default(),
         received_at: db::now_ms(),
     };
-    let db = st.db.clone();
-    let cfg = st.cfg.clone();
-    let queues = st.queues.clone();
-    let events = st.events.clone();
-    let tid = msg.tenant_id.clone();
-    tokio::spawn(async move {
-        let _ = events.send(crate::api::DeskEvent {
-            tenant_id: tid.clone(),
-            kind: "inbound",
-        });
-        if let Err(e) = router::handle_inbound(db, cfg, queues, msg).await {
-            eprintln!("Mac bridge inbound error: {e}");
+    let intake = {
+        let Ok(conn) = st.db.lock() else {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        };
+        match db::record_inbound_request(
+            &conn,
+            &msg.tenant_id,
+            &msg.channel_id,
+            "bridge",
+            &msg.peer_id,
+            msg.external_msg_id.as_deref(),
+            &msg.text,
+            &msg.media,
+            msg.reply_to_external_id.as_deref(),
+            msg.received_at,
+        ) {
+            Ok(outcome) => outcome,
+            Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
         }
-        let _ = events.send(crate::api::DeskEvent {
-            tenant_id: tid,
-            kind: "update",
+    };
+    if let db::IntakeOutcome::Created(req_row) = intake {
+        let db = st.db.clone();
+        let cfg = st.cfg.clone();
+        let queues = st.queues.clone();
+        let events = st.events.clone();
+        let tid = msg.tenant_id.clone();
+        tokio::spawn(async move {
+            let _ = events.send(crate::api::DeskEvent {
+                tenant_id: tid.clone(),
+                kind: "inbound",
+            });
+            if let Err(e) = router::handle_durable_inbound(db, cfg, queues, req_row, msg).await {
+                eprintln!("Mac bridge inbound error: {e}");
+            }
+            let _ = events.send(crate::api::DeskEvent {
+                tenant_id: tid,
+                kind: "update",
+            });
         });
-    });
+    }
     Json(json!({ "accepted": true })).into_response()
 }
 
@@ -214,8 +236,14 @@ pub async fn bridge_outbox(State(st): State<AppState>, headers: HeaderMap) -> Re
     let Ok(conn) = st.db.lock() else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
-    let rows = outbound_gate::claim_due_outbox(&conn, Some("mac_imessage"), Some(&tenant_id), 20)
-        .unwrap_or_default();
+    let rows = outbound_gate::claim_due_outbox_with_cap(
+        &conn,
+        Some("mac_imessage"),
+        Some(&tenant_id),
+        20,
+        st.cfg.proactive_cap_per_hour,
+    )
+    .unwrap_or_default();
     let items: Vec<Value> = rows
         .into_iter()
         .map(|r| {
@@ -246,14 +274,18 @@ pub async fn bridge_ack(
     let err = body["error"]
         .as_str()
         .unwrap_or("Mac bridge delivery failed");
+    let receipt = body["receipt"]
+        .as_str()
+        .or_else(|| body["external_msg_id"].as_str());
     let Ok(conn) = st.db.lock() else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
     let row = conn
         .query_row(
-            "SELECT id, tenant_id, channel_id, peer_id, thread_id, category, dedupe_key, body, media_json,
-                    status, suppression_reason, attempts, next_attempt_at, created_at
-             FROM outbox WHERE id=?1 AND tenant_id=?2",
+            &format!(
+                "SELECT {} FROM outbox WHERE id=?1 AND tenant_id=?2",
+                db::OUTBOX_SELECT_COLS
+            ),
             params![id, tenant_id],
             db::map_outbox,
         )
@@ -262,7 +294,7 @@ pub async fn bridge_ack(
         return StatusCode::NOT_FOUND.into_response();
     };
     if ok {
-        let _ = outbound_gate::mark_sent(&conn, &row);
+        let _ = outbound_gate::mark_accepted(&conn, &row, receipt);
     } else {
         let _ = outbound_gate::mark_retry_or_fail(&conn, &row.id, row.attempts, err);
     }
