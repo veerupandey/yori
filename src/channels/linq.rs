@@ -303,65 +303,38 @@ pub async fn send(
         Err((Some(code), _err))
             if (400..500).contains(&code) && code != 429 && !media_items.is_empty() =>
         {
-            eprintln!(
-                "Linq rejected media bundle (HTTP {code}); falling back to honest per-item/text delivery"
-            );
+            eprintln!("Linq rejected media bundle (HTTP {code}); falling back to honest per-item/text delivery");
+            let text_part = |s: &str| [json!({ "type": "text", "value": s })];
             if media_items.len() == 1 {
                 let failed_name = &media_items[0].0;
                 let fallback_text = if trimmed_body.is_empty() {
-                    format!(
-                        "I couldn't attach {failed_name} directly in iMessage right now — it's saved in Owner Desk -> Files."
-                    )
+                    format!("I couldn't attach {failed_name} directly in iMessage right now — it's saved in Owner Desk -> Files.")
                 } else {
-                    format!(
-                        "{body}\n\n(Couldn't attach {failed_name} directly in iMessage right now — it's saved in Owner Desk -> Files.)"
-                    )
+                    format!("{body}\n\n(Couldn't attach {failed_name} directly in iMessage right now — it's saved in Owner Desk -> Files.)")
                 };
-                return post_linq_parts(
-                    http,
-                    cfg,
-                    token,
-                    peer_id,
-                    &[json!({ "type": "text", "value": fallback_text })],
-                )
-                .await
-                .map_err(|(_, e)| e);
+                return post_linq_parts(http, cfg, token, peer_id, &text_part(&fallback_text))
+                    .await
+                    .map_err(|(_, e)| e);
             }
 
             // Multiple media items: send text first so the reply is never lost, then try each file individually.
-            let mut primary_id = None;
-            if !trimmed_body.is_empty() {
-                primary_id = post_linq_parts(
-                    http,
-                    cfg,
-                    token,
-                    peer_id,
-                    &[json!({ "type": "text", "value": body })],
-                )
-                .await
-                .map_err(|(_, e)| e)?;
-            }
+            let mut primary_id = if !trimmed_body.is_empty() {
+                post_linq_parts(http, cfg, token, peer_id, &text_part(body))
+                    .await
+                    .map_err(|(_, e)| e)?
+            } else {
+                None
+            };
             let mut failed_names = Vec::new();
             for (name, url) in &media_items {
-                match post_linq_parts(
-                    http,
-                    cfg,
-                    token,
-                    peer_id,
-                    &[json!({ "type": "media", "url": url })],
-                )
-                .await
-                {
+                match post_linq_parts(http, cfg, token, peer_id, &[json!({ "type": "media", "url": url })]).await {
                     Ok(id) => {
                         if primary_id.is_none() {
                             primary_id = id;
                         }
                     }
                     Err((_, item_err)) => {
-                        eprintln!(
-                            "Linq rejected individual media {name}: {}",
-                            item_err.into_message()
-                        );
+                        eprintln!("Linq rejected individual media {name}: {}", item_err.into_message());
                         failed_names.push(name.clone());
                     }
                 }
@@ -371,14 +344,7 @@ pub async fn send(
                     "Couldn't attach {} directly in iMessage — saved in Owner Desk -> Files.",
                     failed_names.join(", ")
                 );
-                let _ = post_linq_parts(
-                    http,
-                    cfg,
-                    token,
-                    peer_id,
-                    &[json!({ "type": "text", "value": note })],
-                )
-                .await;
+                let _ = post_linq_parts(http, cfg, token, peer_id, &text_part(&note)).await;
             }
             Ok(primary_id)
         }

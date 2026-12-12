@@ -168,46 +168,33 @@ export function copyText(text: string, label: string, onNotice: (msg: string) =>
   );
 }
 
+const CHANNEL_LABELS: Record<string, string> = {
+  linq: "iMessage",
+  mac_imessage: "Mac Messages",
+  desk: "Desk",
+  web: "Desk",
+  telegram: "Telegram",
+  twilio_sms: "SMS",
+  twilio_voice: "Voice",
+  whatsapp_qr: "WhatsApp",
+  email: "Email",
+};
+
 export function channelLabel(channelId: string): string {
-  switch (channelId) {
-    case "linq":
-      return "iMessage";
-    case "mac_imessage":
-      return "Mac Messages";
-    case "desk":
-    case "web":
-      return "Desk";
-    case "telegram":
-      return "Telegram";
-    case "twilio_sms":
-      return "SMS";
-    case "twilio_voice":
-      return "Voice";
-    case "whatsapp_qr":
-      return "WhatsApp";
-    case "email":
-      return "Email";
-    default:
-      return channelId || "Desk";
-  }
+  return CHANNEL_LABELS[channelId] || channelId || "Desk";
 }
 
+const DELIVERY_STATUSES: Record<string, { label: string; tone: "ok" | "warn" | "danger" }> = {
+  delivered: { label: "Delivered", tone: "ok" },
+  accepted: { label: "Sent", tone: "ok" },
+  held: { label: "Held (quiet hours / paused)", tone: "warn" },
+  queued: { label: "Sending", tone: "warn" },
+  sending: { label: "Sending", tone: "warn" },
+  unconfirmed: { label: "Unconfirmed", tone: "warn" },
+};
+
 export function friendlyDeliveryStatus(state: string): { label: string; tone: "ok" | "warn" | "danger" } {
-  switch (state) {
-    case "delivered":
-      return { label: "Delivered", tone: "ok" };
-    case "accepted":
-      return { label: "Sent", tone: "ok" };
-    case "held":
-      return { label: "Held (quiet hours / paused)", tone: "warn" };
-    case "queued":
-    case "sending":
-      return { label: "Sending", tone: "warn" };
-    case "unconfirmed":
-      return { label: "Unconfirmed", tone: "warn" };
-    default:
-      return { label: state || "Failed", tone: "danger" };
-  }
+  return DELIVERY_STATUSES[state] || { label: state || "Failed", tone: "danger" };
 }
 
 export function formatRelativeTime(tsMs: number): string {

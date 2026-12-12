@@ -91,6 +91,15 @@ export function ConnectionsView({
     set(k, cur.includes(item) ? (cur.length > 1 ? cur.filter((x) => x !== item) : cur) : [...cur, item]);
   };
 
+  const copyRow = (text: string, label: string, strong = false) => (
+    <div className="copybox">
+      {strong ? <strong style={{ fontSize: 14 }}>{text}</strong> : <span>{text}</span>}
+      <button type="button" className="btn sm" onClick={() => copyText(text, label, onNotice)}>
+        <Copy size={13} /> Copy
+      </button>
+    </div>
+  );
+
   const linq = channels.linq || {};
   const gmail = integrations.providers?.gmail || {};
   const emailCmd = integrations.email_commands || {};
@@ -478,10 +487,7 @@ export function ConnectionsView({
             {challenge && (
               <div className="subcard" style={{ borderColor: "var(--accent)" }}>
                 <div className="subtle" style={{ marginBottom: 6 }}>Reply from your private chat:</div>
-                <div className="copybox">
-                  <strong style={{ fontSize: 14 }}>verify {challenge.code}</strong>
-                  <button type="button" className="btn sm" onClick={() => copyText(`verify ${challenge.code}`, "verification command", onNotice)}><Copy size={13} /> Copy</button>
-                </div>
+                {copyRow(`verify ${challenge.code}`, "verification command", true)}
                 <div className="subtle" style={{ marginTop: 6 }}>Single-use · expires {new Date(challenge.expires_at).toLocaleTimeString()}</div>
               </div>
             )}
@@ -520,10 +526,7 @@ export function ConnectionsView({
 
         {drawer === "linq" && (
           <div className="stack">
-            <div className="copybox">
-              <span>{linq.webhook_url || `${publicUrl}/hooks/linq`}</span>
-              <button type="button" className="btn sm" onClick={() => copyText(linq.webhook_url || `${publicUrl}/hooks/linq`, "Linq webhook URL", onNotice)}>Copy</button>
-            </div>
+            {copyRow(linq.webhook_url || `${publicUrl}/hooks/linq`, "Linq webhook URL")}
             {pendingSenders.length > 0 && (
               <div className="subcard" style={{ borderColor: "var(--warn)" }}>
                 <strong style={{ fontSize: 13 }}>Pending Senders</strong>
@@ -574,7 +577,7 @@ export function ConnectionsView({
           <div className="stack">
             <p className="muted" style={{ marginTop: 0 }}>Relay macOS Messages.app to a remote Yori Hub (for local Mac, set <code>YORI_MAC_MESSAGES=1</code>).</p>
             <button type="button" className="btn primary" disabled={busy !== null} onClick={() => run("bridge", async () => { const r = await api<any>("/api/hub/bridge/token", { method: "POST" }); setBridgeToken(`YORI_HUB_URL=${r.hub_url} YORI_BRIDGE_TOKEN=${r.bridge_token} yori mac-bridge`); })}>Generate Bridge Command</button>
-            {bridgeToken && <div className="copybox"><span>{bridgeToken}</span><button type="button" className="btn sm" onClick={() => copyText(bridgeToken, "bridge command", onNotice)}>Copy</button></div>}
+            {bridgeToken && copyRow(bridgeToken, "bridge command")}
           </div>
         )}
 
@@ -614,7 +617,7 @@ export function ConnectionsView({
                 <strong style={{ fontSize: 13 }}>Google OAuth Client</strong>
                 {defaultsAvail.gmail && <button type="button" className="btn sm" onClick={() => run("def_gm", () => api("/api/desk/integrations/gmail/apply-defaults", { method: "POST", body: "{}" }), "Applied Google OAuth defaults.")}>Use Defaults</button>}
               </div>
-              <div className="copybox"><span>{`${integrationBase}/gmail/callback`}</span><button type="button" className="btn sm" onClick={() => copyText(`${integrationBase}/gmail/callback`, "Redirect URI", onNotice)}>Copy</button></div>
+              {copyRow(`${integrationBase}/gmail/callback`, "Redirect URI")}
               <form className="stack" onSubmit={(e) => { e.preventDefault(); void run("gm_s", async () => { await api("/api/desk/kageha/integrations/gmail/setup", { method: "PUT", body: JSON.stringify({ client_id: val("gmCid").trim(), client_secret: val("gmSec").trim(), redirect_uri: `${integrationBase}/gmail/callback` }) }); set("gmSec", ""); }, "Saved Google OAuth setup."); }}>
                 <input placeholder="Google Client ID" {...inp("gmCid")} />
                 <input type="password" placeholder="Google Client Secret" {...inp("gmSec")} />
@@ -703,7 +706,7 @@ export function ConnectionsView({
         {activeOther && (
           <div className="stack">
             <p className="muted" style={{ marginTop: 0 }}>{activeOther.note}</p>
-            <div className="copybox"><span>{`${integrationBase}/${activeOther.id}/callback`}</span><button type="button" className="btn sm" onClick={() => copyText(`${integrationBase}/${activeOther.id}/callback`, "Callback URL", onNotice)}>Copy</button></div>
+            {copyRow(`${integrationBase}/${activeOther.id}/callback`, "Callback URL")}
             {activeOther.token && <input type="password" placeholder="Personal Access Token (ghp_...)" {...inp(`tok_${activeOther.id}`)} />}
             <div className="row">
               <button type="button" className="btn primary" disabled={busy !== null} onClick={() => run(`conn:${activeOther.id}`, async () => {
