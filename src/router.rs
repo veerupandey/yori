@@ -14,6 +14,25 @@ use tokio::sync::Mutex as AsyncMutex;
 /// Per-(tenant, channel, peer) routing lock (released before Kageha polling)
 /// plus per-(tenant, session) submission lock so concurrent writes to one Kageha
 /// session serialize cleanly without blocking controls or unrelated tasks.
+fn kageha_schedule_items(v: &Value) -> Vec<Value> {
+    v["jobs"]
+        .as_array()
+        .or_else(|| v["schedules"].as_array())
+        .or_else(|| v.as_array())
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn cancel_local_reminder_row(db: &Db, tenant_id: &str, id: &str, title: &str) -> Result<Option<String>, String> {
+    let conn = lock_db(db)?;
+    conn.execute(
+        "UPDATE reminders SET status='cancelled' WHERE tenant_id=?1 AND id=?2",
+        rusqlite::params![tenant_id, id],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(Some(format!("Cancelled legacy local reminder \"{title}\" ({id}).")))
+}
+
 fn lock_db(db: &Db) -> Result<std::sync::MutexGuard<'_, rusqlite::Connection>, String> {
     db.lock().map_err(|_| "db poisoned".to_string())
 }
@@ -185,7 +204,7 @@ pub async fn handle_inbound(
             if let Some(summary) = existing.result_summary.filter(|s| !s.is_empty()) {
                 return Ok(summary);
             }
-            return Ok(String::new());
+            Ok(String::new())
         }
         db::IntakeOutcome::Created(req) => {
             handle_durable_inbound(db, cfg, queues, req, msg).await
@@ -661,7 +680,7 @@ async fn execute_control(
                 return Ok(Some("Nothing is running right now.".into()));
             };
             let _ = kageha.cancel_chat(&t.kageha_session_id).await;
-            let conn = lock_db(&db)?;
+            let conn = lock_db(db)?;
             db::update_thread_state(&conn, &t.id, "done", None, None).map_err(|e| e.to_string())?;
             let now = db::now_ms();
             let _ = conn.execute(
@@ -685,7 +704,7 @@ async fn execute_control(
                 return Ok(Some("Nothing active to pause.".into()));
             };
             let _ = kageha.cancel_chat(&t.kageha_session_id).await;
-            let conn = lock_db(&db)?;
+            let conn = lock_db(db)?;
             db::update_thread_state(&conn, &t.id, "paused", None, None)
                 .map_err(|e| e.to_string())?;
             Ok(Some(format!(
@@ -699,7 +718,7 @@ async fn execute_control(
                 return Ok(Some("No paused topic to resume.".into()));
             };
             {
-                let conn = lock_db(&db)?;
+                let conn = lock_db(db)?;
                 db::update_thread_state(&conn, &t.id, "active", None, None)
                     .map_err(|e| e.to_string())?;
             }
@@ -736,7 +755,7 @@ async fn execute_control(
             };
             let rendered = renderer::render_for_phone(&remainder);
             {
-                let conn = lock_db(&db)?;
+                let conn = lock_db(db)?;
                 conn.execute(
                     "UPDATE threads SET pending_rest=?1, updated_at=?2 WHERE id=?3",
                     rusqlite::params![rendered.remainder, db::now_ms(), t.id],
@@ -750,7 +769,7 @@ async fn execute_control(
             let _ = kageha
                 .set_session_permissions(&session_id, &tenant.autonomy)
                 .await;
-            let conn = lock_db(&db)?;
+            let conn = lock_db(db)?;
             db::create_thread(
                 &conn,
                 &tenant.id,
@@ -768,7 +787,7 @@ async fn execute_control(
         }
         ControlCommand::ListReminders => {
             let local_rows: Vec<(String, String, i64)> = {
-                let conn = lock_db(&db)?;
+                let conn = lock_db(db)?;
                 let mut stmt = conn
                     .prepare(
                         "SELECT id, title, due_at FROM reminders
@@ -798,13 +817,7 @@ async fn execute_control(
             // Also include active Kageha-managed reminders (`kind == "reminder"`) so reminders created
             // conversationally via Kageha `/api/schedules` never vanish from `reminders`.
             if let Ok(v) = kageha.list_schedules().await {
-                let items = v["jobs"]
-                    .as_array()
-                    .or_else(|| v["schedules"].as_array())
-                    .or_else(|| v.as_array())
-                    .cloned()
-                    .unwrap_or_default();
-                for s in items.iter().take(20) {
+                for s in kageha_schedule_items(&v).iter().take(20) {
                     let active = s["active"].as_bool().unwrap_or(true);
                     let is_reminder = s["kind"]
                         .as_str()
@@ -840,7 +853,7 @@ async fn execute_control(
             let trimmed_q = query.trim();
             let lower_q = trimmed_q.to_lowercase();
             let local_matches: Vec<(String, String)> = {
-                let conn = lock_db(&db)?;
+                let conn = lock_db(db)?;
                 let mut stmt = conn
                     .prepare(
                         "SELECT id, title FROM reminders
@@ -862,44 +875,24 @@ async fn execute_control(
 
             let mut kageha_matches: Vec<(String, String)> = Vec::new();
             if let Ok(v) = kageha.list_schedules().await {
-                let items = v["jobs"]
-                    .as_array()
-                    .or_else(|| v["schedules"].as_array())
-                    .or_else(|| v.as_array())
-                    .cloned()
-                    .unwrap_or_default();
-                for s in items {
+                for s in kageha_schedule_items(&v) {
                     if !s["active"].as_bool().unwrap_or(true) {
                         continue;
                     }
                     let id = s["id"].as_str().unwrap_or("");
-                    let name = s["name"]
-                        .as_str()
-                        .or_else(|| s["instruction"].as_str())
-                        .unwrap_or(id);
+                    let name = s["name"].as_str().or_else(|| s["instruction"].as_str()).unwrap_or(id);
                     if id == trimmed_q || name.to_lowercase().contains(&lower_q) {
                         kageha_matches.push((id.to_string(), name.to_string()));
                     }
                 }
             }
 
-            // Exact ID match always takes precedence and is unambiguous.
             if let Some((id, title)) = local_matches.iter().find(|(id, _)| id == trimmed_q) {
-                let conn = lock_db(&db)?;
-                conn.execute(
-                    "UPDATE reminders SET status='cancelled' WHERE tenant_id=?1 AND id=?2",
-                    rusqlite::params![tenant.id, id],
-                )
-                .map_err(|e| e.to_string())?;
-                return Ok(Some(format!(
-                    "Cancelled legacy local reminder \"{title}\" ({id})."
-                )));
+                return cancel_local_reminder_row(db, &tenant.id, id, title);
             }
             if let Some((id, name)) = kageha_matches.iter().find(|(id, _)| id == trimmed_q) {
                 kageha.delete_schedule(id).await?;
-                return Ok(Some(format!(
-                    "Cancelled Kageha schedule \"{name}\" ({id})."
-                )));
+                return Ok(Some(format!("Cancelled Kageha schedule \"{name}\" ({id}).")));
             }
 
             let total = local_matches.len() + kageha_matches.len();
@@ -907,13 +900,11 @@ async fn execute_control(
                 return Ok(Some(format!("No pending reminder matched \"{query}\".")));
             }
             if total > 1 {
-                let mut opts = Vec::new();
-                for (id, title) in &local_matches {
-                    opts.push(format!("• [local] {id}: {title}"));
-                }
-                for (id, name) in &kageha_matches {
-                    opts.push(format!("• [kageha] {id}: {name}"));
-                }
+                let opts: Vec<String> = local_matches
+                    .iter()
+                    .map(|(id, t)| format!("• [local] {id}: {t}"))
+                    .chain(kageha_matches.iter().map(|(id, n)| format!("• [kageha] {id}: {n}")))
+                    .collect();
                 return Ok(Some(format!(
                     "Multiple reminders matched \"{query}\" — reply with `cancel reminder <id>` so I cancel the exact one:\n{}",
                     opts.join("\n")
@@ -921,31 +912,16 @@ async fn execute_control(
             }
 
             if let Some((id, title)) = local_matches.first() {
-                let conn = lock_db(&db)?;
-                conn.execute(
-                    "UPDATE reminders SET status='cancelled' WHERE tenant_id=?1 AND id=?2",
-                    rusqlite::params![tenant.id, id],
-                )
-                .map_err(|e| e.to_string())?;
-                Ok(Some(format!(
-                    "Cancelled legacy local reminder \"{title}\" ({id})."
-                )))
+                cancel_local_reminder_row(db, &tenant.id, id, title)
             } else {
                 let (id, name) = &kageha_matches[0];
                 kageha.delete_schedule(id).await?;
-                Ok(Some(format!(
-                    "Cancelled Kageha schedule \"{name}\" ({id})."
-                )))
+                Ok(Some(format!("Cancelled Kageha schedule \"{name}\" ({id}).")))
             }
         }
         ControlCommand::ListSchedules => match kageha.list_schedules().await {
             Ok(v) => {
-                let items = v["jobs"]
-                    .as_array()
-                    .or_else(|| v["schedules"].as_array())
-                    .or_else(|| v.as_array())
-                    .cloned()
-                    .unwrap_or_default();
+                let items = kageha_schedule_items(&v);
                 if items.is_empty() {
                     Ok(Some("No recurring Kageha schedules are active.".into()))
                 } else {
@@ -1015,7 +991,7 @@ async fn handle_approval_control(
 ) -> Result<Option<String>, String> {
     let now = db::now_ms();
     let pending_list = {
-        let conn = lock_db(&db)?;
+        let conn = lock_db(db)?;
         if is_verified_owner {
             db::list_pending_decisions(&conn, &tenant.id, Some("approval"))
                 .map_err(|e| e.to_string())?
@@ -1057,7 +1033,7 @@ async fn handle_approval_control(
         };
 
         let thread = {
-            let conn = lock_db(&db)?;
+            let conn = lock_db(db)?;
             db::get_thread(&conn, &chosen.thread_id)
                 .map_err(|e| e.to_string())?
         };
@@ -1125,7 +1101,7 @@ async fn handle_approval_control(
     if let Some(exp) = expires_at {
         let exp_ms = proactive::normalize_epoch_ms(exp, None);
         if exp_ms > 0 && now > exp_ms {
-            let conn = lock_db(&db)?;
+            let conn = lock_db(db)?;
             let _ = db::resolve_pending_decision(
                 &conn,
                 &tenant.id,
@@ -1143,7 +1119,7 @@ async fn handle_approval_control(
     // Revalidate the initiating external channel link IMMEDIATELY before submitting to Kageha.
     if msg.channel_id != "desk" {
         let still_active = {
-            let conn = lock_db(&db)?;
+            let conn = lock_db(db)?;
             match active_link_id {
                 Some(lid) => db::is_verified_link_active_by_id(&conn, &tenant.id, lid, db::now_ms())
                     .map_err(|e| e.to_string())?,
@@ -1163,7 +1139,7 @@ async fn handle_approval_control(
         .submit_approval(&approval_id, decision, Some(&target_thread.kageha_session_id))
         .await?;
     {
-        let conn = lock_db(&db)?;
+        let conn = lock_db(db)?;
         let _ = db::resolve_pending_decision(
             &conn,
             &tenant.id,
@@ -1247,7 +1223,7 @@ async fn choose_thread(
 
     // 1. Quoted reply always binds directly to the quoted message's thread (scoped to same peer)
     if let Some(ref reply_to) = msg.reply_to_external_id {
-        let conn = lock_db(&db)?;
+        let conn = lock_db(db)?;
         if let Some(found) = db::find_thread_by_external_msg(
             &conn,
             &tenant.id,
@@ -1389,7 +1365,7 @@ pub fn enqueue_reply_deduped(
     text: &str,
 ) -> Result<(), String> {
     let rendered = renderer::render_for_phone(text);
-    let conn = lock_db(&db)?;
+    let conn = lock_db(db)?;
     if let Some(tid) = thread_id {
         conn.execute(
             "UPDATE threads SET pending_rest=?1, updated_at=?2 WHERE id=?3",
@@ -1454,7 +1430,7 @@ fn enqueue_verify_reply_deduped(
     dedupe_prefix: Option<&str>,
     text: &str,
 ) -> Result<(), String> {
-    let conn = lock_db(&db)?;
+    let conn = lock_db(db)?;
     let now = db::now_ms();
     let dedupe_key = dedupe_prefix.map(|p| format!("{p}:part:0"));
     outbound_gate::enqueue_gated_with_meta(

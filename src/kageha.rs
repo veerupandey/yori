@@ -207,17 +207,43 @@ impl KagehaClient {
         }
     }
 
-    pub async fn health_check(&self) -> Result<Value, String> {
-        let res = self
-            .auth(self.http.get(format!("{}/api/meta", self.base_url)))
-            .timeout(Duration::from_secs(5))
-            .send()
-            .await
-            .map_err(|e| format!("Kageha unreachable: {e}"))?;
-        if !res.status().is_success() {
-            return Err(format!("Kageha status {}", res.status()));
+    async fn send_json(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<&Value>,
+        timeout_secs: Option<u64>,
+        label: &str,
+    ) -> Result<Value, String> {
+        let mut req = self.auth(self.http.request(method, format!("{}{path}", self.base_url)));
+        if let Some(secs) = timeout_secs {
+            req = req.timeout(Duration::from_secs(secs));
         }
-        res.json::<Value>().await.map_err(|e| e.to_string())
+        if let Some(b) = body {
+            req = req.json(b);
+        }
+        let res = req.send().await.map_err(|e| format!("{label} failed: {e}"))?;
+        let status = res.status();
+        let text = res.text().await.unwrap_or_default();
+        let parsed: Value = serde_json::from_str(&text).unwrap_or_else(|_| json!({}));
+        if !status.is_success() {
+            return Err(parsed["error"]
+                .as_str()
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    if text.trim().is_empty() {
+                        format!("{label} HTTP {status}")
+                    } else {
+                        format!("{label} HTTP {status}: {}", text.trim())
+                    }
+                }));
+        }
+        Ok(parsed)
+    }
+
+    pub async fn health_check(&self) -> Result<Value, String> {
+        self.send_json(reqwest::Method::GET, "/api/meta", None, Some(5), "Kageha")
+            .await
     }
 
     pub async fn capabilities(&self) -> Result<KagehaCapabilities, String> {
@@ -228,67 +254,34 @@ impl KagehaClient {
 
     pub async fn create_session(&self, persona_id: Option<&str>) -> Result<String, String> {
         let body = json!({ "persona_id": persona_id.unwrap_or("main") });
-        let res = self
-            .auth(self.http.post(format!("{}/api/sessions", self.base_url)))
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| format!("create_session failed: {e}"))?;
-        if !res.status().is_success() {
-            return Err(format!("create_session HTTP {}", res.status()));
-        }
-        let v: Value = res.json().await.map_err(|e| e.to_string())?;
+        let v = self
+            .send_json(reqwest::Method::POST, "/api/sessions", Some(&body), None, "create_session")
+            .await?;
         v["session_id"]
             .as_str()
             .map(str::to_string)
             .ok_or_else(|| "Missing session_id in Kageha response".into())
     }
 
-    pub async fn set_session_permissions(
-        &self,
-        session_id: &str,
-        profile: &str,
-    ) -> Result<(), String> {
-        let mut body = json!({
-            "session_id": session_id,
-            "profile": profile,
-        });
+    pub async fn set_session_permissions(&self, session_id: &str, profile: &str) -> Result<(), String> {
+        let mut body = json!({ "session_id": session_id, "profile": profile });
         if profile == "full" {
             body["confirm_full"] = json!(true);
         }
-        let res = self
-            .auth(self.http.post(format!("{}/api/permissions", self.base_url)))
-            .json(&body)
-            .send()
+        self.send_json(reqwest::Method::POST, "/api/permissions", Some(&body), None, "set_session_permissions")
             .await
-            .map_err(|e| format!("set_session_permissions failed: {e}"))?;
-        if !res.status().is_success() {
-            let status = res.status();
-            let txt = res.text().await.unwrap_or_default();
-            return Err(format!("set_session_permissions HTTP {status}: {txt}"));
-        }
-        Ok(())
+            .map(|_| ())
     }
 
     pub async fn connect_gemini_images(&self, api_key: &str) -> Result<Value, String> {
-        let res = self
-            .auth(self.http.post(format!(
-                "{}/api/provider-setup/gemini-images",
-                self.base_url
-            )))
-            .json(&json!({ "api_key": api_key.trim() }))
-            .send()
-            .await
-            .map_err(|e| format!("connect_gemini_images failed: {e}"))?;
-        let status = res.status();
-        let body: Value = res.json().await.unwrap_or_else(|_| json!({}));
-        if !status.is_success() {
-            return Err(body["error"]
-                .as_str()
-                .map(str::to_string)
-                .unwrap_or_else(|| format!("connect_gemini_images HTTP {status}")));
-        }
-        Ok(body)
+        self.send_json(
+            reqwest::Method::POST,
+            "/api/provider-setup/gemini-images",
+            Some(&json!({ "api_key": api_key.trim() })),
+            None,
+            "connect_gemini_images",
+        )
+        .await
     }
 
     pub async fn media_providers(&self) -> Result<Value, String> {
@@ -505,36 +498,18 @@ impl KagehaClient {
         after: i64,
         limit: usize,
     ) -> Result<Value, String> {
-        let mut url = format!(
-            "{}/api/sessions/{}/events?after={}&limit={}&include_live=decisions",
-            self.base_url, session_id, after, limit
-        );
+        let mut path = format!("/api/sessions/{session_id}/events?after={after}&limit={limit}&include_live=decisions");
         if let Some(turn) = turn_id {
-            url.push_str("&turn_id=");
-            url.push_str(turn);
+            path.push_str("&turn_id=");
+            path.push_str(turn);
         }
-        let res = self
-            .auth(self.http.get(url))
-            .send()
-            .await
-            .map_err(|e| format!("poll_events failed: {e}"))?;
-        if !res.status().is_success() {
-            return Err(format!("poll_events HTTP {}", res.status()));
-        }
-        res.json::<Value>().await.map_err(|e| e.to_string())
+        self.send_json(reqwest::Method::GET, &path, None, None, "poll_events").await
     }
 
     pub async fn cancel_chat(&self, session_id: &str) -> Result<(), String> {
-        let res = self
-            .auth(self.http.post(format!("{}/api/chat/cancel", self.base_url)))
-            .json(&json!({ "session_id": session_id }))
-            .send()
+        self.send_json(reqwest::Method::POST, "/api/chat/cancel", Some(&json!({ "session_id": session_id })), None, "cancel_chat")
             .await
-            .map_err(|e| format!("cancel_chat failed: {e}"))?;
-        if !res.status().is_success() {
-            return Err(format!("cancel_chat HTTP {}", res.status()));
-        }
-        Ok(())
+            .map(|_| ())
     }
 
     pub async fn submit_approval(
@@ -551,21 +526,8 @@ impl KagehaClient {
         if let Some(sid) = session_id {
             payload["session_id"] = json!(sid);
         }
-        let res = self
-            .auth(self.http.post(format!("{}/api/approvals", self.base_url)))
-            .json(&payload)
-            .send()
+        self.send_json(reqwest::Method::POST, "/api/approvals", Some(&payload), None, "submit_approval")
             .await
-            .map_err(|e| format!("submit_approval failed: {e}"))?;
-        let status = res.status();
-        let body: Value = res.json().await.unwrap_or_else(|_| json!({}));
-        if !status.is_success() {
-            return Err(body["error"]
-                .as_str()
-                .map(str::to_string)
-                .unwrap_or_else(|| format!("submit_approval HTTP {status}")));
-        }
-        Ok(body)
     }
 
     pub async fn answer_question(
@@ -575,29 +537,15 @@ impl KagehaClient {
         answer: Option<&str>,
         skip: bool,
     ) -> Result<Value, String> {
-        let payload = if skip {
-            json!({ "skip": true })
-        } else {
-            json!({ "answer": answer.unwrap_or("") })
-        };
-        let res = self
-            .auth(self.http.post(format!(
-                "{}/api/sessions/{session_id}/questions/{question_id}",
-                self.base_url
-            )))
-            .json(&payload)
-            .send()
-            .await
-            .map_err(|e| format!("answer_question failed: {e}"))?;
-        let status = res.status();
-        let body: Value = res.json().await.unwrap_or_else(|_| json!({}));
-        if !status.is_success() {
-            return Err(body["error"]
-                .as_str()
-                .map(str::to_string)
-                .unwrap_or_else(|| format!("answer_question HTTP {status}")));
-        }
-        Ok(body)
+        let payload = if skip { json!({ "skip": true }) } else { json!({ "answer": answer.unwrap_or("") }) };
+        self.send_json(
+            reqwest::Method::POST,
+            &format!("/api/sessions/{session_id}/questions/{question_id}"),
+            Some(&payload),
+            None,
+            "answer_question",
+        )
+        .await
     }
 
     pub async fn upload_session_file(
@@ -673,16 +621,8 @@ impl KagehaClient {
     }
 
     pub async fn get_json(&self, path: &str, timeout_secs: u64) -> Result<Value, String> {
-        let res = self
-            .auth(self.http.get(format!("{}{path}", self.base_url)))
-            .timeout(Duration::from_secs(timeout_secs))
-            .send()
+        self.send_json(reqwest::Method::GET, path, None, Some(timeout_secs), path)
             .await
-            .map_err(|e| format!("{path} failed: {e}"))?;
-        if !res.status().is_success() {
-            return Err(format!("{path} HTTP {}", res.status()));
-        }
-        res.json::<Value>().await.map_err(|e| e.to_string())
     }
 
     pub async fn get_owner_profile(&self) -> Result<Value, String> {
@@ -690,39 +630,14 @@ impl KagehaClient {
     }
 
     pub async fn put_owner_profile(&self, profile: &Value) -> Result<Value, String> {
-        let res = self
-            .auth(
-                self.http
-                    .put(format!("{}/api/owner-profile", self.base_url)),
-            )
-            .json(profile)
-            .send()
+        self.send_json(reqwest::Method::PUT, "/api/owner-profile", Some(profile), None, "put_owner_profile")
             .await
-            .map_err(|e| e.to_string())?;
-        let status = res.status();
-        let body: Value = res.json().await.unwrap_or_else(|_| json!({}));
-        if !status.is_success() {
-            return Err(body["error"]
-                .as_str()
-                .unwrap_or("Failed to save profile")
-                .into());
-        }
-        Ok(body)
     }
 
     pub async fn delete_owner_profile(&self) -> Result<(), String> {
-        let res = self
-            .auth(
-                self.http
-                    .delete(format!("{}/api/owner-profile", self.base_url)),
-            )
-            .send()
+        self.send_json(reqwest::Method::DELETE, "/api/owner-profile", None, None, "delete_owner_profile")
             .await
-            .map_err(|e| e.to_string())?;
-        if !res.status().is_success() {
-            return Err(format!("delete_owner_profile HTTP {}", res.status()));
-        }
-        Ok(())
+            .map(|_| ())
     }
 
     pub async fn list_schedules(&self) -> Result<Value, String> {
@@ -730,44 +645,15 @@ impl KagehaClient {
     }
 
     pub async fn create_schedule(&self, spec: &Value) -> Result<Value, String> {
-        let payload = if spec.get("op").is_some() {
-            spec.clone()
-        } else {
-            json!({ "op": "create", "job": spec })
-        };
-        let res = self
-            .auth(self.http.post(format!("{}/api/schedules", self.base_url)))
-            .json(&payload)
-            .send()
+        let payload = if spec.get("op").is_some() { spec.clone() } else { json!({ "op": "create", "job": spec }) };
+        self.send_json(reqwest::Method::POST, "/api/schedules", Some(&payload), None, "create_schedule")
             .await
-            .map_err(|e| e.to_string())?;
-        let status = res.status();
-        let body: Value = res.json().await.unwrap_or_else(|_| json!({}));
-        if !status.is_success() {
-            return Err(body["error"]
-                .as_str()
-                .unwrap_or("Failed to create schedule")
-                .into());
-        }
-        Ok(body)
     }
 
     pub async fn delete_schedule(&self, id: &str) -> Result<(), String> {
-        let res = self
-            .auth(self.http.post(format!("{}/api/schedules", self.base_url)))
-            .json(&json!({ "op": "delete", "id": id }))
-            .send()
+        self.send_json(reqwest::Method::POST, "/api/schedules", Some(&json!({ "op": "delete", "id": id })), None, "delete_schedule")
             .await
-            .map_err(|e| e.to_string())?;
-        let status = res.status();
-        if !status.is_success() {
-            let body: Value = res.json().await.unwrap_or_else(|_| json!({}));
-            return Err(body["error"]
-                .as_str()
-                .map(str::to_string)
-                .unwrap_or_else(|| format!("delete_schedule HTTP {status}")));
-        }
-        Ok(())
+            .map(|_| ())
     }
 
     pub async fn list_notifications(&self) -> Result<Value, String> {
@@ -775,19 +661,9 @@ impl KagehaClient {
     }
 
     pub async fn mark_notification_read(&self, id: &str) -> Result<(), String> {
-        let res = self
-            .auth(
-                self.http
-                    .post(format!("{}/api/notifications/{id}/read", self.base_url)),
-            )
-            .json(&json!({}))
-            .send()
+        self.send_json(reqwest::Method::POST, &format!("/api/notifications/{id}/read"), Some(&json!({})), None, "mark_notification_read")
             .await
-            .map_err(|e| e.to_string())?;
-        if !res.status().is_success() {
-            return Err(format!("mark_notification_read HTTP {}", res.status()));
-        }
-        Ok(())
+            .map(|_| ())
     }
 
     pub async fn list_models(&self) -> Result<Value, String> {

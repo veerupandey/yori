@@ -441,49 +441,59 @@ pub fn verify_channel_link_from_channel_with_sender(
     let hash = keyed_challenge_hash(secret, code);
     let tx = conn.transaction().map_err(|e| e.to_string())?;
 
-    let found: Option<(
-        String,
-        String,
-        String,
-        String,
-        i64,
-        i64,
-        i64,
-        Option<i64>,
-        Option<i64>,
-    )> = tx
+    struct ChallengeRow {
+        tenant_id: String,
+        provider_account: String,
+        peer_id: String,
+        kind: String,
+        attempts: i64,
+        max_attempts: i64,
+        expires_at: i64,
+        used_at: Option<i64>,
+        revoked_at: Option<i64>,
+    }
+
+    let found: Option<ChallengeRow> = tx
         .query_row(
             "SELECT tenant_id, provider_account, peer_id, conversation_kind, attempts, max_attempts, expires_at, used_at, revoked_at
              FROM channel_link_challenges
              WHERE code_hash=?1 AND channel_id=?2",
             params![hash, channel_id],
             |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                    r.get(6)?,
-                    r.get(7)?,
-                    r.get(8)?,
-                ))
+                Ok(ChallengeRow {
+                    tenant_id: r.get(0)?,
+                    provider_account: r.get(1)?,
+                    peer_id: r.get(2)?,
+                    kind: r.get(3)?,
+                    attempts: r.get(4)?,
+                    max_attempts: r.get(5)?,
+                    expires_at: r.get(6)?,
+                    used_at: r.get(7)?,
+                    revoked_at: r.get(8)?,
+                })
             },
         )
         .optional()
         .map_err(|e| e.to_string())?;
 
-    let matched = found.filter(|(_, ch_acct, ch_peer, _, _, _, _, _, _)| {
-        let acct_ok = ch_acct.trim().is_empty()
-            || ch_acct.trim().eq_ignore_ascii_case(provider_account.trim());
-        let peer_ok = identity_matches(ch_peer, peer_id)
-            || sender_id.is_some_and(|s| identity_matches(ch_peer, s));
+    let matched = found.filter(|c| {
+        let acct_ok = c.provider_account.trim().is_empty()
+            || c.provider_account.trim().eq_ignore_ascii_case(provider_account.trim());
+        let peer_ok = identity_matches(&c.peer_id, peer_id)
+            || sender_id.is_some_and(|s| identity_matches(&c.peer_id, s));
         acct_ok && peer_ok
     });
 
-    let Some((tenant_id, _, _, kind, attempts, max_attempts, expires_at, used_at, revoked_at)) =
-        matched
+    let Some(ChallengeRow {
+        tenant_id,
+        kind,
+        attempts,
+        max_attempts,
+        expires_at,
+        used_at,
+        revoked_at,
+        ..
+    }) = matched
     else {
         // Increment attempt counter on any active challenge for this peer/sender to rate-limit brute force.
         let sender_val = sender_id.unwrap_or("");

@@ -269,85 +269,24 @@ pub async fn run_durable_turn(
             pre_effect,
         } => match code.as_str() {
             "admission_in_progress" | "session_busy" => {
-                let next_state = if code == "session_busy" {
-                    "received"
-                } else {
-                    "submitting"
-                };
-                if let Ok(conn) = db.lock() {
-                    let _ = conn.execute(
-                        "UPDATE inbound_requests
-                         SET admission_state=?1, error_detail=?2, lease_owner=NULL,
-                             lease_expires_at=0, next_check_at=?3, updated_at=?4
-                         WHERE id=?5 AND lease_generation=?6",
-                        params![
-                            next_state,
-                            message,
-                            db::now_ms() + 2_000,
-                            db::now_ms(),
-                            lease.request_id,
-                            lease.lease_generation
-                        ],
-                    );
-                }
+                let next_state = if code == "session_busy" { "received" } else { "submitting" };
+                update_request_admission(&db, &lease, next_state, None, Some(&message), Some(2_000));
                 Ok("Working on an earlier step in this chat — I'll pick this up automatically as soon as it's free.".into())
             }
             "admission_interrupted" => {
                 let detail = match pre_effect {
-                    Some(eff) => format!(
-                        "That request was interrupted during admission ({eff}). Check Owner Desk before repeating it so nothing runs twice."
-                    ),
-                    None => format!("That request was interrupted before running ({message}). Check Owner Desk to retry cleanly."),
+                    Some(eff) => format!("That request was interrupted during admission ({eff}). Check Personal Desk before repeating it so nothing runs twice."),
+                    None => format!("That request was interrupted before running ({message}). Check Personal Desk to retry cleanly."),
                 };
-                finish_turn(
-                    &db,
-                    &cfg,
-                    &tenant,
-                    &kageha,
-                    &thread,
-                    Some(&lease),
-                    thread.last_event_seq,
-                    "interrupted",
-                    &detail,
-                    &[],
-                )
-                .await
+                finish_turn(&db, &cfg, &tenant, &kageha, &thread, Some(&lease), thread.last_event_seq, "interrupted", &detail, &[]).await
             }
             _ => {
-                if let Ok(conn) = db.lock() {
-                    let _ = conn.execute(
-                        "UPDATE inbound_requests
-                         SET admission_state='rejected', result_status='rejected', error_detail=?1,
-                             lease_owner=NULL, lease_expires_at=0, updated_at=?2
-                         WHERE id=?3 AND lease_generation=?4",
-                        params![
-                            message,
-                            db::now_ms(),
-                            lease.request_id,
-                            lease.lease_generation
-                        ],
-                    );
-                }
+                update_request_admission(&db, &lease, "rejected", Some("rejected"), Some(&message), None);
                 Err(format!("send_chat HTTP 409 ({code}): {message}"))
             }
         },
         SendChatOutcome::TransportError(err) => {
-            if let Ok(conn) = db.lock() {
-                let _ = conn.execute(
-                    "UPDATE inbound_requests
-                     SET admission_state='uncertain', error_detail=?1,
-                         lease_owner=NULL, lease_expires_at=0, next_check_at=?2, updated_at=?3
-                     WHERE id=?4 AND lease_generation=?5",
-                    params![
-                        err,
-                        db::now_ms() + 1_500,
-                        db::now_ms(),
-                        lease.request_id,
-                        lease.lease_generation
-                    ],
-                );
-            }
-            // Attempt one immediate reconciliation before handing off to the durable recovery loop.
+            update_request_admission(&db, &lease, "uncertain", None, Some(&err), Some(1_500));
             if let Ok(Some(reply)) = reconcile_request_by_id(&db, &cfg, &lease.request_id).await {
                 return Ok(reply);
             }
@@ -480,6 +419,27 @@ fn collect_artifacts(attachments: &mut Vec<Value>, source: &Value, keys: &[&str]
 fn release_lease_after(db: &Db, req_id: &str, lease_gen: i64, delay_ms: i64) {
     if let Ok(conn) = db.lock() {
         let _ = db::release_inbound_request_lease(&conn, req_id, lease_gen, db::now_ms() + delay_ms);
+    }
+}
+
+fn update_request_admission(
+    db: &Db,
+    lease: &RequestLease,
+    admission_state: &str,
+    result_status: Option<&str>,
+    error_detail: Option<&str>,
+    next_delay_ms: Option<i64>,
+) {
+    if let Ok(conn) = db.lock() {
+        let now = db::now_ms();
+        let next_check = next_delay_ms.map(|d| now + d);
+        let _ = conn.execute(
+            "UPDATE inbound_requests
+             SET admission_state=?1, result_status=COALESCE(?2, result_status), error_detail=?3,
+                 lease_owner=NULL, lease_expires_at=0, next_check_at=COALESCE(?4, next_check_at), updated_at=?5
+             WHERE id=?6 AND lease_generation=?7",
+            params![admission_state, result_status, error_detail, next_check, now, lease.request_id, lease.lease_generation],
+        );
     }
 }
 
@@ -817,8 +777,8 @@ async fn poll_with_budget(
                         let link = desk_link(&public_url, &thread.kageha_session_id, turn_id, "question", None);
                         let body = format!("{q}\n\nReply right here, or answer in Personal Desk: {link}");
                         return emit_waiting(
-                            db, cfg, tenant, thread, lease, turn_id, after,
-                            WaitingSpec { kind: "question", id: qid, detail: q, expires_at: None, category: MessageCategory::Question, dedupe: &format!("q:{}:{qid}", tenant.id), body: &body },
+                            db, cfg, tenant, thread, lease,
+                            WaitingSpec { turn_id, after, kind: "question", id: qid, detail: q, expires_at: None, category: MessageCategory::Question, dedupe: &format!("q:{}:{qid}", tenant.id), body: &body },
                         )
                         .map(PollOutcome::Settled);
                     }
@@ -858,8 +818,8 @@ async fn poll_with_budget(
                 let link = desk_link(&public_url, &thread.kageha_session_id, turn_id, "question", None);
                 let body = format!("{q}{opts}\n\nReply right here, or answer in Personal Desk: {link}");
                 return emit_waiting(
-                    db, cfg, tenant, thread, lease, turn_id, after,
-                    WaitingSpec { kind: "question", id: aid, detail: q, expires_at: pending["expires_at"].as_i64(), category: MessageCategory::Question, dedupe: &format!("q:{}:{aid}", tenant.id), body: &body },
+                    db, cfg, tenant, thread, lease,
+                    WaitingSpec { turn_id, after, kind: "question", id: aid, detail: q, expires_at: pending["expires_at"].as_i64(), category: MessageCategory::Question, dedupe: &format!("q:{}:{aid}", tenant.id), body: &body },
                 ).map(PollOutcome::Settled);
             }
             let detail = first_str(pending, &["detail", "action"])
@@ -867,8 +827,8 @@ async fn poll_with_budget(
             let link = desk_link(&public_url, &thread.kageha_session_id, turn_id, "approval", None);
             let body = format!("Approval needed: {detail}\nReply \"approve\" or \"deny\" (ID: {aid}), or review in Personal Desk: {link}");
             return emit_waiting(
-                db, cfg, tenant, thread, lease, turn_id, after,
-                WaitingSpec { kind: "approval", id: aid, detail, expires_at: pending["expires_at"].as_i64(), category: MessageCategory::Approval, dedupe: &format!("approval:{}:{aid}", tenant.id), body: &body },
+                db, cfg, tenant, thread, lease,
+                WaitingSpec { turn_id, after, kind: "approval", id: aid, detail, expires_at: pending["expires_at"].as_i64(), category: MessageCategory::Approval, dedupe: &format!("approval:{}:{aid}", tenant.id), body: &body },
             ).map(PollOutcome::Settled);
         }
 
@@ -879,8 +839,8 @@ async fn poll_with_budget(
             let link = desk_link(&public_url, &thread.kageha_session_id, turn_id, "browser", Some("browser"));
             let body = format!("Quick browser step needed: {reason}\nOpen Personal Desk: {link}");
             return emit_waiting(
-                db, cfg, tenant, thread, lease, turn_id, after,
-                WaitingSpec { kind: "browser_handoff", id: handoff_id, detail: reason, expires_at: None, category: MessageCategory::Question, dedupe: &format!("handoff:{}:{}:{handoff_id}", tenant.id, thread.id), body: &body },
+                db, cfg, tenant, thread, lease,
+                WaitingSpec { turn_id, after, kind: "browser_handoff", id: handoff_id, detail: reason, expires_at: None, category: MessageCategory::Question, dedupe: &format!("handoff:{}:{}:{handoff_id}", tenant.id, thread.id), body: &body },
             ).map(PollOutcome::Settled);
         }
 
@@ -891,8 +851,8 @@ async fn poll_with_budget(
             let link = desk_link(&public_url, &thread.kageha_session_id, turn_id, "question", None);
             let body = format!("{q}\n\nReply right here, or answer in Personal Desk: {link}");
             return emit_waiting(
-                db, cfg, tenant, thread, lease, turn_id, after,
-                WaitingSpec { kind: "question", id: wait_id, detail: q, expires_at: None, category: MessageCategory::Question, dedupe: &format!("wait:{}:{}:{wait_id}", tenant.id, thread.id), body: &body },
+                db, cfg, tenant, thread, lease,
+                WaitingSpec { turn_id, after, kind: "question", id: wait_id, detail: q, expires_at: None, category: MessageCategory::Question, dedupe: &format!("wait:{}:{}:{wait_id}", tenant.id, thread.id), body: &body },
             ).map(PollOutcome::Settled);
         }
         }
@@ -1383,6 +1343,8 @@ fn resolve_in_flight_dest_link(
 }
 
 struct WaitingSpec<'a> {
+    turn_id: Option<&'a str>,
+    after: i64,
     kind: &'a str,
     id: &'a str,
     detail: &'a str,
@@ -1398,11 +1360,11 @@ fn emit_waiting(
     tenant: &Tenant,
     thread: &ThreadRow,
     lease: Option<&RequestLease>,
-    turn_id: Option<&str>,
-    after: i64,
     spec: WaitingSpec<'_>,
 ) -> Result<String, String> {
     let WaitingSpec {
+        turn_id,
+        after,
         kind: decision_kind,
         id: decision_id,
         detail: decision_detail,

@@ -255,25 +255,20 @@ fn has_proxy_headers(headers: &HeaderMap) -> bool {
     .any(|h| headers.contains_key(*h))
 }
 
-fn is_loopback_origin_url(val: &str) -> bool {
-    let trimmed = val.trim();
-    let Some(rest) = trimmed
-        .strip_prefix("http://")
-        .or_else(|| trimmed.strip_prefix("https://"))
-    else {
-        return false;
-    };
-    let authority = rest.split('/').next().unwrap_or("");
-    let host_only = if authority.starts_with('[') {
-        authority
-            .split(']')
-            .next()
-            .unwrap_or("")
-            .trim_start_matches('[')
+fn authority_host(authority: &str) -> &str {
+    if authority.starts_with('[') {
+        authority.split(']').next().unwrap_or("").trim_start_matches('[')
     } else {
         authority.split(':').next().unwrap_or("")
+    }
+}
+
+fn is_loopback_origin_url(val: &str) -> bool {
+    let trimmed = val.trim();
+    let Some(rest) = trimmed.strip_prefix("http://").or_else(|| trimmed.strip_prefix("https://")) else {
+        return false;
     };
-    matches!(host_only, "127.0.0.1" | "localhost" | "::1")
+    matches!(authority_host(rest.split('/').next().unwrap_or("")), "127.0.0.1" | "localhost" | "::1")
 }
 
 fn is_loopback_host(headers: &HeaderMap) -> bool {
@@ -283,22 +278,14 @@ fn is_loopback_host(headers: &HeaderMap) -> bool {
     let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
         return false;
     };
-    let host_only = if host.starts_with('[') {
-        host.split(']').next().unwrap_or("").trim_start_matches('[')
-    } else {
-        host.split(':').next().unwrap_or("")
-    };
-    if !matches!(host_only, "127.0.0.1" | "localhost" | "::1") {
+    if !matches!(authority_host(host), "127.0.0.1" | "localhost" | "::1") {
         return false;
     }
-    if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
-        if !is_loopback_origin_url(origin) {
-            return false;
-        }
-    }
-    if let Some(referer) = headers.get(header::REFERER).and_then(|v| v.to_str().ok()) {
-        if !is_loopback_origin_url(referer) {
-            return false;
+    for h in [header::ORIGIN, header::REFERER] {
+        if let Some(v) = headers.get(h).and_then(|v| v.to_str().ok()) {
+            if !is_loopback_origin_url(v) {
+                return false;
+            }
         }
     }
     true
@@ -342,6 +329,28 @@ fn enqueue_inbound_error(db: &Db, cfg: &Config, msg: &crate::channels::InboundMe
     }
 }
 
+fn issue_session_response(
+    st: &AppState,
+    headers: &HeaderMap,
+    tenant_id: &str,
+    include_token: bool,
+) -> Response {
+    let raw = match st.db.lock() {
+        Ok(conn) => match auth::create_session(&conn, tenant_id, "owner") {
+            Ok(r) => r,
+            Err(e) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        },
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    };
+    let secure = is_https_request(st, headers);
+    let mut payload = json!({ "ok": true, "tenant_id": tenant_id });
+    if include_token {
+        payload["token"] = json!(raw);
+    }
+    (StatusCode::OK, [(header::SET_COOKIE, session_cookie_header(&raw, secure))], Json(payload))
+        .into_response()
+}
+
 async fn auth_local_login(
     State(st): State<AppState>,
     extensions: Extensions,
@@ -363,22 +372,7 @@ async fn auth_local_login(
     {
         return err_json(StatusCode::FORBIDDEN, "Local sign-in requires localhost or a valid bootstrap token");
     }
-    let raw = match st.db.lock() {
-        Ok(conn) => match auth::create_session(&conn, db::DEFAULT_TENANT, "owner") {
-            Ok(r) => r,
-            Err(e) => {
-                return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
-            }
-        },
-        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-    };
-    let secure = is_https_request(&st, &headers);
-    (
-        StatusCode::OK,
-        [(header::SET_COOKIE, session_cookie_header(&raw, secure))],
-        Json(json!({ "ok": true, "tenant_id": db::DEFAULT_TENANT, "token": raw })),
-    )
-        .into_response()
+    issue_session_response(&st, &headers, db::DEFAULT_TENANT, true)
 }
 
 async fn auth_magic_exchange(
@@ -390,22 +384,7 @@ async fn auth_magic_exchange(
     let Some(tenant_id) = auth::verify_magic_token(&st.cfg.auth_secret, token, db::now_ms()) else {
         return err_json(StatusCode::UNAUTHORIZED, "Invalid or expired sign-in link");
     };
-    let raw = match st.db.lock() {
-        Ok(conn) => match auth::create_session(&conn, &tenant_id, "owner") {
-            Ok(r) => r,
-            Err(e) => {
-                return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
-            }
-        },
-        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-    };
-    let secure = is_https_request(&st, &headers);
-    (
-        StatusCode::OK,
-        [(header::SET_COOKIE, session_cookie_header(&raw, secure))],
-        Json(json!({ "ok": true, "tenant_id": tenant_id })),
-    )
-        .into_response()
+    issue_session_response(&st, &headers, &tenant_id, false)
 }
 
 async fn auth_invite_redeem(
@@ -417,31 +396,12 @@ async fn auth_invite_redeem(
     let tenant_id = match st.db.lock() {
         Ok(conn) => match auth::redeem_invite(&conn, code) {
             Ok(Some(t)) => t,
-            Ok(None) => {
-                return err_json(StatusCode::UNAUTHORIZED, "Invalid or expired invite")
-            }
-            Err(e) => {
-                return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
-            }
+            Ok(None) => return err_json(StatusCode::UNAUTHORIZED, "Invalid or expired invite"),
+            Err(e) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
         },
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
-    let raw = match st.db.lock() {
-        Ok(conn) => match auth::create_session(&conn, &tenant_id, "owner") {
-            Ok(r) => r,
-            Err(e) => {
-                return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
-            }
-        },
-        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-    };
-    let secure = is_https_request(&st, &headers);
-    (
-        StatusCode::OK,
-        [(header::SET_COOKIE, session_cookie_header(&raw, secure))],
-        Json(json!({ "ok": true, "tenant_id": tenant_id })),
-    )
-        .into_response()
+    issue_session_response(&st, &headers, &tenant_id, false)
 }
 
 async fn auth_me(State(st): State<AppState>, headers: HeaderMap) -> Response {
@@ -703,6 +663,28 @@ fn xml_ok(body: impl Into<String>) -> Response {
         .into_response()
 }
 
+fn hook_twilio_messaging(
+    st: &AppState,
+    headers: &HeaderMap,
+    uri: &Uri,
+    q: &HashMap<String, String>,
+    body: &[u8],
+    whatsapp: bool,
+) -> Response {
+    let form = parse_form_urlencoded(body);
+    let tenant_id = q.get("tenant").map(String::as_str).unwrap_or(db::DEFAULT_TENANT);
+    if !verify_twilio_req(st, tenant_id, headers, uri, &form) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    if let Some(msg) = twilio::parse_inbound_form(&form, tenant_id, whatsapp) {
+        let account = st.cfg.twilio.account_sid.as_deref().unwrap_or("");
+        if let Err(code) = persist_webhook_inbound(st, msg, account) {
+            return code.into_response();
+        }
+    }
+    xml_ok("<Response></Response>")
+}
+
 async fn hook_twilio_sms(
     State(st): State<AppState>,
     headers: HeaderMap,
@@ -710,21 +692,7 @@ async fn hook_twilio_sms(
     Query(q): Query<HashMap<String, String>>,
     body: Bytes,
 ) -> Response {
-    let form = parse_form_urlencoded(&body);
-    let tenant_id = q
-        .get("tenant")
-        .map(String::as_str)
-        .unwrap_or(db::DEFAULT_TENANT);
-    if !verify_twilio_req(&st, tenant_id, &headers, &uri, &form) {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
-    if let Some(msg) = twilio::parse_inbound_form(&form, tenant_id, false) {
-        let account = st.cfg.twilio.account_sid.as_deref().unwrap_or("");
-        if let Err(code) = persist_webhook_inbound(&st, msg, account) {
-            return code.into_response();
-        }
-    }
-    xml_ok("<Response></Response>")
+    hook_twilio_messaging(&st, &headers, &uri, &q, &body, false)
 }
 
 async fn hook_twilio_whatsapp(
@@ -734,21 +702,7 @@ async fn hook_twilio_whatsapp(
     Query(q): Query<HashMap<String, String>>,
     body: Bytes,
 ) -> Response {
-    let form = parse_form_urlencoded(&body);
-    let tenant_id = q
-        .get("tenant")
-        .map(String::as_str)
-        .unwrap_or(db::DEFAULT_TENANT);
-    if !verify_twilio_req(&st, tenant_id, &headers, &uri, &form) {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
-    if let Some(msg) = twilio::parse_inbound_form(&form, tenant_id, true) {
-        let account = st.cfg.twilio.account_sid.as_deref().unwrap_or("");
-        if let Err(code) = persist_webhook_inbound(&st, msg, account) {
-            return code.into_response();
-        }
-    }
-    xml_ok("<Response></Response>")
+    hook_twilio_messaging(&st, &headers, &uri, &q, &body, true)
 }
 
 async fn hook_twilio_voice(

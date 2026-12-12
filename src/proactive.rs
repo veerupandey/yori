@@ -227,6 +227,27 @@ pub fn upsert_event_follow(
     Ok(id)
 }
 
+fn desk_or_verified_dest(
+    conn: &Connection,
+    tenant: &Tenant,
+    channel_id: &str,
+    peer_id: &str,
+    thread_id: Option<&str>,
+    now_millis: i64,
+) -> rusqlite::Result<ProactiveDest> {
+    if channel_id == "desk" {
+        Ok(ProactiveDest::Verified {
+            channel_id: channel_id.to_string(),
+            peer_id: peer_id.to_string(),
+            thread_id: thread_id.map(str::to_string),
+            link_id: None,
+            provider_account: String::new(),
+        })
+    } else {
+        resolve_proactive_destination(conn, tenant, None, now_millis)
+    }
+}
+
 pub fn process_due_reminders(
     conn: &Connection,
     cfg: &Config,
@@ -285,17 +306,14 @@ pub fn process_due_reminders(
             )
         };
 
-        let dest = if rem.channel_id == "desk" {
-            ProactiveDest::Verified {
-                channel_id: rem.channel_id.clone(),
-                peer_id: rem.peer_id.clone(),
-                thread_id: rem.thread_id.clone(),
-                link_id: None,
-                provider_account: String::new(),
-            }
-        } else {
-            resolve_proactive_destination(conn, &tenant, None, now_millis)?
-        };
+        let dest = desk_or_verified_dest(
+            conn,
+            &tenant,
+            &rem.channel_id,
+            &rem.peer_id,
+            rem.thread_id.as_deref(),
+            now_millis,
+        )?;
         enqueue_for_dest(
             conn,
             &tenant,
@@ -385,17 +403,7 @@ pub fn process_due_events(
             )
         };
 
-        let dest = if ev.channel_id == "desk" {
-            ProactiveDest::Verified {
-                channel_id: ev.channel_id.clone(),
-                peer_id: ev.peer_id.clone(),
-                thread_id: None,
-                link_id: None,
-                provider_account: String::new(),
-            }
-        } else {
-            resolve_proactive_destination(conn, &tenant, None, now_millis)?
-        };
+        let dest = desk_or_verified_dest(conn, &tenant, &ev.channel_id, &ev.peer_id, None, now_millis)?;
         enqueue_for_dest(
             conn,
             &tenant,

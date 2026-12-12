@@ -1331,11 +1331,10 @@ pub async fn apply_oauth_defaults(
 ) -> Response {
     let tenant = require_tenant!(st, headers);
     let Some(def) = st.cfg.oauth_defaults.get(&provider) else {
-        return (
+        return err_json(
             StatusCode::NOT_FOUND,
-            Json(json!({ "error": format!("No workspace OAuth defaults configured for {provider}") })),
-        )
-            .into_response();
+            format!("No workspace OAuth defaults configured for {provider}"),
+        );
     };
     let public_url = db::effective_public_url(&tenant, &st.cfg.public_url);
     let integration_base = tenant_integration_base(st.cfg.mode, &public_url, &tenant.id);
@@ -1391,17 +1390,10 @@ pub async fn apply_oauth_defaults(
         .await
     {
         Ok((status, ct, _, bytes)) => {
-            let code = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
-            if code.is_success() {
+            if (200..300).contains(&status) {
                 st.notify(&tenant.id, "update");
             }
-            let mut builder = Response::builder().status(code);
-            if let Some(c) = ct {
-                builder = builder.header(header::CONTENT_TYPE, c);
-            }
-            builder
-                .body(axum::body::Body::from(bytes))
-                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+            raw_proxy_response(status, ct, None, bytes)
         }
         Err(e) => err_json(StatusCode::BAD_GATEWAY, e),
     }
@@ -1422,33 +1414,15 @@ pub fn allowed_kageha_proxy_path(subpath: &str) -> bool {
     if has_unsafe_path_chars(clean) {
         return false;
     }
-    clean == "meta"
-        || clean == "mcp"
-        || clean.starts_with("mcp/")
-        || clean == "models"
-        || clean.starts_with("models/")
-        || clean == "provider-setup"
-        || clean.starts_with("provider-setup/")
-        || clean == "email-commands"
-        || clean == "integrations"
-        || clean.starts_with("integrations/")
-        || clean == "permissions"
-        || clean == "grants"
-        || clean.starts_with("grants/")
-        || clean == "responsibilities"
-        || clean.starts_with("responsibilities/")
-        || clean == "monitoring"
-        || clean.starts_with("monitoring/")
-        || clean == "continuity"
-        || clean.starts_with("continuity/")
-        || clean == "allowance"
-        || clean.starts_with("allowance/")
-        || clean == "voice"
-        || clean.starts_with("voice/")
-        || clean == "extensions/skills"
-        || clean == "media-providers"
-        || clean.starts_with("media-providers/")
-        || clean == "extensions/skills"
+    const EXACT: &[&str] = &["meta", "email-commands", "permissions", "extensions/skills"];
+    const PREFIXES: &[&str] = &[
+        "mcp", "models", "provider-setup", "integrations", "grants",
+        "responsibilities", "monitoring", "continuity", "allowance", "voice", "media-providers",
+    ];
+    EXACT.contains(&clean)
+        || PREFIXES
+            .iter()
+            .any(|p| clean == *p || clean.starts_with(&format!("{p}/")))
 }
 
 pub fn tenant_integration_base(
