@@ -80,6 +80,43 @@ async fn main() {
             }
         }
         "doctor" => run_doctor().await,
+        "backup" => {
+            let cfg = Config::from_env();
+            let dest = args
+                .get(2)
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| {
+                    cfg.data_dir
+                        .join("backups")
+                        .join(format!("yori-backup-{}.sqlite", db::now_ms()))
+                });
+            match db::backup_database(&cfg.db_path(), &dest) {
+                Ok(()) => println!("Backed up Yori state to {}", dest.display()),
+                Err(e) => {
+                    eprintln!("yori backup error: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        "restore" => {
+            let cfg = Config::from_env();
+            let Some(src) = args.get(2).map(std::path::PathBuf::from) else {
+                eprintln!("Usage: yori restore <backup.sqlite>");
+                std::process::exit(2);
+            };
+            match db::restore_and_reconcile(&src, &cfg.db_path()) {
+                Ok(summary) => println!(
+                    "Restored {} and reconciled {} in-flight outbox row(s), {} active lease(s).",
+                    src.display(),
+                    summary.reconciled_outbox,
+                    summary.released_leases
+                ),
+                Err(e) => {
+                    eprintln!("yori restore error: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
         "version" | "--version" | "-V" => {
             println!(
                 "yori {} ({})",
@@ -390,6 +427,21 @@ async fn run_doctor() {
     match client.health_check().await {
         Ok(meta) => {
             println!("  Kageha ({url}): OK (brand={})", meta["brand"]);
+            if let Ok(caps) = client.capabilities().await {
+                let compat = caps.evaluate_compatibility();
+                println!(
+                    "  Compatibility: {} (schedule_time_unit={})",
+                    if compat.recovery_compatible {
+                        "safe-recovery ready"
+                    } else {
+                        "upgrade recommended"
+                    },
+                    caps.schedule_time_unit.as_deref().unwrap_or("legacy")
+                );
+                for hint in &compat.upgrade_guidance {
+                    println!("    - {hint}");
+                }
+            }
             if let Ok(models) = client.list_models().await {
                 let ready_arr: Vec<&serde_json::Value> = models["all"]
                     .as_array()
@@ -3339,5 +3391,111 @@ mod integration_tests {
         assert_eq!(fb_ch, "telegram");
         assert_eq!(fb_peer, "tg_voice_owner");
         assert_eq!(fb_state, "queued");
+    }
+
+    #[test]
+    fn m6_pre_migration_backup_restore_reconcile_and_compatibility_guidance() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("yori.sqlite");
+        // 1. Seed a DB with an in-flight `sending` external outbox row and an active `submitting` lease.
+        {
+            let db = db::open(&db_path).unwrap();
+            let conn = db.lock().unwrap();
+            let tenant = db::ensure_default_tenant(&conn, "http://127.0.0.1:8787", "", "UTC", 22, 8).unwrap();
+            let row = outbound_gate::enqueue_gated(
+                &conn,
+                &outbound_gate::OutboundRequest {
+                    tenant: &tenant,
+                    channel_id: "telegram",
+                    peer_id: "peer_restore",
+                    thread_id: None,
+                    category: outbound_gate::MessageCategory::Reply,
+                    dedupe_key: Some("restore-inflight-1"),
+                    body: "In flight before backup",
+                    media: &[],
+                    source_due_at: None,
+                    proactive_cap_per_hour: 3,
+                },
+                db::now_ms(),
+            )
+            .unwrap()
+            .unwrap();
+            conn.execute(
+                "UPDATE outbox SET delivery_state='sending', status='claimed', next_attempt_at=0 WHERE id=?1",
+                [&row.id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO inbound_requests(
+                    id, tenant_id, channel_id, provider_account, peer_id, client_request_id,
+                    raw_text, admission_state, lease_owner, lease_generation, lease_expires_at,
+                    next_check_at, received_at, created_at, updated_at
+                 ) VALUES ('req_res_1','default','telegram','','peer_restore','cli-1','hi','submitting','worker-old',2,9999999999999,0,1000,1000,1000)",
+                [],
+            )
+            .unwrap();
+        }
+
+        // Re-opening existing DB automatically creates a pre-migration backup!
+        let _reopened = db::open(&db_path).unwrap();
+        let pre_mig = tmp
+            .path()
+            .join("backups")
+            .join(format!("yori-pre-v{}.sqlite", env!("CARGO_PKG_VERSION")));
+        assert!(pre_mig.exists(), "opening existing DB must save pre-migration backup");
+
+        // 2. Explicit backup -> restore in isolation reconciles in-flight sending -> unconfirmed & releases leases!
+        let manual_bak = tmp.path().join("backups").join("manual.sqlite");
+        db::backup_database(&db_path, &manual_bak).unwrap();
+        let restored_path = tmp.path().join("isolated-restore").join("yori.sqlite");
+        let summary = db::restore_and_reconcile(&manual_bak, &restored_path).unwrap();
+        assert_eq!(summary.reconciled_outbox, 1);
+        assert_eq!(summary.released_leases, 1);
+
+        let restored = db::open(&restored_path).unwrap();
+        let conn = restored.lock().unwrap();
+        let out_state: String = conn
+            .query_row(
+                "SELECT delivery_state FROM outbox WHERE dedupe_key='restore-inflight-1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(out_state, "unconfirmed", "restored in-flight external send must be marked unconfirmed before allowing sends");
+        let (req_state, lease_owner): (String, Option<String>) = conn
+            .query_row(
+                "SELECT admission_state, lease_owner FROM inbound_requests WHERE id='req_res_1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(req_state, "uncertain");
+        assert!(lease_owner.is_none());
+
+        // 3. Compatibility evaluation against an older Kageha instance produces clear feature-specific guidance.
+        let old_caps = kageha::KagehaCapabilities::default();
+        let old_report = old_caps.evaluate_compatibility();
+        assert!(!old_report.recovery_compatible);
+        assert!(old_report.upgrade_guidance.iter().any(|g| g.contains("replay_protection")));
+        assert!(old_report.upgrade_guidance.iter().any(|g| g.contains("voice_delegation")));
+
+        let full_caps = kageha::KagehaCapabilities {
+            request_lookup: true,
+            replay_protection: true,
+            saved_turns: true,
+            chat_resume: true,
+            structured_conflicts: true,
+            responsibilities: true,
+            monitoring: true,
+            standing_grants: true,
+            disclosure_scoping: true,
+            skill_learning: true,
+            managed_allowance: true,
+            voice_delegation: true,
+            schedule_time_unit: Some("seconds".into()),
+        };
+        let full_report = full_caps.evaluate_compatibility();
+        assert!(full_report.recovery_compatible);
+        assert!(full_report.upgrade_guidance.is_empty());
     }
 }

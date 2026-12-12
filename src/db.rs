@@ -20,6 +20,15 @@ pub fn now_ms() -> i64 {
 pub fn open(path: &Path) -> rusqlite::Result<Db> {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
+        // Back up existing state before running additive schema migrations.
+        if path.exists() && std::fs::metadata(path).map(|m| m.len() > 0).unwrap_or(false) {
+            let backup_dir = parent.join("backups");
+            let _ = std::fs::create_dir_all(&backup_dir);
+            let backup_file = backup_dir.join(format!("yori-pre-v{}.sqlite", env!("CARGO_PKG_VERSION")));
+            if !backup_file.exists() {
+                let _ = std::fs::copy(path, &backup_file);
+            }
+        }
     }
     let conn = Connection::open(path)?;
     init(&conn)?;
@@ -29,6 +38,75 @@ pub fn open(path: &Path) -> rusqlite::Result<Db> {
         let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
     }
     Ok(Arc::new(Mutex::new(conn)))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RestoreSummary {
+    pub reconciled_outbox: usize,
+    pub released_leases: usize,
+}
+
+/// Copies the SQLite database safely to `dest_path` using SQLite `VACUUM INTO` when possible,
+/// falling back to direct copy.
+pub fn backup_database(src_path: &Path, dest_path: &Path) -> Result<(), String> {
+    if !src_path.exists() {
+        return Err(format!("Database not found at {}", src_path.display()));
+    }
+    if let Some(parent) = dest_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    if dest_path.exists() {
+        std::fs::remove_file(dest_path).map_err(|e| e.to_string())?;
+    }
+    let conn = Connection::open(src_path).map_err(|e| e.to_string())?;
+    let dest_sql = dest_path.to_string_lossy().replace('\'', "''");
+    if conn
+        .execute(&format!("VACUUM INTO '{dest_sql}'"), [])
+        .is_err()
+    {
+        std::fs::copy(src_path, dest_path).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// Restores a backup database into `target_path` in isolation and reconciles ALL in-flight
+/// operations (orphaned `sending` outbox rows -> `unconfirmed`, active inbound leases released)
+/// BEFORE allowing any new external sends.
+pub fn restore_and_reconcile(backup_path: &Path, target_path: &Path) -> Result<RestoreSummary, String> {
+    if !backup_path.exists() {
+        return Err(format!("Backup file not found: {}", backup_path.display()));
+    }
+    if let Some(parent) = target_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    // Preserve current DB if it exists before overwriting.
+    if target_path.exists() {
+        let safety_copy = target_path.with_extension(format!("pre-restore-{}.sqlite", now_ms()));
+        let _ = std::fs::copy(target_path, &safety_copy);
+    }
+    std::fs::copy(backup_path, target_path).map_err(|e| e.to_string())?;
+    let _ = std::fs::remove_file(format!("{}-wal", target_path.display()));
+    let _ = std::fs::remove_file(format!("{}-shm", target_path.display()));
+
+    let conn = Connection::open(target_path).map_err(|e| e.to_string())?;
+    init(&conn).map_err(|e| e.to_string())?;
+    let now = now_ms();
+    let reconciled_outbox = crate::outbound_gate::reconcile_orphaned_sending(&conn, now, now)
+        .map_err(|e| e.to_string())?;
+    let released_leases = conn
+        .execute(
+            "UPDATE inbound_requests
+             SET lease_owner=NULL, lease_expires_at=0,
+                 admission_state=CASE WHEN admission_state='submitting' THEN 'uncertain' ELSE admission_state END,
+                 updated_at=?1
+             WHERE lease_owner IS NOT NULL OR admission_state='submitting'",
+            params![now],
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(RestoreSummary {
+        reconciled_outbox,
+        released_leases,
+    })
 }
 
 #[cfg(test)]

@@ -24,7 +24,108 @@ pub struct KagehaCapabilities {
     #[serde(default)]
     pub structured_conflicts: bool,
     #[serde(default)]
+    pub responsibilities: bool,
+    #[serde(default)]
+    pub monitoring: bool,
+    #[serde(default)]
+    pub standing_grants: bool,
+    #[serde(default)]
+    pub disclosure_scoping: bool,
+    #[serde(default)]
+    pub skill_learning: bool,
+    #[serde(default)]
+    pub managed_allowance: bool,
+    #[serde(default)]
+    pub voice_delegation: bool,
+    #[serde(default)]
     pub schedule_time_unit: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompatibilityReport {
+    pub recovery_compatible: bool,
+    pub missing_required: Vec<String>,
+    pub upgrade_guidance: Vec<String>,
+}
+
+impl KagehaCapabilities {
+    pub fn evaluate_compatibility(&self) -> CompatibilityReport {
+        let mut missing_required = Vec::new();
+        let mut upgrade_guidance = Vec::new();
+        for (ok, name, hint) in [
+            (
+                self.request_lookup,
+                "request_lookup",
+                "Upgrade Kageha for crash-safe request lookup before replay.",
+            ),
+            (
+                self.replay_protection,
+                "replay_protection",
+                "Upgrade Kageha for salted idempotent chat replay protection.",
+            ),
+            (
+                self.saved_turns,
+                "saved_turns",
+                "Upgrade Kageha for saved-turn recovery after disconnects.",
+            ),
+            (
+                self.structured_conflicts,
+                "structured_conflicts",
+                "Upgrade Kageha for structured conflict codes on concurrent turns.",
+            ),
+        ] {
+            if !ok {
+                missing_required.push(name.to_string());
+                upgrade_guidance.push(format!("[required:{name}] {hint}"));
+            }
+        }
+        for (ok, name, hint) in [
+            (
+                self.responsibilities,
+                "responsibilities",
+                "Upgrade Kageha to enable event-driven follow-up wakeups and silent checks.",
+            ),
+            (
+                self.monitoring,
+                "monitoring",
+                "Upgrade Kageha to enable separate email and calendar monitoring opt-in.",
+            ),
+            (
+                self.standing_grants,
+                "standing_grants",
+                "Upgrade Kageha to enable scoped standing permissions and spending limits.",
+            ),
+            (
+                self.disclosure_scoping,
+                "disclosure_scoping",
+                "Upgrade Kageha to enable private-fact disclosure scoping on external sends.",
+            ),
+            (
+                self.skill_learning,
+                "skill_learning",
+                "Upgrade Kageha to enable private versioned learned skills with fixtures.",
+            ),
+            (
+                self.managed_allowance,
+                "managed_allowance",
+                "Upgrade Kageha to enable managed allowance reserve/settle metering.",
+            ),
+            (
+                self.voice_delegation,
+                "voice_delegation",
+                "Upgrade Kageha to enable delegated voice calls and verified owner takeover.",
+            ),
+        ] {
+            if !ok {
+                upgrade_guidance.push(format!("[optional:{name}] {hint}"));
+            }
+        }
+        CompatibilityReport {
+            recovery_compatible: missing_required.is_empty(),
+            missing_required,
+            upgrade_guidance,
+        }
+    }
 }
 
 #[allow(dead_code)]

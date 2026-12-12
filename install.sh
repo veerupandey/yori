@@ -72,8 +72,20 @@ if curl -fsSL "$BASE_URL/$ARCHIVE" -o "$TMPDIR/$ARCHIVE"; then
     say "    Verified SHA-256 checksum."
   fi
   tar -xzf "$TMPDIR/$ARCHIVE" -C "$TMPDIR"
+  PREV_YORI=""
+  if [ -x "$INSTALL_DIR/yori" ]; then
+    PREV_YORI="$TMPDIR/yori.prev"
+    cp "$INSTALL_DIR/yori" "$PREV_YORI"
+  fi
   install -m 0755 "$TMPDIR/yori" "$INSTALL_DIR/yori"
-  say "    Installed yori -> $INSTALL_DIR/yori"
+  if ! "$INSTALL_DIR/yori" --version >/dev/null 2>&1; then
+    if [ -n "$PREV_YORI" ]; then
+      install -m 0755 "$PREV_YORI" "$INSTALL_DIR/yori"
+      err "new yori binary failed smoke verification; rolled back to previous binary"
+    fi
+    err "new yori binary failed smoke verification"
+  fi
+  say "    Installed and verified yori -> $INSTALL_DIR/yori"
 elif command -v git >/dev/null 2>&1 && command -v cargo >/dev/null 2>&1 && command -v npm >/dev/null 2>&1; then
   say "    No prebuilt release tarball found for $TARGET yet; building from source..."
   git clone --depth 1 "https://github.com/$YORI_REPO.git" "$TMPDIR/yori-src"
