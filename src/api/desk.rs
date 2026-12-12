@@ -94,7 +94,7 @@ pub async fn overview(State(st): State<AppState>, headers: HeaderMap) -> Respons
         Ok(t) => t,
         Err(r) => return r,
     };
-    let (threads, reminders, events, recent_messages) = {
+    let (threads, reminders, events, recent_messages, pending_decisions, deliveries, links, preferred_link_id) = {
         let Ok(conn) = st.db.lock() else {
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         };
@@ -164,7 +164,49 @@ pub async fn overview(State(st): State<AppState>, headers: HeaderMap) -> Respons
                 .map(|rows| rows.flatten().collect())
             })
             .unwrap_or_default();
-        (threads, reminders, events, recent_messages)
+        let pending_decisions = db::list_pending_decisions(&conn, &tenant.id, None).unwrap_or_default();
+        let deliveries: Vec<Value> = conn
+            .prepare(
+                "SELECT id, thread_id, channel_id, peer_id, category, delivery_state,
+                        provider_receipt, suppression_reason, created_at, sent_at, confirmed_at
+                 FROM outbox
+                 WHERE tenant_id=?1 ORDER BY created_at DESC LIMIT 30",
+            )
+            .ok()
+            .and_then(|mut s| {
+                s.query_map([&tenant.id], |r| {
+                    Ok(json!({
+                        "id": r.get::<_, String>(0)?,
+                        "thread_id": r.get::<_, Option<String>>(1)?,
+                        "channel_id": r.get::<_, String>(2)?,
+                        "peer_id": r.get::<_, String>(3)?,
+                        "category": r.get::<_, String>(4)?,
+                        "delivery_state": r.get::<_, String>(5)?,
+                        "provider_receipt": r.get::<_, Option<String>>(6)?,
+                        "suppression_reason": r.get::<_, Option<String>>(7)?,
+                        "created_at": r.get::<_, i64>(8)?,
+                        "sent_at": r.get::<_, Option<i64>>(9)?,
+                        "confirmed_at": r.get::<_, Option<i64>>(10)?,
+                    }))
+                })
+                .ok()
+                .map(|rows| rows.flatten().collect())
+            })
+            .unwrap_or_default();
+        let links = db::list_verified_links(&conn, &tenant.id).unwrap_or_default();
+        let preferred_link_id = db::get_preferred_link_id(&conn, &tenant.id)
+            .ok()
+            .flatten();
+        (
+            threads,
+            reminders,
+            events,
+            recent_messages,
+            pending_decisions,
+            deliveries,
+            links,
+            preferred_link_id,
+        )
     };
 
     let public_url = db::effective_public_url(&tenant, &st.cfg.public_url);
@@ -185,6 +227,10 @@ pub async fn overview(State(st): State<AppState>, headers: HeaderMap) -> Respons
         "reminders": reminders,
         "events": events,
         "messages": recent_messages,
+        "pending_decisions": pending_decisions,
+        "deliveries": deliveries,
+        "links": links,
+        "preferred_link_id": preferred_link_id,
     }))
     .into_response()
 }
@@ -475,15 +521,43 @@ pub async fn get_profile(State(st): State<AppState>, headers: HeaderMap) -> Resp
 pub async fn put_profile(
     State(st): State<AppState>,
     headers: HeaderMap,
-    Json(body): Json<Value>,
+    Json(mut body): Json<Value>,
 ) -> Response {
     let tenant = match tenant_for(&st, &headers) {
         Ok(t) => t,
         Err(r) => return r,
     };
     let kageha = KagehaClient::new(&tenant.kageha_url, &tenant.kageha_token);
+    // Optimistic revision check so stale screens after reconnect never silently overwrite newer memory edits.
+    let expected_rev = body.get("expected_revision").and_then(|v| v.as_i64());
+    let current = kageha.get_owner_profile().await.ok();
+    let current_rev = current
+        .as_ref()
+        .and_then(|v| v.get("profile").unwrap_or(v).get("revision").and_then(|r| r.as_i64()))
+        .unwrap_or(0);
+    if let Some(exp) = expected_rev {
+        if exp != current_rev {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "error": "Your remembered facts were updated on another device. Reloading the latest version before saving.",
+                    "conflict": true,
+                    "current_revision": current_rev,
+                    "current_profile": current.as_ref().and_then(|v| v.get("profile")).cloned().unwrap_or(Value::Null),
+                })),
+            )
+                .into_response();
+        }
+    }
+    if let Some(obj) = body.as_object_mut() {
+        obj.remove("expected_revision");
+        obj.insert("revision".into(), json!(current_rev + 1));
+    }
     match kageha.put_owner_profile(&body).await {
-        Ok(v) => Json(v).into_response(),
+        Ok(v) => {
+            st.notify(&tenant.id, "update");
+            Json(v).into_response()
+        }
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     }
 }
@@ -1493,6 +1567,7 @@ pub fn allowed_kageha_proxy_path(subpath: &str) -> bool {
         || clean.starts_with("monitoring/")
         || clean == "continuity"
         || clean.starts_with("continuity/")
+        || clean == "extensions/skills"
         || clean == "media-providers"
         || clean.starts_with("media-providers/")
         || clean == "extensions/skills"
@@ -1922,6 +1997,117 @@ pub async fn revoke_channel_link(
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "ok": false, "error": e })),
+        )
+            .into_response(),
+    }
+}
+
+pub async fn test_verified_link(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(link_id): Path<String>,
+) -> Response {
+    let tenant = match tenant_for(&st, &headers) {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    let now = db::now_ms();
+    let link = {
+        let Ok(conn) = st.db.lock() else {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        };
+        match db::get_verified_link_by_id(&conn, &tenant.id, &link_id) {
+            Ok(Some(l)) if l.status == "active" && l.expires_at.is_none_or(|e| e > now) => l,
+            Ok(_) => {
+                return (
+                    StatusCode::NOT_FOUND,
+                    Json(json!({ "ok": false, "error": "Active verified channel link not found" })),
+                )
+                    .into_response();
+            }
+            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        }
+    };
+    let dedupe = format!("test-ping:{}:{}:{}", tenant.id, link.id, now);
+    let outbox_row = {
+        let Ok(conn) = st.db.lock() else {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        };
+        let row = match outbound_gate::enqueue_gated_with_meta(
+            &conn,
+            &OutboundRequest {
+                tenant: &tenant,
+                channel_id: &link.channel_id,
+                peer_id: &link.peer_id,
+                thread_id: None,
+                category: MessageCategory::Reply,
+                dedupe_key: Some(&dedupe),
+                body: "Yori test ping: your verified channel is connected and receiving updates.",
+                media: &[],
+                source_due_at: None,
+                proactive_cap_per_hour: st.cfg.proactive_cap_per_hour,
+            },
+            &outbound_gate::DeliveryMeta {
+                result_ref: Some(&dedupe),
+                part_index: 0,
+                notification_created_at: None,
+                destination_link_id: Some(&link.id),
+                provider_account: &link.provider_account,
+            },
+            now,
+        ) {
+            Ok(Some(r)) => r,
+            Ok(None) => {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(json!({ "ok": false, "error": "Duplicate test ping" })),
+                )
+                    .into_response();
+            }
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "ok": false, "error": e.to_string() })),
+                )
+                    .into_response();
+            }
+        };
+        // Mark `sending` before synchronous receipt-backed dispatch so outbox dispatcher doesn't race.
+        let _ = conn.execute(
+            "UPDATE outbox SET delivery_state='sending', status='claimed', attempts=attempts+1 WHERE id=?1",
+            [&row.id],
+        );
+        row
+    };
+    let _outcome =
+        crate::channels::dispatch_claimed_row(&st.http, &st.db, &st.cfg, &outbox_row).await;
+    let final_row = st
+        .db
+        .lock()
+        .ok()
+        .and_then(|conn| {
+            conn.query_row(
+                &format!("SELECT {} FROM outbox WHERE id=?1", db::OUTBOX_SELECT_COLS),
+                [&outbox_row.id],
+                db::map_outbox,
+            )
+            .ok()
+        });
+    st.notify(&tenant.id, "update");
+    match final_row {
+        Some(row) => Json(json!({
+            "ok": matches!(row.delivery_state.as_str(), "accepted" | "delivered"),
+            "outbox_id": row.id,
+            "channel_id": row.channel_id,
+            "peer_id": row.peer_id,
+            "delivery_state": row.delivery_state,
+            "provider_receipt": row.provider_receipt,
+            "suppression_reason": row.suppression_reason,
+        }))
+        .into_response(),
+        None => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": "Could not verify delivery receipt" })),
         )
             .into_response(),
     }

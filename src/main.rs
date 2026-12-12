@@ -619,10 +619,27 @@ mod integration_tests {
                 post(|axum::Json(body): axum::Json<Value>| async move {
                     axum::Json(json!({"ok": true, "model_id": body["model_id"], "message": "OK"}))
                 }),
-            )
+            );
+        let mock_profile = Arc::new(std::sync::Mutex::new(json!({"name": "Alex"})));
+        let mp_get = mock_profile.clone();
+        let mp_put = mock_profile.clone();
+        let app = app
             .route(
                 "/api/owner-profile",
-                get(|| async { axum::Json(json!({"profile": {"name": "Alex"}})) }),
+                get(move || {
+                    let mp = mp_get.clone();
+                    async move {
+                        let p = mp.lock().unwrap().clone();
+                        axum::Json(json!({"profile": p}))
+                    }
+                })
+                .put(move |axum::Json(body): axum::Json<Value>| {
+                    let mp = mp_put.clone();
+                    async move {
+                        *mp.lock().unwrap() = body.clone();
+                        axum::Json(json!({"ok": true, "profile": body}))
+                    }
+                }),
             );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -3009,5 +3026,124 @@ mod integration_tests {
             let old_authorized = outbound_gate::is_destination_authorized(&conn, &claimed_row, db::now_ms()).unwrap();
             assert!(!old_authorized, "replacement link must NOT authorize content bound to revoked link");
         }
+    }
+
+    #[tokio::test]
+    async fn m3_desk_overview_revision_conflict_and_verified_link_test_ping() {
+        let kageha_url = spawn_mock_kageha().await;
+        let db = db::open_memory().unwrap();
+        let cfg = Arc::new(Config::from_env());
+        let link_id = {
+            let mut conn = db.lock().unwrap();
+            db::ensure_default_tenant(&conn, &kageha_url, "", "America/Toronto", 22, 8).unwrap();
+            let (code, _) = auth::issue_channel_link_challenge(
+                &conn, &cfg.auth_secret, "default", "telegram", "", "tg_m3_1", "private", "owner", 600_000,
+            ).unwrap();
+            let link = auth::verify_channel_link_from_channel(
+                &mut conn, &cfg.auth_secret, "telegram", "", "tg_m3_1", "private", &code, "tg:m3",
+            ).unwrap();
+            let t = db::create_thread(&conn, "default", "telegram", "tg_m3_1", "sess_m3", "Hotel booking").unwrap();
+            db::upsert_pending_decision(
+                &conn, "default", None, &t.id, "sess_m3", Some("turn_1"),
+                "approval", "apr_m3_1", "Approve $45 room rate", Some(db::now_ms() + 600_000),
+            ).unwrap();
+            link.id
+        };
+        let (events, _) = tokio::sync::broadcast::channel(32);
+        let state = AppState {
+            db: db.clone(),
+            cfg: cfg.clone(),
+            queues: Arc::new(ChannelQueues::default()),
+            http: reqwest::Client::new(),
+            events,
+            tunnel: Arc::new(tunnel::TunnelManager::new()),
+            local_bootstrap_token: String::new(),
+        };
+        let app = api::build_router(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let client = reqwest::Client::new();
+        let login = client
+            .post(format!("http://{addr}/api/auth/local"))
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(login.status(), StatusCode::OK);
+        let cookie = login
+            .headers()
+            .get(axum::http::header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+
+        // 1. Overview exposes pending_decisions, deliveries, links, and preferred_link_id cleanly.
+        let ov: Value = client
+            .get(format!("http://{addr}/api/desk/overview"))
+            .header(axum::http::header::COOKIE, &cookie)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(ov["pending_decisions"].as_array().unwrap().len(), 1);
+        assert_eq!(ov["pending_decisions"][0]["decision_id"], "apr_m3_1");
+        assert_eq!(ov["links"].as_array().unwrap().len(), 1);
+        assert_eq!(ov["preferred_link_id"], link_id);
+
+        // 2. Optimistic revision check on Owner Profile prevents stale screens from overwriting edits!
+        let save1: Value = client
+            .put(format!("http://{addr}/api/desk/profile"))
+            .header(axum::http::header::COOKIE, &cookie)
+            .json(&json!({"name": "Rakesh", "expected_revision": 0}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(save1["profile"]["revision"], 1);
+
+        let stale = client
+            .put(format!("http://{addr}/api/desk/profile"))
+            .header(axum::http::header::COOKIE, &cookie)
+            .json(&json!({"name": "Stale Edit", "expected_revision": 0}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(stale.status(), StatusCode::CONFLICT);
+        let stale_body: Value = stale.json().await.unwrap();
+        assert_eq!(stale_body["conflict"], true);
+        assert_eq!(stale_body["current_revision"], 1);
+
+        let save2 = client
+            .put(format!("http://{addr}/api/desk/profile"))
+            .header(axum::http::header::COOKIE, &cookie)
+            .json(&json!({"name": "Rakesh P.", "expected_revision": 1}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(save2.status(), StatusCode::OK);
+
+        // 3. Verified link test ping reports HONEST receipt status (without TELEGRAM_BOT_TOKEN -> failed, NOT ok!).
+        let ping: Value = client
+            .post(format!("http://{addr}/api/desk/links/{link_id}/test-ping"))
+            .header(axum::http::header::COOKIE, &cookie)
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(ping["ok"], false, "unconfigured Telegram token must NEVER report delivered");
+        assert_eq!(ping["delivery_state"], "failed");
     }
 }

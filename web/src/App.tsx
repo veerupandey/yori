@@ -2,20 +2,39 @@ import React, { useEffect, useRef, useState } from "react";
 import { api, Overview, OwnerProfile } from "./api";
 import { ChannelsPanel } from "./ChannelsPanel";
 import { IntegrationsPanel } from "./IntegrationsPanel";
+import { MemoryPanel } from "./MemoryPanel";
 import { ModelsPanel } from "./ModelsPanel";
+import { OwnerControlsPanel } from "./OwnerControlsPanel";
 
-type Tab = "desk" | "models" | "schedule" | "profile" | "channels" | "files";
+type Tab = "today" | "connections" | "memory" | "you";
+type TodayView = "chat" | "schedules" | "files";
+
+function deliveryBadgeClass(state: string): string {
+  if (state === "accepted" || state === "delivered") return "badge active";
+  if (state === "held" || state === "unconfirmed" || state === "queued" || state === "sending") {
+    return "badge waiting";
+  }
+  return "badge danger";
+}
 
 export default function App() {
   const [auth, setAuth] = useState<{ authenticated: boolean; mode: "local" | "hub" } | null>(null);
-  const [tab, setTab] = useState<Tab>("desk");
+  const [tab, setTab] = useState<Tab>("today");
+  const [todayView, setTodayView] = useState<TodayView>("chat");
   const [overview, setOverview] = useState<Overview | null>(null);
   const [profile, setProfile] = useState<OwnerProfile>({});
   const [channels, setChannels] = useState<Record<string, any>>({});
   const [files, setFiles] = useState<any[]>([]);
   const [schedules, setSchedules] = useState<any[]>([]);
+  const [responsibilities, setResponsibilities] = useState<any[]>([]);
+  const [monitors, setMonitors] = useState<any[]>([]);
+  const [grants, setGrants] = useState<any[]>([]);
+  const [suggestions, setSuggestions] = useState<any[]>([]);
+  const [skills, setSkills] = useState<any[]>([]);
+  const [kagehaMeta, setKagehaMeta] = useState<any>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [staleScreen, setStaleScreen] = useState(false);
 
   // Composer & form state
   const [draft, setDraft] = useState("");
@@ -39,6 +58,7 @@ export default function App() {
   const [integrations, setIntegrations] = useState<Record<string, any>>({});
   const [liveConnected, setLiveConnected] = useState(false);
   const [uploading, setUploading] = useState(false);
+  const [showAdvanced, setShowAdvanced] = useState(false);
   const [checklistDismissed, setChecklistDismissed] = useState<boolean>(
     () => localStorage.getItem("yori_checklist_dismissed") === "1"
   );
@@ -50,11 +70,20 @@ export default function App() {
   useEffect(() => {
     if (!auth?.authenticated) return;
     const es = new EventSource("/api/desk/stream", { withCredentials: true });
-    es.addEventListener("ready", () => setLiveConnected(true));
+    es.addEventListener("ready", () => {
+      setLiveConnected(true);
+      setStaleScreen(false);
+    });
     es.addEventListener("inbound", () => refreshAll());
     es.addEventListener("update", () => refreshAll());
-    es.onerror = () => setLiveConnected(false);
+    es.onerror = () => {
+      setLiveConnected(false);
+      setStaleScreen(true);
+    };
+    const onFocus = () => refreshAll();
+    window.addEventListener("online", onFocus);
     return () => {
+      window.removeEventListener("online", onFocus);
       es.close();
       setLiveConnected(false);
     };
@@ -99,14 +128,22 @@ export default function App() {
         dirtySettings.current && prev ? { ...ov, tenant: prev.tenant } : ov
       );
       setKagehaReachable(Boolean(health.kageha_reachable));
+      setStaleScreen(false);
       if (ov.tenant?.kageha_url) setKagehaUrlInput(ov.tenant.kageha_url);
       if (ov.tenant?.public_url) setPublicUrl(ov.tenant.public_url);
-      const [prof, ch, fl, sc, intg] = await Promise.allSettled([
+
+      const [prof, ch, fl, sc, intg, resp, mon, grt, sug, sk, meta] = await Promise.allSettled([
         api<{ profile: OwnerProfile | null }>("/api/desk/profile"),
         api<{ channels: Record<string, any>; public_url?: string }>("/api/desk/channels"),
         api<{ files: any[] }>("/api/desk/files"),
         api<{ jobs?: any[]; schedules?: any[] }>("/api/desk/schedules"),
         api<any>("/api/desk/integrations"),
+        api<{ responsibilities?: any[] }>("/api/desk/kageha/responsibilities"),
+        api<{ monitors?: any[] }>("/api/desk/kageha/monitoring"),
+        api<{ grants?: any[] }>("/api/desk/kageha/grants"),
+        api<{ suggestions?: any[] }>("/api/desk/kageha/grants/suggestions"),
+        api<{ skills?: any[] }>("/api/desk/kageha/extensions/skills"),
+        api<any>("/api/desk/kageha/meta"),
       ]);
       if (prof.status === "fulfilled" && prof.value.profile && !dirtyProfile.current) {
         setProfile(prof.value.profile);
@@ -117,15 +154,19 @@ export default function App() {
       }
       if (fl.status === "fulfilled") setFiles(fl.value.files || []);
       if (sc.status === "fulfilled") {
-        const list = Array.isArray(sc.value)
-          ? sc.value
-          : sc.value.jobs || sc.value.schedules || [];
+        const list = Array.isArray(sc.value) ? sc.value : sc.value.jobs || sc.value.schedules || [];
         setSchedules(list);
       }
       if (intg.status === "fulfilled") {
         setIntegrations(intg.value || {});
         if (intg.value?.public_url) setPublicUrl(intg.value.public_url);
       }
+      if (resp.status === "fulfilled") setResponsibilities(resp.value.responsibilities || []);
+      if (mon.status === "fulfilled") setMonitors(mon.value.monitors || []);
+      if (grt.status === "fulfilled") setGrants(grt.value.grants || []);
+      if (sug.status === "fulfilled") setSuggestions(sug.value.suggestions || []);
+      if (sk.status === "fulfilled") setSkills(sk.value.skills || []);
+      if (meta.status === "fulfilled") setKagehaMeta(meta.value || null);
     } catch (e: any) {
       setError(e.message);
     }
@@ -165,6 +206,7 @@ export default function App() {
         method: "POST",
         body: JSON.stringify({
           text: draft.trim(),
+          client_send_id: `desk-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
           media: attachedTokens.map((token) => ({ token })),
         }),
       });
@@ -178,12 +220,7 @@ export default function App() {
     }
   }
 
-  async function answerQuestion(
-    questionId: string,
-    sessionId: string,
-    threadId: string,
-    skip = false
-  ) {
+  async function answerQuestion(questionId: string, sessionId: string, threadId: string, skip = false) {
     const answer = (questionDrafts[threadId] || "").trim();
     if (!skip && !answer) return;
     setError(null);
@@ -309,19 +346,6 @@ export default function App() {
     }
   }
 
-  async function clearProfile() {
-    setError(null);
-    setNotice(null);
-    try {
-      await api("/api/desk/profile", { method: "DELETE" });
-      dirtyProfile.current = false;
-      setProfile({});
-      setNotice("Owner profile cleared.");
-    } catch (err: any) {
-      setError(err.message);
-    }
-  }
-
   async function importIcs(e: React.FormEvent) {
     e.preventDefault();
     if (!icsText.trim()) return;
@@ -333,28 +357,6 @@ export default function App() {
       setIcsText("");
       setNotice(`Imported ${r.imported} calendar event(s).`);
       await refreshAll();
-    } catch (err: any) {
-      setError(err.message);
-    }
-  }
-
-  async function saveProfile(e: React.FormEvent) {
-    e.preventDefault();
-    setError(null);
-    setNotice(null);
-    try {
-      await api("/api/desk/profile", {
-        method: "PUT",
-        body: JSON.stringify({
-          ...profile,
-          name: profile.name || undefined,
-          timezone: profile.timezone || undefined,
-          communication: profile.communication || undefined,
-          notes: profile.notes || undefined,
-        }),
-      });
-      dirtyProfile.current = false;
-      setNotice("Owner profile saved to Kageha.");
     } catch (err: any) {
       setError(err.message);
     }
@@ -373,10 +375,11 @@ export default function App() {
           quiet_start: overview.tenant.quiet_start,
           quiet_end: overview.tenant.quiet_end,
           digest_hour: overview.tenant.digest_hour,
+          autonomy: overview.tenant.autonomy || "full",
         }),
       });
       dirtySettings.current = false;
-      setNotice("Delivery settings saved.");
+      setNotice("Preferences & quiet hours saved.");
     } catch (err: any) {
       setError(err.message);
     }
@@ -397,7 +400,7 @@ export default function App() {
       setKagehaReachable(res.kageha_reachable);
       setNotice(
         res.kageha_reachable
-          ? "Connected to Kageha engine."
+          ? "Connected to Kageha runtime."
           : "Saved Kageha URL, but Kageha is not reachable yet."
       );
       await refreshAll();
@@ -447,605 +450,601 @@ export default function App() {
   }
 
   if (!auth) {
-    return <div className="app"><p className="muted">Connecting to Yori…</p></div>;
-  }
-
-  if (!auth.authenticated) {
     return (
       <div className="app">
-        <div className="topbar">
-          <div className="brand">Yori <span>powered by Kageha</span></div>
-        </div>
-        {error && <div className="error">{error}</div>}
-        <div className="card">
-          <h2>Sign in to Owner Desk</h2>
-          {auth.mode === "local" ? (
-            <>
-              <p className="muted">Running in local single-owner mode.</p>
-              <button className="primary" onClick={localSignIn}>Open Local Owner Desk</button>
-            </>
-          ) : (
-            <form onSubmit={redeemInvite}>
-              <div className="field">
-                <label>Invite code</label>
-                <input
-                  value={inviteCode}
-                  onChange={(e) => setInviteCode(e.target.value)}
-                  placeholder="Paste your invite code"
-                />
-              </div>
-              <button className="primary" type="submit">Sign In</button>
-            </form>
-          )}
-        </div>
+        <p className="muted" role="status">Connecting to Yori…</p>
       </div>
     );
   }
 
+  if (!auth.authenticated) {
+    return (
+      <main className="app">
+        <div className="topbar">
+          <div className="brand">Yori <span>personal assistant</span></div>
+        </div>
+        {error && <div className="error" role="alert">{error}</div>}
+        <div className="card">
+          <h2>Start with Yori</h2>
+          <p className="muted">
+            {auth.mode === "local"
+              ? "Sign in locally to start your first conversation right away, then verify a messaging channel when ready."
+              : "Enter your single-use invitation code to activate your personal assistant."}
+          </p>
+          {auth.mode === "local" ? (
+            <button className="primary" onClick={localSignIn}>Start Locally</button>
+          ) : (
+            <form onSubmit={redeemInvite} className="stack">
+              <label htmlFor="invite-code" className="muted">Invitation code</label>
+              <input
+                id="invite-code"
+                value={inviteCode}
+                onChange={(e) => setInviteCode(e.target.value)}
+                placeholder="Paste invitation code"
+                autoComplete="one-time-code"
+              />
+              <button className="primary" type="submit">Redeem Invite</button>
+            </form>
+          )}
+        </div>
+      </main>
+    );
+  }
+
+  const pendingDecisions = overview?.pending_decisions || [];
+  const deliveries = overview?.deliveries || [];
+  const verifiedLinks = overview?.links || [];
+  const activeLinkCount = verifiedLinks.filter((l) => l.status === "active").length;
+  const hasConversation = Boolean(overview?.messages?.length);
+
   return (
     <div className="app">
-      <div className="topbar">
+      <header className="topbar">
         <div className="brand">
-          Yori <span>powered by Kageha</span>
+          Yori <span>{auth.mode === "hub" ? "managed" : "local"}</span>
         </div>
         <div className="row">
-          <span className={`badge ${liveConnected ? "working" : ""}`}>
-            {liveConnected ? "Live" : "Syncing"}
+          <span
+            className={`badge ${liveConnected ? "active" : "waiting"}`}
+            aria-label={liveConnected ? "Live connection active" : "Disconnected from live updates"}
+          >
+            {liveConnected ? "Live" : "Reconnecting"}
           </span>
-          <button onClick={refreshAll}>Refresh</button>
+          <button type="button" onClick={refreshAll} aria-label="Refresh and sync state">
+            Sync
+          </button>
         </div>
-      </div>
+      </header>
 
-      {error && <div className="error">{error}</div>}
-      {notice && <div className="notice">{notice}</div>}
-
-      {!kagehaReachable && (
-        <div className="card" style={{ borderColor: "var(--warn)" }}>
-          <h2>Connect Kageha Engine</h2>
-          <p className="muted">
-            Yori is running, but could not reach Kageha yet. Point to a running Kageha URL below, or install{" "}
-            <a href="https://github.com/veerupandey/kageha" target="_blank" rel="noreferrer">
-              veerupandey/kageha
-            </a>{" "}
-            and restart Yori.
-          </p>
-          <form onSubmit={saveKagehaConnection}>
-            <div className="field">
-              <label>Kageha URL</label>
-              <input
-                value={kagehaUrlInput}
-                onChange={(e) => setKagehaUrlInput(e.target.value)}
-                placeholder="http://127.0.0.1:8787"
-              />
-            </div>
-            <div className="field">
-              <label>Kageha Bearer Token (optional)</label>
-              <input
-                type="password"
-                value={kagehaTokenInput}
-                onChange={(e) => setKagehaTokenInput(e.target.value)}
-                placeholder="Paste KAGEHA_SERVER_TOKEN"
-              />
-            </div>
-            <button className="primary" type="submit">Save &amp; Test Connection</button>
-          </form>
+      {staleScreen && (
+        <div className="callout warn" role="alert" style={{ marginBottom: 12 }}>
+          <div className="between">
+            <span>Connection interrupted—some items may be stale.</span>
+            <button type="button" className="primary" onClick={refreshAll}>Reconnect &amp; Sync</button>
+          </div>
         </div>
       )}
-
-      {kagehaReachable && integrations.models && !(integrations.models.ready?.length) && tab !== "models" && (
-        <div className="card" style={{ borderColor: "var(--warn)" }}>
+      {!kagehaReachable && (
+        <div className="callout warn" role="alert" style={{ marginBottom: 12 }}>
           <div className="between">
-            <div>
-              <h2 style={{ margin: "0 0 4px" }}>Configure an AI Model</h2>
-              <p className="muted" style={{ margin: 0 }}>
-                Kageha is connected, but no LLM provider is ready yet. Add OpenAI, Anthropic, Gemini, Ollama, or Codex in 30 seconds.
-              </p>
-            </div>
-            <button className="primary" type="button" onClick={() => setTab("models")}>
-              Configure Models
+            <span>Kageha runtime is unreachable. Open You → Advanced to inspect connection diagnostics.</span>
+            <button
+              type="button"
+              onClick={() => {
+                setTab("you");
+                setShowAdvanced(true);
+              }}
+            >
+              Diagnostics
             </button>
           </div>
         </div>
       )}
+      {error && <div className="error" role="alert">{error}</div>}
+      {notice && <div className="notice" role="status">{notice}</div>}
 
-      {tab === "models" && (
-        <ModelsPanel
-          kagehaReachable={kagehaReachable}
-          autonomy={overview?.tenant.autonomy || "full"}
-          channelModels={integrations.models?.channel_models || []}
-          mediaProviders={integrations.media_providers || {}}
-          readyModelInfos={integrations.models?.ready || []}
-          onUpdated={refreshAll}
-          onNotice={(m) => {
-            setError(null);
-            setNotice(m);
-          }}
-          onError={(m) => setError(m || null)}
-        />
-      )}
-
-      {tab === "desk" && (
-        <>
-          {!checklistDismissed && (() => {
-            const hasModel = Boolean(integrations.models?.ready?.length);
-            const hasHttps = publicUrl.startsWith("https://");
-            const hasChannel = Boolean(
-              channels.linq?.configured ||
-                channels.mac_imessage?.local_enabled ||
-                channels.telegram?.configured ||
-                channels.twilio_sms?.configured ||
-                channels.twilio_whatsapp?.configured ||
-                channels.whatsapp_qr?.connected
-            );
-            const hasAccount = Boolean(
-              Object.values(integrations.providers || {}).some((p: any) => p?.connected) ||
-                (integrations.social?.accounts?.length || 0) > 0 ||
-                (integrations.shopify?.stores?.length || 0) > 0 ||
-                (integrations.mcp?.servers?.length || 0) > 0
-            );
-            const items = [
-              { done: kagehaReachable, label: "Kageha engine connected", action: null as Tab | null, cta: "" },
-              { done: hasModel, label: "AI model ready", action: "models" as Tab, cta: "Models" },
-              { done: hasHttps, label: "Public HTTPS URL / tunnel ready (Linq, Instagram, Shopify)", action: "channels" as Tab, cta: "Setup HTTPS" },
-              { done: hasChannel, label: "Messaging channel configured (iMessage / Linq / Telegram)", action: "channels" as Tab, cta: "Channels" },
-              { done: hasAccount, label: "Connected account added (Gmail, Instagram, Shopify, MCP)", action: "channels" as Tab, cta: "Accounts" },
-            ];
-            const doneCount = items.filter((i) => i.done).length;
-            if (doneCount === items.length) return null;
-            return (
-              <div className="card">
-                <div className="between" style={{ marginBottom: 10 }}>
-                  <div>
-                    <h2 style={{ margin: 0 }}>First-Run Setup ({doneCount}/{items.length})</h2>
-                  </div>
-                  <button type="button" onClick={dismissChecklist}>Dismiss</button>
+      {tab === "today" && (
+        <main aria-label="Today">
+          {!checklistDismissed && (!hasConversation || activeLinkCount === 0) && (
+            <div className="card" aria-label="Getting started">
+              <div className="between" style={{ marginBottom: 8 }}>
+                <h2 style={{ margin: 0 }}>Quick Start</h2>
+                <button type="button" onClick={dismissChecklist}>Dismiss</button>
+              </div>
+              <div className="stack">
+                <div className="between">
+                  <span>1. Start your first conversation below {hasConversation ? "✓" : ""}</span>
+                  <span className={`badge ${hasConversation ? "active" : "waiting"}`}>
+                    {hasConversation ? "Done" : "Ready"}
+                  </span>
                 </div>
-                <div className="checklist">
-                  {items.map((item) => (
-                    <div className="checkrow" key={item.label}>
-                      <div className="row" style={{ flex: 1 }}>
-                        <span className={`checkdot ${item.done ? "done" : ""}`}>
-                          {item.done ? "✓" : ""}
-                        </span>
-                        <span style={{ fontSize: 13 }}>{item.label}</span>
-                      </div>
-                      {!item.done && item.action && (
-                        <button type="button" onClick={() => setTab(item.action!)}>
-                          {item.cta}
-                        </button>
-                      )}
-                    </div>
-                  ))}
+                <div className="between">
+                  <span>2. Verify a messaging channel &amp; test ping {activeLinkCount > 0 ? "✓" : ""}</span>
+                  <button type="button" onClick={() => setTab("connections")}>
+                    {activeLinkCount > 0 ? "Manage" : "Verify Channel"}
+                  </button>
+                </div>
+                <div className="between">
+                  <span>3. Optional: connect email/calendar &amp; choose monitoring</span>
+                  <button type="button" onClick={() => setTab("connections")}>Connections</button>
                 </div>
               </div>
-            );
-          })()}
+            </div>
+          )}
 
-          <div className="card">
-            <form onSubmit={sendDeskMessage}>
-              <div className="row">
-                <input
-                  style={{ flex: 1 }}
-                  value={draft}
-                  onChange={(e) => setDraft(e.target.value)}
-                  placeholder="Ask Yori anything, or type stop / status / reminders…"
-                  disabled={sending}
-                />
-                <button className="primary" type="submit" disabled={sending}>
-                  {sending ? "Working…" : "Send"}
-                </button>
-              </div>
-              {files.length > 0 && (
-                <div className="row" style={{ marginTop: 8 }}>
-                  <select
-                    style={{ maxWidth: 260 }}
-                    value=""
-                    onChange={(e) => {
-                      const tok = e.target.value;
-                      if (tok && !attachedTokens.includes(tok)) {
-                        setAttachedTokens([...attachedTokens, tok]);
+          <div className="subtabs" role="tablist" aria-label="Today views">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={todayView === "chat"}
+              className={todayView === "chat" ? "active" : ""}
+              onClick={() => setTodayView("chat")}
+            >
+              Overview &amp; Chat
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={todayView === "schedules"}
+              className={todayView === "schedules" ? "active" : ""}
+              onClick={() => setTodayView("schedules")}
+            >
+              Checks &amp; Schedules ({(overview?.reminders.length || 0) + schedules.length})
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={todayView === "files"}
+              className={todayView === "files" ? "active" : ""}
+              onClick={() => setTodayView("files")}
+            >
+              Files ({files.length})
+            </button>
+          </div>
+
+          {todayView === "chat" && (
+            <>
+              <div className="card" aria-label="Ask Yori">
+                <h2>Ask Yori</h2>
+                <form onSubmit={sendDeskMessage} className="stack">
+                  <textarea
+                    aria-label="Message to Yori"
+                    value={draft}
+                    onChange={(e) => setDraft(e.target.value)}
+                    placeholder="Ask Yori to research, coordinate, draft, schedule, or follow up…"
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+                        e.preventDefault();
+                        sendDeskMessage(e as any);
                       }
                     }}
-                  >
-                    <option value="">+ Attach file from Files Shelf…</option>
-                    {files.map((f) => (
-                      <option key={f.token} value={f.token}>
-                        {f.filename}
-                      </option>
-                    ))}
-                  </select>
-                  {attachedTokens.map((tok) => {
-                    const file = files.find((f) => f.token === tok);
+                  />
+                  <div className="between">
+                    <label style={{ cursor: "pointer" }}>
+                      <span className="badge working" style={{ padding: "6px 10px" }}>
+                        {uploading ? "Uploading…" : "+ Attach"}
+                      </span>
+                      <input type="file" onChange={handleFileUpload} disabled={uploading} style={{ display: "none" }} />
+                    </label>
+                    <button className="primary" type="submit" disabled={sending || !draft.trim()}>
+                      {sending ? "Working…" : "Send"}
+                    </button>
+                  </div>
+                </form>
+              </div>
+
+              {pendingDecisions.length > 0 && (
+                <div className="card" aria-label="Decisions waiting on you">
+                  <h2>Decisions Waiting on You ({pendingDecisions.length})</h2>
+                  {pendingDecisions.map((d) => {
+                    const expStr = d.expires_at ? new Date(d.expires_at > 1e11 ? d.expires_at : d.expires_at * 1000).toLocaleString() : "No expiry";
                     return (
-                      <button
-                        key={tok}
-                        type="button"
-                        style={{ fontSize: 12, padding: "4px 8px" }}
-                        onClick={() => setAttachedTokens(attachedTokens.filter((t) => t !== tok))}
-                      >
-                        {file?.filename || tok.slice(0, 8)} ×
-                      </button>
+                      <div className="item" key={d.id}>
+                        <div className="between" style={{ marginBottom: 6 }}>
+                          <strong>{d.kind === "approval" ? "Approval" : d.kind === "browser_handoff" ? "Browser Handoff" : "Question"} · {d.decision_id}</strong>
+                          <span className="badge waiting">Expires: {expStr}</span>
+                        </div>
+                        <p style={{ margin: "4px 0 8px" }}>{d.detail || "Review details before approving."}</p>
+                        <div className="muted" style={{ marginBottom: 8 }}>
+                          Session: <code>{d.kageha_session_id}</code>
+                        </div>
+                        {d.kind === "approval" && (
+                          <div className="row">
+                            <button
+                              type="button"
+                              className="primary"
+                              onClick={() => decideApproval(d.decision_id, "approve", d.kageha_session_id, d.thread_id)}
+                            >
+                              Approve
+                            </button>
+                            <button
+                              type="button"
+                              className="danger"
+                              onClick={() => decideApproval(d.decision_id, "deny", d.kageha_session_id, d.thread_id)}
+                            >
+                              Deny
+                            </button>
+                          </div>
+                        )}
+                        {d.kind === "browser_handoff" && overview && (
+                          <a
+                            className="btn-link"
+                            href={`${overview.tenant.kageha_url}/?session=${d.kageha_session_id}&focus=browser&surface=browser`}
+                            target="_blank"
+                            rel="noreferrer"
+                          >
+                            Open Verification Handoff
+                          </a>
+                        )}
+                        {d.kind === "question" && (
+                          <div className="row">
+                            <input
+                              style={{ flex: 1 }}
+                              aria-label={`Reply to question ${d.decision_id}`}
+                              value={questionDrafts[d.thread_id] || ""}
+                              onChange={(e) =>
+                                setQuestionDrafts((prev) => ({ ...prev, [d.thread_id]: e.target.value }))
+                              }
+                              placeholder="Type your answer…"
+                            />
+                            <button
+                              type="button"
+                              className="primary"
+                              onClick={() => answerQuestion(d.decision_id, d.kageha_session_id, d.thread_id, false)}
+                            >
+                              Reply
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => answerQuestion(d.decision_id, d.kageha_session_id, d.thread_id, true)}
+                            >
+                              Skip
+                            </button>
+                          </div>
+                        )}
+                      </div>
                     );
                   })}
                 </div>
               )}
-            </form>
-          </div>
 
-          <div className="card">
-            <h2>Active Topics</h2>
-            {!overview?.threads.length ? (
-              <p className="muted">No active topics yet. Text Yori from any channel or above.</p>
-            ) : (
-              overview.threads.map((t) => {
-                const approvalId = t.waiting_for?.startsWith("approval:")
-                  ? t.waiting_for.slice("approval:".length)
-                  : null;
-                const questionId = t.waiting_for?.startsWith("question:")
-                  ? t.waiting_for.slice("question:".length)
-                  : null;
-                return (
-                  <div className="item" key={t.id}>
-                    <div className="between">
-                      <strong>{t.title || "Conversation"}</strong>
-                      <span className={`badge ${t.state}`}>{t.state}</span>
-                    </div>
-                    <div className="muted" style={{ margin: "4px 0 8px" }}>
-                      {t.channel_id} · {new Date(t.updated_at).toLocaleString()}
-                    </div>
-                    {questionId && (
-                      <div className="row" style={{ marginBottom: 8 }}>
-                        <input
-                          style={{ flex: 1 }}
-                          value={questionDrafts[t.id] || ""}
-                          onChange={(e) =>
-                            setQuestionDrafts((prev) => ({ ...prev, [t.id]: e.target.value }))
-                          }
-                          placeholder="Type your answer to Kageha's question…"
-                        />
-                        <button
-                          className="primary"
-                          type="button"
-                          onClick={() => answerQuestion(questionId, t.kageha_session_id, t.id, false)}
-                        >
-                          Answer
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => answerQuestion(questionId, t.kageha_session_id, t.id, true)}
-                        >
-                          Skip
-                        </button>
+              <div className="card" aria-label="Active work and next checks">
+                <h2>Active Work &amp; Next Checks</h2>
+                {!overview?.threads.length && !responsibilities.length ? (
+                  <p className="muted">Nothing active yet. Send a message above to begin.</p>
+                ) : (
+                  <>
+                    {(overview?.threads || []).map((t) => {
+                      const approvalId = t.waiting_for?.startsWith("approval:")
+                        ? t.waiting_for.slice("approval:".length)
+                        : null;
+                      const questionId = t.waiting_for?.startsWith("question:")
+                        ? t.waiting_for.slice("question:".length)
+                        : null;
+                      return (
+                        <div className="item" key={t.id}>
+                          <div className="between" style={{ marginBottom: 6 }}>
+                            <div>
+                              <strong>{t.title || "Conversation"}</strong>{" "}
+                              <span className={`badge ${t.state === "waiting" ? "waiting" : t.state === "working" ? "working" : ""}`}>
+                                Task: {t.state}
+                              </span>
+                            </div>
+                            <span className="muted">{t.channel_id}</span>
+                          </div>
+                          {questionId && (
+                            <div className="row" style={{ marginBottom: 8 }}>
+                              <input
+                                style={{ flex: 1 }}
+                                value={questionDrafts[t.id] || ""}
+                                onChange={(e) =>
+                                  setQuestionDrafts((prev) => ({ ...prev, [t.id]: e.target.value }))
+                                }
+                                placeholder="Reply to Yori's question…"
+                              />
+                              <button
+                                type="button"
+                                className="primary"
+                                onClick={() => answerQuestion(questionId, t.kageha_session_id, t.id, false)}
+                              >
+                                Send
+                              </button>
+                            </div>
+                          )}
+                          <div className="row">
+                            {approvalId && (
+                              <>
+                                <button
+                                  type="button"
+                                  className="primary"
+                                  onClick={() => decideApproval(approvalId, "approve", t.kageha_session_id, t.id)}
+                                >
+                                  Approve
+                                </button>
+                                <button
+                                  type="button"
+                                  className="danger"
+                                  onClick={() => decideApproval(approvalId, "deny", t.kageha_session_id, t.id)}
+                                >
+                                  Deny
+                                </button>
+                              </>
+                            )}
+                            {t.waiting_for === "browser_handoff" && overview && (
+                              <a
+                                className="btn-link"
+                                href={`${overview.tenant.kageha_url}/?session=${t.kageha_session_id}&focus=browser&surface=browser`}
+                                target="_blank"
+                                rel="noreferrer"
+                              >
+                                Open Browser Handoff
+                              </a>
+                            )}
+                            {t.state === "paused" ? (
+                              <button type="button" onClick={() => controlThread(t.id, "resume")}>Resume</button>
+                            ) : (
+                              <button type="button" onClick={() => controlThread(t.id, "pause")}>Pause</button>
+                            )}
+                            <button type="button" onClick={() => controlThread(t.id, "stop")}>Cancel</button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                    {responsibilities.map((r: any) => (
+                      <div className="item between" key={r.id}>
+                        <div>
+                          <strong>{r.title}</strong> <span className="badge working">{r.state}</span>
+                          <div className="muted">
+                            {r.wakeup_at
+                              ? `Next check: ${new Date(r.wakeup_at * 1000).toLocaleString()}`
+                              : "Event-driven (no timer queued)"}
+                            {r.monitoring_source ? ` · ${r.monitoring_source}` : ""}
+                          </div>
+                        </div>
+                        <span className="badge">Rev {r.revision}</span>
                       </div>
-                    )}
-                    <div className="row">
-                      {approvalId && (
-                        <>
-                          <button
-                            className="primary"
-                            onClick={() => decideApproval(approvalId, "approve", t.kageha_session_id, t.id)}
-                          >
-                            Approve
-                          </button>
-                          <button
-                            className="danger"
-                            onClick={() => decideApproval(approvalId, "deny", t.kageha_session_id, t.id)}
-                          >
-                            Deny
-                          </button>
-                        </>
+                    ))}
+                  </>
+                )}
+              </div>
+
+              {deliveries.length > 0 && (
+                <div className="card" aria-label="Delivery receipts">
+                  <h2>Channel Delivery Status (Separate from Task Completion)</h2>
+                  {deliveries.slice(0, 8).map((d) => (
+                    <div className="item between" key={d.id}>
+                      <div>
+                        <strong>{d.channel_id}</strong> → <code>{d.peer_id}</code> ({d.category})
+                        <div className="muted">
+                          {new Date(d.created_at).toLocaleTimeString()}
+                          {d.provider_receipt ? ` · receipt ${d.provider_receipt}` : ""}
+                          {d.suppression_reason ? ` · ${d.suppression_reason}` : ""}
+                        </div>
+                      </div>
+                      <span className={deliveryBadgeClass(d.delivery_state)}>
+                        Delivery: {d.delivery_state}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              <div className="card" aria-label="Recent messages">
+                <h2>Recent Conversation</h2>
+                {!overview?.messages.length ? (
+                  <p className="muted">No messages yet.</p>
+                ) : (
+                  [...overview.messages].reverse().slice(-15).map((m) => (
+                    <div className={`msg ${m.direction}`} key={m.id}>
+                      {m.body && <div>{m.body}</div>}
+                      {Array.isArray(m.media) && m.media.length > 0 && (
+                        <div className="msg-media">
+                          {m.media.map((item, idx) => {
+                            const src =
+                              item.desk_url ||
+                              (item.token ? `/api/desk/files/${item.token}` : item.url || "");
+                            if (!src) return null;
+                            const name = item.name || "attachment";
+                            const mime = (item.mime_type || "").toLowerCase();
+                            const lower = name.toLowerCase();
+                            const isImg = mime.startsWith("image/") || /\.(png|jpe?g|webp|gif)$/.test(lower);
+                            const isVid = mime.startsWith("video/") || /\.(mp4|mov|webm)$/.test(lower);
+                            if (isImg) {
+                              return (
+                                <a key={idx} href={src} target="_blank" rel="noreferrer" title={name}>
+                                  <img className="msg-thumb" src={src} alt={name} loading="lazy" />
+                                </a>
+                              );
+                            }
+                            if (isVid) {
+                              return <video key={idx} className="msg-video" src={src} controls playsInline />;
+                            }
+                            return (
+                              <a key={idx} className="btn-link" href={src} target="_blank" rel="noreferrer">
+                                {name}
+                              </a>
+                            );
+                          })}
+                        </div>
                       )}
-                      {t.waiting_for === "browser_handoff" && overview && (
-                        <a
-                          className="btn-link"
-                          href={`${overview.tenant.kageha_url}/?session=${t.kageha_session_id}&focus=browser&surface=browser`}
-                          target="_blank"
-                          rel="noreferrer"
-                        >
-                          Open Browser Handoff
-                        </a>
+                    </div>
+                  ))
+                )}
+              </div>
+            </>
+          )}
+
+          {todayView === "schedules" && overview && (
+            <>
+              <div className="card">
+                <h2>New Reminder</h2>
+                <form onSubmit={addReminder}>
+                  <div className="field">
+                    <label htmlFor="rem-title">What should I remind you about?</label>
+                    <input id="rem-title" value={remTitle} onChange={(e) => setRemTitle(e.target.value)} placeholder="Call dentist" />
+                  </div>
+                  <div className="field">
+                    <label htmlFor="rem-when">When</label>
+                    <input id="rem-when" type="datetime-local" value={remWhen} onChange={(e) => setRemWhen(e.target.value)} />
+                  </div>
+                  <button className="primary" type="submit">Add Reminder</button>
+                </form>
+              </div>
+
+              <div className="card">
+                <h2>Reminders</h2>
+                {!overview.reminders.length ? (
+                  <p className="muted">No reminders scheduled.</p>
+                ) : (
+                  overview.reminders.map((r) => (
+                    <div className="item between" key={r.id}>
+                      <div>
+                        <div><strong>{r.title}</strong> <span className="badge">{r.status}</span></div>
+                        <div className="muted">{new Date(r.due_at).toLocaleString()}</div>
+                      </div>
+                      {r.status === "pending" && (
+                        <button type="button" onClick={() => cancelReminder(r.id)}>Cancel</button>
                       )}
-                      {t.state === "paused" ? (
-                        <button onClick={() => controlThread(t.id, "resume")}>Resume</button>
-                      ) : (
-                        <button onClick={() => controlThread(t.id, "pause")}>Pause</button>
-                      )}
-                      <button onClick={() => controlThread(t.id, "stop")}>Stop</button>
+                    </div>
+                  ))
+                )}
+              </div>
+
+              <div className="card">
+                <h2>Followed Calendar Events &amp; ICS Import</h2>
+                {overview.events.map((ev) => (
+                  <div className="item" key={ev.id}>
+                    <strong>{ev.title}</strong>
+                    <div className="muted">
+                      {new Date(ev.start_at).toLocaleString()} ({ev.timezone}){ev.location ? ` · ${ev.location}` : ""}
                     </div>
                   </div>
-                );
-              })
-            )}
-          </div>
+                ))}
+                <form onSubmit={importIcs} style={{ marginTop: 12 }}>
+                  <div className="field">
+                    <label htmlFor="ics-text">Paste .ics invite text</label>
+                    <textarea id="ics-text" value={icsText} onChange={(e) => setIcsText(e.target.value)} placeholder="BEGIN:VCALENDAR..." />
+                  </div>
+                  <button type="submit">Import ICS</button>
+                </form>
+              </div>
 
-          <div className="card">
-            <h2>Recent Messages</h2>
-            {!overview?.messages.length ? (
-              <p className="muted">No messages yet.</p>
-            ) : (
-              [...overview.messages].reverse().slice(-15).map((m) => (
-                <div className={`msg ${m.direction}`} key={m.id}>
-                  {m.body && <div>{m.body}</div>}
-                  {Array.isArray(m.media) && m.media.length > 0 && (
-                    <div className="msg-media">
-                      {m.media.map((item, idx) => {
-                        const src =
-                          item.desk_url ||
-                          (item.token ? `/api/desk/files/${item.token}` : item.url || "");
-                        if (!src) return null;
-                        const name = item.name || "attachment";
-                        const mime = (item.mime_type || "").toLowerCase();
-                        const lower = name.toLowerCase();
-                        const isImg =
-                          mime.startsWith("image/") ||
-                          /\.(png|jpe?g|webp|gif)$/.test(lower);
-                        const isVid =
-                          mime.startsWith("video/") ||
-                          /\.(mp4|mov|webm)$/.test(lower);
-                        if (isImg) {
-                          return (
-                            <a key={idx} href={src} target="_blank" rel="noreferrer" title={name}>
-                              <img className="msg-thumb" src={src} alt={name} loading="lazy" />
-                            </a>
-                          );
-                        }
-                        if (isVid) {
-                          return (
-                            <video key={idx} className="msg-video" src={src} controls playsInline />
-                          );
-                        }
-                        return (
-                          <a key={idx} className="btn-link" href={src} target="_blank" rel="noreferrer">
-                            {name}
+              <div className="card">
+                <h2>Recurring Checks &amp; Schedules</h2>
+                {!schedules.length ? (
+                  <p className="muted">No recurring schedules configured.</p>
+                ) : (
+                  schedules.map((s: any, idx: number) => (
+                    <div className="item between" key={s.id || idx}>
+                      <div>
+                        <strong>{s.name || s.id}</strong>
+                        <div className="muted">{s.timing?.cadence || "scheduled"} · {s.active === false ? "paused" : "active"}</div>
+                      </div>
+                      {s.id && <button type="button" onClick={() => deleteSchedule(s.id)}>Delete</button>}
+                    </div>
+                  ))
+                )}
+                <form onSubmit={addSchedule} style={{ marginTop: 12 }}>
+                  <div className="row" style={{ marginBottom: 8 }}>
+                    <input
+                      style={{ flex: 1 }}
+                      aria-label="Schedule name"
+                      value={schedName}
+                      onChange={(e) => setSchedName(e.target.value)}
+                      placeholder="Schedule name (e.g. Morning brief)"
+                    />
+                    <select
+                      aria-label="Schedule cadence"
+                      style={{ width: "auto" }}
+                      value={schedCadence}
+                      onChange={(e) => setSchedCadence(e.target.value as any)}
+                    >
+                      <option value="daily">Daily</option>
+                      <option value="weekdays">Weekdays</option>
+                      <option value="weekly">Weekly</option>
+                      <option value="monthly">Monthly</option>
+                      <option value="once">Once</option>
+                    </select>
+                    <input
+                      aria-label="Schedule time"
+                      style={{ width: "auto" }}
+                      type="time"
+                      value={schedTime}
+                      onChange={(e) => setSchedTime(e.target.value)}
+                    />
+                  </div>
+                  <div className="row">
+                    <input
+                      style={{ flex: 1 }}
+                      aria-label="Schedule instruction"
+                      value={schedInstruction}
+                      onChange={(e) => setSchedInstruction(e.target.value)}
+                      placeholder="Instruction for Yori to run…"
+                    />
+                    <button className="primary" type="submit">Add Schedule</button>
+                  </div>
+                </form>
+              </div>
+            </>
+          )}
+
+          {todayView === "files" && (
+            <div className="card" aria-label="Files shelf">
+              <div className="between" style={{ marginBottom: 12 }}>
+                <h2 style={{ margin: 0 }}>Files &amp; Deliverables</h2>
+                <label style={{ cursor: "pointer" }}>
+                  <span className="badge working" style={{ padding: "6px 12px" }}>
+                    {uploading ? "Uploading…" : "+ Upload File"}
+                  </span>
+                  <input type="file" onChange={handleFileUpload} disabled={uploading} style={{ display: "none" }} />
+                </label>
+              </div>
+              {!files.length ? (
+                <p className="muted">No shared files or deliverables yet.</p>
+              ) : (
+                files.map((f) => {
+                  const fileUrl = f.url || `/api/desk/files/${f.token}`;
+                  const isImg = String(f.mime_type || "").startsWith("image/");
+                  return (
+                    <div className="item between" key={f.token}>
+                      <div className="row" style={{ flex: 1 }}>
+                        {isImg && (
+                          <a href={fileUrl} target="_blank" rel="noreferrer">
+                            <img className="file-thumb" src={fileUrl} alt={f.filename} loading="lazy" />
                           </a>
-                        );
-                      })}
+                        )}
+                        <div>
+                          <strong>{f.filename}</strong>
+                          <div className="muted">{f.mime_type} · {(f.size_bytes / 1024).toFixed(1)} KB</div>
+                        </div>
+                      </div>
+                      <div className="row">
+                        <a className="btn-link" href={fileUrl} download={f.filename}>Download</a>
+                        <button type="button" onClick={() => removeFile(f.token)}>Delete</button>
+                      </div>
                     </div>
-                  )}
-                </div>
-              ))
-            )}
-          </div>
-        </>
+                  );
+                })
+              )}
+            </div>
+          )}
+        </main>
       )}
 
-      {tab === "schedule" && overview && (
-        <>
-          <div className="card">
-            <h2>New Reminder</h2>
-            <form onSubmit={addReminder}>
-              <div className="field">
-                <label>What should I remind you about?</label>
-                <input value={remTitle} onChange={(e) => setRemTitle(e.target.value)} placeholder="Call dentist" />
-              </div>
-              <div className="field">
-                <label>When</label>
-                <input type="datetime-local" value={remWhen} onChange={(e) => setRemWhen(e.target.value)} />
-              </div>
-              <button className="primary" type="submit">Add Reminder</button>
-            </form>
-          </div>
-
-          <div className="card">
-            <h2>Reminders</h2>
-            {!overview.reminders.length ? (
-              <p className="muted">No reminders scheduled.</p>
-            ) : (
-              overview.reminders.map((r) => (
-                <div className="item between" key={r.id}>
-                  <div>
-                    <div><strong>{r.title}</strong> <span className="badge">{r.status}</span></div>
-                    <div className="muted">{new Date(r.due_at).toLocaleString()}</div>
-                  </div>
-                  {r.status === "pending" && (
-                    <button onClick={() => cancelReminder(r.id)}>Cancel</button>
-                  )}
-                </div>
-              ))
-            )}
-          </div>
-
-          <div className="card">
-            <h2>Followed Calendar Events &amp; ICS Import</h2>
-            {overview.events.map((ev) => (
-              <div className="item" key={ev.id}>
-                <strong>{ev.title}</strong>
-                <div className="muted">
-                  {new Date(ev.start_at).toLocaleString()} ({ev.timezone}){ev.location ? ` · ${ev.location}` : ""}
-                </div>
-              </div>
-            ))}
-            <form onSubmit={importIcs} style={{ marginTop: 12 }}>
-              <div className="field">
-                <label>Paste .ics invite text</label>
-                <textarea value={icsText} onChange={(e) => setIcsText(e.target.value)} placeholder="BEGIN:VCALENDAR..." />
-              </div>
-              <button type="submit">Import ICS</button>
-            </form>
-          </div>
-
-          <div className="card">
-            <h2>Kageha Recurring Schedules</h2>
-            {!schedules.length ? (
-              <p className="muted">No recurring Kageha schedules configured.</p>
-            ) : (
-              schedules.map((s: any, idx: number) => (
-                <div className="item between" key={s.id || idx}>
-                  <div>
-                    <strong>{s.name || s.id}</strong>
-                    <div className="muted">{s.timing?.cadence || "scheduled"} · {s.active === false ? "paused" : "active"}</div>
-                  </div>
-                  {s.id && (
-                    <button type="button" onClick={() => deleteSchedule(s.id)}>Delete</button>
-                  )}
-                </div>
-              ))
-            )}
-            <form onSubmit={addSchedule} style={{ marginTop: 12 }}>
-              <div className="row" style={{ marginBottom: 8 }}>
-                <input
-                  style={{ flex: 1 }}
-                  value={schedName}
-                  onChange={(e) => setSchedName(e.target.value)}
-                  placeholder="Schedule name (e.g. Morning inbox triage)"
-                />
-                <select
-                  style={{ width: "auto" }}
-                  value={schedCadence}
-                  onChange={(e) => setSchedCadence(e.target.value as any)}
-                >
-                  <option value="daily">Daily</option>
-                  <option value="weekdays">Weekdays</option>
-                  <option value="weekly">Weekly</option>
-                  <option value="monthly">Monthly</option>
-                  <option value="once">Once</option>
-                </select>
-                <input
-                  style={{ width: "auto" }}
-                  type="time"
-                  value={schedTime}
-                  onChange={(e) => setSchedTime(e.target.value)}
-                />
-              </div>
-              <div className="row">
-                <input
-                  style={{ flex: 1 }}
-                  value={schedInstruction}
-                  onChange={(e) => setSchedInstruction(e.target.value)}
-                  placeholder="Instruction for Kageha to run…"
-                />
-                <button className="primary" type="submit">Add Schedule</button>
-              </div>
-            </form>
-          </div>
-
-          <div className="card">
-            <h2>Quiet Hours &amp; Daily Brief</h2>
-            <form onSubmit={saveTenantSettings}>
-              <div className="field">
-                <label>Timezone (IANA)</label>
-                <input
-                  value={overview.tenant.timezone}
-                  onChange={(e) => {
-                    dirtySettings.current = true;
-                    setOverview({ ...overview, tenant: { ...overview.tenant, timezone: e.target.value } });
-                  }}
-                />
-              </div>
-              <div className="row" style={{ marginBottom: 10 }}>
-                <div style={{ flex: 1 }}>
-                  <label className="muted">Quiet start hour (0–23)</label>
-                  <input
-                    type="number"
-                    min={0}
-                    max={23}
-                    value={overview.tenant.quiet_start}
-                    onChange={(e) => {
-                      dirtySettings.current = true;
-                      setOverview({ ...overview, tenant: { ...overview.tenant, quiet_start: Number(e.target.value) } });
-                    }}
-                  />
-                </div>
-                <div style={{ flex: 1 }}>
-                  <label className="muted">Quiet end hour (0–23)</label>
-                  <input
-                    type="number"
-                    min={0}
-                    max={23}
-                    value={overview.tenant.quiet_end}
-                    onChange={(e) => {
-                      dirtySettings.current = true;
-                      setOverview({ ...overview, tenant: { ...overview.tenant, quiet_end: Number(e.target.value) } });
-                    }}
-                  />
-                </div>
-                <div style={{ flex: 1 }}>
-                  <label className="muted">Daily digest hour</label>
-                  <input
-                    type="number"
-                    min={0}
-                    max={23}
-                    value={overview.tenant.digest_hour ?? ""}
-                    placeholder="Off"
-                    onChange={(e) => {
-                      dirtySettings.current = true;
-                      setOverview({
-                        ...overview,
-                        tenant: {
-                          ...overview.tenant,
-                          digest_hour: e.target.value === "" ? null : Number(e.target.value),
-                        },
-                      });
-                    }}
-                  />
-                </div>
-              </div>
-              <button className="primary" type="submit">Save Delivery Policy</button>
-            </form>
-          </div>
-        </>
-      )}
-
-      {tab === "profile" && (
-        <div className="card">
-          <h2>Owner Profile (Synced to Kageha)</h2>
-          <p className="muted">
-            Injected concisely into every Kageha turn. Never store passwords or API keys here.
-          </p>
-          <form onSubmit={saveProfile}>
-            <div className="field">
-              <label>Name</label>
-              <input
-                value={profile.name || ""}
-                onChange={(e) => {
-                  dirtyProfile.current = true;
-                  setProfile({ ...profile, name: e.target.value });
-                }}
-              />
-            </div>
-            <div className="field">
-              <label>Home Timezone</label>
-              <input
-                value={profile.timezone || ""}
-                onChange={(e) => {
-                  dirtyProfile.current = true;
-                  setProfile({ ...profile, timezone: e.target.value });
-                }}
-                placeholder="America/Toronto"
-              />
-            </div>
-            <div className="field">
-              <label>Communication Style</label>
-              <input
-                value={profile.communication || ""}
-                onChange={(e) => {
-                  dirtyProfile.current = true;
-                  setProfile({ ...profile, communication: e.target.value });
-                }}
-                placeholder="Concise, direct, no filler"
-              />
-            </div>
-            <div className="field">
-              <label>Durable Preferences &amp; Notes</label>
-              <textarea
-                value={profile.notes || ""}
-                onChange={(e) => {
-                  dirtyProfile.current = true;
-                  setProfile({ ...profile, notes: e.target.value });
-                }}
-                placeholder="Dietary preferences, travel defaults, frequent contacts…"
-              />
-            </div>
-            <div className="row">
-              <button className="primary" type="submit">Save Profile</button>
-              <button type="button" onClick={clearProfile}>Clear Profile</button>
-            </div>
-          </form>
-        </div>
-      )}
-
-      {tab === "channels" && (
-        <>
+      {tab === "connections" && (
+        <main aria-label="Connections">
+          <OwnerControlsPanel
+            links={verifiedLinks}
+            preferredLinkId={overview?.preferred_link_id || null}
+            monitors={monitors}
+            kagehaReachable={kagehaReachable}
+            onUpdated={refreshAll}
+            onNotice={(m) => {
+              setError(null);
+              setNotice(m);
+            }}
+            onError={(m) => setError(m || null)}
+          />
           <ChannelsPanel
             mode={auth.mode}
             channels={channels}
@@ -1067,66 +1066,194 @@ export default function App() {
               setNotice(m);
             }}
             onError={(m) => setError(m || null)}
-            onGoModels={() => setTab("models")}
+            onGoModels={() => {
+              setTab("you");
+              setShowAdvanced(true);
+            }}
           />
-        </>
+        </main>
       )}
 
-      {tab === "files" && (
-        <div className="card">
-          <div className="between" style={{ marginBottom: 12 }}>
-            <h2 style={{ margin: 0 }}>Files Shelf</h2>
-            <label style={{ cursor: "pointer" }}>
-              <span className="badge working" style={{ padding: "6px 12px" }}>
-                {uploading ? "Uploading…" : "+ Upload File"}
-              </span>
-              <input type="file" onChange={handleFileUpload} disabled={uploading} style={{ display: "none" }} />
-            </label>
-          </div>
-          {!files.length ? (
-            <p className="muted">No shared files or deliverables yet. Upload a file above (up to 10 MB).</p>
-          ) : (
-            files.map((f) => {
-              const fileUrl = f.url || `/api/desk/files/${f.token}`;
-              const isImg = String(f.mime_type || "").startsWith("image/");
-              return (
-                <div className="item between" key={f.token}>
-                  <div className="row" style={{ flex: 1 }}>
-                    {isImg && (
-                      <a href={fileUrl} target="_blank" rel="noreferrer">
-                        <img className="file-thumb" src={fileUrl} alt={f.filename} loading="lazy" />
-                      </a>
-                    )}
-                    <div>
-                      <strong>{f.filename}</strong>
-                      <div className="muted">{f.mime_type} · {(f.size_bytes / 1024).toFixed(1)} KB</div>
-                    </div>
-                  </div>
-                  <div className="row">
-                    <a className="btn-link" href={fileUrl} download={f.filename}>
-                      Download
-                    </a>
-                    <button type="button" onClick={() => removeFile(f.token)}>Delete</button>
-                  </div>
+      {tab === "memory" && (
+        <main aria-label="Memory">
+          <MemoryPanel
+            profile={profile}
+            setProfile={setProfile}
+            dirtyProfile={dirtyProfile}
+            grants={grants}
+            suggestions={suggestions}
+            skills={skills}
+            kagehaReachable={kagehaReachable}
+            onUpdated={refreshAll}
+            onNotice={(m) => {
+              setError(null);
+              setNotice(m);
+            }}
+            onError={(m) => setError(m || null)}
+          />
+        </main>
+      )}
+
+      {tab === "you" && overview && (
+        <main aria-label="You">
+          <div className="card">
+            <h2>Quiet Hours, Brief &amp; Autonomy</h2>
+            <form onSubmit={saveTenantSettings}>
+              <div className="field">
+                <label htmlFor="you-tz">Timezone (IANA)</label>
+                <input
+                  id="you-tz"
+                  value={overview.tenant.timezone}
+                  onChange={(e) => {
+                    dirtySettings.current = true;
+                    setOverview({ ...overview, tenant: { ...overview.tenant, timezone: e.target.value } });
+                  }}
+                />
+              </div>
+              <div className="row" style={{ marginBottom: 10 }}>
+                <div style={{ flex: 1 }}>
+                  <label htmlFor="q-start" className="muted">Quiet start hour (0–23)</label>
+                  <input
+                    id="q-start"
+                    type="number"
+                    min={0}
+                    max={23}
+                    value={overview.tenant.quiet_start}
+                    onChange={(e) => {
+                      dirtySettings.current = true;
+                      setOverview({ ...overview, tenant: { ...overview.tenant, quiet_start: Number(e.target.value) } });
+                    }}
+                  />
                 </div>
-              );
-            })
-          )}
-        </div>
+                <div style={{ flex: 1 }}>
+                  <label htmlFor="q-end" className="muted">Quiet end hour (0–23)</label>
+                  <input
+                    id="q-end"
+                    type="number"
+                    min={0}
+                    max={23}
+                    value={overview.tenant.quiet_end}
+                    onChange={(e) => {
+                      dirtySettings.current = true;
+                      setOverview({ ...overview, tenant: { ...overview.tenant, quiet_end: Number(e.target.value) } });
+                    }}
+                  />
+                </div>
+                <div style={{ flex: 1 }}>
+                  <label htmlFor="d-hour" className="muted">Daily digest hour</label>
+                  <input
+                    id="d-hour"
+                    type="number"
+                    min={0}
+                    max={23}
+                    value={overview.tenant.digest_hour ?? ""}
+                    placeholder="Off"
+                    onChange={(e) => {
+                      dirtySettings.current = true;
+                      setOverview({
+                        ...overview,
+                        tenant: {
+                          ...overview.tenant,
+                          digest_hour: e.target.value === "" ? null : Number(e.target.value),
+                        },
+                      });
+                    }}
+                  />
+                </div>
+              </div>
+              <div className="field">
+                <label htmlFor="you-autonomy">Assistant Autonomy</label>
+                <select
+                  id="you-autonomy"
+                  value={overview.tenant.autonomy || "full"}
+                  onChange={(e) => {
+                    dirtySettings.current = true;
+                    setOverview({
+                      ...overview,
+                      tenant: { ...overview.tenant, autonomy: e.target.value as any },
+                    });
+                  }}
+                >
+                  <option value="full">Full autonomy (recommended — works freely, checks real external boundaries)</option>
+                  <option value="auto_review">Routine autonomy (reviews sensitive external actions)</option>
+                  <option value="ask">Ask before mutations</option>
+                </select>
+              </div>
+              <button className="primary" type="submit">Save Preferences</button>
+            </form>
+          </div>
+
+          <div className="card">
+            <details
+              className="advanced-panel"
+              open={showAdvanced}
+              onToggle={(e) => setShowAdvanced((e.target as HTMLDetailsElement).open)}
+            >
+              <summary>Advanced: Providers, Models &amp; Runtime Diagnostics</summary>
+              <div style={{ marginTop: 14 }}>
+                <ModelsPanel
+                  kagehaReachable={kagehaReachable}
+                  onUpdated={refreshAll}
+                  onNotice={(m) => {
+                    setError(null);
+                    setNotice(m);
+                  }}
+                  onError={(m) => setError(m || null)}
+                />
+
+                <div className="card" style={{ marginTop: 12 }}>
+                  <h2>Kageha Runtime &amp; Diagnostics</h2>
+                  <p className="muted">
+                    Status: <strong>{kagehaReachable ? "Connected" : "Unreachable"}</strong> · Mode: {auth.mode}
+                    {kagehaMeta?.capabilities
+                      ? ` · Recovery API: ${kagehaMeta.capabilities.replay_protection ? "Active" : "Legacy"}`
+                      : ""}
+                  </p>
+                  <form onSubmit={saveKagehaConnection}>
+                    <div className="field">
+                      <label htmlFor="k-url">Kageha URL</label>
+                      <input id="k-url" value={kagehaUrlInput} onChange={(e) => setKagehaUrlInput(e.target.value)} />
+                    </div>
+                    <div className="field">
+                      <label htmlFor="k-tok">Kageha Token (leave blank to keep current)</label>
+                      <input
+                        id="k-tok"
+                        type="password"
+                        value={kagehaTokenInput}
+                        onChange={(e) => setKagehaTokenInput(e.target.value)}
+                      />
+                    </div>
+                    <button type="submit">Update Runtime Connection</button>
+                  </form>
+                </div>
+              </div>
+            </details>
+          </div>
+        </main>
       )}
 
-      <nav className="tabbar">
-        {(["desk", "models", "schedule", "profile", "channels", "files"] as Tab[]).map((t) => (
+      <nav className="tabbar" role="tablist" aria-label="Main navigation">
+        {(
+          [
+            { id: "today", label: "Today" },
+            { id: "connections", label: "Connections" },
+            { id: "memory", label: "Memory" },
+            { id: "you", label: "You" },
+          ] as { id: Tab; label: string }[]
+        ).map((item) => (
           <button
-            key={t}
-            className={tab === t ? "active" : ""}
+            key={item.id}
+            type="button"
+            role="tab"
+            aria-selected={tab === item.id}
+            className={tab === item.id ? "active" : ""}
             onClick={() => {
               setError(null);
               setNotice(null);
-              setTab(t);
+              setTab(item.id);
             }}
           >
-            {t[0].toUpperCase() + t.slice(1)}
+            {item.label}
           </button>
         ))}
       </nav>

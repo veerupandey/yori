@@ -10,6 +10,52 @@ export interface Thread {
   updated_at: number;
 }
 
+export interface PendingDecision {
+  id: string;
+  tenant_id: string;
+  request_id: string | null;
+  thread_id: string;
+  kageha_session_id: string;
+  turn_id: string | null;
+  kind: string;
+  decision_id: string;
+  detail: string;
+  status: string;
+  expires_at: number | null;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface DeliveryRecord {
+  id: string;
+  thread_id: string | null;
+  channel_id: string;
+  peer_id: string;
+  category: string;
+  delivery_state: string;
+  provider_receipt: string | null;
+  suppression_reason: string | null;
+  created_at: number;
+  sent_at: number | null;
+  confirmed_at: number | null;
+}
+
+export interface VerifiedChannelLink {
+  id: string;
+  tenant_id: string;
+  owner_id: string;
+  channel_id: string;
+  provider_account: string;
+  peer_id: string;
+  sender_id?: string;
+  display_label: string;
+  status: string;
+  verified_at: number;
+  revoked_at: number | null;
+  expires_at: number | null;
+  updated_at: number;
+}
+
 export interface Reminder {
   id: string;
   title: string;
@@ -63,6 +109,10 @@ export interface Overview {
   reminders: Reminder[];
   events: EventFollow[];
   messages: DeskMessage[];
+  pending_decisions?: PendingDecision[];
+  deliveries?: DeliveryRecord[];
+  links?: VerifiedChannelLink[];
+  preferred_link_id?: string | null;
 }
 
 export interface OwnerProfile {
@@ -72,6 +122,17 @@ export interface OwnerProfile {
   preferences?: unknown;
   contacts?: unknown;
   notes?: string;
+  revision?: number;
+}
+
+export class ApiError extends Error {
+  status: number;
+  data: any;
+  constructor(message: string, status: number, data: any) {
+    super(message);
+    this.status = status;
+    this.data = data;
+  }
 }
 
 export async function api<T = any>(path: string, init?: RequestInit): Promise<T> {
@@ -83,7 +144,7 @@ export async function api<T = any>(path: string, init?: RequestInit): Promise<T>
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    throw new Error(data.error || `Request failed (${res.status})`);
+    throw new ApiError(data.error || `Request failed (${res.status})`, res.status, data);
   }
   return data as T;
 }
