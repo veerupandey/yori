@@ -9,6 +9,7 @@ import {
   Globe,
   HardDrive,
   Instagram,
+  KeyRound,
   Link2,
   Mail,
   MessageCircle,
@@ -197,6 +198,8 @@ export function ConnectionsView({
   const [mcpCommand, setMcpCommand] = useState("");
   const [mcpArgs, setMcpArgs] = useState("");
   const [mcpImportJson, setMcpImportJson] = useState("");
+  const [mcpKeyName, setMcpKeyName] = useState("");
+  const [mcpKeyVal, setMcpKeyVal] = useState("");
 
   useEffect(() => {
     if (externalDrawer) {
@@ -774,21 +777,34 @@ export function ConnectionsView({
                             {s.url || [s.command, ...(s.args || [])].join(" ")}
                           </div>
                         </div>
-                        <button
-                          type="button"
-                          className="btn ghost icon-only"
-                          title="Remove MCP server"
-                          disabled={busy !== null}
-                          onClick={() =>
-                            run(`mcp_del:${s.name}`, async () => {
-                              await api(`/api/desk/kageha/mcp/${encodeURIComponent(s.name)}`, { method: "DELETE" });
-                              onNotice(`Removed MCP server ${s.name}.`);
-                              await onUpdated();
-                            })
-                          }
-                        >
-                          <Trash2 size={14} />
-                        </button>
+                        <div className="row" style={{ gap: 6 }}>
+                          <button
+                            type="button"
+                            className="btn sm"
+                            onClick={() => {
+                              setMcpKeyName("");
+                              setMcpKeyVal("");
+                              setDrawer(`mcp_keys:${s.name}`);
+                            }}
+                          >
+                            <KeyRound size={13} /> Keys
+                          </button>
+                          <button
+                            type="button"
+                            className="btn ghost icon-only"
+                            title="Remove MCP server"
+                            disabled={busy !== null}
+                            onClick={() =>
+                              run(`mcp_del:${s.name}`, async () => {
+                                await api(`/api/desk/kageha/mcp/${encodeURIComponent(s.name)}`, { method: "DELETE" });
+                                onNotice(`Removed MCP server ${s.name}.`);
+                                await onUpdated();
+                              })
+                            }
+                          >
+                            <Trash2 size={14} />
+                          </button>
+                        </div>
                       </div>
                     ))
                   )}
@@ -991,8 +1007,20 @@ export function ConnectionsView({
       {/* Focused Slide-Over Setup Drawer */}
       <Drawer
         open={drawer !== null}
-        title={drawer ? drawerMeta[drawer]?.title || drawer : ""}
-        subtitle={drawer ? drawerMeta[drawer]?.subtitle : undefined}
+        title={
+          drawer?.startsWith("mcp_keys:")
+            ? `MCP Keys · ${drawer.slice("mcp_keys:".length)}`
+            : drawer
+            ? drawerMeta[drawer]?.title || drawer
+            : ""
+        }
+        subtitle={
+          drawer?.startsWith("mcp_keys:")
+            ? "Saved masked directly into Kageha's encrypted vault and activated immediately"
+            : drawer
+            ? drawerMeta[drawer]?.subtitle
+            : undefined
+        }
         onClose={() => setDrawer(null)}
       >
         {drawer === "verify_link" && (
@@ -2105,6 +2133,73 @@ export function ConnectionsView({
             </button>
           </form>
         )}
+
+        {drawer?.startsWith("mcp_keys:") && (() => {
+          const targetName = drawer.slice("mcp_keys:".length);
+          const existing = mcpServers.find((s: any) => s.name === targetName);
+          return (
+            <form
+              className="stack"
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (!mcpKeyName.trim() || !mcpKeyVal.trim()) return;
+                void run("mcp_keys_save", async () => {
+                  await api("/api/desk/kageha/mcp", {
+                    method: "POST",
+                    body: JSON.stringify({
+                      name: targetName,
+                      env: { [mcpKeyName.trim()]: mcpKeyVal.trim() },
+                      enabled: true,
+                    }),
+                  });
+                  setMcpKeyName("");
+                  setMcpKeyVal("");
+                  onNotice(`Saved encrypted secret for ${targetName} and activated MCP server.`);
+                  setDrawer(null);
+                  await onUpdated();
+                });
+              }}
+            >
+              <p className="muted" style={{ marginTop: 0 }}>
+                Enter an environment variable or API key for <code>{targetName}</code>. Secrets are encrypted into Kageha's <code>vault.key</code> store and never echoed back into chat.
+              </p>
+              {!existing && (
+                <div className="subcard subtle">
+                  Server <code>{targetName}</code> is not listed yet—once Yori registers it, save its key here.
+                </div>
+              )}
+              <div className="field" style={{ marginBottom: 0 }}>
+                <label htmlFor="mcp-env-key">Environment Variable Name</label>
+                <input
+                  id="mcp-env-key"
+                  value={mcpKeyName}
+                  onChange={(e) => setMcpKeyName(e.target.value)}
+                  placeholder="e.g. LINEAR_API_KEY or NOTION_TOKEN"
+                  autoComplete="off"
+                />
+              </div>
+              <div className="field" style={{ marginBottom: 0 }}>
+                <label htmlFor="mcp-env-val">Secret Value</label>
+                <input
+                  id="mcp-env-val"
+                  type="password"
+                  value={mcpKeyVal}
+                  onChange={(e) => setMcpKeyVal(e.target.value)}
+                  placeholder="Paste secret key…"
+                  autoComplete="off"
+                />
+              </div>
+              <button
+                type="submit"
+                className="btn primary"
+                disabled={busy !== null || !mcpKeyName.trim() || !mcpKeyVal.trim()}
+              >
+                <KeyRound size={14} />
+                {busy === "mcp_keys_save" ? "Saving & Connecting…" : "Save Secret & Activate"}
+              </button>
+            </form>
+          );
+        })()}
       </Drawer>
     </div>
   );

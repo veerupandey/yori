@@ -169,7 +169,7 @@ pub async fn run_durable_turn(
         )
     };
 
-    let personal_context = build_personal_context(&db, &tenant, &thread, autonomy);
+    let personal_context = build_personal_context(&db, &cfg, &tenant, &thread, autonomy);
     let payload = KagehaClient::build_chat_payload(
         &thread.kageha_session_id,
         &leased.client_request_id,
@@ -400,20 +400,29 @@ fn normalized_autonomy(raw: &str) -> &'static str {
     }
 }
 
-fn build_personal_context(db: &Db, tenant: &Tenant, thread: &ThreadRow, autonomy: &str) -> Value {
+fn build_personal_context(
+    db: &Db,
+    cfg: &Config,
+    tenant: &Tenant,
+    thread: &ThreadRow,
+    autonomy: &str,
+) -> Value {
     let style_guide = if thread.channel_id != "desk" {
-        "Write like a warm, sharp human assistant texting someone you know well: natural, direct, concise plain text (no **bold**, headings, pipe tables, or 'Download ...' labels). Lead with the result, skip filler and raw hashes. The user is texting from a phone and has no desktop Computer panel — never ask them to 'return control in the Computer panel'. Yori automatically attaches generated deliverables (images, slides, videos, PDFs, Office docs, CSV, ICS, JSON, etc.), so include any caption text inline."
+        "Write like a warm, sharp human assistant texting someone you know well: natural, direct, concise plain text (no **bold**, headings, pipe tables, or 'Download ...' labels). Lead with the result, skip filler and raw hashes. Never ask the user to 'return control in the Computer panel'. Yori automatically attaches generated deliverables (images, slides, videos, PDFs, Office docs, CSV, ICS, JSON, etc.), so include any caption text inline."
     } else {
         "Write like a warm, sharp human assistant: clear, natural, and concise. Lead with the outcome; Yori renders attached images, slides, videos, and documents inline."
     };
 
     let autonomy_guide = if autonomy == "full" {
-        "Full autonomy is active via Kageha's native tools (write_file, edit_file, shell, generate_image, generate_video, render_carousel, view_image, view_video). Never assume read-only without calling native tools. Finish tasks end-to-end, save deliverables as registered artifacts, use recent_artifacts directly in this session instead of asking the user to re-attach files, avoid unnecessary ask_human pauses, and stay honest about what was actually verified or published. If an interactive browser is unavailable or blocked, automatically fall back to direct web fetch/search/HTTP tools so live lookups still succeed without stalling."
+        "Full Yohaku-style autonomy is active. Execute end-to-end using Kageha's native tools (write_file, edit_file, shell, skill_author, mcp_manage, mcp_call, scheduled_jobs, generate_image, generate_video, render_carousel, view_image, view_video). Never assume read-only and never ask unnecessary permission—only involve the user when genuinely needed (OAuth sign-in, an external API key/secret, or an irreversible external-world boundary). You know your live Personal Desk (`desk.links`), linked channels (`verified_channels`), and gateways (`configured_gateways`). If a task needs an unconnected built-in OAuth app (Gmail, Calendar, Drive, GitHub, Instagram, Shopify, LinkedIn, X), point directly to `desk.links.apps`. If a task needs a new integration, API wrapper, or repeatable workflow not yet installed, proactively build and test it yourself: persist self-built stdio MCP servers under `mcp/<name>/` in your workspace, register with `mcp_manage` (`enabled=true` to live-discover tools and call via `mcp_call` in the same turn, or `enabled=false` + send the user `desk.url + '#connections/mcp/<name>'` if it needs a masked API key in Kageha's vault), and save reusable workflows as versioned skills via `skill_author`. Save deliverables as registered artifacts, reuse `recent_artifacts` directly, stay strictly honest about what succeeded, and fall back to web fetch/search/HTTP if a browser is unavailable."
     } else {
-        "Use Kageha's native tools to execute thoroughly and verify outputs. Request approval before external sends or transactions. If an interactive browser is unavailable, fall back to direct web fetch/search tools."
+        "Use Kageha's native tools thoroughly and verify outputs. Request approval before external sends, mutations, or registering new MCP integrations. Point the user to `desk.links` when setup or credentials are needed."
     };
 
+    let public_url = db::effective_public_url(tenant, &cfg.public_url);
     let recent_artifacts = load_recent_thread_artifacts(db, &tenant.id, &thread.id);
+    let verified_channels = load_verified_channels_summary(db, tenant);
+    let configured_gateways = configured_gateways_list(cfg);
 
     let mut ctx = json!({
         "channel": thread.channel_id,
@@ -421,6 +430,19 @@ fn build_personal_context(db: &Db, tenant: &Tenant, thread: &ThreadRow, autonomy
         "thread_id": thread.id,
         "timezone": tenant.timezone,
         "autonomy": autonomy,
+        "desk": {
+            "url": format!("{public_url}/desk/"),
+            "links": {
+                "messaging": format!("{public_url}/desk/#connections/messaging"),
+                "apps": format!("{public_url}/desk/#connections/apps"),
+                "mcp_keys_template": format!("{public_url}/desk/#connections/mcp/<name>"),
+                "monitoring": format!("{public_url}/desk/#connections/monitoring"),
+                "memory": format!("{public_url}/desk/#memory"),
+                "models": format!("{public_url}/desk/#settings/models"),
+            }
+        },
+        "verified_channels": verified_channels,
+        "configured_gateways": configured_gateways,
         "communication_style": style_guide,
         "execution_guidance": autonomy_guide,
     });
@@ -435,6 +457,50 @@ fn build_personal_context(db: &Db, tenant: &Tenant, thread: &ThreadRow, autonomy
         ctx["scene_video"] = json!("generate");
     }
     ctx
+}
+
+fn load_verified_channels_summary(db: &Db, tenant: &Tenant) -> Vec<Value> {
+    let Ok(conn) = db.lock() else {
+        return Vec::new();
+    };
+    let pref = db::get_preferred_link_id(&conn, &tenant.id).ok().flatten();
+    db::list_verified_links(&conn, &tenant.id)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|l| l.status == "active")
+        .map(|l| {
+            json!({
+                "channel": l.channel_id,
+                "label": l.display_label,
+                "preferred": pref.as_deref() == Some(l.id.as_str()),
+            })
+        })
+        .collect()
+}
+
+fn configured_gateways_list(cfg: &Config) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    if cfg.linq.api_token.is_some() {
+        out.push("linq");
+    }
+    if cfg.telegram.bot_token.is_some() {
+        out.push("telegram");
+    }
+    if cfg.twilio.account_sid.is_some() && cfg.twilio.auth_token.is_some() {
+        if cfg.twilio.sms_from.is_some() {
+            out.push("twilio_sms");
+        }
+        if cfg.twilio.voice_configured() {
+            out.push("twilio_voice");
+        }
+    }
+    if cfg.whatsapp_qr.enabled {
+        out.push("whatsapp_qr");
+    }
+    if cfg.mac_messages_local {
+        out.push("mac_imessage");
+    }
+    out
 }
 
 fn load_recent_thread_artifacts(db: &Db, tenant_id: &str, thread_id: &str) -> Vec<Value> {
@@ -2607,5 +2673,47 @@ mod tests {
         assert_eq!(bytes.len(), 4);
         assert_eq!(mime, "application/gzip");
         assert_eq!(name, "sample.tar.gz");
+    }
+
+    #[test]
+    fn personal_context_exposes_live_desk_links_channels_and_self_extension_guidance() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = db::open(&dir.path().join("yori.sqlite")).unwrap();
+        let mut cfg = Config::from_env();
+        cfg.public_url = "https://yori.example.com".into();
+        cfg.linq.api_token = Some("tok".into());
+        cfg.twilio.account_sid = Some("AC123".into());
+        cfg.twilio.auth_token = Some("sec".into());
+        cfg.twilio.voice_from = Some("+15550001111".into());
+
+        let tenant = {
+            let conn = db.lock().unwrap();
+            db::ensure_default_tenant(&conn, "http://127.0.0.1:8787", "tok", "UTC", 22, 8).unwrap()
+        };
+        let thread = ThreadRow {
+            id: "thr_1".into(),
+            tenant_id: tenant.id.clone(),
+            channel_id: "linq".into(),
+            peer_id: "chat-1".into(),
+            kageha_session_id: "sess_1".into(),
+            title: "Test".into(),
+            state: "active".into(),
+            waiting_for: None,
+            last_turn_id: None,
+            last_event_seq: 0,
+            pending_rest: None,
+            updated_at: 0,
+        };
+        let ctx = build_personal_context(&db, &cfg, &tenant, &thread, "full");
+        assert_eq!(ctx["desk"]["url"], "https://yori.example.com/desk/");
+        assert_eq!(
+            ctx["desk"]["links"]["apps"],
+            "https://yori.example.com/desk/#connections/apps"
+        );
+        let gateways = ctx["configured_gateways"].as_array().unwrap();
+        assert!(gateways.contains(&json!("linq")));
+        assert!(gateways.contains(&json!("twilio_voice")));
+        let guide = ctx["execution_guidance"].as_str().unwrap();
+        assert!(guide.contains("mcp_manage") && guide.contains("skill_author"));
     }
 }

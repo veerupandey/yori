@@ -94,6 +94,35 @@ export default function App() {
     localStorage.setItem("yori_theme", theme);
   }, [theme]);
 
+  // Deep-link hash routing (#connections/apps, #connections/mcp/<name>, #memory, #settings/models, etc.)
+  useEffect(() => {
+    const applyHash = () => {
+      const raw = window.location.hash.replace(/^#/, "").trim();
+      if (!raw || raw.includes("=")) return;
+      const parts = raw.split("/").filter(Boolean);
+      const [head, sub, third] = parts;
+      if (head === "desk" || head === "schedule" || head === "files" || head === "memory") {
+        setSpace(head);
+      } else if (head === "connections") {
+        setSpace("connections");
+        if (sub === "messaging" || sub === "apps" || sub === "monitoring") {
+          setConnSubTab(sub);
+        } else if (sub === "mcp" && third) {
+          setConnSubTab("apps");
+          setConnDrawer(`mcp_keys:${decodeURIComponent(third)}`);
+        }
+      } else if (head === "settings") {
+        setSpace("settings");
+        if (sub === "preferences" || sub === "models" || sub === "runtime") {
+          setSettingsSubTab(sub);
+        }
+      }
+    };
+    applyHash();
+    window.addEventListener("hashchange", applyHash);
+    return () => window.removeEventListener("hashchange", applyHash);
+  }, []);
+
   // Cmd+K / Ctrl+K shortcut for Command Palette
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
