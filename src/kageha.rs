@@ -972,6 +972,44 @@ async fn maybe_spawn_browser(
     (None, None)
 }
 
+/// Ensures a private 32-byte `vault.key` (0600) for Kageha's `KAGEHA_CREDENTIAL_KEY_FILE`
+/// (matching Kageha Personal) so macOS Keychain never locks across `kageha-loop` rebuilds.
+/// Preserves existing Keychain-backed vaults when `credentials/vault.sqlite` already exists without `vault.key`.
+fn resolve_or_create_vault_key(
+    data_dir: &std::path::Path,
+    state_dir: &std::path::Path,
+) -> Result<Option<PathBuf>, String> {
+    if std::env::var_os("KAGEHA_CREDENTIAL_KEY_FILE").is_some()
+        || std::env::var_os("KAGEHA_CREDENTIAL_BACKENDS").is_some()
+    {
+        return Ok(None);
+    }
+    let key_path = data_dir.join("vault.key");
+    if key_path.exists() {
+        return Ok(Some(key_path));
+    }
+    let legacy_vault = state_dir.join("credentials").join("vault.sqlite");
+    if legacy_vault.exists() {
+        return Ok(None);
+    }
+    let mut raw = [0u8; 32];
+    rand::RngCore::fill_bytes(&mut rand::rng(), &mut raw);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    use std::io::Write;
+    let mut f = opts
+        .open(&key_path)
+        .map_err(|e| format!("Failed to create {}: {e}", key_path.display()))?;
+    f.write_all(&raw)
+        .map_err(|e| format!("Failed to write {}: {e}", key_path.display()))?;
+    Ok(Some(key_path))
+}
+
 impl KagehaSupervisor {
     pub async fn spawn(
         bin: PathBuf,
@@ -989,6 +1027,7 @@ impl KagehaSupervisor {
 
         let state_dir = data_dir.join("kageha-state");
         std::fs::create_dir_all(&state_dir).map_err(|e| e.to_string())?;
+        let vault_key = resolve_or_create_vault_key(&data_dir, &state_dir)?;
         let mut cmd = Command::new(&bin);
         cmd.arg("serve")
             .arg(&workspace)
@@ -997,6 +1036,9 @@ impl KagehaSupervisor {
             .env("KAGEHA_SERVER_TOKEN", &token)
             .env("KAGEHA_LOCAL_READY_FILE", &ready_file)
             .kill_on_drop(true);
+        if let Some(key_path) = vault_key {
+            cmd.env("KAGEHA_CREDENTIAL_KEY_FILE", key_path);
+        }
         if let Some(bdir) = browser_state_dir {
             cmd.env("KAGEHA_BROWSER_STATE_DIR", bdir);
         }
@@ -1051,5 +1093,40 @@ impl KagehaSupervisor {
         if let Some(mut b) = self.browser_child.take() {
             let _ = b.kill().await;
         }
+    }
+}
+
+#[cfg(test)]
+mod vault_key_tests {
+    use super::resolve_or_create_vault_key;
+
+    #[test]
+    fn creates_32_byte_private_vault_key_for_fresh_install_and_preserves_legacy_keychain_vault() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("kageha-state");
+        std::fs::create_dir_all(&state).unwrap();
+
+        // Fresh install creates 32-byte 0600 vault.key
+        let created = resolve_or_create_vault_key(dir.path(), &state)
+            .unwrap()
+            .expect("vault.key path");
+        let bytes1 = std::fs::read(&created).unwrap();
+        assert_eq!(bytes1.len(), 32);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&created).unwrap().permissions().mode() & 0o077, 0);
+        }
+        // Re-running reuses the exact same key
+        let reused = resolve_or_create_vault_key(dir.path(), &state).unwrap().unwrap();
+        assert_eq!(std::fs::read(&reused).unwrap(), bytes1);
+
+        // Legacy vault.sqlite without vault.key stays on Keychain safely
+        let legacy_dir = tempfile::tempdir().unwrap();
+        let legacy_state = legacy_dir.path().join("kageha-state");
+        let creds = legacy_state.join("credentials");
+        std::fs::create_dir_all(&creds).unwrap();
+        std::fs::write(creds.join("vault.sqlite"), b"placeholder").unwrap();
+        assert!(resolve_or_create_vault_key(legacy_dir.path(), &legacy_state).unwrap().is_none());
     }
 }
