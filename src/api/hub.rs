@@ -437,23 +437,49 @@ async fn advance_provisioning_op(
             .into_response();
     }
 
-    // 2. Verify tenant Kageha health before activation.
-    let tenant = {
+    // 2. Ensure isolated per-tenant Kageha worker is running and healthy before activation.
+    let mut tenant = {
         let Ok(conn) = st.db.lock() else {
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         };
-        db::get_tenant(&conn, &op.tenant_id).ok().flatten()
+        match db::get_tenant(&conn, &op.tenant_id).ok().flatten() {
+            Some(t) => t,
+            None => return json_err(StatusCode::NOT_FOUND, "Tenant not found"),
+        }
     };
-    let Some(tenant) = tenant else {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(json!({"error": "Tenant not found"})),
-        )
-            .into_response();
+    let mut health = if !tenant.kageha_url.trim().is_empty() {
+        crate::kageha::KagehaClient::new(&tenant.kageha_url, &tenant.kageha_token)
+            .health_check()
+            .await
+    } else {
+        Err("No tenant runtime URL assigned yet".into())
     };
-    let health = crate::kageha::KagehaClient::new(&tenant.kageha_url, &tenant.kageha_token)
-        .health_check()
-        .await;
+    let mut worker_spawned = false;
+    if health.is_err() && st.cfg.kageha_bin.is_some() {
+        match st
+            .workers
+            .ensure_worker(&op.tenant_id, worker_path, &st.cfg)
+            .await
+        {
+            Ok((url, token)) => {
+                if let Ok(conn) = st.db.lock() {
+                    let _ = conn.execute(
+                        "UPDATE tenants SET kageha_url=?1, kageha_token=?2 WHERE id=?3",
+                        params![url, token, op.tenant_id],
+                    );
+                }
+                tenant.kageha_url = url;
+                tenant.kageha_token = token;
+                worker_spawned = true;
+                health = crate::kageha::KagehaClient::new(&tenant.kageha_url, &tenant.kageha_token)
+                    .health_check()
+                    .await;
+            }
+            Err(spawn_err) => {
+                health = Err(spawn_err);
+            }
+        }
+    }
     if let Err(e) = health {
         if let Ok(conn) = st.db.lock() {
             let _ = conn.execute(
@@ -492,9 +518,19 @@ async fn advance_provisioning_op(
         "operation": op,
         "tenant_id": op.tenant_id,
         "assigned_email": op.assigned_email,
+        "worker_spawned": worker_spawned,
+        "kageha_url": tenant.kageha_url,
         "gateway_token": gw_token,
     }))
     .into_response()
+}
+
+pub async fn list_workers(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(code) = require_admin(&st, &headers) {
+        return code.into_response();
+    }
+    let workers = st.workers.list_workers().await;
+    Json(json!({ "ok": true, "workers": workers })).into_response()
 }
 
 /// Releases abandoned reserved/failed provisioning operations past TTL so capacity isn't leaked.
@@ -521,7 +557,7 @@ pub async fn provision_reap(
     Json(json!({ "ok": true, "released": released })).into_response()
 }
 
-/// Pauses inbound/outbound routing for a tenant before suspension or removal.
+/// Pauses inbound/outbound routing for a tenant and stops its managed worker process.
 pub async fn suspend_tenant(
     State(st): State<AppState>,
     headers: HeaderMap,
@@ -530,17 +566,29 @@ pub async fn suspend_tenant(
     if let Err(code) = require_admin(&st, &headers) {
         return code.into_response();
     }
-    let Ok(conn) = st.db.lock() else {
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    let updated = {
+        let Ok(conn) = st.db.lock() else {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        };
+        db::set_tenant_status(&conn, &tenant_id, "suspended")
     };
-    match db::set_tenant_status(&conn, &tenant_id, "suspended") {
-        Ok(true) => Json(json!({ "ok": true, "tenant_id": tenant_id, "status": "suspended" })).into_response(),
+    match updated {
+        Ok(true) => {
+            let worker_stopped = st.workers.stop_worker(&tenant_id).await;
+            Json(json!({
+                "ok": true,
+                "tenant_id": tenant_id,
+                "status": "suspended",
+                "worker_stopped": worker_stopped,
+            }))
+            .into_response()
+        }
         Ok(false) => StatusCode::NOT_FOUND.into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response(),
+        Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }
 
-/// Tears down a managed tenant: pauses routing, revokes all links/challenges/tokens, and holds queued sends.
+/// Tears down a managed tenant: stops its isolated worker, revokes all links/challenges/tokens, and holds queued sends.
 pub async fn teardown_tenant(
     State(st): State<AppState>,
     headers: HeaderMap,
@@ -549,18 +597,23 @@ pub async fn teardown_tenant(
     if let Err(code) = require_admin(&st, &headers) {
         return code.into_response();
     }
-    let Ok(mut conn) = st.db.lock() else {
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    let worker_stopped = st.workers.stop_worker(&tenant_id).await;
+    let res = {
+        let Ok(mut conn) = st.db.lock() else {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        };
+        db::teardown_tenant_access(&mut conn, &tenant_id)
     };
-    match db::teardown_tenant_access(&mut conn, &tenant_id) {
+    match res {
         Ok(held_rows) => Json(json!({
             "ok": true,
             "tenant_id": tenant_id,
             "status": "teardown",
+            "worker_stopped": worker_stopped,
             "held_outbox_rows": held_rows,
         }))
         .into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response(),
+        Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }
 

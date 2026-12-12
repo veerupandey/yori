@@ -36,6 +36,7 @@ pub struct AppState {
     pub local_bootstrap_token: String,
     pub events: broadcast::Sender<DeskEvent>,
     pub tunnel: Arc<crate::tunnel::TunnelManager>,
+    pub workers: Arc<crate::kageha::WorkerPool>,
 }
 
 impl AppState {
@@ -124,6 +125,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/hub/tenants", post(hub::create_tenant))
         .route("/api/hub/tenants/{id}/suspend", post(hub::suspend_tenant))
         .route("/api/hub/tenants/{id}/teardown", post(hub::teardown_tenant))
+        .route("/api/hub/workers", get(hub::list_workers))
         .route("/api/hub/invites", post(hub::create_invite))
         .route("/api/hub/provision/redeem", post(hub::provision_redeem))
         .route("/api/hub/provision/{id}/retry", post(hub::provision_retry))

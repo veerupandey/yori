@@ -269,6 +269,7 @@ async fn run_serve(open_browser: bool) -> Result<(), String> {
 
     let (events, _) = tokio::sync::broadcast::channel(128);
     let tunnel = Arc::new(tunnel::TunnelManager::new());
+    let workers = Arc::new(kageha::WorkerPool::new());
     let state = AppState {
         db,
         cfg: cfg.clone(),
@@ -280,6 +281,7 @@ async fn run_serve(open_browser: bool) -> Result<(), String> {
         local_bootstrap_token: local_bootstrap_token.clone(),
         events,
         tunnel: tunnel.clone(),
+        workers: workers.clone(),
     };
 
     let app = api::build_router(state);
@@ -322,6 +324,7 @@ async fn run_serve(open_browser: bool) -> Result<(), String> {
     .map_err(|e| e.to_string())?;
 
     tunnel.stop().await;
+    workers.shutdown_all().await;
     if let Some(sup) = supervisor {
         sup.shutdown().await;
     }
@@ -785,6 +788,7 @@ mod integration_tests {
             local_bootstrap_token: "test-local-token".into(),
             events,
             tunnel: Arc::new(tunnel::TunnelManager::new()),
+            workers: Arc::new(kageha::WorkerPool::new()),
         };
         let app = api::build_router(state);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -852,6 +856,7 @@ mod integration_tests {
             local_bootstrap_token: "unused-in-hub".into(),
             events,
             tunnel: Arc::new(tunnel::TunnelManager::new()),
+            workers: Arc::new(kageha::WorkerPool::new()),
         };
         let app = api::build_router(state);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1061,6 +1066,7 @@ mod integration_tests {
             local_bootstrap_token: "tok".into(),
             events,
             tunnel: Arc::new(tunnel::TunnelManager::new()),
+            workers: Arc::new(kageha::WorkerPool::new()),
         };
         let app = api::build_router(state);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1162,6 +1168,7 @@ mod integration_tests {
             local_bootstrap_token: "owner-local-tok".into(),
             events,
             tunnel: Arc::new(tunnel::TunnelManager::new()),
+            workers: Arc::new(kageha::WorkerPool::new()),
         };
         let app = api::build_router(state);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1264,6 +1271,7 @@ mod integration_tests {
             local_bootstrap_token: "desk-tok".into(),
             events,
             tunnel: Arc::new(tunnel::TunnelManager::new()),
+            workers: Arc::new(kageha::WorkerPool::new()),
         };
         let app = api::build_router(state);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1538,6 +1546,7 @@ mod integration_tests {
             local_bootstrap_token: "desk-tok".into(),
             events,
             tunnel: Arc::new(tunnel::TunnelManager::new()),
+            workers: Arc::new(kageha::WorkerPool::new()),
         };
         let app = api::build_router(state);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1921,6 +1930,7 @@ mod integration_tests {
             local_bootstrap_token: "desk-tok".into(),
             events,
             tunnel: Arc::new(tunnel::TunnelManager::new()),
+            workers: Arc::new(kageha::WorkerPool::new()),
         };
         let app = api::build_router(state);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3110,6 +3120,7 @@ mod integration_tests {
             http: reqwest::Client::new(),
             events,
             tunnel: Arc::new(tunnel::TunnelManager::new()),
+            workers: Arc::new(kageha::WorkerPool::new()),
             local_bootstrap_token: String::new(),
         };
         let app = api::build_router(state);
@@ -3218,6 +3229,7 @@ mod integration_tests {
             http: reqwest::Client::new(),
             events,
             tunnel: Arc::new(tunnel::TunnelManager::new()),
+            workers: Arc::new(kageha::WorkerPool::new()),
             local_bootstrap_token: String::new(),
         };
         let app = api::build_router(state);
@@ -3719,6 +3731,7 @@ mod integration_tests {
             local_bootstrap_token: "test-local-token".into(),
             events: events_tx,
             tunnel: Arc::new(tunnel::TunnelManager::new()),
+            workers: Arc::new(kageha::WorkerPool::new()),
         };
         let app = api::build_router(state);
         tokio::spawn(async move { axum::serve(yori_listener, app).await.unwrap() });
@@ -3876,5 +3889,169 @@ mod integration_tests {
             .iter()
             .any(|l| l.contains("UPDATE:Status=completed")));
         assert!(events_log.lock().unwrap().iter().any(|e| e == "terminated"));
+    }
+
+    #[tokio::test]
+    async fn phase3_managed_worker_spawn_isolation_suspend_and_teardown() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mock_bin = tmp.path().join("mock-kageha-loop");
+        // Lightweight real child-process worker implementing Kageha's serve contract:
+        // binds 127.0.0.1:0, verifies KAGEHA_CREDENTIAL_KEY_FILE (32 bytes, 0600), writes ready file,
+        // and serves /api/health gated by its tenant-unique KAGEHA_SERVER_TOKEN.
+        let script = r#"#!/usr/bin/env python3
+import http.server, json, os, socketserver, sys
+key_file = os.environ.get("KAGEHA_CREDENTIAL_KEY_FILE", "")
+assert key_file and len(open(key_file, "rb").read()) == 32, "missing 32-byte vault.key"
+assert (os.stat(key_file).st_mode & 0o077) == 0, "vault.key must be 0600"
+token = os.environ.get("KAGEHA_SERVER_TOKEN", "")
+ready_file = os.environ["KAGEHA_LOCAL_READY_FILE"]
+state_dir = sys.argv[3]
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args): pass
+    def do_GET(self):
+        if self.headers.get("Authorization") != f"Bearer {token}":
+            self.send_response(401); self.end_headers(); return
+        body = json.dumps({"ok": True, "brand": "kageha", "state_dir": state_dir}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(body)
+httpd = socketserver.TCPServer(("127.0.0.1", 0), Handler)
+port = httpd.server_address[1]
+with open(ready_file, "w") as f:
+    f.write(f"http://127.0.0.1:{port}\n")
+httpd.serve_forever()
+"#;
+        std::fs::write(&mock_bin, script).unwrap();
+        std::fs::set_permissions(&mock_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let db = db::open_memory().unwrap();
+        let (inv_a, inv_b, tid_a, tid_b) = {
+            let conn = db.lock().unwrap();
+            db::ensure_default_tenant(&conn, "http://127.0.0.1:1", "", "UTC", 22, 8).unwrap();
+            let now = db::now_ms();
+            // Create two managed tenants without pre-running external URLs so Hub spawns isolated workers!
+            conn.execute(
+                "INSERT INTO tenants(id, slug, kageha_url, kageha_token, timezone, quiet_start, quiet_end, created_at)
+                 VALUES ('ten_alpha', 'alpha', '', '', 'UTC', 22, 8, ?1),
+                        ('ten_beta',  'beta',  '', '', 'UTC', 22, 8, ?1)",
+                [now],
+            )
+            .unwrap();
+            let ia = auth::create_invite(&conn, "ten_alpha", 600_000).unwrap();
+            let ib = auth::create_invite(&conn, "ten_beta", 600_000).unwrap();
+            (ia, ib, "ten_alpha".to_string(), "ten_beta".to_string())
+        };
+
+        let mut cfg = Config::from_env();
+        cfg.mode = config::Mode::Hub;
+        cfg.admin_token = Some("hub-admin-secret".into());
+        cfg.data_dir = tmp.path().join("hub-data");
+        cfg.kageha_bin = Some(mock_bin);
+        cfg.kageha_resource_dir = None;
+
+        let workers = Arc::new(kageha::WorkerPool::new());
+        let (events_tx, _) = tokio::sync::broadcast::channel(16);
+        let state = api::AppState {
+            db: db.clone(),
+            cfg: Arc::new(cfg),
+            queues: Arc::new(router::ChannelQueues::default()),
+            http: reqwest::Client::new(),
+            local_bootstrap_token: "hub-tok".into(),
+            events: events_tx,
+            tunnel: Arc::new(tunnel::TunnelManager::new()),
+            workers: workers.clone(),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        tokio::spawn(async move { axum::serve(listener, api::build_router(state)).await.unwrap() });
+
+        let client = reqwest::Client::new();
+        // 1. Provision both tenants -> each gets an isolated worker, distinct port, unique token, and 0600 vault.key
+        let res_a: serde_json::Value = client
+            .post(format!("{base}/api/hub/provision/redeem"))
+            .json(&serde_json::json!({ "code": inv_a, "redeemer_id": "alice" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let res_b: serde_json::Value = client
+            .post(format!("{base}/api/hub/provision/redeem"))
+            .json(&serde_json::json!({ "code": inv_b, "redeemer_id": "bob" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(res_a["ok"], true, "alpha provision failed: {res_a}");
+        assert_eq!(res_b["ok"], true, "beta provision failed: {res_b}");
+        assert_eq!(res_a["worker_spawned"], true);
+        assert_eq!(res_b["worker_spawned"], true);
+        assert_ne!(res_a["kageha_url"], res_b["kageha_url"]);
+
+        // Verify isolated 0600 vault.key files exist in separate per-tenant directories
+        let dir_a = tmp.path().join("hub-data/tenants/ten_alpha/vault.key");
+        let dir_b = tmp.path().join("hub-data/tenants/ten_beta/vault.key");
+        assert_eq!(std::fs::read(&dir_a).unwrap().len(), 32);
+        assert_eq!(std::fs::read(&dir_b).unwrap().len(), 32);
+        assert_ne!(std::fs::read(&dir_a).unwrap(), std::fs::read(&dir_b).unwrap());
+
+        // 2. Admin GET /api/hub/workers lists both running workers (and rejects unauthorized requests)
+        let unauth = client.get(format!("{base}/api/hub/workers")).send().await.unwrap();
+        assert_eq!(unauth.status(), 401);
+        let list: serde_json::Value = client
+            .get(format!("{base}/api/hub/workers"))
+            .bearer_auth("hub-admin-secret")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(list["workers"].as_array().unwrap().len(), 2);
+
+        // 3. Suspend alpha stops alpha's worker while leaving beta's worker running
+        let susp: serde_json::Value = client
+            .post(format!("{base}/api/hub/tenants/{tid_a}/suspend"))
+            .bearer_auth("hub-admin-secret")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(susp["worker_stopped"], true);
+        let list2: serde_json::Value = client
+            .get(format!("{base}/api/hub/workers"))
+            .bearer_auth("hub-admin-secret")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(list2["workers"].as_array().unwrap().len(), 1);
+        assert_eq!(list2["workers"][0]["tenant_id"], tid_b);
+
+        // 4. Teardown beta stops beta's worker cleanly
+        let td: serde_json::Value = client
+            .post(format!("{base}/api/hub/tenants/{tid_b}/teardown"))
+            .bearer_auth("hub-admin-secret")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(td["worker_stopped"], true);
+        assert_eq!(td["status"], "teardown");
+
+        workers.shutdown_all().await;
     }
 }

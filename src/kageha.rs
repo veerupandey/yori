@@ -1096,6 +1096,90 @@ impl KagehaSupervisor {
     }
 }
 
+/// Manages isolated per-tenant `kageha-loop` worker processes in Hub mode.
+/// Each tenant gets its own `workspace/`, `kageha-state/`, private `0600` `vault.key`,
+/// unique `KAGEHA_SERVER_TOKEN`, and ephemeral localhost port.
+#[derive(Default)]
+pub struct WorkerPool {
+    inner: tokio::sync::Mutex<std::collections::HashMap<String, KagehaSupervisor>>,
+}
+
+impl WorkerPool {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub async fn ensure_worker(
+        &self,
+        tenant_id: &str,
+        worker_data_dir: &std::path::Path,
+        cfg: &crate::config::Config,
+    ) -> Result<(String, String), String> {
+        {
+            let mut guard = self.inner.lock().await;
+            if let Some(sup) = guard.get_mut(tenant_id) {
+                if sup.child.try_wait().ok().flatten().is_none() {
+                    return Ok((sup.url.clone(), sup.token.clone()));
+                }
+                if let Some(dead) = guard.remove(tenant_id) {
+                    dead.shutdown().await;
+                }
+            }
+        }
+        let bin = cfg
+            .kageha_bin
+            .clone()
+            .ok_or_else(|| "KAGEHA_BIN is not configured for managed worker spawning".to_string())?;
+        let workspace = worker_data_dir.join("workspace");
+        let sup = KagehaSupervisor::spawn(
+            bin,
+            workspace,
+            worker_data_dir.to_path_buf(),
+            cfg.kageha_resource_dir.clone(),
+        )
+        .await?;
+        let pair = (sup.url.clone(), sup.token.clone());
+        let mut guard = self.inner.lock().await;
+        if let Some(prev) = guard.insert(tenant_id.to_string(), sup) {
+            prev.shutdown().await;
+        }
+        Ok(pair)
+    }
+
+    pub async fn stop_worker(&self, tenant_id: &str) -> bool {
+        let removed = self.inner.lock().await.remove(tenant_id);
+        match removed {
+            Some(sup) => {
+                sup.shutdown().await;
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub async fn list_workers(&self) -> Vec<Value> {
+        let mut guard = self.inner.lock().await;
+        let mut out = Vec::with_capacity(guard.len());
+        for (tenant_id, sup) in guard.iter_mut() {
+            let running = sup.child.try_wait().ok().flatten().is_none();
+            out.push(json!({
+                "tenant_id": tenant_id,
+                "url": sup.url,
+                "running": running,
+            }));
+        }
+        out
+    }
+
+    pub async fn shutdown_all(&self) {
+        let drained: Vec<KagehaSupervisor> =
+            self.inner.lock().await.drain().map(|(_, v)| v).collect();
+        for sup in drained {
+            sup.shutdown().await;
+        }
+    }
+}
+
 #[cfg(test)]
 mod vault_key_tests {
     use super::resolve_or_create_vault_key;
