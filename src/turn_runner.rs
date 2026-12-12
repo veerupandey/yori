@@ -408,15 +408,15 @@ fn build_personal_context(
     autonomy: &str,
 ) -> Value {
     let style_guide = if thread.channel_id != "desk" {
-        "Write like a warm, sharp human assistant texting someone you know well: natural, direct, concise plain text (no **bold**, headings, pipe tables, or 'Download ...' labels). Lead with the result, skip filler and raw hashes. Never ask the user to 'return control in the Computer panel'. Yori automatically attaches generated deliverables (images, slides, videos, PDFs, Office docs, CSV, ICS, JSON, etc.), so include any caption text inline."
+        "Be warm, concise, and direct in plain text for mobile messaging (no markdown or raw hashes). Lead with the outcome; generated deliverables attach automatically."
     } else {
-        "Write like a warm, sharp human assistant: clear, natural, and concise. Lead with the outcome; Yori renders attached images, slides, videos, and documents inline."
+        "Be warm, clear, and concise. Lead with the outcome; attachments render inline."
     };
 
     let autonomy_guide = if autonomy == "full" {
-        "Full Yohaku-style autonomy is active. Execute end-to-end using Kageha's native tools (write_file, edit_file, shell, skill_author, mcp_manage, mcp_call, scheduled_jobs, generate_image, generate_video, render_carousel, view_image, view_video). Never assume read-only and never ask unnecessary permission—only involve the user when genuinely needed (OAuth sign-in, an external API key/secret, or an irreversible external-world boundary). You know your live Personal Desk (`desk.links`), linked channels (`verified_channels`), and gateways (`configured_gateways`). If a task needs an unconnected built-in OAuth app (Gmail, Calendar, Drive, GitHub, Instagram, Shopify, LinkedIn, X), point directly to `desk.links.apps`. If a task needs a new integration, API wrapper, or repeatable workflow not yet installed, proactively build and test it yourself: persist self-built stdio MCP servers under `mcp/<name>/` in your workspace, register with `mcp_manage` (`enabled=true` to live-discover tools and call via `mcp_call` in the same turn, or `enabled=false` + send the user `desk.url + '#connections/mcp/<name>'` if it needs a masked API key in Kageha's vault), and save reusable workflows as versioned skills via `skill_author`. Save deliverables as registered artifacts, reuse `recent_artifacts` directly, stay strictly honest about what succeeded, and fall back to web fetch/search/HTTP if a browser is unavailable."
+        "Full autonomy: finish tasks end-to-end with native tools (shell, write_file, edit_file, skill_author, mcp_manage, mcp_call, scheduled_jobs, media). Only involve the owner for OAuth sign-in, external secrets, or true external boundaries. Use `desk.links` for built-in app setup or masked MCP keys (`#connections/mcp/<name>`). Persist self-built MCP servers in `mcp/<name>/`, register via `mcp_manage`, and save reusable workflows via `skill_author`."
     } else {
-        "Use Kageha's native tools thoroughly and verify outputs. Request approval before external sends, mutations, or registering new MCP integrations. Point the user to `desk.links` when setup or credentials are needed."
+        "Verify outputs with native tools and ask before external sends, mutations, or registering new MCP servers. Link to `desk.links` when setup is needed."
     };
 
     let public_url = db::effective_public_url(tenant, &cfg.public_url);
@@ -451,12 +451,36 @@ fn build_personal_context(
         ctx["recent_artifacts"] = json!(recent_artifacts);
     }
 
-    // Kageha unlocks native `generate_video` + `assess_video_motion` on Personal bearer-authenticated
-    // turns when `personal_context.scene_video == "generate"`.
     if autonomy == "full" && !tenant.kageha_token.trim().is_empty() {
         ctx["scene_video"] = json!("generate");
     }
     ctx
+}
+
+fn first_str<'a>(val: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    keys.iter()
+        .find_map(|k| val.get(*k).and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()))
+}
+
+fn collect_artifacts(attachments: &mut Vec<Value>, source: &Value, keys: &[&str]) {
+    for key in keys {
+        if let Some(arr) = source.get(*key).and_then(|v| v.as_array()) {
+            for item in arr {
+                if item.get("available").and_then(|v| v.as_bool()) == Some(false) {
+                    continue;
+                }
+                if let Some(p) = item.as_str().or_else(|| item["path"].as_str()) {
+                    push_unique_artifact(attachments, p, item);
+                }
+            }
+        }
+    }
+}
+
+fn release_lease_after(db: &Db, req_id: &str, lease_gen: i64, delay_ms: i64) {
+    if let Ok(conn) = db.lock() {
+        let _ = db::release_inbound_request_lease(&conn, req_id, lease_gen, db::now_ms() + delay_ms);
+    }
 }
 
 fn load_verified_channels_summary(db: &Db, tenant: &Tenant) -> Vec<Value> {
@@ -760,33 +784,13 @@ async fn poll_with_budget(
                     "done" | "assistant_message" | "answer" | "final" | "turn_completed" => {
                         if kind == "done" {
                             saw_done_event = true;
-                            if let Some(cause) = payload["failure_cause"]
-                                .as_str()
-                                .filter(|s| !s.trim().is_empty())
-                            {
+                            if let Some(cause) = first_str(payload, &["failure_cause"]) {
                                 error_text = Some(cause.to_string());
                             }
-                            for key in ["turn_artifacts", "artifacts"] {
-                                if let Some(arr) = payload[key].as_array() {
-                                    for item in arr {
-                                        if let Some(p) =
-                                            item.as_str().or_else(|| item["path"].as_str())
-                                        {
-                                            push_unique_artifact(&mut attachments, p, item);
-                                        }
-                                    }
-                                }
-                            }
+                            collect_artifacts(&mut attachments, payload, &["turn_artifacts", "artifacts"]);
                         }
-                        if let Some(text) = payload["message"]
-                            .as_str()
-                            .or_else(|| payload["answer"].as_str())
-                            .or_else(|| payload["content"].as_str())
-                            .or_else(|| payload["text"].as_str())
-                            .or_else(|| ev["answer"].as_str())
-                            .or_else(|| ev["content"].as_str())
-                            .or_else(|| ev["text"].as_str())
-                            .filter(|s| !s.trim().is_empty())
+                        if let Some(text) = first_str(payload, &["message", "answer", "content", "text"])
+                            .or_else(|| first_str(ev, &["answer", "content", "text"]))
                         {
                             final_text = text.to_string();
                         }
@@ -799,59 +803,29 @@ async fn poll_with_budget(
                         }
                     }
                     "error" => {
-                        if let Some(msg) = payload["error"]
-                            .as_str()
-                            .or_else(|| payload["message"].as_str())
-                            .or_else(|| ev["error"].as_str())
+                        if let Some(msg) = first_str(payload, &["error", "message"])
+                            .or_else(|| first_str(ev, &["error"]))
                         {
                             error_text = Some(msg.to_string());
                         }
                     }
                     "ask_human" | "question" => {
-                        let qid = payload["approval_id"]
-                            .as_str()
-                            .or_else(|| payload["question_id"].as_str())
-                            .or_else(|| payload["id"].as_str())
-                            .unwrap_or("pending");
-                        let q = payload["question"]
-                            .as_str()
-                            .or_else(|| payload["prompt"].as_str())
-                            .or_else(|| payload["content"].as_str())
-                            .or_else(|| ev["question"].as_str())
+                        let qid = first_str(payload, &["approval_id", "question_id", "id"]).unwrap_or("pending");
+                        let q = first_str(payload, &["question", "prompt", "content"])
+                            .or_else(|| first_str(ev, &["question"]))
                             .unwrap_or("Quick question before I keep going:");
-                        let link = desk_link(
-                            &public_url,
-                            &thread.kageha_session_id,
-                            turn_id,
-                            "question",
-                            None,
-                        );
-                        let body =
-                            format!("{q}\n\nReply right here, or answer in Owner Desk: {link}");
+                        let link = desk_link(&public_url, &thread.kageha_session_id, turn_id, "question", None);
+                        let body = format!("{q}\n\nReply right here, or answer in Personal Desk: {link}");
                         return emit_waiting(
-                            db,
-                            cfg,
-                            tenant,
-                            thread,
-                            lease,
-                            turn_id,
-                            after,
-                            "question",
-                            qid,
-                            q,
-                            None,
-                            MessageCategory::Question,
-                            &format!("q:{}:{qid}", tenant.id),
-                            &body,
+                            db, cfg, tenant, thread, lease, turn_id, after,
+                            "question", qid, q, None, MessageCategory::Question,
+                            &format!("q:{}:{qid}", tenant.id), &body,
                         )
                         .map(PollOutcome::Settled);
                     }
                     "deliverable" | "attachment" => {
-                        if let Some(path) = payload["path"]
-                            .as_str()
-                            .or_else(|| payload["url"].as_str())
-                            .or_else(|| ev["path"].as_str())
-                            .or_else(|| ev["url"].as_str())
+                        if let Some(path) = first_str(payload, &["path", "url"])
+                            .or_else(|| first_str(ev, &["path", "url"]))
                         {
                             push_unique_artifact(&mut attachments, path, payload);
                         }
@@ -1087,31 +1061,11 @@ async fn poll_with_budget(
                         kageha.get_saved_turn(&thread.kageha_session_id, tid).await
                     {
                         if final_text.is_empty() {
-                            if let Some(txt) = saved["answer"]
-                                .as_str()
-                                .or_else(|| saved["summary"].as_str())
-                                .or_else(|| saved["message"].as_str())
-                                .filter(|s| !s.trim().is_empty())
-                            {
+                            if let Some(txt) = first_str(&saved, &["answer", "summary", "message"]) {
                                 final_text = txt.to_string();
                             }
                         }
-                        for key in ["files", "artifacts", "turn_artifacts"] {
-                            if let Some(arr) = saved[key].as_array() {
-                                for item in arr {
-                                    if item.get("available").and_then(|v| v.as_bool())
-                                        == Some(false)
-                                    {
-                                        continue;
-                                    }
-                                    if let Some(p) =
-                                        item.as_str().or_else(|| item["path"].as_str())
-                                    {
-                                        push_unique_artifact(&mut attachments, p, item);
-                                    }
-                                }
-                            }
-                        }
+                        collect_artifacts(&mut attachments, &saved, &["files", "artifacts", "turn_artifacts"]);
                     }
                 }
             }
@@ -1970,9 +1924,7 @@ async fn reconcile_leased_request(
             sender_id: (!req.sender_id.is_empty()).then(|| req.sender_id.clone()),
             conversation_kind: req.conversation_kind.clone(),
         };
-        if let Ok(conn) = db.lock() {
-            let _ = db::release_inbound_request_lease(&conn, &req.id, req.lease_generation, db::now_ms());
-        }
+        release_lease_after(db, &req.id, req.lease_generation, 0);
         let reply = Box::pin(crate::router::handle_durable_inbound(
             db.clone(),
             Arc::new(cfg.clone()),
@@ -1985,14 +1937,7 @@ async fn reconcile_leased_request(
     }
 
     let (Some(tid), Some(sid)) = (req.thread_id.as_deref(), req.kageha_session_id.as_deref()) else {
-        if let Ok(conn) = db.lock() {
-            let _ = db::release_inbound_request_lease(
-                &conn,
-                &req.id,
-                req.lease_generation,
-                db::now_ms() + 10_000,
-            );
-        }
+        release_lease_after(db, &req.id, req.lease_generation, 10_000);
         return Ok(None);
     };
     let thread = {
@@ -2052,14 +1997,7 @@ async fn reconcile_leased_request(
                 });
                 let still_waiting = matching_approval || matching_handoff || matching_input_wait;
                 if still_waiting {
-                    if let Ok(conn) = db.lock() {
-                        let _ = db::release_inbound_request_lease(
-                            &conn,
-                            &req.id,
-                            req.lease_generation,
-                            db::now_ms() + 10_000,
-                        );
-                    }
+                    release_lease_after(db, &req.id, req.lease_generation, 10_000);
                     return Ok(None);
                 }
                 // Wait cleared externally! Transition back to accepted and finish cleanly.
@@ -2094,14 +2032,7 @@ async fn reconcile_leased_request(
                 return poll_recovery_slice(db, cfg, &tenant, &kageha, &thread, &req, &lease).await;
             }
             Err(_) => {
-                if let Ok(conn) = db.lock() {
-                    let _ = db::release_inbound_request_lease(
-                        &conn,
-                        &req.id,
-                        req.lease_generation,
-                        db::now_ms() + 10_000,
-                    );
-                }
+                release_lease_after(db, &req.id, req.lease_generation, 10_000);
                 return Ok(None);
             }
         }
@@ -2170,14 +2101,7 @@ async fn reconcile_leased_request(
                 match state {
                     "received" => {
                         // Pending admission (empty turn_id): keep polling with backoff, never duplicate.
-                        if let Ok(conn) = db.lock() {
-                            let _ = db::release_inbound_request_lease(
-                                &conn,
-                                &req.id,
-                                req.lease_generation,
-                                db::now_ms() + 2_000,
-                            );
-                        }
+                        release_lease_after(db, &req.id, req.lease_generation, 2_000);
                         return Ok(None);
                     }
                     "accepted" => {
@@ -2404,14 +2328,7 @@ async fn submit_or_reconcile_payload(
         SendChatOutcome::Conflict { code, message, .. }
             if matches!(code.as_str(), "admission_in_progress" | "session_busy") =>
         {
-            if let Ok(conn) = db.lock() {
-                let _ = db::release_inbound_request_lease(
-                    &conn,
-                    &req.id,
-                    req.lease_generation,
-                    db::now_ms() + 3_000,
-                );
-            }
+            release_lease_after(db, &req.id, req.lease_generation, 3_000);
             let _ = message;
             Ok(None)
         }

@@ -78,6 +78,24 @@ pub async fn event_stream(State(st): State<AppState>, headers: HeaderMap) -> Res
         .into_response()
 }
 
+macro_rules! require_tenant {
+    ($st:expr, $headers:expr) => {
+        match tenant_for(&$st, &$headers) {
+            Ok(t) => t,
+            Err(r) => return r,
+        }
+    };
+}
+
+macro_rules! lock_db {
+    ($st:expr) => {
+        match $st.db.lock() {
+            Ok(c) => c,
+            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        }
+    };
+}
+
 fn tenant_for(st: &AppState, headers: &HeaderMap) -> Result<Tenant, Response> {
     let sess = extract_session(st, headers).map_err(|s| s.into_response())?;
     let conn = st
@@ -162,14 +180,9 @@ pub(crate) async fn post_voice_event(
 }
 
 pub async fn overview(State(st): State<AppState>, headers: HeaderMap) -> Response {
-    let tenant = match tenant_for(&st, &headers) {
-        Ok(t) => t,
-        Err(r) => return r,
-    };
+    let tenant = require_tenant!(st, headers);
     let (threads, reminders, events, recent_messages, pending_decisions, deliveries, links, preferred_link_id) = {
-        let Ok(conn) = st.db.lock() else {
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-        };
+        let conn = lock_db!(st);
         let threads = db::list_threads_for_tenant(&conn, &tenant.id, 30).unwrap_or_default();
         let reminders = query_json_rows(
             &conn,
@@ -292,10 +305,7 @@ pub async fn send_message(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    let tenant = match tenant_for(&st, &headers) {
-        Ok(t) => t,
-        Err(r) => return r,
-    };
+    let tenant = require_tenant!(st, headers);
     let text = body["text"].as_str().unwrap_or("").trim().to_string();
     if text.is_empty() {
         return (
@@ -338,10 +348,7 @@ pub async fn decide_approval(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    let tenant = match tenant_for(&st, &headers) {
-        Ok(t) => t,
-        Err(r) => return r,
-    };
+    let tenant = require_tenant!(st, headers);
     let approval_id = body["approval_id"].as_str().unwrap_or("");
     let decision = body["decision"].as_str().unwrap_or("");
     let session_id = body["session_id"].as_str();
@@ -419,10 +426,7 @@ pub async fn answer_question(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    let tenant = match tenant_for(&st, &headers) {
-        Ok(t) => t,
-        Err(r) => return r,
-    };
+    let tenant = require_tenant!(st, headers);
     let question_id = body["question_id"].as_str().unwrap_or("").trim();
     let session_id = body["session_id"].as_str().unwrap_or("").trim();
     let thread_id = body["thread_id"].as_str();
@@ -518,15 +522,10 @@ pub async fn thread_control(
     Path(id): Path<String>,
     Json(body): Json<Value>,
 ) -> Response {
-    let tenant = match tenant_for(&st, &headers) {
-        Ok(t) => t,
-        Err(r) => return r,
-    };
+    let tenant = require_tenant!(st, headers);
     let action = body["action"].as_str().unwrap_or("");
     let thread = {
-        let Ok(conn) = st.db.lock() else {
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-        };
+        let conn = lock_db!(st);
         match db::get_thread(&conn, &id) {
             Ok(Some(t)) if t.tenant_id == tenant.id => t,
             _ => return StatusCode::NOT_FOUND.into_response(),
@@ -559,10 +558,7 @@ pub async fn thread_control(
 }
 
 pub async fn get_profile(State(st): State<AppState>, headers: HeaderMap) -> Response {
-    let tenant = match tenant_for(&st, &headers) {
-        Ok(t) => t,
-        Err(r) => return r,
-    };
+    let tenant = require_tenant!(st, headers);
     let kageha = KagehaClient::new(&tenant.kageha_url, &tenant.kageha_token);
     match kageha.get_owner_profile().await {
         Ok(v) => Json(v).into_response(),
@@ -575,10 +571,7 @@ pub async fn put_profile(
     headers: HeaderMap,
     Json(mut body): Json<Value>,
 ) -> Response {
-    let tenant = match tenant_for(&st, &headers) {
-        Ok(t) => t,
-        Err(r) => return r,
-    };
+    let tenant = require_tenant!(st, headers);
     let kageha = KagehaClient::new(&tenant.kageha_url, &tenant.kageha_token);
     // Optimistic revision check so stale screens after reconnect never silently overwrite newer memory edits.
     let expected_rev = body.get("expected_revision").and_then(|v| v.as_i64());
@@ -615,10 +608,7 @@ pub async fn put_profile(
 }
 
 pub async fn delete_profile(State(st): State<AppState>, headers: HeaderMap) -> Response {
-    let tenant = match tenant_for(&st, &headers) {
-        Ok(t) => t,
-        Err(r) => return r,
-    };
+    let tenant = require_tenant!(st, headers);
     let kageha = KagehaClient::new(&tenant.kageha_url, &tenant.kageha_token);
     match kageha.delete_owner_profile().await {
         Ok(()) => Json(json!({ "deleted": true })).into_response(),
@@ -627,13 +617,8 @@ pub async fn delete_profile(State(st): State<AppState>, headers: HeaderMap) -> R
 }
 
 pub async fn list_reminders(State(st): State<AppState>, headers: HeaderMap) -> Response {
-    let tenant = match tenant_for(&st, &headers) {
-        Ok(t) => t,
-        Err(r) => return r,
-    };
-    let Ok(conn) = st.db.lock() else {
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-    };
+    let tenant = require_tenant!(st, headers);
+    let conn = lock_db!(st);
     let mut stmt = match conn.prepare(
         "SELECT id, channel_id, peer_id, title, due_at, status, created_at
          FROM reminders WHERE tenant_id=?1 ORDER BY due_at ASC LIMIT 100",
@@ -670,10 +655,7 @@ pub async fn create_reminder(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    let tenant = match tenant_for(&st, &headers) {
-        Ok(t) => t,
-        Err(r) => return r,
-    };
+    let tenant = require_tenant!(st, headers);
     let title = body["title"].as_str().unwrap_or("").trim();
     let due_at = body["due_at"].as_i64().unwrap_or(0);
     if title.is_empty() || due_at <= 0 {
@@ -685,9 +667,7 @@ pub async fn create_reminder(
     }
     let channel_id = body["channel_id"].as_str().unwrap_or("desk");
     let peer_id = body["peer_id"].as_str().unwrap_or("owner");
-    let Ok(conn) = st.db.lock() else {
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-    };
+    let conn = lock_db!(st);
     match proactive::create_reminder(&conn, &tenant.id, channel_id, peer_id, None, title, due_at) {
         Ok(rem) => Json(json!({ "reminder": rem })).into_response(),
         Err(e) => (
@@ -703,13 +683,8 @@ pub async fn cancel_reminder(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    let tenant = match tenant_for(&st, &headers) {
-        Ok(t) => t,
-        Err(r) => return r,
-    };
-    let Ok(conn) = st.db.lock() else {
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-    };
+    let tenant = require_tenant!(st, headers);
+    let conn = lock_db!(st);
     let changed = conn
         .execute(
             "UPDATE reminders SET status='cancelled' WHERE id=?1 AND tenant_id=?2",
@@ -724,17 +699,12 @@ pub async fn import_ics(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    let tenant = match tenant_for(&st, &headers) {
-        Ok(t) => t,
-        Err(r) => return r,
-    };
+    let tenant = require_tenant!(st, headers);
     let ics = body["ics"].as_str().unwrap_or("");
     let channel_id = body["channel_id"].as_str().unwrap_or("desk");
     let peer_id = body["peer_id"].as_str().unwrap_or("owner");
     let parsed = proactive::parse_ics_events(ics, &tenant.timezone);
-    let Ok(conn) = st.db.lock() else {
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-    };
+    let conn = lock_db!(st);
     let mut imported = 0;
     for ev in &parsed {
         if proactive::upsert_event_follow(&conn, &tenant.id, channel_id, peer_id, ev).is_ok() {
@@ -745,10 +715,7 @@ pub async fn import_ics(
 }
 
 pub async fn list_schedules(State(st): State<AppState>, headers: HeaderMap) -> Response {
-    let tenant = match tenant_for(&st, &headers) {
-        Ok(t) => t,
-        Err(r) => return r,
-    };
+    let tenant = require_tenant!(st, headers);
     let kageha = KagehaClient::new(&tenant.kageha_url, &tenant.kageha_token);
     match kageha.list_schedules().await {
         Ok(v) => Json(v).into_response(),
@@ -761,10 +728,7 @@ pub async fn create_schedule(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    let tenant = match tenant_for(&st, &headers) {
-        Ok(t) => t,
-        Err(r) => return r,
-    };
+    let tenant = require_tenant!(st, headers);
     let kageha = KagehaClient::new(&tenant.kageha_url, &tenant.kageha_token);
     match kageha.create_schedule(&body).await {
         Ok(v) => Json(v).into_response(),
@@ -777,10 +741,7 @@ pub async fn delete_schedule(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    let tenant = match tenant_for(&st, &headers) {
-        Ok(t) => t,
-        Err(r) => return r,
-    };
+    let tenant = require_tenant!(st, headers);
     let kageha = KagehaClient::new(&tenant.kageha_url, &tenant.kageha_token);
     match kageha.delete_schedule(&id).await {
         Ok(()) => Json(json!({ "deleted": true })).into_response(),
@@ -789,10 +750,7 @@ pub async fn delete_schedule(
 }
 
 pub async fn channels_status(State(st): State<AppState>, headers: HeaderMap) -> Response {
-    let tenant = match tenant_for(&st, &headers) {
-        Ok(t) => t,
-        Err(r) => return r,
-    };
+    let tenant = require_tenant!(st, headers);
     let public_url = db::effective_public_url(&tenant, &st.cfg.public_url);
     let (linq_cfg, pending_senders) = st
         .db
@@ -829,13 +787,8 @@ pub async fn update_linq_channel(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    let tenant = match tenant_for(&st, &headers) {
-        Ok(t) => t,
-        Err(r) => return r,
-    };
-    let Ok(conn) = st.db.lock() else {
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-    };
+    let tenant = require_tenant!(st, headers);
+    let conn = lock_db!(st);
     let mut saved = db::get_channel_config(&conn, &tenant.id, "linq")
         .ok()
         .flatten()
@@ -918,10 +871,7 @@ pub async fn resolve_linq_pending(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    let tenant = match tenant_for(&st, &headers) {
-        Ok(t) => t,
-        Err(r) => return r,
-    };
+    let tenant = require_tenant!(st, headers);
     let sender = body["sender"].as_str().unwrap_or("").trim();
     let action = body["action"].as_str().unwrap_or("");
     if sender.is_empty() || !matches!(action, "approve" | "dismiss") {
@@ -931,9 +881,7 @@ pub async fn resolve_linq_pending(
         )
             .into_response();
     }
-    let Ok(conn) = st.db.lock() else {
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-    };
+    let conn = lock_db!(st);
     match db::resolve_pending_linq_sender(
         &conn,
         &tenant.id,
@@ -966,10 +914,7 @@ pub async fn tunnel_start(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    let tenant = match tenant_for(&st, &headers) {
-        Ok(t) => t,
-        Err(r) => return r,
-    };
+    let tenant = require_tenant!(st, headers);
     if st.cfg.mode != crate::config::Mode::Local {
         return (
             StatusCode::FORBIDDEN,
@@ -1014,10 +959,7 @@ pub async fn tunnel_start(
 }
 
 pub async fn tunnel_stop(State(st): State<AppState>, headers: HeaderMap) -> Response {
-    let tenant = match tenant_for(&st, &headers) {
-        Ok(t) => t,
-        Err(r) => return r,
-    };
+    let tenant = require_tenant!(st, headers);
     st.tunnel.stop().await;
     if let Ok(conn) = st.db.lock() {
         let _ = db::set_tenant_public_url(&conn, &tenant.id, None);
@@ -1031,10 +973,7 @@ pub async fn update_tenant_settings(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    let tenant = match tenant_for(&st, &headers) {
-        Ok(t) => t,
-        Err(r) => return r,
-    };
+    let tenant = require_tenant!(st, headers);
     let tz = body["timezone"].as_str().unwrap_or(&tenant.timezone);
     let qs = body["quiet_start"]
         .as_u64()
@@ -1080,9 +1019,7 @@ pub async fn update_tenant_settings(
     } else {
         tenant.autonomy.clone()
     };
-    let Ok(conn) = st.db.lock() else {
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-    };
+    let conn = lock_db!(st);
     if let Err(e) = conn.execute(
         "UPDATE tenants SET timezone=?1, quiet_start=?2, quiet_end=?3, digest_hour=?4, public_url=?5, autonomy=?6 WHERE id=?7",
         params![tz, qs, qe, digest_hour, next_public_url, next_autonomy, tenant.id],
@@ -1112,10 +1049,7 @@ pub async fn update_kageha_connection(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    let tenant = match tenant_for(&st, &headers) {
-        Ok(t) => t,
-        Err(r) => return r,
-    };
+    let tenant = require_tenant!(st, headers);
     if st.cfg.mode == crate::config::Mode::Hub {
         let is_admin = st.cfg.admin_token.as_deref().is_some_and(|admin| {
             headers
@@ -1150,9 +1084,7 @@ pub async fn update_kageha_connection(
         .to_string();
 
     let reachable = KagehaClient::new(&url, &token).health_check().await.is_ok();
-    let Ok(conn) = st.db.lock() else {
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-    };
+    let conn = lock_db!(st);
     if let Err(e) = conn.execute(
         "UPDATE tenants SET kageha_url=?1, kageha_token=?2 WHERE id=?3",
         params![url, token, tenant.id],
@@ -1174,13 +1106,8 @@ pub async fn update_kageha_connection(
 }
 
 pub async fn list_files(State(st): State<AppState>, headers: HeaderMap) -> Response {
-    let tenant = match tenant_for(&st, &headers) {
-        Ok(t) => t,
-        Err(r) => return r,
-    };
-    let Ok(conn) = st.db.lock() else {
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-    };
+    let tenant = require_tenant!(st, headers);
+    let conn = lock_db!(st);
     let mut stmt = match conn.prepare(
         "SELECT token, filename, mime_type, size_bytes, expires_at
          FROM media_blobs WHERE tenant_id=?1 ORDER BY expires_at DESC LIMIT 50",
@@ -1217,10 +1144,7 @@ pub async fn upload_file(
     headers: HeaderMap,
     mut multipart: Multipart,
 ) -> Response {
-    let tenant = match tenant_for(&st, &headers) {
-        Ok(t) => t,
-        Err(r) => return r,
-    };
+    let tenant = require_tenant!(st, headers);
     let mut uploaded = Vec::new();
     let media_dir = st.cfg.media_dir();
     let _ = std::fs::create_dir_all(&media_dir);
@@ -1313,14 +1237,9 @@ pub async fn download_file(
     headers: HeaderMap,
     Path(token): Path<String>,
 ) -> Response {
-    let tenant = match tenant_for(&st, &headers) {
-        Ok(t) => t,
-        Err(r) => return r,
-    };
+    let tenant = require_tenant!(st, headers);
     let row: Option<(String, String, String)> = {
-        let Ok(conn) = st.db.lock() else {
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-        };
+        let conn = lock_db!(st);
         conn.query_row(
             "SELECT filename, mime_type, path FROM media_blobs WHERE token=?1 AND tenant_id=?2",
             params![token, tenant.id],
@@ -1352,14 +1271,9 @@ pub async fn delete_file(
     headers: HeaderMap,
     Path(token): Path<String>,
 ) -> Response {
-    let tenant = match tenant_for(&st, &headers) {
-        Ok(t) => t,
-        Err(r) => return r,
-    };
+    let tenant = require_tenant!(st, headers);
     let path: Option<String> = {
-        let Ok(conn) = st.db.lock() else {
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-        };
+        let conn = lock_db!(st);
         let p = conn
             .query_row(
                 "SELECT path FROM media_blobs WHERE token=?1 AND tenant_id=?2",
@@ -1385,10 +1299,7 @@ pub async fn delete_file(
 }
 
 pub async fn list_integrations(State(st): State<AppState>, headers: HeaderMap) -> Response {
-    let tenant = match tenant_for(&st, &headers) {
-        Ok(t) => t,
-        Err(r) => return r,
-    };
+    let tenant = require_tenant!(st, headers);
     let public_url = db::effective_public_url(&tenant, &st.cfg.public_url);
     let kageha = KagehaClient::new(&tenant.kageha_url, &tenant.kageha_token);
     let (
@@ -1506,10 +1417,7 @@ pub async fn apply_oauth_defaults(
     headers: HeaderMap,
     Path(provider): Path<String>,
 ) -> Response {
-    let tenant = match tenant_for(&st, &headers) {
-        Ok(t) => t,
-        Err(r) => return r,
-    };
+    let tenant = require_tenant!(st, headers);
     let Some(def) = st.cfg.oauth_defaults.get(&provider) else {
         return (
             StatusCode::NOT_FOUND,
@@ -1727,9 +1635,7 @@ async fn forward_public_integration(
             .into_response();
     }
     let tenant = {
-        let Ok(conn) = st.db.lock() else {
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-        };
+        let conn = lock_db!(st);
         match db::get_tenant(&conn, &tenant_id) {
             Ok(Some(t)) => t,
             _ => return StatusCode::NOT_FOUND.into_response(),
@@ -1785,10 +1691,7 @@ pub async fn proxy_kageha(
     Path(subpath): Path<String>,
     body: Bytes,
 ) -> Response {
-    let tenant = match tenant_for(&st, &headers) {
-        Ok(t) => t,
-        Err(r) => return r,
-    };
+    let tenant = require_tenant!(st, headers);
     if !allowed_kageha_proxy_path(&subpath) {
         return (
             StatusCode::FORBIDDEN,
@@ -1829,10 +1732,7 @@ pub async fn test_channel(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    let tenant = match tenant_for(&st, &headers) {
-        Ok(t) => t,
-        Err(r) => return r,
-    };
+    let tenant = require_tenant!(st, headers);
     let channel = body["channel"].as_str().unwrap_or("");
     let target = body["to"].as_str().unwrap_or("").trim();
     let ping = "Yori test ping — your channel is connected and working.";
@@ -1916,9 +1816,7 @@ pub async fn test_channel(
                 delivery_message =
                     "Test ping queued in outbox for `yori mac-bridge` delivery (not yet delivered)."
                         .to_string();
-                let Ok(conn) = st.db.lock() else {
-                    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-                };
+                let conn = lock_db!(st);
                 outbound_gate::enqueue_gated(
                     &conn,
                     &OutboundRequest {
@@ -1959,13 +1857,8 @@ pub async fn test_channel(
 }
 
 pub async fn list_channel_links(State(st): State<AppState>, headers: HeaderMap) -> Response {
-    let tenant = match tenant_for(&st, &headers) {
-        Ok(t) => t,
-        Err(r) => return r,
-    };
-    let Ok(conn) = st.db.lock() else {
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-    };
+    let tenant = require_tenant!(st, headers);
+    let conn = lock_db!(st);
     let links = db::list_verified_links(&conn, &tenant.id).unwrap_or_default();
     let preferred_link_id = db::get_preferred_link_id(&conn, &tenant.id)
         .ok()
@@ -1983,10 +1876,7 @@ pub async fn issue_channel_link_challenge(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    let tenant = match tenant_for(&st, &headers) {
-        Ok(t) => t,
-        Err(r) => return r,
-    };
+    let tenant = require_tenant!(st, headers);
     let channel_id = body["channel_id"].as_str().unwrap_or("").trim();
     let provider_account = body["provider_account"].as_str().unwrap_or("").trim();
     let peer_id = body["peer_id"].as_str().unwrap_or("").trim();
@@ -1994,9 +1884,7 @@ pub async fn issue_channel_link_challenge(
     let ttl_ms = body["ttl_ms"]
         .as_i64()
         .unwrap_or(crate::auth::LINK_CHALLENGE_TTL_MS);
-    let Ok(conn) = st.db.lock() else {
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-    };
+    let conn = lock_db!(st);
     match crate::auth::issue_channel_link_challenge(
         &conn,
         &st.cfg.auth_secret,
@@ -2024,13 +1912,8 @@ pub async fn revoke_channel_link(
     headers: HeaderMap,
     Path(link_id): Path<String>,
 ) -> Response {
-    let tenant = match tenant_for(&st, &headers) {
-        Ok(t) => t,
-        Err(r) => return r,
-    };
-    let Ok(mut conn) = st.db.lock() else {
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-    };
+    let tenant = require_tenant!(st, headers);
+    let mut conn = lock_db!(st);
     match crate::auth::revoke_channel_link(&mut conn, &tenant.id, &link_id) {
         Ok(true) => {
             st.notify(&tenant.id, "update");
@@ -2054,15 +1937,10 @@ pub async fn test_verified_link(
     headers: HeaderMap,
     Path(link_id): Path<String>,
 ) -> Response {
-    let tenant = match tenant_for(&st, &headers) {
-        Ok(t) => t,
-        Err(r) => return r,
-    };
+    let tenant = require_tenant!(st, headers);
     let now = db::now_ms();
     let link = {
-        let Ok(conn) = st.db.lock() else {
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-        };
+        let conn = lock_db!(st);
         match db::get_verified_link_by_id(&conn, &tenant.id, &link_id) {
             Ok(Some(l)) if l.status == "active" && l.expires_at.is_none_or(|e| e > now) => l,
             Ok(_) => {
@@ -2077,9 +1955,7 @@ pub async fn test_verified_link(
     };
     let dedupe = format!("test-ping:{}:{}:{}", tenant.id, link.id, now);
     let outbox_row = {
-        let Ok(conn) = st.db.lock() else {
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-        };
+        let conn = lock_db!(st);
         let row = match outbound_gate::enqueue_gated_with_meta(
             &conn,
             &OutboundRequest {
@@ -2165,15 +2041,10 @@ pub async fn start_delegated_voice_call(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    let tenant = match tenant_for(&st, &headers) {
-        Ok(t) => t,
-        Err(r) => return r,
-    };
+    let tenant = require_tenant!(st, headers);
     let now = db::now_ms();
     let gate = {
-        let Ok(conn) = st.db.lock() else {
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-        };
+        let conn = lock_db!(st);
         outbound_gate::authorize_proactive_voice_call(
             &conn,
             &tenant,
@@ -2330,10 +2201,7 @@ pub async fn takeover_voice_call(
     Path(call_id): Path<String>,
     Json(mut body): Json<Value>,
 ) -> Response {
-    let tenant = match tenant_for(&st, &headers) {
-        Ok(t) => t,
-        Err(r) => return r,
-    };
+    let tenant = require_tenant!(st, headers);
     let kageha = KagehaClient::new(&tenant.kageha_url, &tenant.kageha_token);
     let mut transfer_error: Option<String> = None;
     if let Some(owner_phone) = body["owner_phone"]
@@ -2389,10 +2257,7 @@ pub async fn hangup_voice_call(
     headers: HeaderMap,
     Path(call_id): Path<String>,
 ) -> Response {
-    let tenant = match tenant_for(&st, &headers) {
-        Ok(t) => t,
-        Err(r) => return r,
-    };
+    let tenant = require_tenant!(st, headers);
     let kageha = KagehaClient::new(&tenant.kageha_url, &tenant.kageha_token);
     if st.cfg.twilio.voice_configured() {
         if let Some(sid) = fetch_voice_carrier_sid(&kageha, &call_id).await {
@@ -2422,17 +2287,12 @@ pub async fn update_owner_preferences(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    let tenant = match tenant_for(&st, &headers) {
-        Ok(t) => t,
-        Err(r) => return r,
-    };
+    let tenant = require_tenant!(st, headers);
     let preferred_link_id = body["preferred_link_id"]
         .as_str()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let Ok(conn) = st.db.lock() else {
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-    };
+    let conn = lock_db!(st);
     match db::set_preferred_link(&conn, &tenant.id, preferred_link_id) {
         Ok(()) => {
             st.notify(&tenant.id, "update");
