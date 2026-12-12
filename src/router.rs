@@ -43,25 +43,21 @@ pub struct ChannelQueues {
 }
 
 impl ChannelQueues {
-    pub fn lock_for(
-        &self,
-        tenant_id: &str,
-        channel_id: &str,
-        peer_id: &str,
-    ) -> Arc<AsyncMutex<()>> {
-        let key = format!("peer:{tenant_id}:{channel_id}:{peer_id}");
-        let mut map = self.locks.lock().unwrap();
-        map.entry(key)
+    fn get_or_create(&self, key: String) -> Arc<AsyncMutex<()>> {
+        self.locks
+            .lock()
+            .unwrap()
+            .entry(key)
             .or_insert_with(|| Arc::new(AsyncMutex::new(())))
             .clone()
     }
 
+    pub fn lock_for(&self, tenant_id: &str, channel_id: &str, peer_id: &str) -> Arc<AsyncMutex<()>> {
+        self.get_or_create(format!("peer:{tenant_id}:{channel_id}:{peer_id}"))
+    }
+
     pub fn session_lock(&self, tenant_id: &str, session_id: &str) -> Arc<AsyncMutex<()>> {
-        let key = format!("sess:{tenant_id}:{session_id}");
-        let mut map = self.locks.lock().unwrap();
-        map.entry(key)
-            .or_insert_with(|| Arc::new(AsyncMutex::new(())))
-            .clone()
+        self.get_or_create(format!("sess:{tenant_id}:{session_id}"))
     }
 }
 
@@ -125,33 +121,14 @@ pub fn parse_control(text: &str) -> Option<ControlCommand> {
             }
         }
     }
-    if let Some(id) = trimmed
-        .strip_prefix("approve ")
-        .or_else(|| trimmed.strip_prefix("Approve "))
-    {
-        let id = id.trim();
-        if !id.is_empty() && !id.contains(' ') {
-            return Some(ControlCommand::Approve(Some(id.to_string())));
-        }
+    if let Some(id) = single_arg_after(trimmed, &lower, &["approve "]) {
+        return Some(ControlCommand::Approve(Some(id)));
     }
-    if let Some(id) = trimmed
-        .strip_prefix("deny ")
-        .or_else(|| trimmed.strip_prefix("Deny "))
-    {
-        let id = id.trim();
-        if !id.is_empty() && !id.contains(' ') {
-            return Some(ControlCommand::Deny(Some(id.to_string())));
-        }
+    if let Some(id) = single_arg_after(trimmed, &lower, &["deny "]) {
+        return Some(ControlCommand::Deny(Some(id)));
     }
-    if let Some(code) = trimmed
-        .strip_prefix("verify ")
-        .or_else(|| trimmed.strip_prefix("Verify "))
-        .or_else(|| trimmed.strip_prefix("/verify "))
-    {
-        let code = code.trim();
-        if !code.is_empty() && !code.contains(' ') {
-            return Some(ControlCommand::VerifyLink(code.to_string()));
-        }
+    if let Some(code) = single_arg_after(trimmed, &lower, &["verify ", "/verify "]) {
+        return Some(ControlCommand::VerifyLink(code));
     }
     None
 }
@@ -160,6 +137,43 @@ pub fn parse_control(text: &str) -> Option<ControlCommand> {
 pub enum RouteChoice {
     Existing(Box<ThreadRow>),
     New { title: String, message: String },
+}
+
+fn single_arg_after(trimmed: &str, lower: &str, prefixes: &[&str]) -> Option<String> {
+    for prefix in prefixes {
+        if lower.starts_with(prefix) {
+            let arg = trimmed[prefix.len()..].trim();
+            if !arg.is_empty() && !arg.contains(' ') {
+                return Some(arg.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn is_group_peer(req: &db::InboundRequestRow, msg: &InboundMessage) -> bool {
+    req.conversation_kind != "private"
+        || msg.conversation_kind != "private"
+        || msg.peer_id.starts_with('-')
+        || msg.peer_id.contains("@g.us")
+}
+
+fn effective_sender<'a>(req: &'a db::InboundRequestRow, msg: &'a InboundMessage) -> Option<&'a str> {
+    msg.sender_id
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .or_else(|| (!req.sender_id.is_empty()).then_some(req.sender_id.as_str()))
+}
+
+struct ControlCtx<'a> {
+    db: &'a Db,
+    cfg: &'a Config,
+    tenant: &'a Tenant,
+    kageha: &'a KagehaClient,
+    msg: &'a InboundMessage,
+    threads: &'a [ThreadRow],
+    is_verified_owner: bool,
+    active_link_id: Option<&'a str>,
 }
 
 pub async fn handle_inbound(
@@ -272,16 +286,8 @@ async fn handle_durable_inbound_leased(
         // 0. Channel verification challenge (`verify <code>`) must be processed directly from
         //    the actual private channel before any owner-scoped history or command access.
         if let Some(ControlCommand::VerifyLink(code)) = parse_control(&msg.text) {
-            let is_group_peer = req.conversation_kind != "private"
-                || msg.conversation_kind != "private"
-                || msg.peer_id.starts_with('-')
-                || msg.peer_id.contains("@g.us");
-            let conv_kind = if is_group_peer { "group" } else { "private" };
-            let actual_sender = msg
-                .sender_id
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .or_else(|| (!req.sender_id.is_empty()).then_some(req.sender_id.as_str()));
+            let conv_kind = if is_group_peer(&req, &msg) { "group" } else { "private" };
+            let actual_sender = effective_sender(&req, &msg);
             let verify_res = {
                 let mut conn = lock_db(&db)?;
                 crate::auth::verify_channel_link_from_channel_with_sender(
@@ -326,25 +332,13 @@ async fn handle_durable_inbound_leased(
                      SET tenant_id=?1, admission_state='finished', result_status=?2, result_summary=?3,
                          lease_owner=NULL, lease_expires_at=0, updated_at=?4
                      WHERE id=?5",
-                    rusqlite::params![
-                        tenant_for_reply.id,
-                        result_status,
-                        reply,
-                        db::now_ms(),
-                        req.id
-                    ],
+                    rusqlite::params![tenant_for_reply.id, result_status, reply, db::now_ms(), req.id],
                 );
             }
             let dedupe = format!("verify:{}:{}", tenant_for_reply.id, req.id);
-            enqueue_verify_reply_deduped(
-                &db,
-                &cfg,
-                &tenant_for_reply,
-                &msg,
-                &req.provider_account,
-                link_id_opt.as_deref(),
-                Some(&dedupe),
-                &reply,
+            enqueue_gated_parts(
+                &db, &cfg, &tenant_for_reply, &msg, None, MessageCategory::VerifyReply,
+                &req.provider_account, link_id_opt.as_deref(), Some(&dedupe), std::slice::from_ref(&reply),
             )?;
             return Ok(reply);
         }
@@ -357,11 +351,7 @@ async fn handle_durable_inbound_leased(
             if msg.channel_id == "desk" {
                 (msg.tenant_id.clone(), true, None)
             } else {
-                let is_group = req.conversation_kind != "private"
-                    || msg.conversation_kind != "private"
-                    || msg.peer_id.starts_with('-')
-                    || msg.peer_id.contains("@g.us");
-                if is_group {
+                if is_group_peer(&req, &msg) {
                     return Ok(reject_inbound(
                         &conn,
                         &req.id,
@@ -379,11 +369,7 @@ async fn handle_durable_inbound_leased(
                 .map_err(|e| e.to_string())?
                 {
                     // Enforce authenticated sender identity against the verified link's bound sender_id!
-                    let actual_sender = msg
-                        .sender_id
-                        .as_deref()
-                        .filter(|s| !s.is_empty())
-                        .or_else(|| (!req.sender_id.is_empty()).then_some(req.sender_id.as_str()));
+                    let actual_sender = effective_sender(&req, &msg);
                     if !link.sender_id.is_empty()
                         && actual_sender.is_some_and(|s| !s.eq_ignore_ascii_case(&link.sender_id))
                     {
@@ -444,19 +430,17 @@ async fn handle_durable_inbound_leased(
 
         // 1. Deterministic controls (no model call needed)
         if let Some(cmd) = parse_control(&msg.text) {
-            if let Some(reply) = execute_control(
-                &db,
-                &cfg,
-                &tenant,
-                &kageha,
-                &msg,
-                &threads,
+            let cctx = ControlCtx {
+                db: &db,
+                cfg: &cfg,
+                tenant: &tenant,
+                kageha: &kageha,
+                msg: &msg,
+                threads: &threads,
                 is_verified_owner,
-                active_link_id.as_deref(),
-                cmd,
-            )
-            .await?
-            {
+                active_link_id: active_link_id.as_deref(),
+            };
+            if let Some(reply) = execute_control(&cctx, cmd).await? {
                 {
                     let conn = lock_db(&db)?;
                     let _ = conn.execute(
@@ -661,18 +645,8 @@ fn record_desk_exchange(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn execute_control(
-    db: &Db,
-    cfg: &Config,
-    tenant: &Tenant,
-    kageha: &KagehaClient,
-    msg: &InboundMessage,
-    threads: &[ThreadRow],
-    is_verified_owner: bool,
-    active_link_id: Option<&str>,
-    cmd: ControlCommand,
-) -> Result<Option<String>, String> {
+async fn execute_control(ctx: &ControlCtx<'_>, cmd: ControlCommand) -> Result<Option<String>, String> {
+    let ControlCtx { db, tenant, kageha, msg, threads, .. } = *ctx;
     let focused = threads.first();
     match cmd {
         ControlCommand::Stop => {
@@ -942,53 +916,18 @@ async fn execute_control(
             }
             Err(e) => Ok(Some(format!("Couldn't fetch schedules from Kageha: {e}"))),
         },
-        ControlCommand::Approve(explicit_id) => {
-            handle_approval_control(
-                db,
-                cfg,
-                tenant,
-                msg,
-                threads,
-                is_verified_owner,
-                active_link_id,
-                kageha,
-                true,
-                explicit_id,
-            )
-            .await
-        }
-        ControlCommand::Deny(explicit_id) => {
-            handle_approval_control(
-                db,
-                cfg,
-                tenant,
-                msg,
-                threads,
-                is_verified_owner,
-                active_link_id,
-                kageha,
-                false,
-                explicit_id,
-            )
-            .await
-        }
+        ControlCommand::Approve(explicit_id) => handle_approval_control(ctx, true, explicit_id).await,
+        ControlCommand::Deny(explicit_id) => handle_approval_control(ctx, false, explicit_id).await,
         ControlCommand::VerifyLink(_) => Ok(None),
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_approval_control(
-    db: &Db,
-    cfg: &Config,
-    tenant: &Tenant,
-    msg: &InboundMessage,
-    threads: &[ThreadRow],
-    is_verified_owner: bool,
-    active_link_id: Option<&str>,
-    kageha: &KagehaClient,
+    ctx: &ControlCtx<'_>,
     is_approve: bool,
     explicit_id: Option<String>,
 ) -> Result<Option<String>, String> {
+    let ControlCtx { db, cfg, tenant, msg, threads, is_verified_owner, active_link_id, kageha } = *ctx;
     let now = db::now_ms();
     let pending_list = {
         let conn = lock_db(db)?;
@@ -1213,12 +1152,13 @@ async fn choose_thread(
     msg: &InboundMessage,
     threads: &[ThreadRow],
 ) -> Result<RouteChoice, String> {
+    let new_topic = |text: &str| RouteChoice::New {
+        title: summarize_title(text),
+        message: text.to_string(),
+    };
     // Explicit "new topic: ..." prefix
     if let Some(ControlCommand::NewTopic(Some(prompt))) = parse_control(&msg.text) {
-        return Ok(RouteChoice::New {
-            title: summarize_title(&prompt),
-            message: prompt,
-        });
+        return Ok(new_topic(&prompt));
     }
 
     // 1. Quoted reply always binds directly to the quoted message's thread (scoped to same peer)
@@ -1239,10 +1179,7 @@ async fn choose_thread(
 
     // 2. No prior threads -> open a new one cleanly
     if threads.is_empty() {
-        return Ok(RouteChoice::New {
-            title: summarize_title(&msg.text),
-            message: msg.text.clone(),
-        });
+        return Ok(new_topic(&msg.text));
     }
 
     // 3. Collect active/waiting candidates. Do NOT blindly hijack a waiting question, approval,
@@ -1250,20 +1187,12 @@ async fn choose_thread(
     //    whether the owner is answering the pending question or starting a new unrelated task.
     let candidates: Vec<&ThreadRow> = threads
         .iter()
-        .filter(|t| {
-            matches!(
-                t.state.as_str(),
-                "active" | "working" | "waiting" | "paused"
-            )
-        })
+        .filter(|t| matches!(t.state.as_str(), "active" | "working" | "waiting" | "paused"))
         .take(6)
         .collect();
 
     if candidates.is_empty() {
-        return Ok(RouteChoice::New {
-            title: summarize_title(&msg.text),
-            message: msg.text.clone(),
-        });
+        return Ok(new_topic(&msg.text));
     }
 
     // Fast path: a single recently active non-waiting thread (< 10 min) continues directly without an extra
@@ -1347,12 +1276,54 @@ async fn choose_thread(
     // (question, approval, or browser handoff) with unquoted text — open a fresh topic so the
     // waiting task stays intact and recoverable via quoted reply or explicit control.
     if candidates[0].state == "waiting" {
-        return Ok(RouteChoice::New {
-            title: summarize_title(&msg.text),
-            message: msg.text.clone(),
-        });
+        return Ok(new_topic(&msg.text));
     }
     Ok(RouteChoice::Existing(Box::new(candidates[0].clone())))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn enqueue_gated_parts(
+    db: &Db,
+    cfg: &Config,
+    tenant: &Tenant,
+    msg: &InboundMessage,
+    thread_id: Option<&str>,
+    category: MessageCategory,
+    provider_account: &str,
+    destination_link_id: Option<&str>,
+    dedupe_prefix: Option<&str>,
+    chunks: &[String],
+) -> Result<(), String> {
+    let conn = lock_db(db)?;
+    let now = db::now_ms();
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let dedupe_key = dedupe_prefix.map(|p| format!("{p}:part:{idx}"));
+        outbound_gate::enqueue_gated_with_meta(
+            &conn,
+            &OutboundRequest {
+                tenant,
+                channel_id: &msg.channel_id,
+                peer_id: &msg.peer_id,
+                thread_id,
+                category,
+                dedupe_key: dedupe_key.as_deref(),
+                body: chunk,
+                media: &[],
+                source_due_at: None,
+                proactive_cap_per_hour: cfg.proactive_cap_per_hour,
+            },
+            &crate::outbound_gate::DeliveryMeta {
+                result_ref: None,
+                part_index: idx as i64,
+                notification_created_at: None,
+                destination_link_id,
+                provider_account,
+            },
+            now,
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 pub fn enqueue_reply_deduped(
@@ -1365,99 +1336,30 @@ pub fn enqueue_reply_deduped(
     text: &str,
 ) -> Result<(), String> {
     let rendered = renderer::render_for_phone(text);
-    let conn = lock_db(db)?;
-    if let Some(tid) = thread_id {
-        conn.execute(
-            "UPDATE threads SET pending_rest=?1, updated_at=?2 WHERE id=?3",
-            rusqlite::params![rendered.remainder, db::now_ms(), tid],
-        )
-        .map_err(|e| e.to_string())?;
-    }
-    let now = db::now_ms();
-    let dest_link_id = if msg.channel_id == "desk" {
-        None
-    } else {
-        db::find_active_verified_link(
-            &conn,
-            &msg.channel_id,
-            &msg.provider_account,
-            &msg.peer_id,
-            now,
-        )
-        .ok()
-        .flatten()
-        .filter(|l| l.tenant_id == tenant.id)
-        .map(|l| l.id)
+    let dest_link_id = {
+        let conn = lock_db(db)?;
+        let now = db::now_ms();
+        if let Some(tid) = thread_id {
+            conn.execute(
+                "UPDATE threads SET pending_rest=?1, updated_at=?2 WHERE id=?3",
+                rusqlite::params![rendered.remainder, now, tid],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        (msg.channel_id != "desk")
+            .then(|| {
+                db::find_active_verified_link(&conn, &msg.channel_id, &msg.provider_account, &msg.peer_id, now)
+                    .ok()
+                    .flatten()
+                    .filter(|l| l.tenant_id == tenant.id)
+                    .map(|l| l.id)
+            })
+            .flatten()
     };
-    for (idx, chunk) in rendered.chunks.iter().enumerate() {
-        let dedupe_key = dedupe_prefix.map(|p| format!("{p}:part:{idx}"));
-        outbound_gate::enqueue_gated_with_meta(
-            &conn,
-            &OutboundRequest {
-                tenant,
-                channel_id: &msg.channel_id,
-                peer_id: &msg.peer_id,
-                thread_id,
-                category: MessageCategory::Reply,
-                dedupe_key: dedupe_key.as_deref(),
-                body: chunk,
-                media: &[],
-                source_due_at: None,
-                proactive_cap_per_hour: cfg.proactive_cap_per_hour,
-            },
-            &crate::outbound_gate::DeliveryMeta {
-                result_ref: None,
-                part_index: idx as i64,
-                notification_created_at: None,
-                destination_link_id: dest_link_id.as_deref(),
-                provider_account: &msg.provider_account,
-            },
-            now,
-        )
-        .map_err(|e| e.to_string())?;
-    }
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn enqueue_verify_reply_deduped(
-    db: &Db,
-    cfg: &Config,
-    tenant: &Tenant,
-    msg: &InboundMessage,
-    provider_account: &str,
-    destination_link_id: Option<&str>,
-    dedupe_prefix: Option<&str>,
-    text: &str,
-) -> Result<(), String> {
-    let conn = lock_db(db)?;
-    let now = db::now_ms();
-    let dedupe_key = dedupe_prefix.map(|p| format!("{p}:part:0"));
-    outbound_gate::enqueue_gated_with_meta(
-        &conn,
-        &OutboundRequest {
-            tenant,
-            channel_id: &msg.channel_id,
-            peer_id: &msg.peer_id,
-            thread_id: None,
-            category: MessageCategory::VerifyReply,
-            dedupe_key: dedupe_key.as_deref(),
-            body: text,
-            media: &[],
-            source_due_at: None,
-            proactive_cap_per_hour: cfg.proactive_cap_per_hour,
-        },
-        &crate::outbound_gate::DeliveryMeta {
-            result_ref: None,
-            part_index: 0,
-            notification_created_at: None,
-            destination_link_id,
-            provider_account,
-        },
-        now,
+    enqueue_gated_parts(
+        db, cfg, tenant, msg, thread_id, MessageCategory::Reply,
+        &msg.provider_account, dest_link_id.as_deref(), dedupe_prefix, &rendered.chunks,
     )
-    .map_err(|e| e.to_string())?;
-    Ok(())
 }
 
 pub fn summarize_title(text: &str) -> String {
