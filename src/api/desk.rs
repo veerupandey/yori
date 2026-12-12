@@ -96,6 +96,14 @@ macro_rules! lock_db {
     };
 }
 
+fn err_json(code: StatusCode, msg: impl Into<String>) -> Response {
+    (code, Json(json!({ "ok": false, "error": msg.into() }))).into_response()
+}
+
+fn kageha_for(t: &Tenant) -> KagehaClient {
+    KagehaClient::new(&t.kageha_url, &t.kageha_token)
+}
+
 fn tenant_for(st: &AppState, headers: &HeaderMap) -> Result<Tenant, Response> {
     let sess = extract_session(st, headers).map_err(|s| s.into_response())?;
     let conn = st
@@ -308,11 +316,7 @@ pub async fn send_message(
     let tenant = require_tenant!(st, headers);
     let text = body["text"].as_str().unwrap_or("").trim().to_string();
     if text.is_empty() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error": "text is required"})),
-        )
-            .into_response();
+        return err_json(StatusCode::BAD_REQUEST, "text is required");
     }
     let tid = tenant.id.clone();
     let client_send_id = body["client_send_id"]
@@ -339,7 +343,7 @@ pub async fn send_message(
             st.notify(tid, "update");
             Json(json!({ "ok": true, "reply": reply })).into_response()
         }
-        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": e }))).into_response(),
+        Err(e) => err_json(StatusCode::BAD_GATEWAY, e),
     }
 }
 
@@ -354,13 +358,9 @@ pub async fn decide_approval(
     let session_id = body["session_id"].as_str();
     let thread_id = body["thread_id"].as_str();
     if approval_id.is_empty() || !matches!(decision, "approve" | "deny") {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error": "approval_id and decision (approve|deny) required"})),
-        )
-            .into_response();
+        return err_json(StatusCode::BAD_REQUEST, "approval_id and decision (approve|deny) required");
     }
-    let kageha = KagehaClient::new(&tenant.kageha_url, &tenant.kageha_token);
+    let kageha = kageha_for(&tenant);
     match kageha
         .submit_approval(approval_id, decision, session_id)
         .await
@@ -417,7 +417,7 @@ pub async fn decide_approval(
             }
             Json(json!({ "ok": true, "result": val })).into_response()
         }
-        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": e }))).into_response(),
+        Err(e) => err_json(StatusCode::BAD_GATEWAY, e),
     }
 }
 
@@ -436,13 +436,9 @@ pub async fn answer_question(
         || session_id.is_empty()
         || (!skip && answer.is_none_or(str::is_empty))
     {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error": "question_id, session_id, and answer (or skip=true) required"})),
-        )
-            .into_response();
+        return err_json(StatusCode::BAD_REQUEST, "question_id, session_id, and answer (or skip=true) required");
     }
-    let kageha = KagehaClient::new(&tenant.kageha_url, &tenant.kageha_token);
+    let kageha = kageha_for(&tenant);
     match kageha
         .answer_question(session_id, question_id, answer, skip)
         .await
@@ -512,7 +508,7 @@ pub async fn answer_question(
             }
             Json(json!({ "ok": true, "result": val })).into_response()
         }
-        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": e }))).into_response(),
+        Err(e) => err_json(StatusCode::BAD_GATEWAY, e),
     }
 }
 
@@ -531,7 +527,7 @@ pub async fn thread_control(
             _ => return StatusCode::NOT_FOUND.into_response(),
         }
     };
-    let kageha = KagehaClient::new(&tenant.kageha_url, &tenant.kageha_token);
+    let kageha = kageha_for(&tenant);
     let next_state = match action {
         "stop" => {
             let _ = kageha.cancel_chat(&thread.kageha_session_id).await;
@@ -543,11 +539,7 @@ pub async fn thread_control(
         }
         "resume" => "active",
         _ => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({"error": "action must be stop, pause, or resume"})),
-            )
-                .into_response()
+            return err_json(StatusCode::BAD_REQUEST, "action must be stop, pause, or resume")
         }
     };
     if let Ok(conn) = st.db.lock() {
@@ -559,10 +551,10 @@ pub async fn thread_control(
 
 pub async fn get_profile(State(st): State<AppState>, headers: HeaderMap) -> Response {
     let tenant = require_tenant!(st, headers);
-    let kageha = KagehaClient::new(&tenant.kageha_url, &tenant.kageha_token);
+    let kageha = kageha_for(&tenant);
     match kageha.get_owner_profile().await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": e }))).into_response(),
+        Err(e) => err_json(StatusCode::BAD_GATEWAY, e),
     }
 }
 
@@ -572,7 +564,7 @@ pub async fn put_profile(
     Json(mut body): Json<Value>,
 ) -> Response {
     let tenant = require_tenant!(st, headers);
-    let kageha = KagehaClient::new(&tenant.kageha_url, &tenant.kageha_token);
+    let kageha = kageha_for(&tenant);
     // Optimistic revision check so stale screens after reconnect never silently overwrite newer memory edits.
     let expected_rev = body.get("expected_revision").and_then(|v| v.as_i64());
     let current = kageha.get_owner_profile().await.ok();
@@ -603,16 +595,16 @@ pub async fn put_profile(
             st.notify(&tenant.id, "update");
             Json(v).into_response()
         }
-        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+        Err(e) => err_json(StatusCode::BAD_REQUEST, e),
     }
 }
 
 pub async fn delete_profile(State(st): State<AppState>, headers: HeaderMap) -> Response {
     let tenant = require_tenant!(st, headers);
-    let kageha = KagehaClient::new(&tenant.kageha_url, &tenant.kageha_token);
+    let kageha = kageha_for(&tenant);
     match kageha.delete_owner_profile().await {
         Ok(()) => Json(json!({ "deleted": true })).into_response(),
-        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": e }))).into_response(),
+        Err(e) => err_json(StatusCode::BAD_GATEWAY, e),
     }
 }
 
@@ -625,11 +617,7 @@ pub async fn list_reminders(State(st): State<AppState>, headers: HeaderMap) -> R
     ) {
         Ok(s) => s,
         Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"error": e.to_string()})),
-            )
-                .into_response()
+            return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
         }
     };
     let items: Vec<Value> = stmt
@@ -659,22 +647,14 @@ pub async fn create_reminder(
     let title = body["title"].as_str().unwrap_or("").trim();
     let due_at = body["due_at"].as_i64().unwrap_or(0);
     if title.is_empty() || due_at <= 0 {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error": "title and due_at (epoch ms) required"})),
-        )
-            .into_response();
+        return err_json(StatusCode::BAD_REQUEST, "title and due_at (epoch ms) required");
     }
     let channel_id = body["channel_id"].as_str().unwrap_or("desk");
     let peer_id = body["peer_id"].as_str().unwrap_or("owner");
     let conn = lock_db!(st);
     match proactive::create_reminder(&conn, &tenant.id, channel_id, peer_id, None, title, due_at) {
         Ok(rem) => Json(json!({ "reminder": rem })).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": e.to_string() })),
-        )
-            .into_response(),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }
 
@@ -716,10 +696,10 @@ pub async fn import_ics(
 
 pub async fn list_schedules(State(st): State<AppState>, headers: HeaderMap) -> Response {
     let tenant = require_tenant!(st, headers);
-    let kageha = KagehaClient::new(&tenant.kageha_url, &tenant.kageha_token);
+    let kageha = kageha_for(&tenant);
     match kageha.list_schedules().await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": e }))).into_response(),
+        Err(e) => err_json(StatusCode::BAD_GATEWAY, e),
     }
 }
 
@@ -729,10 +709,10 @@ pub async fn create_schedule(
     Json(body): Json<Value>,
 ) -> Response {
     let tenant = require_tenant!(st, headers);
-    let kageha = KagehaClient::new(&tenant.kageha_url, &tenant.kageha_token);
+    let kageha = kageha_for(&tenant);
     match kageha.create_schedule(&body).await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+        Err(e) => err_json(StatusCode::BAD_REQUEST, e),
     }
 }
 
@@ -742,10 +722,10 @@ pub async fn delete_schedule(
     Path(id): Path<String>,
 ) -> Response {
     let tenant = require_tenant!(st, headers);
-    let kageha = KagehaClient::new(&tenant.kageha_url, &tenant.kageha_token);
+    let kageha = kageha_for(&tenant);
     match kageha.delete_schedule(&id).await {
         Ok(()) => Json(json!({ "deleted": true })).into_response(),
-        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": e }))).into_response(),
+        Err(e) => err_json(StatusCode::BAD_GATEWAY, e),
     }
 }
 
@@ -817,11 +797,7 @@ pub async fn update_linq_channel(
     if let Some(base) = body["api_base"].as_str().map(str::trim) {
         if !base.is_empty() {
             if !(base.starts_with("http://") || base.starts_with("https://")) {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({ "error": "api_base must start with http:// or https://" })),
-                )
-                    .into_response();
+                return err_json(StatusCode::BAD_REQUEST, "api_base must start with http:// or https://");
             }
             saved["api_base"] = json!(base.trim_end_matches('/'));
         }
@@ -845,11 +821,7 @@ pub async fn update_linq_channel(
     }
 
     if let Err(e) = db::upsert_channel_config(&conn, &tenant.id, "linq", &saved) {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": e.to_string() })),
-        )
-            .into_response();
+        return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
     let (resolved, pending) = db::resolve_linq_config(&conn, &tenant.id, &st.cfg.linq);
     drop(conn);
@@ -875,11 +847,7 @@ pub async fn resolve_linq_pending(
     let sender = body["sender"].as_str().unwrap_or("").trim();
     let action = body["action"].as_str().unwrap_or("");
     if sender.is_empty() || !matches!(action, "approve" | "dismiss") {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "sender and action (approve|dismiss) are required" })),
-        )
-            .into_response();
+        return err_json(StatusCode::BAD_REQUEST, "sender and action (approve|dismiss) are required");
     }
     let conn = lock_db!(st);
     match db::resolve_pending_linq_sender(
@@ -894,11 +862,7 @@ pub async fn resolve_linq_pending(
             st.notify(&tenant.id, "update");
             Json(json!({ "ok": true, "allowed_senders": allowed })).into_response()
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": e.to_string() })),
-        )
-            .into_response(),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }
 
@@ -916,11 +880,7 @@ pub async fn tunnel_start(
 ) -> Response {
     let tenant = require_tenant!(st, headers);
     if st.cfg.mode != crate::config::Mode::Local {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({ "error": "Built-in local tunnels are only available in local mode." })),
-        )
-            .into_response();
+        return err_json(StatusCode::FORBIDDEN, "Built-in local tunnels are only available in local mode.");
     }
     let provider = body["provider"].as_str().unwrap_or("cloudflared_quick");
     let res = match provider {
@@ -950,11 +910,7 @@ pub async fn tunnel_start(
             Json(json!({ "ok": true, "url": url, "tunnel": st.tunnel.status().await }))
                 .into_response()
         }
-        Err(e) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "ok": false, "error": e })),
-        )
-            .into_response(),
+        Err(e) => err_json(StatusCode::BAD_REQUEST, e),
     }
 }
 
@@ -995,11 +951,7 @@ pub async fn update_tenant_settings(
         } else if raw.starts_with("http://") || raw.starts_with("https://") {
             Some(raw.to_string())
         } else {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "error": "public_url must start with http:// or https://" })),
-            )
-                .into_response();
+            return err_json(StatusCode::BAD_REQUEST, "public_url must start with http:// or https://");
         }
     } else {
         tenant.public_url.clone()
@@ -1009,11 +961,7 @@ pub async fn update_tenant_settings(
         match raw.as_str() {
             "full" | "auto_review" | "ask" => raw,
             _ => {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({ "error": "autonomy must be full, auto_review, or ask" })),
-                )
-                    .into_response();
+                return err_json(StatusCode::BAD_REQUEST, "autonomy must be full, auto_review, or ask");
             }
         }
     } else {
@@ -1024,11 +972,7 @@ pub async fn update_tenant_settings(
         "UPDATE tenants SET timezone=?1, quiet_start=?2, quiet_end=?3, digest_hour=?4, public_url=?5, autonomy=?6 WHERE id=?7",
         params![tz, qs, qe, digest_hour, next_public_url, next_autonomy, tenant.id],
     ) {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": e.to_string() })),
-        )
-            .into_response();
+        return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
     drop(conn);
     st.notify(&tenant.id, "update");
@@ -1059,11 +1003,7 @@ pub async fn update_kageha_connection(
                 .is_some_and(|tok| auth::ct_eq(tok.trim().as_bytes(), admin.as_bytes()))
         });
         if !is_admin {
-            return (
-                StatusCode::FORBIDDEN,
-                Json(json!({ "error": "Only Hub administrators can change tenant Kageha URLs" })),
-            )
-                .into_response();
+            return err_json(StatusCode::FORBIDDEN, "Only Hub administrators can change tenant Kageha URLs");
         }
     }
     let url = body["kageha_url"]
@@ -1071,11 +1011,7 @@ pub async fn update_kageha_connection(
         .map(|s| s.trim().trim_end_matches('/').to_string())
         .unwrap_or_default();
     if url.is_empty() || !(url.starts_with("http://") || url.starts_with("https://")) {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "kageha_url must start with http:// or https://" })),
-        )
-            .into_response();
+        return err_json(StatusCode::BAD_REQUEST, "kageha_url must start with http:// or https://");
     }
     let token = body["kageha_token"]
         .as_str()
@@ -1089,11 +1025,7 @@ pub async fn update_kageha_connection(
         "UPDATE tenants SET kageha_url=?1, kageha_token=?2 WHERE id=?3",
         params![url, token, tenant.id],
     ) {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": e.to_string() })),
-        )
-            .into_response();
+        return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
     drop(conn);
     st.notify(&tenant.id, "update");
@@ -1114,11 +1046,7 @@ pub async fn list_files(State(st): State<AppState>, headers: HeaderMap) -> Respo
     ) {
         Ok(s) => s,
         Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": e.to_string() })),
-            )
-                .into_response()
+            return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
         }
     };
     let files: Vec<Value> = stmt
@@ -1169,18 +1097,10 @@ pub async fn upload_file(
         let bytes = match field.bytes().await {
             Ok(b) if b.len() <= MAX_UPLOAD_BYTES => b,
             Ok(_) => {
-                return (
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    Json(json!({ "error": "File exceeds 16 MB limit" })),
-                )
-                    .into_response()
+                return err_json(StatusCode::PAYLOAD_TOO_LARGE, "File exceeds 16 MB limit")
             }
             Err(e) => {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({ "error": e.to_string() })),
-                )
-                    .into_response()
+                return err_json(StatusCode::BAD_REQUEST, e.to_string())
             }
         };
         if bytes.is_empty() {
@@ -1189,11 +1109,7 @@ pub async fn upload_file(
         let token = format!("fil_{}", auth::random_token(16));
         let disk_path = media_dir.join(&token);
         if let Err(e) = tokio::fs::write(&disk_path, &bytes).await {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": e.to_string() })),
-            )
-                .into_response();
+            return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
         }
         let expires_at = db::now_ms() + MEDIA_TTL_MS;
         let size_bytes = bytes.len() as i64;
@@ -1222,11 +1138,7 @@ pub async fn upload_file(
         }));
     }
     if uploaded.is_empty() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "No file uploaded" })),
-        )
-            .into_response();
+        return err_json(StatusCode::BAD_REQUEST, "No file uploaded");
     }
     st.notify(&tenant.id, "update");
     Json(json!({ "files": uploaded })).into_response()
@@ -1301,7 +1213,7 @@ pub async fn delete_file(
 pub async fn list_integrations(State(st): State<AppState>, headers: HeaderMap) -> Response {
     let tenant = require_tenant!(st, headers);
     let public_url = db::effective_public_url(&tenant, &st.cfg.public_url);
-    let kageha = KagehaClient::new(&tenant.kageha_url, &tenant.kageha_token);
+    let kageha = kageha_for(&tenant);
     let (
         gmail,
         cal,
@@ -1428,7 +1340,7 @@ pub async fn apply_oauth_defaults(
     let public_url = db::effective_public_url(&tenant, &st.cfg.public_url);
     let integration_base = tenant_integration_base(st.cfg.mode, &public_url, &tenant.id);
     let redirect_uri = format!("{integration_base}/{provider}/callback");
-    let kageha = KagehaClient::new(&tenant.kageha_url, &tenant.kageha_token);
+    let kageha = kageha_for(&tenant);
     let mut payload = match provider.as_str() {
         "shopify" => json!({
             "client_id": def.client_id,
@@ -1491,7 +1403,7 @@ pub async fn apply_oauth_defaults(
                 .body(axum::body::Body::from(bytes))
                 .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
         }
-        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": e }))).into_response(),
+        Err(e) => err_json(StatusCode::BAD_GATEWAY, e),
     }
 }
 
@@ -1628,11 +1540,7 @@ async fn forward_public_integration(
     body: Bytes,
 ) -> Response {
     if !allowed_public_integration_path(&method, &subpath) {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({ "error": "Public integration path is not allowlisted" })),
-        )
-            .into_response();
+        return err_json(StatusCode::FORBIDDEN, "Public integration path is not allowlisted");
     }
     let tenant = {
         let conn = lock_db!(st);
@@ -1661,7 +1569,7 @@ async fn forward_public_integration(
             forwarded_headers.push((name.to_string(), val.to_string()));
         }
     }
-    let kageha = KagehaClient::new(&tenant.kageha_url, &tenant.kageha_token);
+    let kageha = kageha_for(&tenant);
     match kageha
         .proxy_raw_with_headers(
             req_method,
@@ -1679,7 +1587,7 @@ async fn forward_public_integration(
             }
             raw_proxy_response(status, content_type, location, bytes)
         }
-        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": e }))).into_response(),
+        Err(e) => err_json(StatusCode::BAD_GATEWAY, e),
     }
 }
 
@@ -1693,20 +1601,12 @@ pub async fn proxy_kageha(
 ) -> Response {
     let tenant = require_tenant!(st, headers);
     if !allowed_kageha_proxy_path(&subpath) {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({ "error": "Kageha proxy path is not allowlisted" })),
-        )
-            .into_response();
+        return err_json(StatusCode::FORBIDDEN, "Kageha proxy path is not allowlisted");
     }
     // Owners may read allowance status via Desk proxy, but cannot mutate managed allowance limits!
     let clean_sub = subpath.trim_start_matches('/');
     if (clean_sub == "allowance" || clean_sub.starts_with("allowance/")) && method != Method::GET {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({ "error": "Managed allowance mutations are restricted to Hub administration" })),
-        )
-            .into_response();
+        return err_json(StatusCode::FORBIDDEN, "Managed allowance mutations are restricted to Hub administration");
     }
     let req_method = match reqwest::Method::from_bytes(method.as_str().as_bytes()) {
         Ok(m) => m,
@@ -1715,7 +1615,7 @@ pub async fn proxy_kageha(
     let ct = headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok());
-    let kageha = KagehaClient::new(&tenant.kageha_url, &tenant.kageha_token);
+    let kageha = kageha_for(&tenant);
     match kageha
         .proxy_raw(req_method, &subpath, uri.query(), body.to_vec(), ct)
         .await
@@ -1723,7 +1623,7 @@ pub async fn proxy_kageha(
         Ok((status, content_type, location, bytes)) => {
             raw_proxy_response(status, content_type, location, bytes)
         }
-        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": e }))).into_response(),
+        Err(e) => err_json(StatusCode::BAD_GATEWAY, e),
     }
 }
 
@@ -1848,11 +1748,7 @@ pub async fn test_channel(
             "message": delivery_message,
         }))
         .into_response(),
-        Err(e) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "ok": false, "error": e })),
-        )
-            .into_response(),
+        Err(e) => err_json(StatusCode::BAD_REQUEST, e),
     }
 }
 
@@ -1903,7 +1799,7 @@ pub async fn issue_channel_link_challenge(
             "instruction": format!("Send `verify {code}` from your private {channel_id} chat to complete linking."),
         }))
         .into_response(),
-        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))).into_response(),
+        Err(e) => err_json(StatusCode::BAD_REQUEST, e),
     }
 }
 
@@ -1919,16 +1815,8 @@ pub async fn revoke_channel_link(
             st.notify(&tenant.id, "update");
             Json(json!({ "ok": true, "revoked": true, "id": link_id })).into_response()
         }
-        Ok(false) => (
-            StatusCode::NOT_FOUND,
-            Json(json!({ "ok": false, "error": "Channel link not found" })),
-        )
-            .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "ok": false, "error": e })),
-        )
-            .into_response(),
+        Ok(false) => err_json(StatusCode::NOT_FOUND, "Channel link not found"),
+        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }
 
@@ -1944,11 +1832,7 @@ pub async fn test_verified_link(
         match db::get_verified_link_by_id(&conn, &tenant.id, &link_id) {
             Ok(Some(l)) if l.status == "active" && l.expires_at.is_none_or(|e| e > now) => l,
             Ok(_) => {
-                return (
-                    StatusCode::NOT_FOUND,
-                    Json(json!({ "ok": false, "error": "Active verified channel link not found" })),
-                )
-                    .into_response();
+                return err_json(StatusCode::NOT_FOUND, "Active verified channel link not found");
             }
             Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         }
@@ -1981,18 +1865,10 @@ pub async fn test_verified_link(
         ) {
             Ok(Some(r)) => r,
             Ok(None) => {
-                return (
-                    StatusCode::CONFLICT,
-                    Json(json!({ "ok": false, "error": "Duplicate test ping" })),
-                )
-                    .into_response();
+                return err_json(StatusCode::CONFLICT, "Duplicate test ping");
             }
             Err(e) => {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({ "ok": false, "error": e.to_string() })),
-                )
-                    .into_response();
+                return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
             }
         };
         // Mark `sending` before synchronous receipt-backed dispatch so outbox dispatcher doesn't race.
@@ -2028,11 +1904,7 @@ pub async fn test_verified_link(
             "suppression_reason": row.suppression_reason,
         }))
         .into_response(),
-        None => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "ok": false, "error": "Could not verify delivery receipt" })),
-        )
-            .into_response(),
+        None => err_json(StatusCode::INTERNAL_SERVER_ERROR, "Could not verify delivery receipt"),
     }
 }
 
@@ -2081,32 +1953,21 @@ pub async fn start_delegated_voice_call(
                 .into_response();
         }
         Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "ok": false, "error": e.to_string() })),
-            )
-                .into_response();
+            return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
         }
     }
     let explicit_dial = body.get("dial").and_then(|v| v.as_bool());
     let should_dial = match explicit_dial {
         Some(true) => {
             if !st.cfg.twilio.voice_configured() {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({
-                        "ok": false,
-                        "error": "Twilio Voice is not configured (set TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, and TWILIO_VOICE_FROM or TWILIO_SMS_FROM)",
-                    })),
-                )
-                    .into_response();
+                return err_json(StatusCode::BAD_REQUEST, "Twilio Voice is not configured (set TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, and TWILIO_VOICE_FROM or TWILIO_SMS_FROM)",);
             }
             true
         }
         Some(false) => false,
         None => st.cfg.twilio.voice_configured(),
     };
-    let kageha = KagehaClient::new(&tenant.kageha_url, &tenant.kageha_token);
+    let kageha = kageha_for(&tenant);
     let payload = serde_json::to_vec(&body).unwrap_or_default();
     let (status, ct, bytes) = match kageha
         .proxy_raw(
@@ -2119,7 +1980,7 @@ pub async fn start_delegated_voice_call(
         .await
     {
         Ok((s, c, _, b)) => (s, c, b),
-        Err(e) => return (StatusCode::BAD_GATEWAY, Json(json!({ "error": e }))).into_response(),
+        Err(e) => return err_json(StatusCode::BAD_GATEWAY, e),
     };
     if !(200..300).contains(&status) || !should_dial {
         return raw_proxy_response(status, ct, None, bytes);
@@ -2202,7 +2063,7 @@ pub async fn takeover_voice_call(
     Json(mut body): Json<Value>,
 ) -> Response {
     let tenant = require_tenant!(st, headers);
-    let kageha = KagehaClient::new(&tenant.kageha_url, &tenant.kageha_token);
+    let kageha = kageha_for(&tenant);
     let mut transfer_error: Option<String> = None;
     if let Some(owner_phone) = body["owner_phone"]
         .as_str()
@@ -2247,7 +2108,7 @@ pub async fn takeover_voice_call(
             let code = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
             (code, Json(val)).into_response()
         }
-        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": e }))).into_response(),
+        Err(e) => err_json(StatusCode::BAD_GATEWAY, e),
     }
 }
 
@@ -2258,7 +2119,7 @@ pub async fn hangup_voice_call(
     Path(call_id): Path<String>,
 ) -> Response {
     let tenant = require_tenant!(st, headers);
-    let kageha = KagehaClient::new(&tenant.kageha_url, &tenant.kageha_token);
+    let kageha = kageha_for(&tenant);
     if st.cfg.twilio.voice_configured() {
         if let Some(sid) = fetch_voice_carrier_sid(&kageha, &call_id).await {
             let _ = twilio::terminate_call(&st.http, &st.cfg.twilio, &sid).await;
@@ -2278,7 +2139,7 @@ pub async fn hangup_voice_call(
             st.notify(&tenant.id, "update");
             raw_proxy_response(status, ct, None, bytes)
         }
-        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": e }))).into_response(),
+        Err(e) => err_json(StatusCode::BAD_GATEWAY, e),
     }
 }
 
@@ -2298,10 +2159,6 @@ pub async fn update_owner_preferences(
             st.notify(&tenant.id, "update");
             Json(json!({ "ok": true, "preferred_link_id": preferred_link_id })).into_response()
         }
-        Err(_) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "ok": false, "error": "preferred_link_id must reference an active verified channel link" })),
-        )
-            .into_response(),
+        Err(_) => err_json(StatusCode::BAD_REQUEST, "preferred_link_id must reference an active verified channel link"),
     }
 }

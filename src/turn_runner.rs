@@ -818,8 +818,7 @@ async fn poll_with_budget(
                         let body = format!("{q}\n\nReply right here, or answer in Personal Desk: {link}");
                         return emit_waiting(
                             db, cfg, tenant, thread, lease, turn_id, after,
-                            "question", qid, q, None, MessageCategory::Question,
-                            &format!("q:{}:{qid}", tenant.id), &body,
+                            WaitingSpec { kind: "question", id: qid, detail: q, expires_at: None, category: MessageCategory::Question, dedupe: &format!("q:{}:{qid}", tenant.id), body: &body },
                         )
                         .map(PollOutcome::Settled);
                     }
@@ -844,165 +843,57 @@ async fn poll_with_budget(
         let live = &page["live"];
         if live_turn_running && !saw_done_event {
         if let Some(pending) = live.get("pending_approval").filter(|v| v.is_object()) {
-            let aid = pending["approval_id"]
-                .as_str()
-                .or_else(|| pending["id"].as_str())
-                .unwrap_or("pending");
+            let aid = first_str(pending, &["approval_id", "id"]).unwrap_or("pending");
             let is_question =
                 pending["action"].as_str() == Some("ask_human") || aid.starts_with("question-");
             if is_question {
-                let q = pending["question"]
-                    .as_str()
-                    .or_else(|| pending["detail"].as_str())
+                let q = first_str(pending, &["question", "detail"])
                     .unwrap_or("Quick question before I keep going:");
                 let opts = pending["options"]
                     .as_array()
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|o| o.as_str().or_else(|| o["label"].as_str()))
-                            .collect::<Vec<_>>()
-                    })
+                    .map(|arr| arr.iter().filter_map(|o| o.as_str().or_else(|| o["label"].as_str())).collect::<Vec<_>>())
                     .filter(|v| !v.is_empty())
                     .map(|v| format!("\nOptions: {}", v.join(" · ")))
                     .unwrap_or_default();
-                let link = desk_link(
-                    &public_url,
-                    &thread.kageha_session_id,
-                    turn_id,
-                    "question",
-                    None,
-                );
-                let body =
-                    format!("{q}{opts}\n\nReply right here, or answer in Owner Desk: {link}");
+                let link = desk_link(&public_url, &thread.kageha_session_id, turn_id, "question", None);
+                let body = format!("{q}{opts}\n\nReply right here, or answer in Personal Desk: {link}");
                 return emit_waiting(
-                    db,
-                    cfg,
-                    tenant,
-                    thread,
-                    lease,
-                    turn_id,
-                    after,
-                    "question",
-                    aid,
-                    q,
-                    pending["expires_at"].as_i64(),
-                    MessageCategory::Question,
-                    &format!("q:{}:{aid}", tenant.id),
-                    &body,
-                )
-                .map(PollOutcome::Settled);
+                    db, cfg, tenant, thread, lease, turn_id, after,
+                    WaitingSpec { kind: "question", id: aid, detail: q, expires_at: pending["expires_at"].as_i64(), category: MessageCategory::Question, dedupe: &format!("q:{}:{aid}", tenant.id), body: &body },
+                ).map(PollOutcome::Settled);
             }
-            let detail = pending["detail"]
-                .as_str()
-                .or_else(|| pending["action"].as_str())
+            let detail = first_str(pending, &["detail", "action"])
                 .unwrap_or("This step needs your OK before I go ahead");
-            let link = desk_link(
-                &public_url,
-                &thread.kageha_session_id,
-                turn_id,
-                "approval",
-                None,
-            );
-            let body = format!(
-                "Approval needed: {detail}\nReply \"approve\" or \"deny\" (ID: {aid}), or review in Owner Desk: {link}"
-            );
+            let link = desk_link(&public_url, &thread.kageha_session_id, turn_id, "approval", None);
+            let body = format!("Approval needed: {detail}\nReply \"approve\" or \"deny\" (ID: {aid}), or review in Personal Desk: {link}");
             return emit_waiting(
-                db,
-                cfg,
-                tenant,
-                thread,
-                lease,
-                turn_id,
-                after,
-                "approval",
-                aid,
-                detail,
-                pending["expires_at"].as_i64(),
-                MessageCategory::Approval,
-                &format!("approval:{}:{aid}", tenant.id),
-                &body,
-            )
-            .map(PollOutcome::Settled);
+                db, cfg, tenant, thread, lease, turn_id, after,
+                WaitingSpec { kind: "approval", id: aid, detail, expires_at: pending["expires_at"].as_i64(), category: MessageCategory::Approval, dedupe: &format!("approval:{}:{aid}", tenant.id), body: &body },
+            ).map(PollOutcome::Settled);
         }
 
-        if let Some(first) = live
-            .get("browser_handoffs")
-            .and_then(|v| v.as_array())
-            .and_then(|a| a.first())
-        {
-            let handoff_id = first["id"]
-                .as_str()
-                .or_else(|| first["handoff_id"].as_str())
-                .unwrap_or("active");
-            let reason = first["reason"]
-                .as_str()
-                .or_else(|| first["summary"].as_str())
+        if let Some(first) = live.get("browser_handoffs").and_then(|v| v.as_array()).and_then(|a| a.first()) {
+            let handoff_id = first_str(first, &["id", "handoff_id"]).unwrap_or("active");
+            let reason = first_str(first, &["reason", "summary"])
                 .unwrap_or("I need a quick sign-in or verification in the browser.");
-            let link = desk_link(
-                &public_url,
-                &thread.kageha_session_id,
-                turn_id,
-                "browser",
-                Some("browser"),
-            );
-            let body = format!("Quick browser step needed: {reason}\nOpen Owner Desk: {link}");
+            let link = desk_link(&public_url, &thread.kageha_session_id, turn_id, "browser", Some("browser"));
+            let body = format!("Quick browser step needed: {reason}\nOpen Personal Desk: {link}");
             return emit_waiting(
-                db,
-                cfg,
-                tenant,
-                thread,
-                lease,
-                turn_id,
-                after,
-                "browser_handoff",
-                handoff_id,
-                reason,
-                None,
-                MessageCategory::Question,
-                &format!("handoff:{}:{}:{handoff_id}", tenant.id, thread.id),
-                &body,
-            )
-            .map(PollOutcome::Settled);
+                db, cfg, tenant, thread, lease, turn_id, after,
+                WaitingSpec { kind: "browser_handoff", id: handoff_id, detail: reason, expires_at: None, category: MessageCategory::Question, dedupe: &format!("handoff:{}:{}:{handoff_id}", tenant.id, thread.id), body: &body },
+            ).map(PollOutcome::Settled);
         }
 
         // Only trigger input_wait when Kageha explicitly reports state == "waiting"
-        if let Some(wait) = page["turn"]
-            .get("input_wait")
-            .filter(|v| v.is_object() && v["state"].as_str() == Some("waiting"))
-        {
-            let wait_id = wait["question_id"]
-                .as_str()
-                .or_else(|| wait["id"].as_str())
-                .unwrap_or("pending");
-            let q = wait["question"]
-                .as_str()
-                .or_else(|| wait["prompt"].as_str())
-                .unwrap_or("Quick question before I keep going:");
-            let link = desk_link(
-                &public_url,
-                &thread.kageha_session_id,
-                turn_id,
-                "question",
-                None,
-            );
-            let body = format!("{q}\n\nReply right here, or answer in Owner Desk: {link}");
+        if let Some(wait) = page["turn"].get("input_wait").filter(|v| v.is_object() && v["state"].as_str() == Some("waiting")) {
+            let wait_id = first_str(wait, &["question_id", "id"]).unwrap_or("pending");
+            let q = first_str(wait, &["question", "prompt"]).unwrap_or("Quick question before I keep going:");
+            let link = desk_link(&public_url, &thread.kageha_session_id, turn_id, "question", None);
+            let body = format!("{q}\n\nReply right here, or answer in Personal Desk: {link}");
             return emit_waiting(
-                db,
-                cfg,
-                tenant,
-                thread,
-                lease,
-                turn_id,
-                after,
-                "question",
-                wait_id,
-                q,
-                None,
-                MessageCategory::Question,
-                &format!("wait:{}:{}:{wait_id}", tenant.id, thread.id),
-                &body,
-            )
-            .map(PollOutcome::Settled);
+                db, cfg, tenant, thread, lease, turn_id, after,
+                WaitingSpec { kind: "question", id: wait_id, detail: q, expires_at: None, category: MessageCategory::Question, dedupe: &format!("wait:{}:{}:{wait_id}", tenant.id, thread.id), body: &body },
+            ).map(PollOutcome::Settled);
         }
         }
 
@@ -1491,7 +1382,16 @@ fn resolve_in_flight_dest_link(
     (active, revoked)
 }
 
-#[allow(clippy::too_many_arguments)]
+struct WaitingSpec<'a> {
+    kind: &'a str,
+    id: &'a str,
+    detail: &'a str,
+    expires_at: Option<i64>,
+    category: MessageCategory,
+    dedupe: &'a str,
+    body: &'a str,
+}
+
 fn emit_waiting(
     db: &Db,
     cfg: &Config,
@@ -1500,14 +1400,17 @@ fn emit_waiting(
     lease: Option<&RequestLease>,
     turn_id: Option<&str>,
     after: i64,
-    decision_kind: &str,
-    decision_id: &str,
-    decision_detail: &str,
-    expires_at: Option<i64>,
-    category: MessageCategory,
-    dedupe_key: &str,
-    body: &str,
+    spec: WaitingSpec<'_>,
 ) -> Result<String, String> {
+    let WaitingSpec {
+        kind: decision_kind,
+        id: decision_id,
+        detail: decision_detail,
+        expires_at,
+        category,
+        dedupe: dedupe_key,
+        body,
+    } = spec;
     let waiting_for = if decision_kind == "browser_handoff" {
         "browser_handoff".to_string()
     } else {
