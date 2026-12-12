@@ -73,43 +73,26 @@ pub async fn send(
     body: &str,
     media: &[Value],
 ) -> Result<Option<String>, crate::channels::ChannelSendError> {
-    let sid = cfg.account_sid.as_deref().ok_or_else(|| {
-        crate::channels::ChannelSendError::Permanent(
-            "TWILIO_ACCOUNT_SID is not configured".to_string(),
-        )
-    })?;
-    let auth = cfg.auth_token.as_deref().ok_or_else(|| {
-        crate::channels::ChannelSendError::Permanent(
-            "TWILIO_AUTH_TOKEN is not configured".to_string(),
-        )
-    })?;
+    let (sid, auth) = twilio_creds(cfg).map_err(crate::channels::ChannelSendError::Permanent)?;
     let from = if whatsapp {
         cfg.whatsapp_from.as_deref().ok_or_else(|| {
-            crate::channels::ChannelSendError::Permanent(
-                "TWILIO_WHATSAPP_FROM is not configured".to_string(),
-            )
+            crate::channels::ChannelSendError::Permanent("TWILIO_WHATSAPP_FROM is not configured".to_string())
         })?
     } else {
         cfg.sms_from.as_deref().ok_or_else(|| {
-            crate::channels::ChannelSendError::Permanent(
-                "TWILIO_SMS_FROM is not configured".to_string(),
-            )
+            crate::channels::ChannelSendError::Permanent("TWILIO_SMS_FROM is not configured".to_string())
         })?
     };
 
-    let to = if whatsapp && !peer_id.starts_with("whatsapp:") {
-        format!("whatsapp:{peer_id}")
-    } else {
-        peer_id.to_string()
+    let fmt_addr = |addr: &str| {
+        if whatsapp && !addr.starts_with("whatsapp:") {
+            format!("whatsapp:{addr}")
+        } else {
+            addr.to_string()
+        }
     };
-    let from_fmt = if whatsapp && !from.starts_with("whatsapp:") {
-        format!("whatsapp:{from}")
-    } else {
-        from.to_string()
-    };
-
     let mut form: Vec<(&str, String)> =
-        vec![("To", to), ("From", from_fmt), ("Body", body.to_string())];
+        vec![("To", fmt_addr(peer_id)), ("From", fmt_addr(from)), ("Body", body.to_string())];
     for item in media.iter().take(5) {
         if let Some(url) = item["url"].as_str() {
             form.push(("MediaUrl", url.to_string()));
@@ -254,45 +237,44 @@ fn xml_escape(raw: &str) -> String {
         .replace('"', "&quot;")
 }
 
+fn twiml_wrap(inner: &str) -> String {
+    format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?><Response>{inner}</Response>")
+}
+
 pub fn voice_twiml(spoken: &str, gather_action: Option<&str>) -> String {
     let escaped = xml_escape(spoken);
     match gather_action {
-        Some(action) => format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Response><Gather input=\"speech dtmf\" bargeIn=\"true\" speechTimeout=\"auto\" action=\"{}\" method=\"POST\" timeout=\"5\"><Say>{escaped}</Say></Gather></Response>",
+        Some(action) => twiml_wrap(&format!(
+            "<Gather input=\"speech dtmf\" bargeIn=\"true\" speechTimeout=\"auto\" action=\"{}\" method=\"POST\" timeout=\"5\"><Say>{escaped}</Say></Gather>",
             xml_escape(action)
-        ),
-        None => format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Response><Say>{escaped}</Say></Response>"
-        ),
+        )),
+        None => twiml_wrap(&format!("<Say>{escaped}</Say>")),
     }
 }
 
 pub fn voice_twiml_hold(spoken: &str, poll_url: &str) -> String {
-    format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Response><Say>{}</Say><Pause length=\"6\"/><Redirect method=\"POST\">{}</Redirect></Response>",
+    twiml_wrap(&format!(
+        "<Say>{}</Say><Pause length=\"6\"/><Redirect method=\"POST\">{}</Redirect>",
         xml_escape(spoken),
         xml_escape(poll_url)
-    )
+    ))
 }
 
 pub fn voice_twiml_bridge(owner_phone: &str, action_url: &str) -> String {
-    format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Response><Dial action=\"{}\" method=\"POST\">{}</Dial></Response>",
+    twiml_wrap(&format!(
+        "<Dial action=\"{}\" method=\"POST\">{}</Dial>",
         xml_escape(action_url),
         xml_escape(owner_phone)
-    )
+    ))
 }
 
 pub fn voice_twiml_silent() -> String {
-    "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Response><Pause length=\"60\"/></Response>".into()
+    twiml_wrap("<Pause length=\"60\"/>")
 }
 
 pub fn voice_twiml_hangup(spoken: Option<&str>) -> String {
     match spoken.filter(|s| !s.trim().is_empty()) {
-        Some(text) => format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Response><Say>{}</Say><Hangup/></Response>",
-            xml_escape(text)
-        ),
-        None => "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Response><Hangup/></Response>".into(),
+        Some(text) => twiml_wrap(&format!("<Say>{}</Say><Hangup/>", xml_escape(text))),
+        None => twiml_wrap("<Hangup/>"),
     }
 }

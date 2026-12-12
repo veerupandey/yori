@@ -8,6 +8,12 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::process::Command;
 
+fn save_local_cursor(db: &Db, rowid: i64) -> bool {
+    db.lock()
+        .ok()
+        .is_some_and(|conn| crate::db::set_channel_cursor(&conn, DEFAULT_TENANT, "mac_imessage", "local", rowid).is_ok())
+}
+
 /// In-process macOS Messages.app watcher for single-owner local mode (`YORI_MAC_MESSAGES=1`).
 /// Zero second terminal and zero bridge token needed on the local Mac.
 pub fn spawn_local_watcher(db: Db, cfg: Arc<Config>, queues: Arc<ChannelQueues>) {
@@ -22,30 +28,16 @@ pub fn spawn_local_watcher(db: Db, cfg: Arc<Config>, queues: Arc<ChannelQueues>)
         let saved_rowid = db
             .lock()
             .ok()
-            .and_then(|conn| {
-                crate::db::get_channel_cursor(&conn, DEFAULT_TENANT, "mac_imessage", "local")
-                    .ok()
-                    .flatten()
-            });
+            .and_then(|conn| crate::db::get_channel_cursor(&conn, DEFAULT_TENANT, "mac_imessage", "local").ok().flatten());
         let mut last_rowid = match saved_rowid {
             Some(id) if id > 0 => id,
             _ => match read_max_rowid(&chat_db_path) {
                 Ok(id) => {
-                    if let Ok(conn) = db.lock() {
-                        let _ = crate::db::set_channel_cursor(
-                            &conn,
-                            DEFAULT_TENANT,
-                            "mac_imessage",
-                            "local",
-                            id,
-                        );
-                    }
+                    save_local_cursor(&db, id);
                     id
                 }
                 Err(e) => {
-                    eprintln!(
-                        "Mac Messages local watcher inactive (grant Full Disk Access to read chat.db): {e}"
-                    );
+                    eprintln!("Mac Messages local watcher inactive (grant Full Disk Access to read chat.db): {e}");
                     return;
                 }
             },
@@ -55,39 +47,14 @@ pub fn spawn_local_watcher(db: Db, cfg: Arc<Config>, queues: Arc<ChannelQueues>)
             if let Ok(rows) = read_new_messages(&chat_db_path, last_rowid) {
                 for row in rows {
                     let next_rowid = last_rowid.max(row.rowid);
-                    if let Some(ref allowed) = cfg.mac_allowed_handle {
-                        if row.handle != *allowed {
-                            if let Ok(conn) = db.lock() {
-                                let _ = crate::db::set_channel_cursor(
-                                    &conn,
-                                    DEFAULT_TENANT,
-                                    "mac_imessage",
-                                    "local",
-                                    next_rowid,
-                                );
-                            }
-                            last_rowid = next_rowid;
-                            continue;
-                        }
-                    }
-                    if row.text.trim().is_empty() {
-                        if let Ok(conn) = db.lock() {
-                            let _ = crate::db::set_channel_cursor(
-                                &conn,
-                                DEFAULT_TENANT,
-                                "mac_imessage",
-                                "local",
-                                next_rowid,
-                            );
-                        }
+                    let skip = cfg.mac_allowed_handle.as_deref().is_some_and(|a| row.handle != a)
+                        || row.text.trim().is_empty();
+                    if skip {
+                        save_local_cursor(&db, next_rowid);
                         last_rowid = next_rowid;
                         continue;
                     }
-                    let conv_kind = if row.is_group || row.handle.contains(";+;") {
-                        "group".to_string()
-                    } else {
-                        "private".to_string()
-                    };
+                    let conv_kind = if row.is_group || row.handle.contains(";+;") { "group" } else { "private" };
                     let msg = InboundMessage {
                         tenant_id: DEFAULT_TENANT.into(),
                         channel_id: "mac_imessage".into(),
@@ -99,7 +66,7 @@ pub fn spawn_local_watcher(db: Db, cfg: Arc<Config>, queues: Arc<ChannelQueues>)
                         media: vec![],
                         received_at: now_ms(),
                         provider_account: "local".into(),
-                        conversation_kind: conv_kind,
+                        conversation_kind: conv_kind.into(),
                     };
                     // Durably persist intake BEFORE advancing ROWID cursor; halt on error so
                     // contiguous updates are never skipped.
@@ -124,28 +91,14 @@ pub fn spawn_local_watcher(db: Db, cfg: Arc<Config>, queues: Arc<ChannelQueues>)
                         eprintln!("Mac Messages durable intake failed; halting cursor advance");
                         break;
                     };
-                    if let Ok(conn) = db.lock() {
-                        if crate::db::set_channel_cursor(
-                            &conn,
-                            DEFAULT_TENANT,
-                            "mac_imessage",
-                            "local",
-                            next_rowid,
-                        )
-                        .is_err()
-                        {
-                            break;
-                        }
+                    if !save_local_cursor(&db, next_rowid) {
+                        break;
                     }
                     last_rowid = next_rowid;
                     if let crate::db::IntakeOutcome::Created(req_row) = outcome {
-                        let db_c = db.clone();
-                        let cfg_c = cfg.clone();
-                        let q_c = queues.clone();
+                        let (db_c, cfg_c, q_c) = (db.clone(), cfg.clone(), queues.clone());
                         tokio::spawn(async move {
-                            if let Err(e) =
-                                router::handle_durable_inbound(db_c, cfg_c, q_c, req_row, msg).await
-                            {
+                            if let Err(e) = router::handle_durable_inbound(db_c, cfg_c, q_c, req_row, msg).await {
                                 eprintln!("Mac Messages inbound error: {e}");
                             }
                         });
@@ -157,66 +110,41 @@ pub fn spawn_local_watcher(db: Db, cfg: Arc<Config>, queues: Arc<ChannelQueues>)
     });
 }
 
+async fn run_osascript(script: &str, peer_id: &str, payload: &str, label: &str) -> Result<(), String> {
+    let out = Command::new("osascript")
+        .args(["-e", script, "--", peer_id, payload])
+        .output()
+        .await
+        .map_err(|e| format!("osascript {label} failed: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("Messages.app {label} failed: {stderr}"));
+    }
+    Ok(())
+}
+
 /// Sends a text message (and optional local file attachments) via macOS Messages.app AppleScript.
-pub async fn send_local_applescript(
-    peer_id: &str,
-    body: &str,
-    media: &[Value],
-) -> Result<(), String> {
+pub async fn send_local_applescript(peer_id: &str, body: &str, media: &[Value]) -> Result<(), String> {
     if !cfg!(target_os = "macos") {
         return Err("AppleScript Messages sending is only available on macOS".into());
     }
-
     if !body.trim().is_empty() {
         let script = r#"on run argv
-            set targetHandle to item 1 of argv
-            set msgText to item 2 of argv
             tell application "Messages"
                 set targetService to 1st account whose service type = iMessage
-                set targetBuddy to participant targetHandle of targetService
-                send msgText to targetBuddy
+                send (item 2 of argv) to (participant (item 1 of argv) of targetService)
             end tell
         end run"#;
-        let out = Command::new("osascript")
-            .arg("-e")
-            .arg(script)
-            .arg("--")
-            .arg(peer_id)
-            .arg(body)
-            .output()
-            .await
-            .map_err(|e| format!("osascript failed: {e}"))?;
-        if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            return Err(format!("Messages.app send failed: {stderr}"));
-        }
+        run_osascript(script, peer_id, body, "send").await?;
     }
-
-    for item in media {
-        if let Some(path) = item["local_path"].as_str() {
-            let script = r#"on run argv
-                set targetHandle to item 1 of argv
-                set filePath to POSIX file (item 2 of argv)
-                tell application "Messages"
-                    set targetService to 1st account whose service type = iMessage
-                    set targetBuddy to participant targetHandle of targetService
-                    send filePath to targetBuddy
-                end tell
-            end run"#;
-            let out = Command::new("osascript")
-                .arg("-e")
-                .arg(script)
-                .arg("--")
-                .arg(peer_id)
-                .arg(path)
-                .output()
-                .await
-                .map_err(|e| format!("osascript media failed: {e}"))?;
-            if !out.status.success() {
-                let stderr = String::from_utf8_lossy(&out.stderr);
-                return Err(format!("Messages.app media send failed: {stderr}"));
-            }
-        }
+    for path in media.iter().filter_map(|item| item["local_path"].as_str()) {
+        let script = r#"on run argv
+            tell application "Messages"
+                set targetService to 1st account whose service type = iMessage
+                send (POSIX file (item 2 of argv)) to (participant (item 1 of argv) of targetService)
+            end tell
+        end run"#;
+        run_osascript(script, peer_id, path, "media send").await?;
     }
     Ok(())
 }
@@ -314,15 +242,17 @@ pub async fn run_mac_bridge(
     }
 }
 
-fn read_max_rowid(path: &PathBuf) -> rusqlite::Result<i64> {
+fn open_chat_db_readonly(path: &std::path::Path) -> rusqlite::Result<rusqlite::Connection> {
     let conn = rusqlite::Connection::open_with_flags(
         path,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
     let _ = conn.busy_timeout(Duration::from_secs(3));
-    conn.query_row("SELECT COALESCE(MAX(ROWID), 0) FROM message", [], |r| {
-        r.get(0)
-    })
+    Ok(conn)
+}
+
+fn read_max_rowid(path: &std::path::Path) -> rusqlite::Result<i64> {
+    open_chat_db_readonly(path)?.query_row("SELECT COALESCE(MAX(ROWID), 0) FROM message", [], |r| r.get(0))
 }
 
 struct MacChatRow {
@@ -334,12 +264,8 @@ struct MacChatRow {
     is_group: bool,
 }
 
-fn read_new_messages(path: &PathBuf, after_rowid: i64) -> rusqlite::Result<Vec<MacChatRow>> {
-    let conn = rusqlite::Connection::open_with_flags(
-        path,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
-    let _ = conn.busy_timeout(Duration::from_secs(3));
+fn read_new_messages(path: &std::path::Path, after_rowid: i64) -> rusqlite::Result<Vec<MacChatRow>> {
+    let conn = open_chat_db_readonly(path)?;
     let mut stmt = conn.prepare(
         "SELECT m.ROWID, m.guid, h.id, COALESCE(m.text, ''), m.thread_originator_guid,
                 COALESCE(c.style, 45), COALESCE(c.guid, '')

@@ -51,6 +51,35 @@ impl TunnelManager {
         })
     }
 
+    async fn fail(&self, msg: String) -> Result<String, String> {
+        self.state.lock().await.last_error = Some(msg.clone());
+        Err(msg)
+    }
+
+    async fn set_active(&self, child: Option<Child>, provider: &str, url: String, stable: bool) -> Result<String, String> {
+        let mut st = self.state.lock().await;
+        st.child = child;
+        st.provider = Some(provider.into());
+        st.url = Some(url.clone());
+        st.stable = stable;
+        st.last_error = None;
+        Ok(url)
+    }
+
+    async fn rollback_tailscale(&self, bin: &std::path::Path, prefix: String) -> Result<String, String> {
+        let ok = Command::new(bin)
+            .args(["funnel", "--https=443", "off"])
+            .output()
+            .await
+            .is_ok_and(|o| o.status.success());
+        let suffix = if ok {
+            "rolled back Funnel."
+        } else {
+            "rollback failed — run `tailscale funnel --https=443 off` manually."
+        };
+        self.fail(format!("{prefix}; {suffix}")).await
+    }
+
     pub async fn start_cloudflared_quick(&self, local_bind: &str) -> Result<String, String> {
         let bin = find_cloudflared().ok_or_else(|| {
             "cloudflared not found. Install via `brew install cloudflared` or Cloudflare docs."
@@ -106,21 +135,12 @@ impl TunnelManager {
             } else {
                 format!("Cloudflare Quick Tunnel failed: {recent_err}")
             };
-            let mut st = self.state.lock().await;
-            st.last_error = Some(msg.clone());
-            return Err(msg);
+            return self.fail(msg).await;
         };
 
         // Drain remaining stderr in background so cloudflared never blocks on a full pipe.
         tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
-
-        let mut st = self.state.lock().await;
-        st.child = Some(child);
-        st.provider = Some("cloudflared_quick".into());
-        st.url = Some(url.clone());
-        st.stable = false;
-        st.last_error = None;
-        Ok(url)
+        self.set_active(Some(child), "cloudflared_quick", url, false).await
     }
 
     pub async fn start_cloudflared_token(
@@ -151,19 +171,11 @@ impl TunnelManager {
 
         tokio::time::sleep(Duration::from_millis(1200)).await;
         if let Ok(Some(exit)) = child.try_wait() {
-            let msg = format!("cloudflared exited immediately ({exit}). Verify your tunnel token.");
-            let mut st = self.state.lock().await;
-            st.last_error = Some(msg.clone());
-            return Err(msg);
+            return self
+                .fail(format!("cloudflared exited immediately ({exit}). Verify your tunnel token."))
+                .await;
         }
-
-        let mut st = self.state.lock().await;
-        st.child = Some(child);
-        st.provider = Some("cloudflared_token".into());
-        st.url = Some(url.clone());
-        st.stable = true;
-        st.last_error = None;
-        Ok(url)
+        self.set_active(Some(child), "cloudflared_token", url, true).await
     }
 
     pub async fn start_tailscale_funnel(&self, local_port: u16) -> Result<String, String> {
@@ -184,29 +196,12 @@ impl TunnelManager {
             } else {
                 format!("tailscale funnel failed: {err}")
             };
-            let mut st = self.state.lock().await;
-            st.last_error = Some(msg.clone());
-            return Err(msg);
+            return self.fail(msg).await;
         }
 
         let status_out = match Command::new(&bin).args(["status", "--json"]).output().await {
             Ok(out) => out,
-            Err(e) => {
-                let rollback_ok = Command::new(&bin)
-                    .args(["funnel", "--https=443", "off"])
-                    .output()
-                    .await
-                    .is_ok_and(|o| o.status.success());
-                let suffix = if rollback_ok {
-                    "rolled back Funnel."
-                } else {
-                    "rollback failed — run `tailscale funnel --https=443 off` manually."
-                };
-                let msg = format!("Failed to read tailscale status ({e}); {suffix}");
-                let mut st = self.state.lock().await;
-                st.last_error = Some(msg.clone());
-                return Err(msg);
-            }
+            Err(e) => return self.rollback_tailscale(&bin, format!("Failed to read tailscale status ({e})")).await,
         };
         let val: Value = serde_json::from_slice(&status_out.stdout).unwrap_or_default();
         let Some(dns) = val["Self"]["DNSName"]
@@ -214,32 +209,14 @@ impl TunnelManager {
             .map(|s| s.trim_end_matches('.').to_string())
             .filter(|s| !s.is_empty())
         else {
-            let rollback_ok = Command::new(&bin)
-                .args(["funnel", "--https=443", "off"])
-                .output()
-                .await
-                .is_ok_and(|o| o.status.success());
-            let suffix = if rollback_ok {
-                "rolled back Funnel."
-            } else {
-                "rollback failed — run `tailscale funnel --https=443 off` manually."
-            };
-            let msg = format!(
-                "Tailscale Funnel started, but could not determine Self.DNSName from `tailscale status --json`; {suffix}"
-            );
-            let mut st = self.state.lock().await;
-            st.last_error = Some(msg.clone());
-            return Err(msg);
+            return self
+                .rollback_tailscale(
+                    &bin,
+                    "Tailscale Funnel started, but could not determine Self.DNSName from `tailscale status --json`".into(),
+                )
+                .await;
         };
-        let url = format!("https://{dns}");
-
-        let mut st = self.state.lock().await;
-        st.child = None;
-        st.provider = Some("tailscale_funnel".into());
-        st.url = Some(url.clone());
-        st.stable = true;
-        st.last_error = None;
-        Ok(url)
+        self.set_active(None, "tailscale_funnel", format!("https://{dns}"), true).await
     }
 
     pub async fn stop(&self) {

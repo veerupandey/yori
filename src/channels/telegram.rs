@@ -79,6 +79,32 @@ pub fn parse_update(update: &Value, tenant_id: &str, allowed: &[String]) -> Opti
     })
 }
 
+async fn post_telegram(
+    http: &reqwest::Client,
+    base: &str,
+    method: &str,
+    payload: &Value,
+) -> Result<Option<String>, crate::channels::ChannelSendError> {
+    let label = format!("Telegram {method}");
+    let res = http
+        .post(format!("{base}/{method}"))
+        .json(payload)
+        .send()
+        .await
+        .map_err(|e| crate::channels::classify_reqwest_error(&label, e))?;
+    if !res.status().is_success() {
+        let code = res.status().as_u16();
+        let txt = res.text().await.unwrap_or_default();
+        return Err(crate::channels::classify_http_status(&label, code, &txt));
+    }
+    Ok(res
+        .json::<Value>()
+        .await
+        .ok()
+        .and_then(|v| v["result"]["message_id"].as_i64())
+        .map(|mid| mid.to_string()))
+}
+
 pub async fn send(
     http: &reqwest::Client,
     cfg: &TelegramConfig,
@@ -87,77 +113,44 @@ pub async fn send(
     media: &[Value],
 ) -> Result<Option<String>, crate::channels::ChannelSendError> {
     let token = cfg.bot_token.as_deref().ok_or_else(|| {
-        crate::channels::ChannelSendError::Permanent(
-            "TELEGRAM_BOT_TOKEN is not configured".to_string(),
-        )
+        crate::channels::ChannelSendError::Permanent("TELEGRAM_BOT_TOKEN is not configured".to_string())
     })?;
     let base = format!("https://api.telegram.org/bot{token}");
     let mut receipt: Option<String> = None;
 
     if !body.trim().is_empty() {
-        let res = http
-            .post(format!("{base}/sendMessage"))
-            .json(&json!({
-                "chat_id": chat_id,
-                "text": body,
-                "disable_web_page_preview": true
-            }))
-            .send()
-            .await
-            .map_err(|e| crate::channels::classify_reqwest_error("Telegram sendMessage", e))?;
-        if !res.status().is_success() {
-            let code = res.status().as_u16();
-            let txt = res.text().await.unwrap_or_default();
-            return Err(crate::channels::classify_http_status(
-                "Telegram sendMessage",
-                code,
-                &txt,
-            ));
-        }
-        if let Ok(v) = res.json::<Value>().await {
-            if let Some(mid) = v["result"]["message_id"].as_i64() {
-                receipt = Some(mid.to_string());
-            }
-        }
+        receipt = post_telegram(
+            http,
+            &base,
+            "sendMessage",
+            &json!({ "chat_id": chat_id, "text": body, "disable_web_page_preview": true }),
+        )
+        .await?;
     }
 
     for item in media {
         if let Some(url) = item["url"].as_str() {
             let mime = item["mime_type"].as_str().unwrap_or("");
-            let method = if mime.starts_with("image/") {
+            let (method, field) = if mime.starts_with("image/") {
                 ("sendPhoto", "photo")
             } else if mime.starts_with("video/") {
                 ("sendVideo", "video")
             } else {
                 ("sendDocument", "document")
             };
-            let res = http
-                .post(format!("{base}/{}", method.0))
-                .json(&json!({ "chat_id": chat_id, method.1: url }))
-                .send()
-                .await
-                .map_err(|e| {
-                    crate::channels::classify_reqwest_error(&format!("Telegram {}", method.0), e)
-                })?;
-            if !res.status().is_success() {
-                let code = res.status().as_u16();
-                let txt = res.text().await.unwrap_or_default();
-                return Err(crate::channels::classify_http_status(
-                    &format!("Telegram {}", method.0),
-                    code,
-                    &txt,
-                ));
-            }
+            let mid = post_telegram(http, &base, method, &json!({ "chat_id": chat_id, field: url })).await?;
             if receipt.is_none() {
-                if let Ok(v) = res.json::<Value>().await {
-                    if let Some(mid) = v["result"]["message_id"].as_i64() {
-                        receipt = Some(mid.to_string());
-                    }
-                }
+                receipt = mid;
             }
         }
     }
     Ok(receipt)
+}
+
+fn save_tg_cursor(db: &Db, account_key: &str, next_offset: i64) -> bool {
+    db.lock()
+        .ok()
+        .is_some_and(|conn| crate::db::set_channel_cursor(&conn, DEFAULT_TENANT, "telegram", account_key, next_offset).is_ok())
 }
 
 pub fn spawn_poller(db: Db, cfg: Arc<Config>, queues: Arc<ChannelQueues>) {
@@ -239,46 +232,22 @@ pub fn spawn_poller(db: Db, cfg: Arc<Config>, queues: Arc<ChannelQueues>) {
                                     };
                                     if let Some(u) = uid {
                                         let next_offset = offset.max(u + 1);
-                                        if let Ok(conn) = db.lock() {
-                                            if crate::db::set_channel_cursor(
-                                                &conn,
-                                                DEFAULT_TENANT,
-                                                "telegram",
-                                                &account_key,
-                                                next_offset,
-                                            )
-                                            .is_err()
-                                            {
-                                                break;
-                                            }
+                                        if !save_tg_cursor(&db, &account_key, next_offset) {
+                                            break;
                                         }
                                         offset = next_offset;
                                     }
                                     if let crate::db::IntakeOutcome::Created(req_row) = outcome {
-                                        let db_c = db.clone();
-                                        let cfg_c = cfg.clone();
-                                        let q_c = queues.clone();
+                                        let (db_c, cfg_c, q_c) = (db.clone(), cfg.clone(), queues.clone());
                                         tokio::spawn(async move {
-                                            if let Err(e) = router::handle_durable_inbound(
-                                                db_c, cfg_c, q_c, req_row, msg,
-                                            )
-                                            .await
-                                            {
+                                            if let Err(e) = router::handle_durable_inbound(db_c, cfg_c, q_c, req_row, msg).await {
                                                 eprintln!("Telegram inbound error: {e}");
                                             }
                                         });
                                     }
                                 } else if let Some(u) = uid {
                                     let next_offset = offset.max(u + 1);
-                                    if let Ok(conn) = db.lock() {
-                                        let _ = crate::db::set_channel_cursor(
-                                            &conn,
-                                            DEFAULT_TENANT,
-                                            "telegram",
-                                            &account_key,
-                                            next_offset,
-                                        );
-                                    }
+                                    save_tg_cursor(&db, &account_key, next_offset);
                                     offset = next_offset;
                                 }
                             }

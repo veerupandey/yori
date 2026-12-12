@@ -306,27 +306,20 @@ pub fn process_due_reminders(
             )
         };
 
-        let dest = desk_or_verified_dest(
-            conn,
-            &tenant,
-            &rem.channel_id,
-            &rem.peer_id,
-            rem.thread_id.as_deref(),
-            now_millis,
-        )?;
+        let dest = desk_or_verified_dest(conn, &tenant, &rem.channel_id, &rem.peer_id, rem.thread_id.as_deref(), now_millis)?;
         enqueue_for_dest(
-            conn,
-            &tenant,
-            &dest,
-            rem.thread_id.as_deref(),
-            MessageCategory::Reminder,
-            &dedupe,
-            &body,
-            Some(rem.due_at),
-            cfg.proactive_cap_per_hour,
-            &rem.id,
-            None,
-            now_millis,
+            conn, &tenant, &dest,
+            ProactiveItem {
+                thread_id_override: rem.thread_id.as_deref(),
+                category: MessageCategory::Reminder,
+                dedupe_key: &dedupe,
+                body: &body,
+                source_due_at: Some(rem.due_at),
+                proactive_cap_per_hour: cfg.proactive_cap_per_hour,
+                result_ref: &rem.id,
+                notification_created_at: None,
+                now_millis,
+            },
         )?;
         conn.execute(
             "UPDATE reminders SET status=?1 WHERE id=?2",
@@ -405,18 +398,18 @@ pub fn process_due_events(
 
         let dest = desk_or_verified_dest(conn, &tenant, &ev.channel_id, &ev.peer_id, None, now_millis)?;
         enqueue_for_dest(
-            conn,
-            &tenant,
-            &dest,
-            None,
-            MessageCategory::Event,
-            &dedupe,
-            &body,
-            Some(ev.start_at),
-            cfg.proactive_cap_per_hour,
-            &ev.id,
-            None,
-            now_millis,
+            conn, &tenant, &dest,
+            ProactiveItem {
+                thread_id_override: None,
+                category: MessageCategory::Event,
+                dedupe_key: &dedupe,
+                body: &body,
+                source_due_at: Some(ev.start_at),
+                proactive_cap_per_hour: cfg.proactive_cap_per_hour,
+                result_ref: &ev.id,
+                notification_created_at: None,
+                now_millis,
+            },
         )?;
         conn.execute(
             "UPDATE event_follows SET reminded_at=?1 WHERE id=?2",
@@ -470,18 +463,18 @@ pub fn process_daily_digests(
             "Morning brief ({date_key}): {pending_reminders} pending reminder(s), {waiting_topics} topic(s) waiting on you."
         );
         let enqueued = enqueue_for_dest(
-            conn,
-            &tenant,
-            &dest,
-            None,
-            MessageCategory::Digest,
-            &dedupe,
-            &body,
-            Some(now_millis),
-            cfg.proactive_cap_per_hour,
-            &dedupe,
-            None,
-            now_millis,
+            conn, &tenant, &dest,
+            ProactiveItem {
+                thread_id_override: None,
+                category: MessageCategory::Digest,
+                dedupe_key: &dedupe,
+                body: &body,
+                source_due_at: Some(now_millis),
+                proactive_cap_per_hour: cfg.proactive_cap_per_hour,
+                result_ref: &dedupe,
+                notification_created_at: None,
+                now_millis,
+            },
         )?;
         if matches!(dest, ProactiveDest::Verified { .. }) && enqueued.is_some() {
             sent += 1;
@@ -506,20 +499,23 @@ pub enum ProactiveDest {
     },
 }
 
-#[allow(clippy::too_many_arguments)]
+struct ProactiveItem<'a> {
+    thread_id_override: Option<&'a str>,
+    category: MessageCategory,
+    dedupe_key: &'a str,
+    body: &'a str,
+    source_due_at: Option<i64>,
+    proactive_cap_per_hour: usize,
+    result_ref: &'a str,
+    notification_created_at: Option<i64>,
+    now_millis: i64,
+}
+
 fn enqueue_for_dest(
     conn: &Connection,
     tenant: &Tenant,
     dest: &ProactiveDest,
-    thread_id_override: Option<&str>,
-    category: MessageCategory,
-    dedupe_key: &str,
-    body: &str,
-    source_due_at: Option<i64>,
-    proactive_cap_per_hour: usize,
-    result_ref: &str,
-    notification_created_at: Option<i64>,
-    now_millis: i64,
+    item: ProactiveItem<'_>,
 ) -> rusqlite::Result<Option<db::OutboxRow>> {
     let (channel_id, peer_id, thread_id, link_id, provider_account, hold_reason) = match dest {
         ProactiveDest::Verified {
@@ -531,7 +527,7 @@ fn enqueue_for_dest(
         } => (
             channel_id.as_str(),
             peer_id.as_str(),
-            thread_id_override.or(thread_id.as_deref()),
+            item.thread_id_override.or(thread_id.as_deref()),
             link_id.as_deref(),
             provider_account.as_str(),
             None,
@@ -543,7 +539,7 @@ fn enqueue_for_dest(
         } => (
             channel_id.as_str(),
             peer_id.as_str(),
-            thread_id_override,
+            item.thread_id_override,
             None,
             "",
             Some(*reason),
@@ -554,24 +550,34 @@ fn enqueue_for_dest(
         channel_id,
         peer_id,
         thread_id,
-        category,
-        dedupe_key: Some(dedupe_key),
-        body,
+        category: item.category,
+        dedupe_key: Some(item.dedupe_key),
+        body: item.body,
         media: &[],
-        source_due_at,
-        proactive_cap_per_hour,
+        source_due_at: item.source_due_at,
+        proactive_cap_per_hour: item.proactive_cap_per_hour,
     };
     let meta = DeliveryMeta {
-        result_ref: Some(result_ref),
+        result_ref: Some(item.result_ref),
         part_index: 0,
-        notification_created_at,
+        notification_created_at: item.notification_created_at,
         destination_link_id: link_id,
         provider_account,
     };
     if let Some(reason) = hold_reason {
-        outbound_gate::enqueue_held(conn, &req, &meta, reason, now_millis)
+        outbound_gate::enqueue_held(conn, &req, &meta, reason, item.now_millis)
     } else {
-        outbound_gate::enqueue_gated_with_meta(conn, &req, &meta, now_millis)
+        outbound_gate::enqueue_gated_with_meta(conn, &req, &meta, item.now_millis)
+    }
+}
+
+fn verified_dest_from_link(link: db::VerifiedChannelLink) -> ProactiveDest {
+    ProactiveDest::Verified {
+        channel_id: link.channel_id,
+        peer_id: link.peer_id,
+        thread_id: None,
+        link_id: Some(link.id),
+        provider_account: link.provider_account,
     }
 }
 
@@ -585,28 +591,20 @@ pub fn resolve_proactive_destination(
     now: i64,
 ) -> rusqlite::Result<ProactiveDest> {
     if let Some(pref_id) = db::get_preferred_link_id(conn, &tenant.id)? {
-        if let Some(link) = db::get_verified_link_by_id(conn, &tenant.id, &pref_id)? {
-            let active = link.status == "active"
-                && link.expires_at.is_none_or(|exp| exp > now);
-            if active {
-                return Ok(ProactiveDest::Verified {
-                    channel_id: link.channel_id,
-                    peer_id: link.peer_id,
-                    thread_id: None,
-                    link_id: Some(link.id),
-                    provider_account: link.provider_account,
-                });
+        return Ok(match db::get_verified_link_by_id(conn, &tenant.id, &pref_id)? {
+            Some(link) if link.status == "active" && link.expires_at.is_none_or(|exp| exp > now) => {
+                verified_dest_from_link(link)
             }
-            return Ok(ProactiveDest::Held {
+            Some(link) => ProactiveDest::Held {
                 channel_id: link.channel_id,
                 peer_id: link.peer_id,
                 reason: "preferred_link_revoked_or_expired",
-            });
-        }
-        return Ok(ProactiveDest::Held {
-            channel_id: "desk".into(),
-            peer_id: "owner".into(),
-            reason: "preferred_link_missing",
+            },
+            None => ProactiveDest::Held {
+                channel_id: "desk".into(),
+                peer_id: "owner".into(),
+                reason: "preferred_link_missing",
+            },
         });
     }
 
@@ -616,14 +614,9 @@ pub fn resolve_proactive_destination(
         if let Some(active) = links
             .iter()
             .find(|l| l.status == "active" && l.expires_at.is_none_or(|exp| exp > now))
+            .cloned()
         {
-            return Ok(ProactiveDest::Verified {
-                channel_id: active.channel_id.clone(),
-                peer_id: active.peer_id.clone(),
-                thread_id: None,
-                link_id: Some(active.id.clone()),
-                provider_account: active.provider_account.clone(),
-            });
+            return Ok(verified_dest_from_link(active));
         }
         let last = &links[0];
         return Ok(ProactiveDest::Held {
@@ -658,19 +651,10 @@ pub fn resolve_proactive_destination(
 /// Converts a documented epoch timestamp (seconds or milliseconds) to epoch milliseconds once.
 /// Kageha schedule/notification timestamps are epoch seconds; values below 1e11 are treated as seconds.
 pub fn normalize_epoch_ms(raw: i64, unit_hint: Option<&str>) -> i64 {
-    if raw <= 0 {
-        return raw;
-    }
-    match unit_hint {
-        Some("seconds") if raw < 100_000_000_000 => raw.saturating_mul(1000),
-        Some("milliseconds") => raw,
-        _ => {
-            if raw < 100_000_000_000 {
-                raw.saturating_mul(1000)
-            } else {
-                raw
-            }
-        }
+    if raw <= 0 || unit_hint == Some("milliseconds") || raw >= 100_000_000_000 {
+        raw
+    } else {
+        raw.saturating_mul(1000)
     }
 }
 
@@ -782,18 +766,18 @@ pub fn ingest_kageha_notifications(
         };
         let dedupe = format!("notif:{}:{}:{}:{}:part:0", tenant.id, nid, channel_id, peer_id);
         let enqueued = enqueue_for_dest(
-            &tx,
-            tenant,
-            &dest,
-            None,
-            category,
-            &dedupe,
-            &body,
-            Some(due_at),
-            cfg.proactive_cap_per_hour,
-            nid,
-            notif_created_at,
-            now,
+            &tx, tenant, &dest,
+            ProactiveItem {
+                thread_id_override: None,
+                category,
+                dedupe_key: &dedupe,
+                body: &body,
+                source_due_at: Some(due_at),
+                proactive_cap_per_hour: cfg.proactive_cap_per_hour,
+                result_ref: nid,
+                notification_created_at: notif_created_at,
+                now_millis: now,
+            },
         )?;
         let (outbox_id, delivery_state) = match enqueued {
             Some(row) => (Some(row.id), row.delivery_state),

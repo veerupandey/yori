@@ -136,19 +136,9 @@ impl Config {
         let kageha_resource_dir = non_empty_env("KAGEHA_RESOURCE_DIR")
             .map(PathBuf::from)
             .or_else(|| kageha_bin.as_deref().and_then(discover_kageha_resources));
-        let mac_messages_local = env::var("YORI_MAC_MESSAGES")
-            .map(|v| matches!(v.as_str(), "1" | "true" | "yes"))
-            .unwrap_or(false);
+        let mac_messages_local = env_bool("YORI_MAC_MESSAGES");
         let mac_allowed_handle = non_empty_env("YORI_MAC_ALLOWED_HANDLE");
-        let channel_models = env::var("YORI_CHANNEL_MODELS")
-            .ok()
-            .map(|s| {
-                s.split(',')
-                    .map(|item| item.trim().to_string())
-                    .filter(|item| !item.is_empty())
-                    .collect()
-            })
-            .unwrap_or_default();
+        let channel_models = env_csv("YORI_CHANNEL_MODELS");
         let media_model = non_empty_env("YORI_MEDIA_MODEL");
         let autonomy = match env::var("YORI_AUTONOMY")
             .unwrap_or_else(|_| "full".into())
@@ -165,39 +155,18 @@ impl Config {
         let admin_token = non_empty_env("YORI_ADMIN_TOKEN");
 
         let linq = LinqConfig {
-            api_base: env::var("LINQ_API_BASE")
-                .unwrap_or_else(|_| "https://api.linqapp.com/api/partner/v3".into())
-                .trim_end_matches('/')
-                .to_string(),
+            api_base: env_url("LINQ_API_BASE", "https://api.linqapp.com/api/partner/v3"),
             api_token: non_empty_env("LINQ_API_TOKEN"),
             webhook_secret: non_empty_env("LINQ_WEBHOOK_SECRET"),
             from_number: non_empty_env("LINQ_FROM_NUMBER"),
-            allowed_senders: env::var("LINQ_ALLOWED_SENDERS")
-                .ok()
-                .map(|s| {
-                    s.split(',')
-                        .map(|v| v.trim().to_string())
-                        .filter(|v| !v.is_empty())
-                        .collect()
-                })
-                .unwrap_or_default(),
+            allowed_senders: env_csv("LINQ_ALLOWED_SENDERS"),
         };
 
         let telegram = TelegramConfig {
             bot_token: non_empty_env("TELEGRAM_BOT_TOKEN"),
             webhook_secret: non_empty_env("TELEGRAM_WEBHOOK_SECRET"),
-            allowed_chat_ids: env::var("TELEGRAM_ALLOWED_CHAT_IDS")
-                .ok()
-                .map(|s| {
-                    s.split(',')
-                        .map(|v| v.trim().to_string())
-                        .filter(|v| !v.is_empty())
-                        .collect()
-                })
-                .unwrap_or_default(),
-            poll: env::var("TELEGRAM_POLL")
-                .map(|v| matches!(v.as_str(), "1" | "true" | "yes"))
-                .unwrap_or(false),
+            allowed_chat_ids: env_csv("TELEGRAM_ALLOWED_CHAT_IDS"),
+            poll: env_bool("TELEGRAM_POLL"),
         };
 
         let twilio = TwilioConfig {
@@ -206,20 +175,12 @@ impl Config {
             sms_from: non_empty_env("TWILIO_SMS_FROM"),
             whatsapp_from: non_empty_env("TWILIO_WHATSAPP_FROM"),
             voice_from: non_empty_env("TWILIO_VOICE_FROM"),
-            api_base: env::var("TWILIO_API_BASE")
-                .unwrap_or_else(|_| "https://api.twilio.com".into())
-                .trim_end_matches('/')
-                .to_string(),
+            api_base: env_url("TWILIO_API_BASE", "https://api.twilio.com"),
         };
 
         let whatsapp_qr = WhatsappQrConfig {
-            enabled: env::var("YORI_WHATSAPP_QR_ENABLED")
-                .map(|v| matches!(v.as_str(), "1" | "true" | "yes"))
-                .unwrap_or(false),
-            sidecar_url: env::var("YORI_WHATSAPP_QR_URL")
-                .unwrap_or_else(|_| "http://127.0.0.1:4142".into())
-                .trim_end_matches('/')
-                .to_string(),
+            enabled: env_bool("YORI_WHATSAPP_QR_ENABLED"),
+            sidecar_url: env_url("YORI_WHATSAPP_QR_URL", "http://127.0.0.1:4142"),
             shared_secret: non_empty_env("YORI_WHATSAPP_QR_SECRET"),
         };
 
@@ -460,6 +421,24 @@ fn load_oauth_defaults() -> HashMap<String, OAuthAppDefault> {
         }
     }
     map
+}
+
+fn env_bool(key: &str) -> bool {
+    env::var(key).is_ok_and(|v| matches!(v.as_str(), "1" | "true" | "yes"))
+}
+
+fn env_csv(key: &str) -> Vec<String> {
+    env::var(key)
+        .ok()
+        .map(|s| s.split(',').map(str::trim).filter(|v| !v.is_empty()).map(str::to_string).collect())
+        .unwrap_or_default()
+}
+
+fn env_url(key: &str, default: &str) -> String {
+    env::var(key)
+        .unwrap_or_else(|_| default.into())
+        .trim_end_matches('/')
+        .to_string()
 }
 
 fn is_executable_file(path: &std::path::Path) -> bool {
