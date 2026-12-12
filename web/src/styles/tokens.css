@@ -1,0 +1,147 @@
+/* Yori Personal Desk — "Washi & Pine Atelier" Design Tokens */
+
+:root,
+[data-theme="light"] {
+  --bg-canvas: #f6f4ef;
+  --bg-rail: #efece5;
+  --bg-surface: #ffffff;
+  --bg-surface-hover: #faf9f6;
+  --bg-subtle: #f1eee7;
+  --bg-input: #f7f5f0;
+  --bg-overlay: rgba(25, 23, 21, 0.32);
+  --bg-glass: rgba(246, 244, 239, 0.84);
+
+  --ink-primary: #191715;
+  --ink-secondary: #5c574f;
+  --ink-tertiary: #8a847a;
+  --ink-inverse: #fbfaf7;
+
+  --border: rgba(25, 23, 21, 0.09);
+  --border-strong: rgba(25, 23, 21, 0.16);
+  --border-focus: rgba(31, 91, 76, 0.42);
+
+  --accent: #1f5b4c;
+  --accent-hover: #17473b;
+  --accent-soft: rgba(31, 91, 76, 0.1);
+  --accent-softer: rgba(31, 91, 76, 0.055);
+  --accent-ink: #ffffff;
+
+  --success: #1f6d4a;
+  --success-soft: rgba(31, 109, 74, 0.11);
+  --warn: #b45309;
+  --warn-soft: rgba(180, 83, 9, 0.12);
+  --danger: #b91c1c;
+  --danger-soft: rgba(185, 28, 28, 0.11);
+
+  --bubble-owner-bg: #1f5b4c;
+  --bubble-owner-ink: #ffffff;
+  --bubble-yori-bg: #ffffff;
+  --bubble-yori-border: rgba(25, 23, 21, 0.09);
+
+  --shadow-xs: 0 1px 2px rgba(25, 23, 21, 0.04);
+  --shadow-sm: 0 2px 8px rgba(25, 23, 21, 0.05), 0 1px 2px rgba(25, 23, 21, 0.04);
+  --shadow-md: 0 10px 30px rgba(25, 23, 21, 0.08), 0 2px 6px rgba(25, 23, 21, 0.04);
+  --shadow-drawer: -12px 0 40px rgba(25, 23, 21, 0.14);
+
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI", system-ui, sans-serif;
+  --font-editorial: "Iowan Old Style", "New York", Georgia, "Times New Roman", serif;
+  --font-mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  --radius-sm: 8px;
+  --radius-md: 12px;
+  --radius-lg: 16px;
+  --radius-xl: 20px;
+  --radius-pill: 999px;
+
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --rail-w: 248px;
+  --inspector-w: 332px;
+}
+
+@media (prefers-color-scheme: dark) {
+  [data-theme="system"] {
+    --bg-canvas: #11100f;
+    --bg-rail: #161513;
+    --bg-surface: #1c1a17;
+    --bg-surface-hover: #22201c;
+    --bg-subtle: #24211d;
+    --bg-input: #171513;
+    --bg-overlay: rgba(0, 0, 0, 0.58);
+    --bg-glass: rgba(17, 16, 15, 0.84);
+
+    --ink-primary: #f4f1ea;
+    --ink-secondary: #a8a298;
+    --ink-tertiary: #767067;
+    --ink-inverse: #11100f;
+
+    --border: rgba(244, 241, 234, 0.085);
+    --border-strong: rgba(244, 241, 234, 0.16);
+    --border-focus: rgba(79, 178, 151, 0.45);
+
+    --accent: #4fb297;
+    --accent-hover: #62c4a9;
+    --accent-soft: rgba(79, 178, 151, 0.14);
+    --accent-softer: rgba(79, 178, 151, 0.075);
+    --accent-ink: #0d1513;
+
+    --success: #52c391;
+    --success-soft: rgba(82, 195, 145, 0.14);
+    --warn: #f59e0b;
+    --warn-soft: rgba(245, 158, 11, 0.15);
+    --danger: #f87171;
+    --danger-soft: rgba(248, 113, 113, 0.15);
+
+    --bubble-owner-bg: #235346;
+    --bubble-owner-ink: #f4f1ea;
+    --bubble-yori-bg: #1c1a17;
+    --bubble-yori-border: rgba(244, 241, 234, 0.085);
+
+    --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.25);
+    --shadow-sm: 0 2px 10px rgba(0, 0, 0, 0.3);
+    --shadow-md: 0 14px 36px rgba(0, 0, 0, 0.45);
+    --shadow-drawer: -12px 0 44px rgba(0, 0, 0, 0.55);
+  }
+}
+
+[data-theme="dark"] {
+  --bg-canvas: #11100f;
+  --bg-rail: #161513;
+  --bg-surface: #1c1a17;
+  --bg-surface-hover: #22201c;
+  --bg-subtle: #24211d;
+  --bg-input: #171513;
+  --bg-overlay: rgba(0, 0, 0, 0.58);
+  --bg-glass: rgba(17, 16, 15, 0.84);
+
+  --ink-primary: #f4f1ea;
+  --ink-secondary: #a8a298;
+  --ink-tertiary: #767067;
+  --ink-inverse: #11100f;
+
+  --border: rgba(244, 241, 234, 0.085);
+  --border-strong: rgba(244, 241, 234, 0.16);
+  --border-focus: rgba(79, 178, 151, 0.45);
+
+  --accent: #4fb297;
+  --accent-hover: #62c4a9;
+  --accent-soft: rgba(79, 178, 151, 0.14);
+  --accent-softer: rgba(79, 178, 151, 0.075);
+  --accent-ink: #0d1513;
+
+  --success: #52c391;
+  --success-soft: rgba(82, 195, 145, 0.14);
+  --warn: #f59e0b;
+  --warn-soft: rgba(245, 158, 11, 0.15);
+  --danger: #f87171;
+  --danger-soft: rgba(248, 113, 113, 0.15);
+
+  --bubble-owner-bg: #235346;
+  --bubble-owner-ink: #f4f1ea;
+  --bubble-yori-bg: #1c1a17;
+  --bubble-yori-border: rgba(244, 241, 234, 0.085);
+
+  --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.25);
+  --shadow-sm: 0 2px 10px rgba(0, 0, 0, 0.3);
+  --shadow-md: 0 14px 36px rgba(0, 0, 0, 0.45);
+  --shadow-drawer: -12px 0 44px rgba(0, 0, 0, 0.55);
+}

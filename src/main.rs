@@ -829,7 +829,7 @@ mod integration_tests {
             .text()
             .await
             .unwrap();
-        assert!(desk_html.contains("Yori — Owner Desk"));
+        assert!(desk_html.contains("Yori — Personal Desk"));
 
         let _ = (Body::empty(), Request::builder(), StatusCode::OK);
     }

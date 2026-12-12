@@ -1,3 +1,6 @@
+export type NavSpace = "desk" | "schedule" | "files" | "connections" | "memory" | "settings";
+export type ThemeMode = "system" | "light" | "dark";
+
 export interface Thread {
   id: string;
   channel_id: string;
@@ -82,6 +85,15 @@ export interface MediaItem {
   size_bytes?: number;
 }
 
+export interface FileItem {
+  token: string;
+  filename: string;
+  mime_type: string;
+  size_bytes: number;
+  url?: string;
+  created_at?: number;
+}
+
 export interface DeskMessage {
   id: string;
   thread_id: string;
@@ -147,4 +159,61 @@ export async function api<T = any>(path: string, init?: RequestInit): Promise<T>
     throw new ApiError(data.error || `Request failed (${res.status})`, res.status, data);
   }
   return data as T;
+}
+
+export function copyText(text: string, label: string, onNotice: (msg: string) => void) {
+  navigator.clipboard?.writeText(text).then(
+    () => onNotice(`Copied ${label}.`),
+    () => onNotice(text)
+  );
+}
+
+export function channelLabel(channelId: string): string {
+  switch (channelId) {
+    case "linq":
+      return "iMessage";
+    case "mac_imessage":
+      return "Mac Messages";
+    case "desk":
+    case "web":
+      return "Desk";
+    case "telegram":
+      return "Telegram";
+    case "twilio_sms":
+      return "SMS";
+    case "twilio_voice":
+      return "Voice";
+    case "whatsapp_qr":
+      return "WhatsApp";
+    case "email":
+      return "Email";
+    default:
+      return channelId || "Desk";
+  }
+}
+
+export function friendlyDeliveryStatus(state: string): { label: string; tone: "ok" | "warn" | "danger" } {
+  switch (state) {
+    case "delivered":
+      return { label: "Delivered", tone: "ok" };
+    case "accepted":
+      return { label: "Sent", tone: "ok" };
+    case "held":
+      return { label: "Held (quiet hours / paused)", tone: "warn" };
+    case "queued":
+    case "sending":
+      return { label: "Sending", tone: "warn" };
+    case "unconfirmed":
+      return { label: "Unconfirmed", tone: "warn" };
+    default:
+      return { label: state || "Failed", tone: "danger" };
+  }
+}
+
+export function formatRelativeTime(tsMs: number): string {
+  const ms = tsMs > 1e11 ? tsMs : tsMs * 1000;
+  const diff = Date.now() - ms;
+  if (diff < 60_000) return "Just now";
+  if (diff < 3_600_000) return `${Math.floor(diff / 60_000)}m ago`;
+  return new Date(ms).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
 }
