@@ -189,6 +189,17 @@ pub async fn handle_inbound(
     }
 }
 
+fn reject_inbound(conn: &rusqlite::Connection, req_id: &str, reply: &str, now: i64) -> String {
+    let _ = conn.execute(
+        "UPDATE inbound_requests
+         SET admission_state='rejected', result_status='rejected', result_summary=?1,
+             lease_owner=NULL, lease_expires_at=0, updated_at=?2
+         WHERE id=?3",
+        rusqlite::params![reply, now, req_id],
+    );
+    reply.to_string()
+}
+
 pub async fn handle_durable_inbound(
     db: Db,
     cfg: Arc<Config>,
@@ -304,15 +315,12 @@ pub async fn handle_durable_inbound(
                     || msg.peer_id.starts_with('-')
                     || msg.peer_id.contains("@g.us");
                 if is_group {
-                    let reply = "Group conversations cannot control your personal assistant. Message me directly in a verified private chat.".to_string();
-                    let _ = conn.execute(
-                        "UPDATE inbound_requests
-                         SET admission_state='rejected', result_status='rejected', result_summary=?1,
-                             lease_owner=NULL, lease_expires_at=0, updated_at=?2
-                         WHERE id=?3",
-                        rusqlite::params![reply, now, req.id],
-                    );
-                    return Ok(reply);
+                    return Ok(reject_inbound(
+                        &conn,
+                        &req.id,
+                        "Group conversations cannot control your personal assistant. Message me directly in a verified private chat.",
+                        now,
+                    ));
                 }
                 if let Some(link) = db::find_active_verified_link(
                     &conn,
@@ -332,15 +340,12 @@ pub async fn handle_durable_inbound(
                     if !link.sender_id.is_empty()
                         && actual_sender.is_some_and(|s| !s.eq_ignore_ascii_case(&link.sender_id))
                     {
-                        let reply = "Sender identity does not match the verified owner for this conversation.".to_string();
-                        let _ = conn.execute(
-                            "UPDATE inbound_requests
-                             SET admission_state='rejected', result_status='rejected', result_summary=?1,
-                                 lease_owner=NULL, lease_expires_at=0, updated_at=?2
-                             WHERE id=?3",
-                            rusqlite::params![reply, now, req.id],
-                        );
-                        return Ok(reply);
+                        return Ok(reject_inbound(
+                            &conn,
+                            &req.id,
+                            "Sender identity does not match the verified owner for this conversation.",
+                            now,
+                        ));
                     }
                     // Pin `origin_link_id` & authoritative tenant onto the durable inbound request so
                     // in-flight turns NEVER transfer to a replacement link if this link is revoked mid-turn!
@@ -360,18 +365,11 @@ pub async fn handle_durable_inbound(
                     )
                     .unwrap_or(false);
                     let reply = if was_revoked {
-                        "This channel link was revoked or expired. Generate a fresh verification code in Owner Desk and reply `verify <code>` here to reconnect.".to_string()
+                        "This channel link was revoked or expired. Generate a fresh verification code in Owner Desk and reply `verify <code>` here to reconnect."
                     } else {
-                        "This channel is not verified yet. Generate a verification code in Owner Desk and reply `verify <code>` here to link it.".to_string()
+                        "This channel is not verified yet. Generate a verification code in Owner Desk and reply `verify <code>` here to link it."
                     };
-                    let _ = conn.execute(
-                        "UPDATE inbound_requests
-                         SET admission_state='rejected', result_status='rejected', result_summary=?1,
-                             lease_owner=NULL, lease_expires_at=0, updated_at=?2
-                         WHERE id=?3",
-                        rusqlite::params![reply, now, req.id],
-                    );
-                    return Ok(reply);
+                    return Ok(reject_inbound(&conn, &req.id, reply, now));
                 }
             }
         };
@@ -383,17 +381,11 @@ pub async fn handle_durable_inbound(
                 .ok_or_else(|| format!("Unknown tenant {effective_tenant_id}"))?
         };
         if tenant.status != "active" {
-            let reply = "This assistant environment is currently paused or torn down.".to_string();
+            let reply = "This assistant environment is currently paused or torn down.";
             if let Ok(conn) = db.lock() {
-                let _ = conn.execute(
-                    "UPDATE inbound_requests
-                     SET admission_state='rejected', result_status='rejected', result_summary=?1,
-                         lease_owner=NULL, lease_expires_at=0, updated_at=?2
-                     WHERE id=?3",
-                    rusqlite::params![reply, now, req.id],
-                );
+                return Ok(reject_inbound(&conn, &req.id, reply, now));
             }
-            return Ok(reply);
+            return Ok(reply.to_string());
         }
 
         let kageha = KagehaClient::new(&tenant.kageha_url, &tenant.kageha_token);
@@ -1359,18 +1351,6 @@ async fn choose_thread(
     Ok(RouteChoice::Existing(Box::new(candidates[0].clone())))
 }
 
-#[allow(dead_code)]
-pub fn enqueue_reply(
-    db: &Db,
-    cfg: &Config,
-    tenant: &Tenant,
-    msg: &InboundMessage,
-    thread_id: Option<&str>,
-    text: &str,
-) -> Result<(), String> {
-    enqueue_reply_deduped(db, cfg, tenant, msg, thread_id, None, text)
-}
-
 pub fn enqueue_reply_deduped(
     db: &Db,
     cfg: &Config,
@@ -1476,144 +1456,6 @@ fn enqueue_verify_reply_deduped(
     Ok(())
 }
 
-#[allow(dead_code)]
-pub fn looks_like_reminder_ask(text: &str) -> bool {
-    let lower = text.trim().to_lowercase();
-    lower.starts_with("remind me ")
-        || lower.starts_with("set a reminder ")
-        || lower.starts_with("set reminder ")
-        || lower.starts_with("ping me in ")
-}
-
-/// Fast deterministic parser for relative reminders like "remind me in 20 minutes to call Alex".
-#[allow(dead_code)]
-pub fn parse_relative_reminder(text: &str, now_millis: i64) -> Option<(String, i64)> {
-    let trimmed = text.trim();
-    let lower = trimmed.to_lowercase();
-    let rest_offset = [
-        "remind me in ",
-        "ping me in ",
-        "set a reminder in ",
-        "set reminder in ",
-    ]
-    .iter()
-    .find_map(|p| lower.starts_with(p).then_some(p.len()))?;
-    let rest = trimmed[rest_offset..].trim();
-    let mut parts = rest.split_whitespace();
-    let qty_raw = parts.next()?;
-    let (qty, unit, consumed_tokens) = if let Some(num) = qty_raw.strip_suffix('m') {
-        (num.parse::<i64>().ok()?, "m", 1)
-    } else if let Some(num) = qty_raw.strip_suffix('h') {
-        (num.parse::<i64>().ok()?, "h", 1)
-    } else if let Some(num) = qty_raw.strip_suffix('d') {
-        (num.parse::<i64>().ok()?, "d", 1)
-    } else {
-        let num = qty_raw.parse::<i64>().ok()?;
-        let u = parts.next()?;
-        (num, u, 2)
-    };
-    if qty <= 0 || qty > 365 * 24 {
-        return None;
-    }
-    let unit_ms: i64 = match unit
-        .to_lowercase()
-        .trim_end_matches(|c: char| !c.is_ascii_alphabetic())
-    {
-        "m" | "min" | "mins" | "minute" | "minutes" => 60_000,
-        "h" | "hr" | "hrs" | "hour" | "hours" => 3_600_000,
-        "d" | "day" | "days" => 86_400_000,
-        _ => return None,
-    };
-    let remaining: Vec<&str> = rest.split_whitespace().skip(consumed_tokens).collect();
-    let mut title = remaining.join(" ");
-    for lead in ["to ", "about ", "that ", "- ", ": "] {
-        if title.to_lowercase().starts_with(lead) {
-            title = title[lead.len()..].trim().to_string();
-            break;
-        }
-    }
-    if title.is_empty() {
-        return None;
-    }
-    Some((title, now_millis + qty * unit_ms))
-}
-
-#[allow(dead_code)]
-async fn try_schedule_nl_reminder(
-    db: &Db,
-    cfg: &Config,
-    tenant: &Tenant,
-    kageha: &KagehaClient,
-    msg: &InboundMessage,
-) -> Result<Option<String>, String> {
-    let now = db::now_ms();
-    let parsed = if let Some(rel) = parse_relative_reminder(&msg.text, now) {
-        Some(rel)
-    } else {
-        let schema = json!({
-            "type": "object",
-            "properties": {
-                "is_reminder": { "type": "boolean" },
-                "title": { "type": ["string", "null"] },
-                "due_iso": { "type": ["string", "null"] }
-            },
-            "required": ["is_reminder"],
-            "additionalProperties": false
-        });
-        let instructions = "Extract a one-time reminder from the owner's message. Compute `due_iso` as an exact RFC3339 timestamp with offset or Z using the owner's timezone and current_local_time. Set is_reminder=false if no specific time can be determined.";
-        let input = json!({
-            "message": msg.text,
-            "timezone": tenant.timezone,
-            "current_local_time": format_local_time(now, &tenant.timezone),
-            "current_utc_ms": now,
-        });
-        match kageha
-            .decide(
-                "remind",
-                instructions,
-                input,
-                schema,
-                &cfg.channel_models,
-                4000,
-            )
-            .await
-        {
-            Ok(resp) if resp.is_ok() => resp.value.and_then(|v| {
-                if v["is_reminder"] != true {
-                    return None;
-                }
-                let title = v["title"].as_str()?.trim().to_string();
-                let due_iso = v["due_iso"].as_str()?.trim();
-                let ts = due_iso.parse::<jiff::Timestamp>().ok()?;
-                if title.is_empty() || ts.as_millisecond() <= now - 60_000 {
-                    return None;
-                }
-                Some((title, ts.as_millisecond()))
-            }),
-            _ => None,
-        }
-    };
-
-    let Some((title, due_at)) = parsed else {
-        return Ok(None);
-    };
-    let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
-    proactive::create_reminder(
-        &conn,
-        &tenant.id,
-        &msg.channel_id,
-        &msg.peer_id,
-        None,
-        &title,
-        due_at,
-    )
-    .map_err(|e| e.to_string())?;
-    Ok(Some(format!(
-        "Reminder set: \"{title}\" for {}.",
-        format_local_time(due_at, &tenant.timezone)
-    )))
-}
-
 pub fn summarize_title(text: &str) -> String {
     let cleaned: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let title: String = cleaned.chars().take(48).collect();
@@ -1674,27 +1516,5 @@ mod tests {
             Some(ControlCommand::Approve(None))
         );
         assert_eq!(parse_control("book dinner at 7pm"), None);
-    }
-
-    #[test]
-    fn parses_relative_nl_reminders() {
-        let now = 1_700_000_000_000i64;
-        assert_eq!(
-            parse_relative_reminder("remind me in 20m to call Alex", now),
-            Some(("call Alex".into(), now + 20 * 60_000))
-        );
-        assert_eq!(
-            parse_relative_reminder("Remind me in 2 hours about flight check-in", now),
-            Some(("flight check-in".into(), now + 2 * 3_600_000))
-        );
-        assert_eq!(
-            parse_relative_reminder("ping me in 1 day to pay rent", now),
-            Some(("pay rent".into(), now + 86_400_000))
-        );
-        assert_eq!(
-            parse_relative_reminder("remind me in 0m to nothing", now),
-            None
-        );
-        assert_eq!(parse_relative_reminder("remind me in 20m", now), None);
     }
 }

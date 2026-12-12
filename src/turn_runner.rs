@@ -31,38 +31,6 @@ fn is_otp_like(text: &str) -> bool {
     (4..=8).contains(&trimmed.len()) && trimmed.bytes().all(|b| b.is_ascii_digit())
 }
 
-#[allow(dead_code)]
-pub async fn run_turn(
-    db: Db,
-    cfg: Arc<Config>,
-    tenant: Tenant,
-    kageha: KagehaClient,
-    thread: ThreadRow,
-    prompt: String,
-    media: Vec<Value>,
-) -> Result<String, String> {
-    let req = {
-        let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
-        match db::record_inbound_request(
-            &conn,
-            &tenant.id,
-            &thread.channel_id,
-            "",
-            &thread.peer_id,
-            None,
-            &prompt,
-            &media,
-            None,
-            db::now_ms(),
-        )
-        .map_err(|e| e.to_string())?
-        {
-            db::IntakeOutcome::Created(r) | db::IntakeOutcome::Duplicate(r) => r,
-        }
-    };
-    run_durable_turn(db, cfg, tenant, kageha, thread, req, prompt, media).await
-}
-
 #[allow(clippy::too_many_arguments)]
 pub async fn run_durable_turn(
     db: Db,
@@ -1456,6 +1424,46 @@ fn honest_empty_result_message(result_status: &str) -> &'static str {
     }
 }
 
+/// Resolves the initiating request's channel, provider account, peer, and pinned `origin_link_id`.
+fn resolve_reply_origin(
+    conn: &rusqlite::Connection,
+    thread: &ThreadRow,
+    lease: Option<&RequestLease>,
+) -> (String, String, String, Option<String>) {
+    lease
+        .and_then(|l| db::get_inbound_request(conn, &l.request_id).ok().flatten())
+        .map(|r| (r.channel_id, r.provider_account, r.peer_id, r.origin_link_id))
+        .unwrap_or_else(|| (thread.channel_id.clone(), String::new(), thread.peer_id.clone(), None))
+}
+
+/// Preserves exact `origin_link_id` from intake so a replacement link NEVER inherits in-flight results.
+/// Returns `(destination_link_id, link_revoked_in_flight)`.
+fn resolve_in_flight_dest_link(
+    conn: &rusqlite::Connection,
+    tenant_id: &str,
+    channel_id: &str,
+    provider_account: &str,
+    peer_id: &str,
+    origin_link_id: Option<&str>,
+    now: i64,
+) -> (Option<String>, bool) {
+    if channel_id == "desk" {
+        return (None, false);
+    }
+    if let Some(orig_id) = origin_link_id {
+        let still_active = db::is_verified_link_active_by_id(conn, tenant_id, orig_id, now)
+            .unwrap_or(false);
+        return (Some(orig_id.to_string()), !still_active);
+    }
+    let active = db::find_active_verified_link(conn, channel_id, provider_account, peer_id, now)
+        .ok()
+        .flatten()
+        .filter(|l| l.tenant_id == tenant_id)
+        .map(|l| l.id);
+    let revoked = active.is_none();
+    (active, revoked)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_waiting(
     db: &Db,
@@ -1480,35 +1488,19 @@ fn emit_waiting(
     };
     let clean_body = renderer::normalize_phone_text(body);
     let mut conn = db.lock().map_err(|_| "db poisoned".to_string())?;
-    let (reply_channel_id, reply_provider_account, reply_peer_id, origin_link_id) = lease
-        .and_then(|l| db::get_inbound_request(&conn, &l.request_id).ok().flatten())
-        .map(|r| (r.channel_id, r.provider_account, r.peer_id, r.origin_link_id))
-        .unwrap_or_else(|| (thread.channel_id.clone(), String::new(), thread.peer_id.clone(), None));
+    let (reply_channel_id, reply_provider_account, reply_peer_id, origin_link_id) =
+        resolve_reply_origin(&conn, thread, lease);
     let tx = conn.transaction().map_err(|e| e.to_string())?;
     let now = db::now_ms();
-    // Preserve the exact `origin_link_id` from when the request was authenticated — NEVER re-resolve
-    // to a replacement link mid-flight! If the original link was revoked, hold the result.
-    let (dest_link_id, link_revoked_in_flight) = if reply_channel_id == "desk" {
-        (None, false)
-    } else if let Some(ref orig_id) = origin_link_id {
-        let still_active = db::is_verified_link_active_by_id(&tx, &tenant.id, orig_id, now)
-            .unwrap_or(false);
-        (Some(orig_id.clone()), !still_active)
-    } else {
-        let active = db::find_active_verified_link(
-            &tx,
-            &reply_channel_id,
-            &reply_provider_account,
-            &reply_peer_id,
-            now,
-        )
-        .ok()
-        .flatten()
-        .filter(|l| l.tenant_id == tenant.id)
-        .map(|l| l.id);
-        let revoked = active.is_none();
-        (active, revoked)
-    };
+    let (dest_link_id, link_revoked_in_flight) = resolve_in_flight_dest_link(
+        &tx,
+        &tenant.id,
+        &reply_channel_id,
+        &reply_provider_account,
+        &reply_peer_id,
+        origin_link_id.as_deref(),
+        now,
+    );
     if let Some(l) = lease {
         let updated = tx
             .execute(
@@ -1625,10 +1617,7 @@ async fn finish_turn(
     // Reply ALWAYS routes back to the initiating request's channel, peer & EXACT authenticated origin_link_id.
     let (reply_channel_id, reply_provider_account, reply_peer_id, origin_link_id) = {
         let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
-        lease
-            .and_then(|l| db::get_inbound_request(&conn, &l.request_id).ok().flatten())
-            .map(|r| (r.channel_id, r.provider_account, r.peer_id, r.origin_link_id))
-            .unwrap_or_else(|| (thread.channel_id.clone(), String::new(), thread.peer_id.clone(), None))
+        resolve_reply_origin(&conn, thread, lease)
     };
 
     let public_url = db::effective_public_url(tenant, &cfg.public_url);
@@ -1721,75 +1710,55 @@ async fn finish_turn(
     .map_err(|e| e.to_string())?;
 
     let result_ref = lease.map(|l| l.request_id.as_str());
-    // Preserve exact `origin_link_id` from intake so a replacement link NEVER inherits in-flight results!
-    let (dest_link_id, link_revoked_in_flight) = if reply_channel_id == "desk" {
-        (None, false)
-    } else if let Some(ref orig_id) = origin_link_id {
-        let still_active = db::is_verified_link_active_by_id(&tx, &tenant.id, orig_id, now)
-            .unwrap_or(false);
-        (Some(orig_id.clone()), !still_active)
-    } else {
-        let active = db::find_active_verified_link(
-            &tx,
-            &reply_channel_id,
-            &reply_provider_account,
-            &reply_peer_id,
-            now,
-        )
-        .ok()
-        .flatten()
-        .filter(|l| l.tenant_id == tenant.id)
-        .map(|l| l.id);
-        let revoked = active.is_none();
-        (active, revoked)
-    };
-    let enqueue_part = |tx: &rusqlite::Transaction<'_>,
-                        req: &OutboundRequest<'_>,
-                        meta: &DeliveryMeta<'_>|
-     -> Result<(), String> {
-        if link_revoked_in_flight {
-            outbound_gate::enqueue_held(tx, req, meta, "origin_link_revoked_in_flight", now)
-                .map(|_| ())
-                .map_err(|e| e.to_string())
-        } else {
-            outbound_gate::enqueue_gated_with_meta(tx, req, meta, now)
-                .map(|_| ())
-                .map_err(|e| e.to_string())
-        }
-    };
+    let (dest_link_id, link_revoked_in_flight) = resolve_in_flight_dest_link(
+        &tx,
+        &tenant.id,
+        &reply_channel_id,
+        &reply_provider_account,
+        &reply_peer_id,
+        origin_link_id.as_deref(),
+        now,
+    );
     let mut part_idx: i64 = 0;
+    let mut push_part = |body: &str, media: &[Value]| -> Result<(), String> {
+        let dedupe_key = result_ref.map(|r| {
+            format!(
+                "res:{}:{}:{}:{}:part:{}",
+                tenant.id, r, reply_channel_id, reply_peer_id, part_idx
+            )
+        });
+        let req = OutboundRequest {
+            tenant,
+            channel_id: &reply_channel_id,
+            peer_id: &reply_peer_id,
+            thread_id: Some(&thread.id),
+            category: MessageCategory::Reply,
+            dedupe_key: dedupe_key.as_deref(),
+            body,
+            media,
+            source_due_at: None,
+            proactive_cap_per_hour: cfg.proactive_cap_per_hour,
+        };
+        let meta = DeliveryMeta {
+            result_ref,
+            part_index: part_idx,
+            notification_created_at: None,
+            destination_link_id: dest_link_id.as_deref(),
+            provider_account: &reply_provider_account,
+        };
+        part_idx += 1;
+        if link_revoked_in_flight {
+            outbound_gate::enqueue_held(&tx, &req, &meta, "origin_link_revoked_in_flight", now)
+        } else {
+            outbound_gate::enqueue_gated_with_meta(&tx, &req, &meta, now)
+        }
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+    };
 
     if rendered.chunks.is_empty() && !outbound_media.is_empty() {
         for media_item in &outbound_media {
-            let dedupe_key = result_ref.map(|r| {
-                format!(
-                    "res:{}:{}:{}:{}:part:{}",
-                    tenant.id, r, reply_channel_id, reply_peer_id, part_idx
-                )
-            });
-            enqueue_part(
-                &tx,
-                &OutboundRequest {
-                    tenant,
-                    channel_id: &reply_channel_id,
-                    peer_id: &reply_peer_id,
-                    thread_id: Some(&thread.id),
-                    category: MessageCategory::Reply,
-                    dedupe_key: dedupe_key.as_deref(),
-                    body: "",
-                    media: std::slice::from_ref(media_item),
-                    source_due_at: None,
-                    proactive_cap_per_hour: cfg.proactive_cap_per_hour,
-                },
-                &DeliveryMeta {
-                    result_ref,
-                    part_index: part_idx,
-                    notification_created_at: None,
-                    destination_link_id: dest_link_id.as_deref(),
-                    provider_account: &reply_provider_account,
-                },
-            )?;
-            part_idx += 1;
+            push_part("", std::slice::from_ref(media_item))?;
         }
     } else {
         // Channels where text and media are separate provider API calls (Telegram, AppleScript, WhatsApp QR)
@@ -1806,68 +1775,12 @@ async fn finish_turn(
                 } else {
                     &[]
                 };
-            let dedupe_key = result_ref.map(|r| {
-                format!(
-                    "res:{}:{}:{}:{}:part:{}",
-                    tenant.id, r, reply_channel_id, reply_peer_id, part_idx
-                )
-            });
-            enqueue_part(
-                &tx,
-                &OutboundRequest {
-                    tenant,
-                    channel_id: &reply_channel_id,
-                    peer_id: &reply_peer_id,
-                    thread_id: Some(&thread.id),
-                    category: MessageCategory::Reply,
-                    dedupe_key: dedupe_key.as_deref(),
-                    body: chunk,
-                    media: chunk_media,
-                    source_due_at: None,
-                    proactive_cap_per_hour: cfg.proactive_cap_per_hour,
-                },
-                &DeliveryMeta {
-                    result_ref,
-                    part_index: part_idx,
-                    notification_created_at: None,
-                    destination_link_id: dest_link_id.as_deref(),
-                    provider_account: &reply_provider_account,
-                },
-            )?;
-            part_idx += 1;
+            push_part(chunk, chunk_media)?;
         }
         // Enqueue remaining media files as independent parts so each provider operation has its own receipt & retry.
         if !single_media_attached_to_last && !outbound_media.is_empty() {
             for media_item in &outbound_media {
-                let dedupe_key = result_ref.map(|r| {
-                    format!(
-                        "res:{}:{}:{}:{}:part:{}",
-                        tenant.id, r, reply_channel_id, reply_peer_id, part_idx
-                    )
-                });
-                enqueue_part(
-                    &tx,
-                    &OutboundRequest {
-                        tenant,
-                        channel_id: &reply_channel_id,
-                        peer_id: &reply_peer_id,
-                        thread_id: Some(&thread.id),
-                        category: MessageCategory::Reply,
-                        dedupe_key: dedupe_key.as_deref(),
-                        body: "",
-                        media: std::slice::from_ref(media_item),
-                        source_due_at: None,
-                        proactive_cap_per_hour: cfg.proactive_cap_per_hour,
-                    },
-                    &DeliveryMeta {
-                        result_ref,
-                        part_index: part_idx,
-                        notification_created_at: None,
-                        destination_link_id: dest_link_id.as_deref(),
-                        provider_account: &reply_provider_account,
-                    },
-                )?;
-                part_idx += 1;
+                push_part("", std::slice::from_ref(media_item))?;
             }
         }
     }

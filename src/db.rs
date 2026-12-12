@@ -802,74 +802,55 @@ pub fn ensure_default_tenant(
     get_tenant(conn, DEFAULT_TENANT).map(|t| t.expect("inserted default tenant"))
 }
 
+const TENANT_COLS: &str = "id, slug, kageha_url, kageha_token, timezone, quiet_start, quiet_end, digest_hour, public_url, autonomy, created_at, status, assigned_email";
+
+fn map_tenant(r: &rusqlite::Row<'_>) -> rusqlite::Result<Tenant> {
+    Ok(Tenant {
+        id: r.get(0)?,
+        slug: r.get(1)?,
+        kageha_url: r.get(2)?,
+        kageha_token: r.get(3)?,
+        timezone: r.get(4)?,
+        quiet_start: r.get::<_, i64>(5)? as u8,
+        quiet_end: r.get::<_, i64>(6)? as u8,
+        digest_hour: r.get::<_, Option<i64>>(7)?.map(|h| h as u8),
+        public_url: r.get(8)?,
+        autonomy: r
+            .get::<_, Option<String>>(9)?
+            .unwrap_or_else(|| "full".into()),
+        created_at: r.get(10)?,
+        status: r
+            .get::<_, Option<String>>(11)?
+            .unwrap_or_else(|| "active".into()),
+        assigned_email: r.get(12).ok().flatten(),
+    })
+}
+
 pub fn get_tenant(conn: &Connection, id: &str) -> rusqlite::Result<Option<Tenant>> {
     conn.query_row(
-        "SELECT id, slug, kageha_url, kageha_token, timezone, quiet_start, quiet_end, digest_hour, public_url, autonomy, created_at, status, assigned_email
-         FROM tenants WHERE id=?1",
+        &format!("SELECT {TENANT_COLS} FROM tenants WHERE id=?1"),
         [id],
-        |r| {
-            Ok(Tenant {
-                id: r.get(0)?,
-                slug: r.get(1)?,
-                kageha_url: r.get(2)?,
-                kageha_token: r.get(3)?,
-                timezone: r.get(4)?,
-                quiet_start: r.get::<_, i64>(5)? as u8,
-                quiet_end: r.get::<_, i64>(6)? as u8,
-                digest_hour: r.get::<_, Option<i64>>(7)?.map(|h| h as u8),
-                public_url: r.get(8)?,
-                autonomy: r.get::<_, Option<String>>(9)?.unwrap_or_else(|| "full".into()),
-                created_at: r.get(10)?,
-                status: r.get::<_, Option<String>>(11)?.unwrap_or_else(|| "active".into()),
-                assigned_email: r.get(12).ok().flatten(),
-            })
-        },
+        map_tenant,
     )
     .optional()
 }
 
 pub fn get_tenant_by_email(conn: &Connection, email: &str) -> rusqlite::Result<Option<Tenant>> {
     let clean = email.trim().to_ascii_lowercase();
-    let tid: Option<String> = conn
-        .query_row(
-            "SELECT id FROM tenants WHERE LOWER(assigned_email)=?1 LIMIT 1",
-            [clean],
-            |r| r.get(0),
-        )
-        .optional()?;
-    match tid {
-        Some(id) => get_tenant(conn, &id),
-        None => Ok(None),
-    }
+    conn.query_row(
+        &format!("SELECT {TENANT_COLS} FROM tenants WHERE LOWER(assigned_email)=?1 LIMIT 1"),
+        [clean],
+        map_tenant,
+    )
+    .optional()
 }
 
 pub fn list_tenants(conn: &Connection) -> rusqlite::Result<Vec<Tenant>> {
-    let mut stmt = conn.prepare(
-        "SELECT id, slug, kageha_url, kageha_token, timezone, quiet_start, quiet_end, digest_hour, public_url, autonomy, created_at, status, assigned_email
-         FROM tenants ORDER BY created_at ASC",
-    )?;
-    let rows = stmt.query_map([], |r| {
-        Ok(Tenant {
-            id: r.get(0)?,
-            slug: r.get(1)?,
-            kageha_url: r.get(2)?,
-            kageha_token: r.get(3)?,
-            timezone: r.get(4)?,
-            quiet_start: r.get::<_, i64>(5)? as u8,
-            quiet_end: r.get::<_, i64>(6)? as u8,
-            digest_hour: r.get::<_, Option<i64>>(7)?.map(|h| h as u8),
-            public_url: r.get(8)?,
-            autonomy: r
-                .get::<_, Option<String>>(9)?
-                .unwrap_or_else(|| "full".into()),
-            created_at: r.get(10)?,
-            status: r
-                .get::<_, Option<String>>(11)?
-                .unwrap_or_else(|| "active".into()),
-            assigned_email: r.get(12).ok().flatten(),
-        })
-    })?;
-    rows.collect()
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {TENANT_COLS} FROM tenants ORDER BY created_at ASC"
+    ))?;
+    let rows = stmt.query_map([], map_tenant)?.collect();
+    rows
 }
 
 pub fn set_tenant_status(conn: &Connection, tenant_id: &str, status: &str) -> rusqlite::Result<bool> {
@@ -1114,29 +1095,6 @@ pub fn resolve_pending_linq_sender(
     saved["pending_senders"] = json!(pending);
     upsert_channel_config(conn, tenant_id, "linq", &saved)?;
     Ok(allowed)
-}
-
-#[allow(dead_code)]
-pub fn list_threads_for_peer(
-    conn: &Connection,
-    tenant_id: &str,
-    channel_id: &str,
-    peer_id: &str,
-    limit: usize,
-) -> rusqlite::Result<Vec<ThreadRow>> {
-    let mut stmt = conn.prepare(
-        "SELECT id, tenant_id, channel_id, peer_id, kageha_session_id, title, state, waiting_for,
-                last_turn_id, last_event_seq, pending_rest, updated_at
-         FROM threads
-         WHERE tenant_id=?1 AND channel_id=?2 AND peer_id=?3
-         ORDER BY updated_at DESC
-         LIMIT ?4",
-    )?;
-    let rows = stmt.query_map(
-        params![tenant_id, channel_id, peer_id, limit as i64],
-        map_thread,
-    )?;
-    rows.collect()
 }
 
 pub fn list_threads_for_tenant(
@@ -1517,23 +1475,6 @@ pub fn get_inbound_request(
     .optional()
 }
 
-#[allow(dead_code)]
-pub fn get_inbound_request_by_client_id(
-    conn: &Connection,
-    tenant_id: &str,
-    client_request_id: &str,
-) -> rusqlite::Result<Option<InboundRequestRow>> {
-    conn.query_row(
-        &format!(
-            "SELECT {INBOUND_REQUEST_COLS} FROM inbound_requests
-             WHERE tenant_id=?1 AND client_request_id=?2"
-        ),
-        params![tenant_id, client_request_id],
-        map_inbound_request,
-    )
-    .optional()
-}
-
 pub fn claim_inbound_request_lease(
     conn: &Connection,
     id: &str,
@@ -1687,7 +1628,6 @@ pub fn upsert_pending_decision(
     Ok(id)
 }
 
-#[allow(dead_code)]
 pub fn list_pending_decisions(
     conn: &Connection,
     tenant_id: &str,
@@ -1724,49 +1664,31 @@ pub fn list_pending_decisions_for_peer(
         })
     };
     if channel_id == "desk" {
-        let mut sql = String::from(
+        let mut stmt = conn.prepare(
             "SELECT id, tenant_id, request_id, thread_id, kageha_session_id, turn_id,
                     kind, decision_id, detail, status, expires_at, created_at, updated_at
              FROM pending_decisions
-             WHERE tenant_id=?1 AND status='pending'",
-        );
-        if kind_filter.is_some() {
-            sql.push_str(" AND kind=?2");
-        }
-        sql.push_str(" ORDER BY updated_at DESC");
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = match kind_filter {
-            Some(k) => stmt
-                .query_map(params![tenant_id, k], map_row)?
-                .collect::<rusqlite::Result<Vec<_>>>()?,
-            None => stmt
-                .query_map([tenant_id], map_row)?
-                .collect::<rusqlite::Result<Vec<_>>>()?,
-        };
-        return Ok(rows);
+             WHERE tenant_id=?1 AND status='pending' AND (?2 IS NULL OR kind=?2)
+             ORDER BY updated_at DESC",
+        )?;
+        return stmt
+            .query_map(params![tenant_id, kind_filter], map_row)?
+            .collect();
     }
 
-    let mut sql = String::from(
+    let mut stmt = conn.prepare(
         "SELECT pd.id, pd.tenant_id, pd.request_id, pd.thread_id, pd.kageha_session_id, pd.turn_id,
                 pd.kind, pd.decision_id, pd.detail, pd.status, pd.expires_at, pd.created_at, pd.updated_at
          FROM pending_decisions pd
          JOIN threads t ON t.id = pd.thread_id
-         WHERE pd.tenant_id=?1 AND pd.status='pending' AND t.channel_id=?2 AND t.peer_id=?3",
-    );
-    if kind_filter.is_some() {
-        sql.push_str(" AND pd.kind=?4");
-    }
-    sql.push_str(" ORDER BY pd.updated_at DESC");
-    let mut stmt = conn.prepare(&sql)?;
-    let rows = match kind_filter {
-        Some(k) => stmt
-            .query_map(params![tenant_id, channel_id, peer_id, k], map_row)?
-            .collect::<rusqlite::Result<Vec<_>>>()?,
-        None => stmt
-            .query_map(params![tenant_id, channel_id, peer_id], map_row)?
-            .collect::<rusqlite::Result<Vec<_>>>()?,
-    };
-    Ok(rows)
+         WHERE pd.tenant_id=?1 AND pd.status='pending' AND t.channel_id=?2 AND t.peer_id=?3
+           AND (?4 IS NULL OR pd.kind=?4)
+         ORDER BY pd.updated_at DESC",
+    )?;
+    let rows = stmt
+        .query_map(params![tenant_id, channel_id, peer_id, kind_filter], map_row)?
+        .collect();
+    rows
 }
 
 pub fn resolve_pending_decision(

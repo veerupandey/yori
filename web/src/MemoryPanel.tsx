@@ -30,6 +30,23 @@ export function MemoryPanel({
   const [skillVersions, setSkillVersions] = useState<Record<string, any[]>>({});
   const [busy, setBusy] = useState<string | null>(null);
 
+  async function runBusy(key: string, fn: () => Promise<void>) {
+    setBusy(key);
+    onError("");
+    try {
+      await fn();
+    } catch (err: any) {
+      onError(err.message);
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  function updateField<K extends keyof OwnerProfile>(key: K, value: OwnerProfile[K]) {
+    dirtyProfile.current = true;
+    setProfile({ ...profile, [key]: value });
+  }
+
   async function saveProfile(e: React.FormEvent) {
     e.preventDefault();
     setBusy("profile");
@@ -38,10 +55,7 @@ export function MemoryPanel({
     try {
       const res = await api<any>("/api/desk/profile", {
         method: "PUT",
-        body: JSON.stringify({
-          ...profile,
-          expected_revision: profile.revision ?? 0,
-        }),
+        body: JSON.stringify({ ...profile, expected_revision: profile.revision ?? 0 }),
       });
       dirtyProfile.current = false;
       if (res?.profile) setProfile(res.profile);
@@ -53,66 +67,45 @@ export function MemoryPanel({
           current_revision: err.data.current_revision,
           current_profile: err.data.current_profile || {},
         });
-        onError(err.message);
-      } else {
-        onError(err.message);
       }
-    } finally {
-      setBusy(null);
-    }
-  }
-
-  async function clearProfile() {
-    if (!window.confirm("Clear all remembered owner facts?")) return;
-    setBusy("clear-profile");
-    try {
-      await api("/api/desk/profile", { method: "DELETE" });
-      dirtyProfile.current = false;
-      setProfile({});
-      setConflict(null);
-      onNotice("Owner memory cleared.");
-    } catch (err: any) {
       onError(err.message);
     } finally {
       setBusy(null);
     }
   }
 
-  async function revokeGrant(id: string) {
-    setBusy(`revoke:${id}`);
-    try {
+  function clearProfile() {
+    if (!window.confirm("Clear all remembered owner facts?")) return;
+    void runBusy("clear-profile", async () => {
+      await api("/api/desk/profile", { method: "DELETE" });
+      dirtyProfile.current = false;
+      setProfile({});
+      setConflict(null);
+      onNotice("Owner memory cleared.");
+    });
+  }
+
+  const revokeGrant = (id: string) =>
+    runBusy(`revoke:${id}`, async () => {
       await api(`/api/desk/kageha/grants/${encodeURIComponent(id)}/revoke`, {
         method: "POST",
         body: JSON.stringify({}),
       });
       onNotice("Standing rule revoked immediately.");
       await onUpdated();
-    } catch (err: any) {
-      onError(err.message);
-    } finally {
-      setBusy(null);
-    }
-  }
+    });
 
-  async function loadSkillVersions(name: string) {
-    setBusy(`ver:${name}`);
-    try {
+  const loadSkillVersions = (name: string) =>
+    runBusy(`ver:${name}`, async () => {
       const res = await api<{ versions: any[] }>("/api/desk/kageha/extensions/skills", {
         method: "POST",
         body: JSON.stringify({ action: "versions", name }),
       });
       setSkillVersions((prev) => ({ ...prev, [name]: res.versions || [] }));
-    } catch (err: any) {
-      onError(err.message);
-    } finally {
-      setBusy(null);
-    }
-  }
+    });
 
-  async function mutateSkill(name: string, action: "disable" | "enable" | "restore_version", expectedRevision: number, targetRevision?: number) {
-    setBusy(`skill:${name}:${action}`);
-    onError("");
-    try {
+  const mutateSkill = (name: string, action: "disable" | "enable" | "restore_version", expectedRevision: number, targetRevision?: number) =>
+    runBusy(`skill:${name}:${action}`, async () => {
       await api("/api/desk/kageha/extensions/skills", {
         method: "POST",
         body: JSON.stringify({
@@ -129,12 +122,7 @@ export function MemoryPanel({
       );
       await onUpdated();
       await loadSkillVersions(name);
-    } catch (err: any) {
-      onError(err.message);
-    } finally {
-      setBusy(null);
-    }
-  }
+    });
 
   const activeGrants = grants.filter((g) => g.status === "active");
 
@@ -171,48 +159,22 @@ export function MemoryPanel({
         <form onSubmit={saveProfile}>
           <div className="field">
             <label htmlFor="prof-name">Name</label>
-            <input
-              id="prof-name"
-              value={profile.name || ""}
-              onChange={(e) => {
-                dirtyProfile.current = true;
-                setProfile({ ...profile, name: e.target.value });
-              }}
-            />
+            <input id="prof-name" value={profile.name || ""} onChange={(e) => updateField("name", e.target.value)} />
           </div>
           <div className="field">
             <label htmlFor="prof-tz">Home Timezone</label>
-            <input
-              id="prof-tz"
-              value={profile.timezone || ""}
-              onChange={(e) => {
-                dirtyProfile.current = true;
-                setProfile({ ...profile, timezone: e.target.value });
-              }}
-              placeholder="America/Toronto"
-            />
+            <input id="prof-tz" value={profile.timezone || ""} onChange={(e) => updateField("timezone", e.target.value)} placeholder="America/Toronto" />
           </div>
           <div className="field">
             <label htmlFor="prof-comm">Communication Style</label>
-            <input
-              id="prof-comm"
-              value={profile.communication || ""}
-              onChange={(e) => {
-                dirtyProfile.current = true;
-                setProfile({ ...profile, communication: e.target.value });
-              }}
-              placeholder="Concise, direct, no filler"
-            />
+            <input id="prof-comm" value={profile.communication || ""} onChange={(e) => updateField("communication", e.target.value)} placeholder="Concise, direct, no filler" />
           </div>
           <div className="field">
             <label htmlFor="prof-notes">Durable Preferences &amp; Private Context</label>
             <textarea
               id="prof-notes"
               value={profile.notes || ""}
-              onChange={(e) => {
-                dirtyProfile.current = true;
-                setProfile({ ...profile, notes: e.target.value });
-              }}
+              onChange={(e) => updateField("notes", e.target.value)}
               placeholder="Preferences, frequent contacts, private schedule details (automatically protected from external disclosure)…"
             />
           </div>

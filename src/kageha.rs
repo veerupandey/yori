@@ -498,36 +498,6 @@ impl KagehaClient {
         SavedTurnOutcome::Unavailable(format!("saved turn HTTP {status}"))
     }
 
-    #[allow(dead_code)]
-    pub async fn send_chat(
-        &self,
-        session_id: &str,
-        message: &str,
-        channel_models: &[String],
-        media_model: Option<&str>,
-        attachments: &[Value],
-        personal_context: Option<Value>,
-    ) -> Result<Value, String> {
-        let client_request_id = format!("personal-{}", uuid::Uuid::new_v4().simple());
-        let payload = Self::build_chat_payload(
-            session_id,
-            &client_request_id,
-            message,
-            channel_models,
-            media_model,
-            attachments,
-            personal_context,
-        );
-        match self.send_chat_payload(&payload).await {
-            SendChatOutcome::Accepted { raw, .. } => Ok(raw),
-            SendChatOutcome::Conflict { message, .. } => Err(format!("send_chat HTTP 409: {message}")),
-            SendChatOutcome::TransportError(e) => Err(e),
-            SendChatOutcome::HttpError { status, message } => {
-                Err(format!("send_chat HTTP {status}: {message}"))
-            }
-        }
-    }
-
     pub async fn poll_events(
         &self,
         session_id: &str,

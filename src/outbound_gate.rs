@@ -23,13 +23,14 @@ pub fn legacy_status_for(delivery_state: &str) -> &'static str {
     }
 }
 
-/// Inserts an outbound item directly in `held` state (e.g., preferred verified link revoked/expired)
-/// so the update is preserved for the owner without guessing an unverified destination.
-pub fn enqueue_held(
+/// Shared dedupe + insert helper for both held and gated outbox rows.
+fn insert_outbox_row(
     conn: &Connection,
     req: &OutboundRequest<'_>,
     meta: &DeliveryMeta<'_>,
-    reason: &str,
+    delivery_state: &str,
+    suppression_reason: Option<&str>,
+    next_attempt_at: i64,
     now_millis: i64,
 ) -> rusqlite::Result<Option<OutboxRow>> {
     if let Some(key) = req.dedupe_key {
@@ -45,13 +46,14 @@ pub fn enqueue_held(
     let id = format!("out_{}", uuid::Uuid::new_v4().simple());
     let provider_request_key = format!("yori-{id}");
     let media_json = serde_json::to_string(req.media).unwrap_or_else(|_| "[]".into());
+    let status = legacy_status_for(delivery_state);
     conn.execute(
         "INSERT INTO outbox(
             id, tenant_id, channel_id, peer_id, thread_id, category, dedupe_key, body, media_json,
             status, suppression_reason, attempts, next_attempt_at, created_at,
             result_ref, part_index, provider_request_key, delivery_state, source_due_at, notification_created_at,
             destination_link_id, provider_account
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'held', ?10, 0, ?11, ?12, ?13, ?14, ?15, 'held', ?16, ?17, ?18, ?19)",
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
         params![
             id,
             req.tenant.id,
@@ -62,12 +64,14 @@ pub fn enqueue_held(
             req.dedupe_key,
             req.body,
             media_json,
-            reason,
-            now_millis,
+            status,
+            suppression_reason,
+            next_attempt_at,
             now_millis,
             meta.result_ref,
             meta.part_index,
             provider_request_key,
+            delivery_state,
             req.source_due_at,
             meta.notification_created_at,
             meta.destination_link_id,
@@ -80,6 +84,18 @@ pub fn enqueue_held(
         map_outbox,
     )
     .map(Some)
+}
+
+/// Inserts an outbound item directly in `held` state (e.g., preferred verified link revoked/expired)
+/// so the update is preserved for the owner without guessing an unverified destination.
+pub fn enqueue_held(
+    conn: &Connection,
+    req: &OutboundRequest<'_>,
+    meta: &DeliveryMeta<'_>,
+    reason: &str,
+    now_millis: i64,
+) -> rusqlite::Result<Option<OutboxRow>> {
+    insert_outbox_row(conn, req, meta, "held", Some(reason), now_millis, now_millis)
 }
 
 #[derive(Debug, Clone, Default)]
@@ -246,18 +262,6 @@ pub fn enqueue_gated_with_meta(
     meta: &DeliveryMeta<'_>,
     now_millis: i64,
 ) -> rusqlite::Result<Option<OutboxRow>> {
-    // Deduplicate before inserting
-    if let Some(key) = req.dedupe_key {
-        let exists: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM outbox WHERE tenant_id=?1 AND dedupe_key=?2)",
-            params![req.tenant.id, key],
-            |r| r.get(0),
-        )?;
-        if exists {
-            return Ok(None);
-        }
-    }
-
     let decision = evaluate_policy(
         conn,
         req.tenant,
@@ -276,49 +280,15 @@ pub fn enqueue_gated_with_meta(
         } => ("queued", Some(reason), next_attempt_at),
         GateDecision::Suppress { reason } => ("suppressed", Some(reason), now_millis),
     };
-    let status = legacy_status_for(delivery_state);
-
-    let id = format!("out_{}", uuid::Uuid::new_v4().simple());
-    let provider_request_key = format!("yori-{id}");
-    let media_json = serde_json::to_string(req.media).unwrap_or_else(|_| "[]".into());
-    conn.execute(
-        "INSERT INTO outbox(
-            id, tenant_id, channel_id, peer_id, thread_id, category, dedupe_key, body, media_json,
-            status, suppression_reason, attempts, next_attempt_at, created_at,
-            result_ref, part_index, provider_request_key, delivery_state, source_due_at, notification_created_at,
-            destination_link_id, provider_account
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
-        params![
-            id,
-            req.tenant.id,
-            req.channel_id,
-            req.peer_id,
-            req.thread_id,
-            req.category.as_str(),
-            req.dedupe_key,
-            req.body,
-            media_json,
-            status,
-            suppression_reason,
-            next_attempt_at,
-            now_millis,
-            meta.result_ref,
-            meta.part_index,
-            provider_request_key,
-            delivery_state,
-            req.source_due_at,
-            meta.notification_created_at,
-            meta.destination_link_id,
-            meta.provider_account,
-        ],
-    )?;
-
-    conn.query_row(
-        &format!("SELECT {OUTBOX_SELECT_COLS} FROM outbox WHERE id=?1"),
-        [&id],
-        map_outbox,
+    insert_outbox_row(
+        conn,
+        req,
+        meta,
+        delivery_state,
+        suppression_reason,
+        next_attempt_at,
+        now_millis,
     )
-    .map(Some)
 }
 
 /// Authorizes a proactive or delegated outbound voice call through Yori's single safety gate
@@ -398,16 +368,6 @@ pub fn reconcile_orphaned_sending(conn: &Connection, now: i64, stale_before: i64
         );
     }
     Ok(local_requeued + external_unconfirmed)
-}
-
-#[allow(dead_code)]
-pub fn claim_due_outbox(
-    conn: &Connection,
-    channel_filter: Option<&str>,
-    tenant_filter: Option<&str>,
-    limit: usize,
-) -> rusqlite::Result<Vec<OutboxRow>> {
-    claim_due_outbox_with_cap(conn, channel_filter, tenant_filter, limit, 3)
 }
 
 /// Fail-closed authorization check executed both at claim time and immediately prior to
@@ -608,11 +568,6 @@ pub fn claim_due_outbox_with_cap(
         claimed.push(row);
     }
     Ok(claimed)
-}
-
-#[allow(dead_code)]
-pub fn mark_sent(conn: &Connection, row: &OutboxRow) -> rusqlite::Result<()> {
-    mark_accepted(conn, row, None)
 }
 
 pub fn mark_accepted(

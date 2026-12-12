@@ -220,12 +220,22 @@ export default function App() {
     }
   }
 
-  async function answerQuestion(questionId: string, sessionId: string, threadId: string, skip = false) {
-    const answer = (questionDrafts[threadId] || "").trim();
-    if (!skip && !answer) return;
+  async function runAction(fn: () => Promise<void>, okNotice?: string) {
     setError(null);
     setNotice(null);
     try {
+      await fn();
+      if (okNotice) setNotice(okNotice);
+      await refreshAll();
+    } catch (err: any) {
+      setError(err.message);
+    }
+  }
+
+  async function answerQuestion(questionId: string, sessionId: string, threadId: string, skip = false) {
+    const answer = (questionDrafts[threadId] || "").trim();
+    if (!skip && !answer) return;
+    await runAction(async () => {
       await api("/api/desk/questions", {
         method: "POST",
         body: JSON.stringify({
@@ -237,129 +247,80 @@ export default function App() {
         }),
       });
       setQuestionDrafts((prev) => ({ ...prev, [threadId]: "" }));
-      setNotice(skip ? "Skipped question." : "Answer sent.");
-      await refreshAll();
-    } catch (err: any) {
-      setError(err.message);
-    }
+    }, skip ? "Skipped question." : "Answer sent.");
   }
 
-  async function decideApproval(approvalId: string, decision: "approve" | "deny", sessionId: string, threadId: string) {
-    setError(null);
-    try {
-      await api("/api/desk/approvals", {
-        method: "POST",
-        body: JSON.stringify({ approval_id: approvalId, decision, session_id: sessionId, thread_id: threadId }),
-      });
-      setNotice(decision === "approve" ? "Approved." : "Denied.");
-      await refreshAll();
-    } catch (err: any) {
-      setError(err.message);
-    }
-  }
+  const decideApproval = (approvalId: string, decision: "approve" | "deny", sessionId: string, threadId: string) =>
+    runAction(
+      () =>
+        api("/api/desk/approvals", {
+          method: "POST",
+          body: JSON.stringify({ approval_id: approvalId, decision, session_id: sessionId, thread_id: threadId }),
+        }),
+      decision === "approve" ? "Approved." : "Denied."
+    );
 
-  async function controlThread(threadId: string, action: "pause" | "resume" | "stop") {
-    setError(null);
-    try {
-      await api(`/api/desk/threads/${threadId}/control`, {
+  const controlThread = (threadId: string, action: "pause" | "resume" | "stop") =>
+    runAction(() =>
+      api(`/api/desk/threads/${threadId}/control`, {
         method: "POST",
         body: JSON.stringify({ action }),
-      });
-      await refreshAll();
-    } catch (err: any) {
-      setError(err.message);
-    }
-  }
+      })
+    );
 
   async function addReminder(e: React.FormEvent) {
     e.preventDefault();
     if (!remTitle.trim() || !remWhen) return;
     const dueMs = new Date(remWhen).getTime();
     if (Number.isNaN(dueMs)) return setError("Pick a valid date and time.");
-    setError(null);
-    try {
+    await runAction(async () => {
       await api("/api/desk/reminders", {
         method: "POST",
         body: JSON.stringify({ title: remTitle.trim(), due_at: dueMs }),
       });
       setRemTitle("");
       setRemWhen("");
-      setNotice("Reminder scheduled.");
-      await refreshAll();
-    } catch (err: any) {
-      setError(err.message);
-    }
+    }, "Reminder scheduled.");
   }
 
-  async function cancelReminder(id: string) {
-    setError(null);
-    setNotice(null);
-    try {
-      await api(`/api/desk/reminders/${id}`, { method: "DELETE" });
-      setNotice("Reminder cancelled.");
-      await refreshAll();
-    } catch (err: any) {
-      setError(err.message);
-    }
-  }
+  const cancelReminder = (id: string) =>
+    runAction(() => api(`/api/desk/reminders/${id}`, { method: "DELETE" }), "Reminder cancelled.");
 
   async function addSchedule(e: React.FormEvent) {
     e.preventDefault();
     if (!schedName.trim() || !schedInstruction.trim()) return;
-    setError(null);
-    setNotice(null);
-    try {
-      const timing: Record<string, string> = {
-        cadence: schedCadence,
-        time: schedTime || "09:00",
-        timezone: overview?.tenant.timezone || "UTC",
-      };
-      if (schedCadence === "once" || schedCadence === "weekly" || schedCadence === "monthly") {
-        timing.start_date = new Date().toISOString().slice(0, 10);
-      }
+    const timing: Record<string, string> = {
+      cadence: schedCadence,
+      time: schedTime || "09:00",
+      timezone: overview?.tenant.timezone || "UTC",
+    };
+    if (schedCadence === "once" || schedCadence === "weekly" || schedCadence === "monthly") {
+      timing.start_date = new Date().toISOString().slice(0, 10);
+    }
+    await runAction(async () => {
       await api("/api/desk/schedules", {
         method: "POST",
-        body: JSON.stringify({
-          name: schedName.trim(),
-          instruction: schedInstruction.trim(),
-          timing,
-        }),
+        body: JSON.stringify({ name: schedName.trim(), instruction: schedInstruction.trim(), timing }),
       });
       setSchedName("");
       setSchedInstruction("");
-      setNotice("Recurring schedule created in Kageha.");
-      await refreshAll();
-    } catch (err: any) {
-      setError(err.message);
-    }
+    }, "Recurring schedule created in Kageha.");
   }
 
-  async function deleteSchedule(id: string) {
-    setError(null);
-    setNotice(null);
-    try {
-      await api(`/api/desk/schedules/${encodeURIComponent(id)}`, { method: "DELETE" });
-      setNotice("Schedule deleted.");
-      await refreshAll();
-    } catch (err: any) {
-      setError(err.message);
-    }
-  }
+  const deleteSchedule = (id: string) =>
+    runAction(() => api(`/api/desk/schedules/${encodeURIComponent(id)}`, { method: "DELETE" }), "Schedule deleted.");
 
   async function importIcs(e: React.FormEvent) {
     e.preventDefault();
     if (!icsText.trim()) return;
-    try {
+    await runAction(async () => {
       const r = await api<{ imported: number }>("/api/desk/events/ics", {
         method: "POST",
         body: JSON.stringify({ ics: icsText }),
       });
       setIcsText("");
       setNotice(`Imported ${r.imported} calendar event(s).`);
-      await refreshAll();
-    } catch (err: any) {
-      setError(err.message);
-    }
+    });
   }
 
   async function saveTenantSettings(e: React.FormEvent) {
@@ -714,82 +675,28 @@ export default function App() {
                   <p className="muted">Nothing active yet. Send a message above to begin.</p>
                 ) : (
                   <>
-                    {(overview?.threads || []).map((t) => {
-                      const approvalId = t.waiting_for?.startsWith("approval:")
-                        ? t.waiting_for.slice("approval:".length)
-                        : null;
-                      const questionId = t.waiting_for?.startsWith("question:")
-                        ? t.waiting_for.slice("question:".length)
-                        : null;
-                      return (
-                        <div className="item" key={t.id}>
-                          <div className="between" style={{ marginBottom: 6 }}>
-                            <div>
-                              <strong>{t.title || "Conversation"}</strong>{" "}
-                              <span className={`badge ${t.state === "waiting" ? "waiting" : t.state === "working" ? "working" : ""}`}>
-                                Task: {t.state}
-                              </span>
-                            </div>
-                            <span className="muted">{t.channel_id}</span>
-                          </div>
-                          {questionId && (
-                            <div className="row" style={{ marginBottom: 8 }}>
-                              <input
-                                style={{ flex: 1 }}
-                                value={questionDrafts[t.id] || ""}
-                                onChange={(e) =>
-                                  setQuestionDrafts((prev) => ({ ...prev, [t.id]: e.target.value }))
-                                }
-                                placeholder="Reply to Yori's question…"
-                              />
-                              <button
-                                type="button"
-                                className="primary"
-                                onClick={() => answerQuestion(questionId, t.kageha_session_id, t.id, false)}
-                              >
-                                Send
-                              </button>
-                            </div>
-                          )}
-                          <div className="row">
-                            {approvalId && (
-                              <>
-                                <button
-                                  type="button"
-                                  className="primary"
-                                  onClick={() => decideApproval(approvalId, "approve", t.kageha_session_id, t.id)}
-                                >
-                                  Approve
-                                </button>
-                                <button
-                                  type="button"
-                                  className="danger"
-                                  onClick={() => decideApproval(approvalId, "deny", t.kageha_session_id, t.id)}
-                                >
-                                  Deny
-                                </button>
-                              </>
-                            )}
-                            {t.waiting_for === "browser_handoff" && overview && (
-                              <a
-                                className="btn-link"
-                                href={`${overview.tenant.kageha_url}/?session=${t.kageha_session_id}&focus=browser&surface=browser`}
-                                target="_blank"
-                                rel="noreferrer"
-                              >
-                                Open Browser Handoff
-                              </a>
-                            )}
-                            {t.state === "paused" ? (
-                              <button type="button" onClick={() => controlThread(t.id, "resume")}>Resume</button>
-                            ) : (
-                              <button type="button" onClick={() => controlThread(t.id, "pause")}>Pause</button>
-                            )}
-                            <button type="button" onClick={() => controlThread(t.id, "stop")}>Cancel</button>
+                    {(overview?.threads || []).map((t) => (
+                      <div className="item between" key={t.id}>
+                        <div>
+                          <strong>{t.title || "Conversation"}</strong>{" "}
+                          <span className={`badge ${t.state === "waiting" ? "waiting" : t.state === "working" ? "working" : ""}`}>
+                            Task: {t.state}
+                          </span>
+                          <div className="muted">
+                            {t.channel_id}
+                            {t.waiting_for ? " · see Decisions Waiting on You above" : ""}
                           </div>
                         </div>
-                      );
-                    })}
+                        <div className="row">
+                          {t.state === "paused" ? (
+                            <button type="button" onClick={() => controlThread(t.id, "resume")}>Resume</button>
+                          ) : (
+                            <button type="button" onClick={() => controlThread(t.id, "pause")}>Pause</button>
+                          )}
+                          <button type="button" onClick={() => controlThread(t.id, "stop")}>Cancel</button>
+                        </div>
+                      </div>
+                    ))}
                     {responsibilities.map((r: any) => (
                       <div className="item between" key={r.id}>
                         <div>

@@ -296,51 +296,20 @@ pub fn process_due_reminders(
         } else {
             resolve_proactive_destination(conn, &tenant, None, now_millis)?
         };
-        let (channel_id, peer_id, link_id, provider_account, hold_reason) = match dest {
-            ProactiveDest::Verified {
-                channel_id,
-                peer_id,
-                link_id,
-                provider_account,
-                ..
-            } => (channel_id, peer_id, link_id, provider_account, None),
-            ProactiveDest::Held {
-                channel_id,
-                peer_id,
-                reason,
-            } => (channel_id, peer_id, None, String::new(), Some(reason)),
-            ProactiveDest::None => (
-                rem.channel_id.clone(),
-                rem.peer_id.clone(),
-                None,
-                String::new(),
-                Some("no_verified_destination"),
-            ),
-        };
-        let out_req = OutboundRequest {
-            tenant: &tenant,
-            channel_id: &channel_id,
-            peer_id: &peer_id,
-            thread_id: rem.thread_id.as_deref(),
-            category: MessageCategory::Reminder,
-            dedupe_key: Some(&dedupe),
-            body: &body,
-            media: &[],
-            source_due_at: Some(rem.due_at),
-            proactive_cap_per_hour: cfg.proactive_cap_per_hour,
-        };
-        let meta = DeliveryMeta {
-            result_ref: Some(&rem.id),
-            part_index: 0,
-            notification_created_at: None,
-            destination_link_id: link_id.as_deref(),
-            provider_account: &provider_account,
-        };
-        if let Some(reason) = hold_reason {
-            outbound_gate::enqueue_held(conn, &out_req, &meta, reason, now_millis)?;
-        } else {
-            outbound_gate::enqueue_gated_with_meta(conn, &out_req, &meta, now_millis)?;
-        }
+        enqueue_for_dest(
+            conn,
+            &tenant,
+            &dest,
+            rem.thread_id.as_deref(),
+            MessageCategory::Reminder,
+            &dedupe,
+            &body,
+            Some(rem.due_at),
+            cfg.proactive_cap_per_hour,
+            &rem.id,
+            None,
+            now_millis,
+        )?;
         conn.execute(
             "UPDATE reminders SET status=?1 WHERE id=?2",
             params![next_status, rem.id],
@@ -427,51 +396,20 @@ pub fn process_due_events(
         } else {
             resolve_proactive_destination(conn, &tenant, None, now_millis)?
         };
-        let (channel_id, peer_id, link_id, provider_account, hold_reason) = match dest {
-            ProactiveDest::Verified {
-                channel_id,
-                peer_id,
-                link_id,
-                provider_account,
-                ..
-            } => (channel_id, peer_id, link_id, provider_account, None),
-            ProactiveDest::Held {
-                channel_id,
-                peer_id,
-                reason,
-            } => (channel_id, peer_id, None, String::new(), Some(reason)),
-            ProactiveDest::None => (
-                ev.channel_id.clone(),
-                ev.peer_id.clone(),
-                None,
-                String::new(),
-                Some("no_verified_destination"),
-            ),
-        };
-        let out_req = OutboundRequest {
-            tenant: &tenant,
-            channel_id: &channel_id,
-            peer_id: &peer_id,
-            thread_id: None,
-            category: MessageCategory::Event,
-            dedupe_key: Some(&dedupe),
-            body: &body,
-            media: &[],
-            source_due_at: Some(ev.start_at),
-            proactive_cap_per_hour: cfg.proactive_cap_per_hour,
-        };
-        let meta = DeliveryMeta {
-            result_ref: Some(&ev.id),
-            part_index: 0,
-            notification_created_at: None,
-            destination_link_id: link_id.as_deref(),
-            provider_account: &provider_account,
-        };
-        if let Some(reason) = hold_reason {
-            outbound_gate::enqueue_held(conn, &out_req, &meta, reason, now_millis)?;
-        } else {
-            outbound_gate::enqueue_gated_with_meta(conn, &out_req, &meta, now_millis)?;
-        }
+        enqueue_for_dest(
+            conn,
+            &tenant,
+            &dest,
+            None,
+            MessageCategory::Event,
+            &dedupe,
+            &body,
+            Some(ev.start_at),
+            cfg.proactive_cap_per_hour,
+            &ev.id,
+            None,
+            now_millis,
+        )?;
         conn.execute(
             "UPDATE event_follows SET reminded_at=?1 WHERE id=?2",
             params![now_millis, ev.id],
@@ -520,47 +458,24 @@ pub fn process_daily_digests(
             continue;
         }
         let dest = resolve_proactive_destination(conn, &tenant, None, now_millis)?;
-        let (channel_id, peer_id, link_id, provider_account, hold_reason) = match dest {
-            ProactiveDest::Verified {
-                channel_id,
-                peer_id,
-                link_id,
-                provider_account,
-                ..
-            } => (channel_id, peer_id, link_id, provider_account, None),
-            ProactiveDest::Held {
-                channel_id,
-                peer_id,
-                reason,
-            } => (channel_id, peer_id, None, String::new(), Some(reason)),
-            ProactiveDest::None => continue,
-        };
-
         let body = format!(
             "Morning brief ({date_key}): {pending_reminders} pending reminder(s), {waiting_topics} topic(s) waiting on you."
         );
-        let req = OutboundRequest {
-            tenant: &tenant,
-            channel_id: &channel_id,
-            peer_id: &peer_id,
-            thread_id: None,
-            category: MessageCategory::Digest,
-            dedupe_key: Some(&dedupe),
-            body: &body,
-            media: &[],
-            source_due_at: Some(now_millis),
-            proactive_cap_per_hour: cfg.proactive_cap_per_hour,
-        };
-        let meta = DeliveryMeta {
-            result_ref: Some(&dedupe),
-            part_index: 0,
-            notification_created_at: None,
-            destination_link_id: link_id.as_deref(),
-            provider_account: &provider_account,
-        };
-        if let Some(reason) = hold_reason {
-            let _ = outbound_gate::enqueue_held(conn, &req, &meta, reason, now_millis)?;
-        } else if outbound_gate::enqueue_gated_with_meta(conn, &req, &meta, now_millis)?.is_some() {
+        let enqueued = enqueue_for_dest(
+            conn,
+            &tenant,
+            &dest,
+            None,
+            MessageCategory::Digest,
+            &dedupe,
+            &body,
+            Some(now_millis),
+            cfg.proactive_cap_per_hour,
+            &dedupe,
+            None,
+            now_millis,
+        )?;
+        if matches!(dest, ProactiveDest::Verified { .. }) && enqueued.is_some() {
             sent += 1;
         }
     }
@@ -568,7 +483,6 @@ pub fn process_daily_digests(
 }
 
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 pub enum ProactiveDest {
     Verified {
         channel_id: String,
@@ -582,7 +496,75 @@ pub enum ProactiveDest {
         peer_id: String,
         reason: &'static str,
     },
-    None,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn enqueue_for_dest(
+    conn: &Connection,
+    tenant: &Tenant,
+    dest: &ProactiveDest,
+    thread_id_override: Option<&str>,
+    category: MessageCategory,
+    dedupe_key: &str,
+    body: &str,
+    source_due_at: Option<i64>,
+    proactive_cap_per_hour: usize,
+    result_ref: &str,
+    notification_created_at: Option<i64>,
+    now_millis: i64,
+) -> rusqlite::Result<Option<db::OutboxRow>> {
+    let (channel_id, peer_id, thread_id, link_id, provider_account, hold_reason) = match dest {
+        ProactiveDest::Verified {
+            channel_id,
+            peer_id,
+            thread_id,
+            link_id,
+            provider_account,
+        } => (
+            channel_id.as_str(),
+            peer_id.as_str(),
+            thread_id_override.or(thread_id.as_deref()),
+            link_id.as_deref(),
+            provider_account.as_str(),
+            None,
+        ),
+        ProactiveDest::Held {
+            channel_id,
+            peer_id,
+            reason,
+        } => (
+            channel_id.as_str(),
+            peer_id.as_str(),
+            thread_id_override,
+            None,
+            "",
+            Some(*reason),
+        ),
+    };
+    let req = OutboundRequest {
+        tenant,
+        channel_id,
+        peer_id,
+        thread_id,
+        category,
+        dedupe_key: Some(dedupe_key),
+        body,
+        media: &[],
+        source_due_at,
+        proactive_cap_per_hour,
+    };
+    let meta = DeliveryMeta {
+        result_ref: Some(result_ref),
+        part_index: 0,
+        notification_created_at,
+        destination_link_id: link_id,
+        provider_account,
+    };
+    if let Some(reason) = hold_reason {
+        outbound_gate::enqueue_held(conn, &req, &meta, reason, now_millis)
+    } else {
+        outbound_gate::enqueue_gated_with_meta(conn, &req, &meta, now_millis)
+    }
 }
 
 /// Resolves the proactive destination for an owner without EVER picking recipients by recent activity.
@@ -729,20 +711,17 @@ pub fn ingest_kageha_notifications(
         }
         let origin_sid = item["origin_session_id"].as_str();
         let dest = resolve_proactive_destination(conn, tenant, origin_sid, now)?;
-        let (channel_id, peer_id, thread_id, link_id, provider_account, hold_reason) = match dest {
+        let (channel_id, peer_id) = match &dest {
             ProactiveDest::Verified {
                 channel_id,
                 peer_id,
-                thread_id,
-                link_id,
-                provider_account,
-            } => (channel_id, peer_id, thread_id, link_id, provider_account, None),
-            ProactiveDest::Held {
+                ..
+            }
+            | ProactiveDest::Held {
                 channel_id,
                 peer_id,
-                reason,
-            } => (channel_id, peer_id, None, None, String::new(), Some(reason)),
-            ProactiveDest::None => continue,
+                ..
+            } => (channel_id.as_str(), peer_id.as_str()),
         };
 
         let notif_created_at = item["created_at"]
@@ -794,30 +773,20 @@ pub fn ingest_kageha_notifications(
             format!("{title}:\n{summary}")
         };
         let dedupe = format!("notif:{}:{}:{}:{}:part:0", tenant.id, nid, channel_id, peer_id);
-        let out_req = OutboundRequest {
+        let enqueued = enqueue_for_dest(
+            &tx,
             tenant,
-            channel_id: &channel_id,
-            peer_id: &peer_id,
-            thread_id: thread_id.as_deref(),
+            &dest,
+            None,
             category,
-            dedupe_key: Some(&dedupe),
-            body: &body,
-            media: &[],
-            source_due_at: Some(due_at),
-            proactive_cap_per_hour: cfg.proactive_cap_per_hour,
-        };
-        let meta = DeliveryMeta {
-            result_ref: Some(nid),
-            part_index: 0,
-            notification_created_at: notif_created_at,
-            destination_link_id: link_id.as_deref(),
-            provider_account: &provider_account,
-        };
-        let enqueued = if let Some(reason) = hold_reason {
-            outbound_gate::enqueue_held(&tx, &out_req, &meta, reason, now)?
-        } else {
-            outbound_gate::enqueue_gated_with_meta(&tx, &out_req, &meta, now)?
-        };
+            &dedupe,
+            &body,
+            Some(due_at),
+            cfg.proactive_cap_per_hour,
+            nid,
+            notif_created_at,
+            now,
+        )?;
         let (outbox_id, delivery_state) = match enqueued {
             Some(row) => (Some(row.id), row.delivery_state),
             None => (None, "deduped".into()),

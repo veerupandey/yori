@@ -29,15 +29,25 @@ export function OwnerControlsPanel({
   const [monCalAcct, setMonCalAcct] = useState("primary");
   const [busy, setBusy] = useState<string | null>(null);
 
-  async function issueChallenge(e: React.FormEvent) {
+  async function runBusy(key: string, fn: () => Promise<void>) {
+    setBusy(key);
+    onError("");
+    try {
+      await fn();
+    } catch (err: any) {
+      onError(err.message);
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  function issueChallenge(e: React.FormEvent) {
     e.preventDefault();
     if (!peerId.trim()) {
       onError("Enter your chat ID, phone number, or handle to verify.");
       return;
     }
-    setBusy("challenge");
-    onError("");
-    try {
+    void runBusy("challenge", async () => {
       const res = await api<{ code: string; instruction: string; expires_at: number }>(
         "/api/desk/links/challenge",
         {
@@ -52,33 +62,21 @@ export function OwnerControlsPanel({
       );
       setChallenge(res);
       onNotice(res.instruction);
-    } catch (err: any) {
-      onError(err.message);
-    } finally {
-      setBusy(null);
-    }
+    });
   }
 
-  async function setPreferred(linkId: string) {
-    setBusy(`pref:${linkId}`);
-    try {
+  const setPreferred = (linkId: string) =>
+    runBusy(`pref:${linkId}`, async () => {
       await api("/api/desk/preferences", {
         method: "PUT",
         body: JSON.stringify({ preferred_link_id: linkId }),
       });
       onNotice("Preferred channel updated for proactive alerts.");
       await onUpdated();
-    } catch (err: any) {
-      onError(err.message);
-    } finally {
-      setBusy(null);
-    }
-  }
+    });
 
-  async function sendTestPing(linkId: string) {
-    setBusy(`ping:${linkId}`);
-    onError("");
-    try {
+  const sendTestPing = (linkId: string) =>
+    runBusy(`ping:${linkId}`, async () => {
       const res = await api<any>(`/api/desk/links/${encodeURIComponent(linkId)}/test-ping`, {
         method: "POST",
         body: JSON.stringify({}),
@@ -90,34 +88,22 @@ export function OwnerControlsPanel({
         onError(`Test ping did not confirm delivery: ${res.delivery_state}${res.suppression_reason ? ` (${res.suppression_reason})` : ""}.`);
       }
       await onUpdated();
-    } catch (err: any) {
-      onError(err.message);
-    } finally {
-      setBusy(null);
-    }
-  }
+    });
 
-  async function unlinkChannel(linkId: string) {
+  function unlinkChannel(linkId: string) {
     if (!window.confirm("Unlink this channel now? Queued messages for it will be held immediately.")) return;
-    setBusy(`revoke:${linkId}`);
-    try {
+    void runBusy(`revoke:${linkId}`, async () => {
       await api(`/api/desk/links/${encodeURIComponent(linkId)}/revoke`, {
         method: "POST",
         body: JSON.stringify({}),
       });
       onNotice("Channel unlinked. Queued sends were held and future commands from it are blocked.");
       await onUpdated();
-    } catch (err: any) {
-      onError(err.message);
-    } finally {
-      setBusy(null);
-    }
+    });
   }
 
-  async function toggleMonitor(sourceKind: "email" | "calendar", accountId: string, enabled: boolean) {
-    setBusy(`mon:${sourceKind}:${accountId}`);
-    onError("");
-    try {
+  const toggleMonitor = (sourceKind: "email" | "calendar", accountId: string, enabled: boolean) =>
+    runBusy(`mon:${sourceKind}:${accountId}`, async () => {
       const res = await api<any>("/api/desk/kageha/monitoring", {
         method: "POST",
         body: JSON.stringify({
@@ -133,16 +119,29 @@ export function OwnerControlsPanel({
           : `Disabled ${sourceKind} monitoring (${res.cancelled_wakeups || 0} pending wakeup(s) cancelled).`
       );
       await onUpdated();
-    } catch (err: any) {
-      onError(err.message);
-    } finally {
-      setBusy(null);
-    }
-  }
+    });
 
   const activeLinks = links.filter((l) => l.status === "active");
-  const emailMon = monitors.find((m) => m.source_kind === "email" && m.enabled);
-  const calMon = monitors.find((m) => m.source_kind === "calendar" && m.enabled);
+  const monitorConfigs = [
+    {
+      kind: "email" as const,
+      title: "Email monitoring",
+      label: "Email Watch",
+      desc: "Watch replies for open follow-ups; silent when nothing needs you.",
+      acct: monEmailAcct,
+      setAcct: setMonEmailAcct,
+      active: monitors.find((m) => m.source_kind === "email" && m.enabled),
+    },
+    {
+      kind: "calendar" as const,
+      title: "Calendar monitoring",
+      label: "Calendar Watch",
+      desc: "Watch schedule changes for commitments and private availability checks.",
+      acct: monCalAcct,
+      setAcct: setMonCalAcct,
+      active: monitors.find((m) => m.source_kind === "calendar" && m.enabled),
+    },
+  ];
 
   return (
     <>
@@ -262,67 +261,36 @@ export function OwnerControlsPanel({
           <p className="muted">Connect Kageha runtime in You → Advanced to manage monitoring.</p>
         ) : (
           <div className="stack">
-            <div className="item between">
-              <div>
-                <strong>Email monitoring</strong>{" "}
-                <span className={`badge ${emailMon ? "active" : "paused"}`}>
-                  {emailMon ? `On (${emailMon.account_id})` : "Off"}
-                </span>
-                <div className="muted">Watch replies for open follow-ups; silent when nothing needs you.</div>
+            {monitorConfigs.map((m) => (
+              <div className="item between" key={m.kind}>
+                <div>
+                  <strong>{m.title}</strong>{" "}
+                  <span className={`badge ${m.active ? "active" : "paused"}`}>
+                    {m.active ? `On (${m.active.account_id})` : "Off"}
+                  </span>
+                  <div className="muted">{m.desc}</div>
+                </div>
+                <div className="row">
+                  {!m.active && (
+                    <input
+                      style={{ width: 150 }}
+                      aria-label={`${m.title} account`}
+                      value={m.acct}
+                      onChange={(e) => m.setAcct(e.target.value)}
+                      placeholder="Account ID"
+                    />
+                  )}
+                  <button
+                    type="button"
+                    className={m.active ? "danger" : "primary"}
+                    disabled={busy !== null}
+                    onClick={() => toggleMonitor(m.kind, m.active ? m.active.account_id : m.acct, !m.active)}
+                  >
+                    {m.active ? `Disable ${m.label}` : `Enable ${m.label}`}
+                  </button>
+                </div>
               </div>
-              <div className="row">
-                {!emailMon && (
-                  <input
-                    style={{ width: 150 }}
-                    aria-label="Email account to monitor"
-                    value={monEmailAcct}
-                    onChange={(e) => setMonEmailAcct(e.target.value)}
-                    placeholder="Account ID"
-                  />
-                )}
-                <button
-                  type="button"
-                  className={emailMon ? "danger" : "primary"}
-                  disabled={busy !== null}
-                  onClick={() =>
-                    toggleMonitor("email", emailMon ? emailMon.account_id : monEmailAcct, !emailMon)
-                  }
-                >
-                  {emailMon ? "Disable Email Watch" : "Enable Email Watch"}
-                </button>
-              </div>
-            </div>
-
-            <div className="item between">
-              <div>
-                <strong>Calendar monitoring</strong>{" "}
-                <span className={`badge ${calMon ? "active" : "paused"}`}>
-                  {calMon ? `On (${calMon.account_id})` : "Off"}
-                </span>
-                <div className="muted">Watch schedule changes for commitments and private availability checks.</div>
-              </div>
-              <div className="row">
-                {!calMon && (
-                  <input
-                    style={{ width: 150 }}
-                    aria-label="Calendar account to monitor"
-                    value={monCalAcct}
-                    onChange={(e) => setMonCalAcct(e.target.value)}
-                    placeholder="Account ID"
-                  />
-                )}
-                <button
-                  type="button"
-                  className={calMon ? "danger" : "primary"}
-                  disabled={busy !== null}
-                  onClick={() =>
-                    toggleMonitor("calendar", calMon ? calMon.account_id : monCalAcct, !calMon)
-                  }
-                >
-                  {calMon ? "Disable Calendar Watch" : "Enable Calendar Watch"}
-                </button>
-              </div>
-            </div>
+            ))}
           </div>
         )}
       </div>
