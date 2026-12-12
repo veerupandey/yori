@@ -3540,4 +3540,341 @@ mod integration_tests {
         assert!(full_report.recovery_compatible);
         assert!(full_report.upgrade_guidance.is_empty());
     }
+
+    #[tokio::test]
+    async fn phase2_twilio_voice_telephony_dial_barge_in_hold_takeover_and_hangup() {
+        use axum::routing::{get, post};
+        use base64::Engine as _;
+        use hmac::{Hmac, Mac};
+        use sha1::Sha1;
+        use std::sync::Mutex;
+
+        let twilio_actions = Arc::new(Mutex::new(Vec::<String>::new()));
+        let tw_state = twilio_actions.clone();
+        let mock_twilio = axum::Router::new()
+            .route(
+                "/2010-04-01/Accounts/AC_TEST/Calls.json",
+                post({
+                    let log = tw_state.clone();
+                    move |body: String| {
+                        let log = log.clone();
+                        async move {
+                            log.lock().unwrap().push(format!("DIAL:{body}"));
+                            axum::Json(serde_json::json!({ "sid": "CA_live_999", "status": "queued" }))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/2010-04-01/Accounts/AC_TEST/Calls/CA_live_999.json",
+                post({
+                    let log = tw_state.clone();
+                    move |body: String| {
+                        let log = log.clone();
+                        async move {
+                            log.lock().unwrap().push(format!("UPDATE:{body}"));
+                            axum::Json(serde_json::json!({ "sid": "CA_live_999", "status": "in-progress" }))
+                        }
+                    }
+                }),
+            );
+        let tw_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tw_addr = tw_listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(tw_listener, mock_twilio).await.unwrap() });
+
+        let call_state = Arc::new(Mutex::new(serde_json::json!({
+            "id": "vcall_live_1",
+            "destination": "+15551230000",
+            "purpose": "Confirm hotel late checkout",
+            "assistant_disclosure": "Hi, I am Yori, an AI assistant calling on behalf of my owner.",
+            "call_status": "dialing",
+            "call_connected_at": null,
+            "carrier_leg_id": "",
+            "speaking_authority": "assistant",
+            "yori_silenced": false,
+            "agreement_status": "none",
+        })));
+        let events_log = Arc::new(Mutex::new(Vec::<String>::new()));
+        let mock_kageha = axum::Router::new()
+            .route(
+                "/api/voice/calls",
+                post({
+                    let cs = call_state.clone();
+                    move || {
+                        let cs = cs.clone();
+                        async move {
+                            axum::Json(serde_json::json!({ "ok": true, "call": cs.lock().unwrap().clone() }))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/api/voice/calls/vcall_live_1",
+                get({
+                    let cs = call_state.clone();
+                    move || {
+                        let cs = cs.clone();
+                        async move {
+                            axum::Json(serde_json::json!({ "ok": true, "call": cs.lock().unwrap().clone() }))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/api/voice/calls/vcall_live_1/event",
+                post({
+                    let cs = call_state.clone();
+                    let evs = events_log.clone();
+                    move |axum::Json(body): axum::Json<serde_json::Value>| {
+                        let cs = cs.clone();
+                        let evs = evs.clone();
+                        async move {
+                            let kind = body["kind"].as_str().unwrap_or("").to_string();
+                            evs.lock().unwrap().push(kind.clone());
+                            let mut c = cs.lock().unwrap();
+                            if let Some(leg) = body["carrier_leg_id"].as_str().filter(|s| !s.is_empty()) {
+                                c["carrier_leg_id"] = serde_json::json!(leg);
+                            }
+                            if kind == "connected" {
+                                c["call_status"] = serde_json::json!("connected");
+                                c["call_connected_at"] = serde_json::json!(1700000000);
+                            } else if kind == "terminated" {
+                                c["call_status"] = serde_json::json!("terminated");
+                            }
+                            axum::Json(serde_json::json!({ "ok": true, "call": c.clone() }))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/api/voice/calls/vcall_live_1/speak",
+                post({
+                    let cs = call_state.clone();
+                    move |axum::Json(body): axum::Json<serde_json::Value>| {
+                        let cs = cs.clone();
+                        async move {
+                            let c = cs.lock().unwrap();
+                            if c["yori_silenced"] == true {
+                                return (axum::http::StatusCode::CONFLICT, axum::Json(serde_json::json!({"error":"silenced"})));
+                            }
+                            (axum::http::StatusCode::OK, axum::Json(serde_json::json!({"ok":true,"spoken":body["text"]})))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/api/voice/calls/vcall_live_1/takeover",
+                post({
+                    let cs = call_state.clone();
+                    move |axum::Json(body): axum::Json<serde_json::Value>| {
+                        let cs = cs.clone();
+                        async move {
+                            let mut c = cs.lock().unwrap();
+                            let verified = body["owner_leg_verified"].as_bool().unwrap_or(false);
+                            if verified {
+                                c["yori_silenced"] = serde_json::json!(true);
+                                c["speaking_authority"] = serde_json::json!("owner");
+                                c["call_status"] = serde_json::json!("bridged_owner");
+                            }
+                            axum::Json(serde_json::json!({ "ok": true, "takeover_completed": verified, "call": c.clone() }))
+                        }
+                    }
+                }),
+            );
+        let kag_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let kag_addr = kag_listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(kag_listener, mock_kageha).await.unwrap() });
+
+        let yori_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let yori_addr = yori_listener.local_addr().unwrap();
+        let public_url = format!("http://{yori_addr}");
+
+        let db = db::open_memory().unwrap();
+        {
+            let conn = db.lock().unwrap();
+            db::ensure_default_tenant(&conn, &format!("http://{kag_addr}"), "", "UTC", 2, 2).unwrap();
+            conn.execute(
+                "UPDATE tenants SET public_url=?1 WHERE id='default'",
+                [&public_url],
+            )
+            .unwrap();
+        }
+        let mut cfg = Config::from_env();
+        cfg.mode = config::Mode::Local;
+        cfg.public_url = public_url.clone();
+        cfg.twilio = config::TwilioConfig {
+            account_sid: Some("AC_TEST".into()),
+            auth_token: Some("tw-voice-secret".into()),
+            sms_from: Some("+12055550100".into()),
+            whatsapp_from: None,
+            voice_from: Some("+12055550199".into()),
+            api_base: format!("http://{tw_addr}"),
+        };
+        let (events_tx, _) = tokio::sync::broadcast::channel(16);
+        let state = api::AppState {
+            db: db.clone(),
+            cfg: Arc::new(cfg.clone()),
+            queues: Arc::new(router::ChannelQueues::default()),
+            http: reqwest::Client::new(),
+            local_bootstrap_token: "test-local-token".into(),
+            events: events_tx,
+            tunnel: Arc::new(tunnel::TunnelManager::new()),
+        };
+        let app = api::build_router(state);
+        tokio::spawn(async move { axum::serve(yori_listener, app).await.unwrap() });
+
+        let client = reqwest::Client::new();
+        let auth_res = client
+            .post(format!("{public_url}/api/auth/local"))
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .unwrap();
+        let cookie = auth_res
+            .headers()
+            .get(reqwest::header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+
+        let sign_twilio = |full_url: &str, params: &[(&str, &str)]| -> String {
+            let mut sorted: Vec<(&str, &str)> = params.to_vec();
+            sorted.sort_by(|a, b| a.0.cmp(b.0));
+            let mut payload = full_url.to_string();
+            for (k, v) in sorted {
+                payload.push_str(k);
+                payload.push_str(v);
+            }
+            let mut mac = Hmac::<Sha1>::new_from_slice(b"tw-voice-secret").unwrap();
+            mac.update(payload.as_bytes());
+            base64::engine::general_purpose::STANDARD.encode(mac.finalize().into_bytes())
+        };
+
+        // 1. Outbound delegated voice call dials Twilio & returns carrier CallSid receipt
+        let started: serde_json::Value = client
+            .post(format!("{public_url}/api/desk/voice/calls"))
+            .header(reqwest::header::COOKIE, &cookie)
+            .json(&serde_json::json!({
+                "destination": "+15551230000",
+                "purpose": "Confirm hotel late checkout",
+                "spending_ceiling_cents": 3000,
+                "currency": "USD"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(started["dialed"], true);
+        assert_eq!(started["carrier_call_sid"], "CA_live_999");
+
+        // 2. Unsigned Twilio webhook is rejected (401)
+        let deleg_url = format!("{public_url}/hooks/twilio/voice/delegated/vcall_live_1?tenant=default");
+        let unsigned = client
+            .post(&deleg_url)
+            .form(&[("CallSid", "CA_live_999")])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unsigned.status(), 401);
+
+        // 3. Signed initial answer returns barge-in TwiML with AI assistant disclosure
+        let init_params = [("CallSid", "CA_live_999")];
+        let twiml1 = client
+            .post(&deleg_url)
+            .header("x-twilio-signature", sign_twilio(&deleg_url, &init_params))
+            .form(&init_params)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(twiml1.contains("bargeIn=\"true\""));
+        assert!(twiml1.contains("AI assistant"));
+
+        // 4. Private hold state returns <Pause> + <Redirect> hold loop
+        call_state.lock().unwrap()["call_status"] = serde_json::json!("on_hold_for_owner");
+        let hold_twiml = client
+            .post(&deleg_url)
+            .header("x-twilio-signature", sign_twilio(&deleg_url, &init_params))
+            .form(&init_params)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(hold_twiml.contains("<Pause length=\"6\"/>"));
+        assert!(hold_twiml.contains("<Redirect"));
+
+        // 5. Verified owner takeover bridges Twilio to owner_phone & silences Yori immediately
+        let take: serde_json::Value = client
+            .post(format!("{public_url}/api/desk/voice/calls/vcall_live_1/takeover"))
+            .header(reqwest::header::COOKIE, &cookie)
+            .json(&serde_json::json!({ "owner_phone": "+12369780550" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(take["takeover_completed"], true);
+        assert!(twilio_actions
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|l| l.contains("UPDATE:") && l.contains("Dial") && l.contains("12369780550")));
+
+        // 6. While silenced, delegated webhook emits silent TwiML (NO <Say>)
+        let silent_twiml = client
+            .post(&deleg_url)
+            .header("x-twilio-signature", sign_twilio(&deleg_url, &init_params))
+            .form(&init_params)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(!silent_twiml.contains("<Say>"));
+        assert!(silent_twiml.contains("<Pause length=\"60\"/>"));
+
+        // 7. Signed status callback translates CallStatus=failed -> audio_dropped in Kageha
+        let status_url = format!("{public_url}/hooks/twilio/voice/status/vcall_live_1?tenant=default");
+        let status_params = [
+            ("CallSid", "CA_live_999"),
+            ("CallStatus", "failed"),
+            ("SequenceNumber", "3"),
+        ];
+        let st_res = client
+            .post(&status_url)
+            .header("x-twilio-signature", sign_twilio(&status_url, &status_params))
+            .form(&status_params)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(st_res.status(), 200);
+        assert!(events_log.lock().unwrap().iter().any(|e| e == "audio_dropped"));
+
+        // 8. Hangup terminates active Twilio call and marks Kageha call terminated
+        let h_res = client
+            .post(format!("{public_url}/api/desk/voice/calls/vcall_live_1/hangup"))
+            .header(reqwest::header::COOKIE, &cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(h_res.status(), 200);
+        assert!(twilio_actions
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|l| l.contains("UPDATE:Status=completed")));
+        assert!(events_log.lock().unwrap().iter().any(|e| e == "terminated"));
+    }
 }

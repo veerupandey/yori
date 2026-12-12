@@ -70,6 +70,29 @@ pub struct TwilioConfig {
     pub auth_token: Option<String>,
     pub sms_from: Option<String>,
     pub whatsapp_from: Option<String>,
+    pub voice_from: Option<String>,
+    pub api_base: String,
+}
+
+impl TwilioConfig {
+    pub fn effective_api_base(&self) -> &str {
+        let base = self.api_base.trim().trim_end_matches('/');
+        if base.is_empty() {
+            "https://api.twilio.com"
+        } else {
+            base
+        }
+    }
+
+    pub fn effective_voice_from(&self) -> Option<&str> {
+        self.voice_from.as_deref().or(self.sms_from.as_deref())
+    }
+
+    pub fn voice_configured(&self) -> bool {
+        self.account_sid.is_some()
+            && self.auth_token.is_some()
+            && self.effective_voice_from().is_some()
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -182,6 +205,11 @@ impl Config {
             auth_token: non_empty_env("TWILIO_AUTH_TOKEN"),
             sms_from: non_empty_env("TWILIO_SMS_FROM"),
             whatsapp_from: non_empty_env("TWILIO_WHATSAPP_FROM"),
+            voice_from: non_empty_env("TWILIO_VOICE_FROM"),
+            api_base: env::var("TWILIO_API_BASE")
+                .unwrap_or_else(|_| "https://api.twilio.com".into())
+                .trim_end_matches('/')
+                .to_string(),
         };
 
         let whatsapp_qr = WhatsappQrConfig {

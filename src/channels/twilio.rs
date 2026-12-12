@@ -116,7 +116,10 @@ pub async fn send(
         }
     }
 
-    let url = format!("https://api.twilio.com/2010-04-01/Accounts/{sid}/Messages.json");
+    let url = format!(
+        "{}/2010-04-01/Accounts/{sid}/Messages.json",
+        cfg.effective_api_base()
+    );
     let res = http
         .post(url)
         .basic_auth(sid, Some(auth))
@@ -137,17 +140,175 @@ pub async fn send(
     Ok(receipt)
 }
 
-pub fn voice_twiml(spoken: &str, gather_action: Option<&str>) -> String {
-    let escaped = spoken
-        .replace('&', "&amp;")
+/// Initiates an outbound Twilio Voice call and returns the carrier `CallSid` receipt.
+pub async fn place_call(
+    http: &reqwest::Client,
+    cfg: &TwilioConfig,
+    to: &str,
+    twiml_url: &str,
+    status_callback_url: &str,
+) -> Result<String, String> {
+    let sid = cfg
+        .account_sid
+        .as_deref()
+        .ok_or_else(|| "TWILIO_ACCOUNT_SID is not configured".to_string())?;
+    let auth = cfg
+        .auth_token
+        .as_deref()
+        .ok_or_else(|| "TWILIO_AUTH_TOKEN is not configured".to_string())?;
+    let from = cfg
+        .effective_voice_from()
+        .ok_or_else(|| "TWILIO_VOICE_FROM (or TWILIO_SMS_FROM) is not configured".to_string())?;
+    let url = format!(
+        "{}/2010-04-01/Accounts/{sid}/Calls.json",
+        cfg.effective_api_base()
+    );
+    let form = [
+        ("To", to),
+        ("From", from),
+        ("Url", twiml_url),
+        ("Method", "POST"),
+        ("StatusCallback", status_callback_url),
+        ("StatusCallbackMethod", "POST"),
+        ("StatusCallbackEvent", "initiated"),
+        ("StatusCallbackEvent", "ringing"),
+        ("StatusCallbackEvent", "answered"),
+        ("StatusCallbackEvent", "completed"),
+    ];
+    let res = http
+        .post(url)
+        .basic_auth(sid, Some(auth))
+        .form(&form)
+        .send()
+        .await
+        .map_err(|e| format!("Twilio Calls API failed: {e}"))?;
+    let status = res.status();
+    let body = res.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(format!("Twilio Calls API HTTP {}: {body}", status.as_u16()));
+    }
+    let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+    parsed["sid"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| "Twilio Calls API returned no CallSid receipt".to_string())
+}
+
+/// Live-updates an active Twilio call with new TwiML (e.g. private hold, verified owner bridge, or hangup).
+pub async fn update_call_twiml(
+    http: &reqwest::Client,
+    cfg: &TwilioConfig,
+    call_sid: &str,
+    twiml: &str,
+) -> Result<(), String> {
+    let sid = cfg
+        .account_sid
+        .as_deref()
+        .ok_or_else(|| "TWILIO_ACCOUNT_SID is not configured".to_string())?;
+    let auth = cfg
+        .auth_token
+        .as_deref()
+        .ok_or_else(|| "TWILIO_AUTH_TOKEN is not configured".to_string())?;
+    let url = format!(
+        "{}/2010-04-01/Accounts/{sid}/Calls/{call_sid}.json",
+        cfg.effective_api_base()
+    );
+    let res = http
+        .post(url)
+        .basic_auth(sid, Some(auth))
+        .form(&[("Twiml", twiml)])
+        .send()
+        .await
+        .map_err(|e| format!("Twilio call update failed: {e}"))?;
+    if !res.status().is_success() {
+        let code = res.status().as_u16();
+        let body = res.text().await.unwrap_or_default();
+        return Err(format!("Twilio call update HTTP {code}: {body}"));
+    }
+    Ok(())
+}
+
+/// Terminates an active Twilio call at the carrier immediately.
+pub async fn terminate_call(
+    http: &reqwest::Client,
+    cfg: &TwilioConfig,
+    call_sid: &str,
+) -> Result<(), String> {
+    let sid = cfg
+        .account_sid
+        .as_deref()
+        .ok_or_else(|| "TWILIO_ACCOUNT_SID is not configured".to_string())?;
+    let auth = cfg
+        .auth_token
+        .as_deref()
+        .ok_or_else(|| "TWILIO_AUTH_TOKEN is not configured".to_string())?;
+    let url = format!(
+        "{}/2010-04-01/Accounts/{sid}/Calls/{call_sid}.json",
+        cfg.effective_api_base()
+    );
+    let res = http
+        .post(url)
+        .basic_auth(sid, Some(auth))
+        .form(&[("Status", "completed")])
+        .send()
+        .await
+        .map_err(|e| format!("Twilio call terminate failed: {e}"))?;
+    if !res.status().is_success() {
+        let code = res.status().as_u16();
+        let body = res.text().await.unwrap_or_default();
+        return Err(format!("Twilio call terminate HTTP {code}: {body}"));
+    }
+    Ok(())
+}
+
+fn xml_escape(raw: &str) -> String {
+    raw.replace('&', "&amp;")
         .replace('<', "&lt;")
-        .replace('>', "&gt;");
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+pub fn voice_twiml(spoken: &str, gather_action: Option<&str>) -> String {
+    let escaped = xml_escape(spoken);
     match gather_action {
         Some(action) => format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Response><Gather input=\"speech\" action=\"{action}\" method=\"POST\" timeout=\"4\"><Say>{escaped}</Say></Gather></Response>"
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Response><Gather input=\"speech dtmf\" bargeIn=\"true\" speechTimeout=\"auto\" action=\"{}\" method=\"POST\" timeout=\"5\"><Say>{escaped}</Say></Gather></Response>",
+            xml_escape(action)
         ),
         None => format!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Response><Say>{escaped}</Say></Response>"
         ),
+    }
+}
+
+pub fn voice_twiml_hold(spoken: &str, poll_url: &str) -> String {
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Response><Say>{}</Say><Pause length=\"6\"/><Redirect method=\"POST\">{}</Redirect></Response>",
+        xml_escape(spoken),
+        xml_escape(poll_url)
+    )
+}
+
+pub fn voice_twiml_bridge(owner_phone: &str, action_url: &str) -> String {
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Response><Dial action=\"{}\" method=\"POST\">{}</Dial></Response>",
+        xml_escape(action_url),
+        xml_escape(owner_phone)
+    )
+}
+
+pub fn voice_twiml_silent() -> String {
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Response><Pause length=\"60\"/></Response>".into()
+}
+
+pub fn voice_twiml_hangup(spoken: Option<&str>) -> String {
+    match spoken.filter(|s| !s.trim().is_empty()) {
+        Some(text) => format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Response><Say>{}</Say><Hangup/></Response>",
+            xml_escape(text)
+        ),
+        None => "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Response><Hangup/></Response>".into(),
     }
 }

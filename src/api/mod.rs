@@ -84,6 +84,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/desk/links/{id}/revoke", post(desk::revoke_channel_link))
         .route("/api/desk/links/{id}/test-ping", post(desk::test_verified_link))
         .route("/api/desk/voice/calls", post(desk::start_delegated_voice_call))
+        .route("/api/desk/voice/calls/{id}/takeover", post(desk::takeover_voice_call))
+        .route("/api/desk/voice/calls/{id}/hangup", post(desk::hangup_voice_call))
         .route("/api/desk/preferences", put(desk::update_owner_preferences))
         .route("/api/desk/tunnel", get(desk::tunnel_status))
         .route("/api/desk/tunnel/start", post(desk::tunnel_start))
@@ -138,6 +140,14 @@ pub fn build_router(state: AppState) -> Router {
         .route("/hooks/twilio/sms", post(hook_twilio_sms))
         .route("/hooks/twilio/whatsapp", post(hook_twilio_whatsapp))
         .route("/hooks/twilio/voice", post(hook_twilio_voice))
+        .route(
+            "/hooks/twilio/voice/delegated/{call_id}",
+            post(hook_twilio_delegated_voice),
+        )
+        .route(
+            "/hooks/twilio/voice/status/{call_id}",
+            post(hook_twilio_voice_status),
+        )
         .route("/hooks/whatsapp-qr", post(hook_whatsapp_qr))
         // Embedded Owner Desk PWA
         .route("/", get(serve_desk_index))
@@ -820,6 +830,266 @@ async fn hook_twilio_voice(
         StatusCode::OK,
         [(header::CONTENT_TYPE, "application/xml")],
         twiml,
+    )
+        .into_response()
+}
+
+/// Signed Twilio webhook driving live delegated calls from Kageha's authoritative voice state machine:
+/// - Enforces immediate silence when `yori_silenced` or owner takeover is active
+/// - Places third party on live hold loop (`<Pause>` + `<Redirect>`) while waiting for owner approval
+/// - Validates every spoken assistant utterance through Kageha `/api/voice/calls/{id}/speak` (scoped disclosure)
+/// - Supports barge-in (`bargeIn="true"`) and deduplicated multi-turn events per `CallSid`
+async fn hook_twilio_delegated_voice(
+    State(st): State<AppState>,
+    Path(call_id): Path<String>,
+    headers: HeaderMap,
+    uri: Uri,
+    Query(q): Query<HashMap<String, String>>,
+    body: Bytes,
+) -> Response {
+    let form = parse_form_urlencoded(&body);
+    let tenant_id = q
+        .get("tenant")
+        .map(String::as_str)
+        .unwrap_or(db::DEFAULT_TENANT);
+    if !verify_twilio_req(&st, tenant_id, &headers, &uri, &form) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let Some(tenant) = st
+        .db
+        .lock()
+        .ok()
+        .and_then(|conn| db::get_tenant(&conn, tenant_id).ok().flatten())
+    else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let kageha = KagehaClient::new(&tenant.kageha_url, &tenant.kageha_token);
+    let call = match kageha
+        .proxy_raw(
+            reqwest::Method::GET,
+            &format!("voice/calls/{call_id}"),
+            None,
+            Vec::new(),
+            None,
+        )
+        .await
+    {
+        Ok((200..=299, _, _, bytes)) => serde_json::from_slice::<Value>(&bytes)
+            .ok()
+            .and_then(|v| v.get("call").cloned()),
+        _ => None,
+    };
+    let Some(call) = call else {
+        return (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/xml")],
+            twilio::voice_twiml_hangup(Some("This call session is no longer active. Goodbye.")),
+        )
+            .into_response();
+    };
+
+    let call_sid = form.get("CallSid").map(String::as_str).unwrap_or("call");
+    let gather_action = uri
+        .path_and_query()
+        .map(|pq| pq.as_str())
+        .unwrap_or("/hooks/twilio/voice");
+
+    // 1. Owner takeover / silence MUST be respected fail-closed — Yori NEVER speaks while silenced!
+    if call["yori_silenced"].as_bool() == Some(true)
+        || call["speaking_authority"].as_str() != Some("assistant")
+    {
+        return (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/xml")],
+            twilio::voice_twiml_silent(),
+        )
+            .into_response();
+    }
+
+    let call_status = call["call_status"].as_str().unwrap_or("dialing");
+    if matches!(call_status, "disconnected" | "terminated") {
+        return (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/xml")],
+            twilio::voice_twiml_hangup(Some("Thank you, goodbye.")),
+        )
+            .into_response();
+    }
+    if call_status == "on_hold_for_owner" {
+        return (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/xml")],
+            twilio::voice_twiml_hold(
+                "One moment please, I am checking with the owner.",
+                gather_action,
+            ),
+        )
+            .into_response();
+    }
+
+    // Record deduplicated connected event on first answer.
+    if call["call_connected_at"].is_null() {
+        let ev_body = serde_json::to_vec(&json!({
+            "event_id": format!("tw-conn:{call_sid}"),
+            "kind": "connected",
+            "carrier_leg_id": call_sid,
+        }))
+        .unwrap_or_default();
+        let _ = kageha
+            .proxy_raw(
+                reqwest::Method::POST,
+                &format!("voice/calls/{call_id}/event"),
+                None,
+                ev_body,
+                Some("application/json"),
+            )
+            .await;
+    }
+
+    let speech = form
+        .get("SpeechResult")
+        .or_else(|| form.get("Digits"))
+        .map(|s| s.trim())
+        .unwrap_or("");
+
+    let candidate_utterance = if speech.is_empty() {
+        let disclosure = call["assistant_disclosure"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("Hi, I am Yori, an AI assistant calling on behalf of my owner.");
+        let purpose = call["purpose"].as_str().unwrap_or("");
+        if purpose.is_empty() {
+            disclosure.to_string()
+        } else {
+            format!("{disclosure} I am calling regarding {purpose}.")
+        }
+    } else {
+        let seq = form
+            .get("SequenceNumber")
+            .or_else(|| form.get("CallDuration"))
+            .map(String::as_str)
+            .unwrap_or("0");
+        let digest = auth::sha256_hex(&format!("{call_sid}:{seq}:{speech}"));
+        let ev_body = serde_json::to_vec(&json!({
+            "event_id": format!("tw-turn:{call_sid}:{}", &digest[..16]),
+            "kind": "turn",
+            "transcript": speech,
+        }))
+        .unwrap_or_default();
+        let _ = kageha
+            .proxy_raw(
+                reqwest::Method::POST,
+                &format!("voice/calls/{call_id}/event"),
+                None,
+                ev_body,
+                Some("application/json"),
+            )
+            .await;
+        match call["agreement_status"].as_str() {
+            Some("approved") => {
+                "Thank you. The owner has approved those terms. Please share the confirmation number when ready."
+                    .to_string()
+            }
+            Some("declined") => {
+                "Thank you for checking. The owner declined those terms, so we will not proceed today."
+                    .to_string()
+            }
+            _ => "Thank you for the update. Please go ahead with any details or confirmation."
+                .to_string(),
+        }
+    };
+
+    // Every assistant utterance MUST clear Kageha's scoped disclosure & speaking-authority gate!
+    let speak_payload = serde_json::to_vec(&json!({ "text": candidate_utterance })).unwrap_or_default();
+    let twiml = match kageha
+        .proxy_raw(
+            reqwest::Method::POST,
+            &format!("voice/calls/{call_id}/speak"),
+            None,
+            speak_payload,
+            Some("application/json"),
+        )
+        .await
+    {
+        Ok((200..=299, _, _, _)) => twilio::voice_twiml(&candidate_utterance, Some(gather_action)),
+        Ok((409, _, _, _)) => twilio::voice_twiml_silent(),
+        _ => twilio::voice_twiml_hold(
+            "One moment please while I confirm the details with the owner.",
+            gather_action,
+        ),
+    };
+    st.notify(tenant_id, "update");
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/xml")],
+        twiml,
+    )
+        .into_response()
+}
+
+/// Signed Twilio status callback webhook translating carrier lifecycle transitions (`in-progress`,
+/// `failed`, `busy`, `no-answer`, `completed`, `canceled`) into deduplicated Kageha voice events.
+async fn hook_twilio_voice_status(
+    State(st): State<AppState>,
+    Path(call_id): Path<String>,
+    headers: HeaderMap,
+    uri: Uri,
+    Query(q): Query<HashMap<String, String>>,
+    body: Bytes,
+) -> Response {
+    let form = parse_form_urlencoded(&body);
+    let tenant_id = q
+        .get("tenant")
+        .map(String::as_str)
+        .unwrap_or(db::DEFAULT_TENANT);
+    if !verify_twilio_req(&st, tenant_id, &headers, &uri, &form) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let Some(tenant) = st
+        .db
+        .lock()
+        .ok()
+        .and_then(|conn| db::get_tenant(&conn, tenant_id).ok().flatten())
+    else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let call_sid = form.get("CallSid").map(String::as_str).unwrap_or("call");
+    let raw_status = form
+        .get("CallStatus")
+        .or_else(|| form.get("DialCallStatus"))
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let seq = form.get("SequenceNumber").map(String::as_str).unwrap_or("0");
+    let mapped_kind = match raw_status.as_str() {
+        "in-progress" | "answered" => Some("connected"),
+        "failed" | "busy" | "no-answer" => Some("audio_dropped"),
+        "completed" | "canceled" => Some("terminated"),
+        _ => None,
+    };
+    if let Some(kind) = mapped_kind {
+        let kageha = KagehaClient::new(&tenant.kageha_url, &tenant.kageha_token);
+        let payload = serde_json::to_vec(&json!({
+            "event_id": format!("tw-status:{call_sid}:{raw_status}:{seq}"),
+            "kind": kind,
+            "carrier_leg_id": call_sid,
+            "twilio_status": raw_status,
+        }))
+        .unwrap_or_default();
+        let _ = kageha
+            .proxy_raw(
+                reqwest::Method::POST,
+                &format!("voice/calls/{call_id}/event"),
+                None,
+                payload,
+                Some("application/json"),
+            )
+            .await;
+        st.notify(tenant_id, "update");
+    }
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/xml")],
+        "<Response></Response>",
     )
         .into_response()
 }

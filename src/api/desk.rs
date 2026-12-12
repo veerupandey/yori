@@ -765,6 +765,7 @@ pub async fn channels_status(State(st): State<AppState>, headers: HeaderMap) -> 
             "telegram": { "configured": st.cfg.telegram.bot_token.is_some(), "polling": st.cfg.telegram.poll },
             "twilio_sms": { "configured": st.cfg.twilio.account_sid.is_some() && st.cfg.twilio.sms_from.is_some() },
             "twilio_whatsapp": { "configured": st.cfg.twilio.account_sid.is_some() && st.cfg.twilio.whatsapp_from.is_some() },
+            "twilio_voice": { "configured": st.cfg.twilio.voice_configured(), "from": st.cfg.twilio.effective_voice_from().unwrap_or("") },
             "whatsapp_qr": wa,
         }
     }))
@@ -2183,9 +2184,27 @@ pub async fn start_delegated_voice_call(
                 .into_response();
         }
     }
+    let explicit_dial = body.get("dial").and_then(|v| v.as_bool());
+    let should_dial = match explicit_dial {
+        Some(true) => {
+            if !st.cfg.twilio.voice_configured() {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "ok": false,
+                        "error": "Twilio Voice is not configured (set TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, and TWILIO_VOICE_FROM or TWILIO_SMS_FROM)",
+                    })),
+                )
+                    .into_response();
+            }
+            true
+        }
+        Some(false) => false,
+        None => st.cfg.twilio.voice_configured(),
+    };
     let kageha = KagehaClient::new(&tenant.kageha_url, &tenant.kageha_token);
     let payload = serde_json::to_vec(&body).unwrap_or_default();
-    match kageha
+    let (status, ct, bytes) = match kageha
         .proxy_raw(
             reqwest::Method::POST,
             "voice/calls",
@@ -2195,7 +2214,232 @@ pub async fn start_delegated_voice_call(
         )
         .await
     {
+        Ok((s, c, _, b)) => (s, c, b),
+        Err(e) => return (StatusCode::BAD_GATEWAY, Json(json!({ "error": e }))).into_response(),
+    };
+    if !(200..300).contains(&status) || !should_dial {
+        let code = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
+        let mut b = Response::builder().status(code);
+        if let Some(c) = ct {
+            b = b.header(header::CONTENT_TYPE, c);
+        }
+        return b
+            .body(axum::body::Body::from(bytes))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    }
+
+    let mut created: Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({}));
+    let call_id = created["call"]["id"].as_str().unwrap_or("").to_string();
+    let destination = created["call"]["destination"]
+        .as_str()
+        .unwrap_or("")
+        .to_string();
+    if call_id.is_empty() || destination.is_empty() {
+        return Json(created).into_response();
+    }
+    let public_url = db::effective_public_url(&tenant, &st.cfg.public_url);
+    let twiml_url = format!(
+        "{public_url}/hooks/twilio/voice/delegated/{call_id}?tenant={}",
+        tenant.id
+    );
+    let status_url = format!(
+        "{public_url}/hooks/twilio/voice/status/{call_id}?tenant={}",
+        tenant.id
+    );
+    match twilio::place_call(&st.http, &st.cfg.twilio, &destination, &twiml_url, &status_url).await
+    {
+        Ok(call_sid) => {
+            let ev_body = serde_json::to_vec(&json!({
+                "event_id": format!("dial:{call_sid}"),
+                "kind": "dialed",
+                "carrier_leg_id": call_sid,
+            }))
+            .unwrap_or_default();
+            if let Ok((200..=299, _, _, ev_bytes)) = kageha
+                .proxy_raw(
+                    reqwest::Method::POST,
+                    &format!("voice/calls/{call_id}/event"),
+                    None,
+                    ev_body,
+                    Some("application/json"),
+                )
+                .await
+            {
+                if let Ok(ev_json) = serde_json::from_slice::<Value>(&ev_bytes) {
+                    if ev_json.get("call").is_some() {
+                        created["call"] = ev_json["call"].clone();
+                    }
+                }
+            }
+            created["dialed"] = json!(true);
+            created["carrier_call_sid"] = json!(call_sid);
+            st.notify(&tenant.id, "update");
+            Json(created).into_response()
+        }
+        Err(err) => {
+            let term_body = serde_json::to_vec(&json!({
+                "event_id": format!("dial-fail:{call_id}"),
+                "kind": "terminated",
+                "error": err,
+            }))
+            .unwrap_or_default();
+            let _ = kageha
+                .proxy_raw(
+                    reqwest::Method::POST,
+                    &format!("voice/calls/{call_id}/event"),
+                    None,
+                    term_body,
+                    Some("application/json"),
+                )
+                .await;
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({
+                    "ok": false,
+                    "dialed": false,
+                    "call_id": call_id,
+                    "error": err,
+                })),
+            )
+                .into_response()
+        }
+    }
+}
+
+/// Bridges an active delegated Twilio call to the verified owner phone and immediately silences Yori
+/// in Kageha; if the carrier transfer fails, preserves pending decisions and schedules a callback.
+pub async fn takeover_voice_call(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(call_id): Path<String>,
+    Json(mut body): Json<Value>,
+) -> Response {
+    let tenant = match tenant_for(&st, &headers) {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    let kageha = KagehaClient::new(&tenant.kageha_url, &tenant.kageha_token);
+    let mut transfer_error: Option<String> = None;
+    if let Some(owner_phone) = body["owner_phone"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if st.cfg.twilio.voice_configured() {
+            let carrier_sid = kageha
+                .proxy_raw(
+                    reqwest::Method::GET,
+                    &format!("voice/calls/{call_id}"),
+                    None,
+                    Vec::new(),
+                    None,
+                )
+                .await
+                .ok()
+                .and_then(|(_, _, _, b)| serde_json::from_slice::<Value>(&b).ok())
+                .and_then(|v| {
+                    v["call"]["carrier_leg_id"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                });
+            if let Some(sid) = carrier_sid {
+                let public_url = db::effective_public_url(&tenant, &st.cfg.public_url);
+                let status_url = format!(
+                    "{public_url}/hooks/twilio/voice/status/{call_id}?tenant={}",
+                    tenant.id
+                );
+                let twiml = twilio::voice_twiml_bridge(owner_phone, &status_url);
+                match twilio::update_call_twiml(&st.http, &st.cfg.twilio, &sid, &twiml).await {
+                    Ok(()) => {
+                        body["owner_leg_verified"] = json!(true);
+                    }
+                    Err(e) => {
+                        transfer_error = Some(e);
+                        body["owner_leg_verified"] = json!(false);
+                    }
+                }
+            }
+        }
+    }
+    let payload = serde_json::to_vec(&body).unwrap_or_default();
+    match kageha
+        .proxy_raw(
+            reqwest::Method::POST,
+            &format!("voice/calls/{call_id}/takeover"),
+            None,
+            payload,
+            Some("application/json"),
+        )
+        .await
+    {
+        Ok((status, _, _, bytes)) => {
+            let mut val: Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({}));
+            if let Some(err) = transfer_error {
+                val["transfer_error"] = json!(err);
+            }
+            st.notify(&tenant.id, "update");
+            let code = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
+            (code, Json(val)).into_response()
+        }
+        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+/// Terminates an active delegated voice call at Twilio (when dialed) and records termination in Kageha.
+pub async fn hangup_voice_call(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(call_id): Path<String>,
+) -> Response {
+    let tenant = match tenant_for(&st, &headers) {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    let kageha = KagehaClient::new(&tenant.kageha_url, &tenant.kageha_token);
+    if st.cfg.twilio.voice_configured() {
+        if let Ok((200..=299, _, _, bytes)) = kageha
+            .proxy_raw(
+                reqwest::Method::GET,
+                &format!("voice/calls/{call_id}"),
+                None,
+                Vec::new(),
+                None,
+            )
+            .await
+        {
+            if let Some(sid) = serde_json::from_slice::<Value>(&bytes)
+                .ok()
+                .and_then(|v| {
+                    v["call"]["carrier_leg_id"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                })
+            {
+                let _ = twilio::terminate_call(&st.http, &st.cfg.twilio, &sid).await;
+            }
+        }
+    }
+    let payload = serde_json::to_vec(&json!({
+        "event_id": format!("hangup:{call_id}:{}", db::now_ms()),
+        "kind": "terminated",
+    }))
+    .unwrap_or_default();
+    match kageha
+        .proxy_raw(
+            reqwest::Method::POST,
+            &format!("voice/calls/{call_id}/event"),
+            None,
+            payload,
+            Some("application/json"),
+        )
+        .await
+    {
         Ok((status, ct, _, bytes)) => {
+            st.notify(&tenant.id, "update");
             let code = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
             let mut b = Response::builder().status(code);
             if let Some(c) = ct {
