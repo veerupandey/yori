@@ -421,8 +421,36 @@ pub fn is_destination_authorized(
     if row.channel_id == "desk" || row.category == "verify_reply" {
         return Ok(true);
     }
+    // Check tenant status first: suspended or torn-down tenants NEVER dispatch externally!
+    let tenant_active: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM tenants WHERE id=?1 AND status='active')",
+        [&row.tenant_id],
+        |r| r.get(0),
+    )?;
+    if !tenant_active {
+        return Ok(false);
+    }
+    // Validate the COMPLETE binding (`id`, `tenant_id`, `channel_id`, `provider_account`, `peer_id`)
+    // so a valid link ID can never authorize a mismatched recipient or channel!
     if let Some(link_id) = row.destination_link_id.as_deref() {
-        return crate::db::is_verified_link_active_by_id(conn, &row.tenant_id, link_id, now);
+        return conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM verified_channel_links
+                WHERE id=?1 AND tenant_id=?2 AND channel_id=?3
+                  AND provider_account=?4 AND peer_id=?5
+                  AND status='active'
+                  AND (expires_at IS NULL OR expires_at > ?6)
+             )",
+            params![
+                link_id,
+                row.tenant_id,
+                row.channel_id,
+                row.provider_account,
+                row.peer_id,
+                now
+            ],
+            |r| r.get(0),
+        );
     }
     let active = crate::db::find_active_verified_link(
         conn,

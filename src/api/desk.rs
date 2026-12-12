@@ -1752,6 +1752,15 @@ pub async fn proxy_kageha(
         )
             .into_response();
     }
+    // Owners may read allowance status via Desk proxy, but cannot mutate managed allowance limits!
+    let clean_sub = subpath.trim_start_matches('/');
+    if (clean_sub == "allowance" || clean_sub.starts_with("allowance/")) && method != Method::GET {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "Managed allowance mutations are restricted to Hub administration" })),
+        )
+            .into_response();
+    }
     let req_method = match reqwest::Method::from_bytes(method.as_str().as_bytes()) {
         Ok(m) => m,
         Err(_) => return StatusCode::METHOD_NOT_ALLOWED.into_response(),

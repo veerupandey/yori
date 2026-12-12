@@ -91,8 +91,20 @@ pub fn restore_and_reconcile(backup_path: &Path, target_path: &Path) -> Result<R
     let conn = Connection::open(target_path).map_err(|e| e.to_string())?;
     init(&conn).map_err(|e| e.to_string())?;
     let now = now_ms();
-    let reconciled_outbox = crate::outbound_gate::reconcile_orphaned_sending(&conn, now, now)
+    let reconciled_sending = crate::outbound_gate::reconcile_orphaned_sending(&conn, now, now)
         .map_err(|e| e.to_string())?;
+    // Hold ALL pre-backup queued external sends so restoring a backup NEVER replays an
+    // external message that may already have been delivered after the backup was taken!
+    let held_queued_external = conn
+        .execute(
+            "UPDATE outbox
+             SET delivery_state='held', status='held',
+                 suppression_reason='restored_from_backup_requires_reconciliation'
+             WHERE delivery_state='queued' AND channel_id != 'desk'",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+    let reconciled_outbox = reconciled_sending + held_queued_external;
     let released_leases = conn
         .execute(
             "UPDATE inbound_requests
@@ -865,6 +877,13 @@ pub fn set_tenant_status(conn: &Connection, tenant_id: &str, status: &str) -> ru
         "UPDATE tenants SET status=?1 WHERE id=?2",
         params![status, tenant_id],
     )?;
+    if changed == 1 && status != "active" {
+        let _ = conn.execute(
+            "UPDATE outbox SET delivery_state='held', status='held', suppression_reason='tenant_suspended'
+             WHERE tenant_id=?1 AND delivery_state='queued' AND channel_id != 'desk'",
+            [tenant_id],
+        );
+    }
     Ok(changed == 1)
 }
 

@@ -180,7 +180,7 @@ pub async fn bridge_inbound(
     } else {
         "private".to_string()
     };
-    let mut msg = InboundMessage {
+    let msg = InboundMessage {
         tenant_id,
         channel_id: "mac_imessage".into(),
         sender_id: Some(peer_id.clone()),
@@ -204,7 +204,14 @@ pub async fn bridge_inbound(
             &msg.peer_id,
             db::now_ms(),
         ) {
-            msg.tenant_id = link.tenant_id;
+            // Never allow an authenticated bridge token to switch to another tenant!
+            if link.tenant_id != msg.tenant_id {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({"error": "Cross-tenant bridge routing rejected"})),
+                )
+                    .into_response();
+            }
         }
         match db::record_inbound_request_with_meta(
             &conn,
@@ -654,9 +661,19 @@ pub async fn gateway_deliver(
             .into_response();
     }
     let now = db::now_ms();
-    // Require an active verified link belonging strictly to THIS tenant before queuing shared-gateway delivery!
+    // Require an active verified link belonging strictly to THIS tenant AND matching the FULL
+    // `(channel_id, provider_account, peer_id)` binding before queuing shared-gateway delivery!
     let link_ok = if let Some(lid) = link_id {
-        db::is_verified_link_active_by_id(&conn, &auth_tenant_id, lid, now).unwrap_or(false)
+        db::get_verified_link_by_id(&conn, &auth_tenant_id, lid)
+            .ok()
+            .flatten()
+            .is_some_and(|l| {
+                l.status == "active"
+                    && l.expires_at.is_none_or(|e| e > now)
+                    && l.channel_id == channel_id
+                    && l.provider_account == provider_account
+                    && l.peer_id == peer_id
+            })
     } else {
         db::find_active_verified_link(&conn, channel_id, provider_account, peer_id, now)
             .ok()

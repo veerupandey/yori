@@ -2594,7 +2594,8 @@ mod integration_tests {
         assert_eq!(claimed[0].delivery_state, "sending");
         let crashed_id = claimed[0].id.clone();
 
-        outbound_gate::reconcile_orphaned_sending(&conn, now_ms + 1000, now_ms + 1000).unwrap();
+        let crash_now = db::now_ms() + 10_000;
+        outbound_gate::reconcile_orphaned_sending(&conn, crash_now, crash_now).unwrap();
         let (after_crash, legacy_status): (String, String) = conn
             .query_row(
                 "SELECT delivery_state, status FROM outbox WHERE id=?1",
@@ -3273,7 +3274,7 @@ mod integration_tests {
         assert_eq!(active_b["ok"], true);
         assert_ne!(active_a["assigned_email"], active_b["assigned_email"]);
 
-        // 3. Cross-tenant gateway delivery spoofing MUST be rejected (403); own verified link succeeds!
+        // 3. Cross-tenant gateway delivery spoofing AND mismatched recipient with a valid link ID MUST both be rejected (403)!
         let spoof = client
             .post(format!("http://{addr}/api/hub/gateway/deliver"))
             .bearer_auth(&gw_a)
@@ -3304,6 +3305,21 @@ mod integration_tests {
             .json(&json!({"to": email_a, "from": "alice@real.test", "body": "Hello from email"}))
             .send().await.unwrap().json().await.unwrap();
         assert_eq!(verified_email["reply"], "Echo from Kageha: Hello from email");
+
+        // Using Alice's valid link_id with a DIFFERENT peer_id MUST be rejected (403)!
+        let wrong_rcpt = client
+            .post(format!("http://{addr}/api/hub/gateway/deliver"))
+            .bearer_auth(&gw_a)
+            .json(&json!({
+                "tenant_id": tid_a,
+                "channel_id": "email",
+                "provider_account": email_a,
+                "peer_id": "wrong-person@evil.test",
+                "destination_link_id": link_a.id,
+                "body": "wrong recipient test"
+            }))
+            .send().await.unwrap();
+        assert_eq!(wrong_rcpt.status(), StatusCode::FORBIDDEN);
 
         // 4. Teardown revokes Alice's gateway token, verified links, and pauses routing immediately!
         let td: Value = client
@@ -3425,6 +3441,24 @@ mod integration_tests {
                 [&row.id],
             )
             .unwrap();
+            // Also seed a pre-backup `queued` external row -> restore MUST hold it to prevent replaying!
+            outbound_gate::enqueue_gated(
+                &conn,
+                &outbound_gate::OutboundRequest {
+                    tenant: &tenant,
+                    channel_id: "telegram",
+                    peer_id: "peer_restore",
+                    thread_id: None,
+                    category: outbound_gate::MessageCategory::Reply,
+                    dedupe_key: Some("restore-queued-2"),
+                    body: "Queued before backup",
+                    media: &[],
+                    source_due_at: None,
+                    proactive_cap_per_hour: 3,
+                },
+                db::now_ms(),
+            )
+            .unwrap();
             conn.execute(
                 "INSERT INTO inbound_requests(
                     id, tenant_id, channel_id, provider_account, peer_id, client_request_id,
@@ -3449,7 +3483,7 @@ mod integration_tests {
         db::backup_database(&db_path, &manual_bak).unwrap();
         let restored_path = tmp.path().join("isolated-restore").join("yori.sqlite");
         let summary = db::restore_and_reconcile(&manual_bak, &restored_path).unwrap();
-        assert_eq!(summary.reconciled_outbox, 1);
+        assert_eq!(summary.reconciled_outbox, 2);
         assert_eq!(summary.released_leases, 1);
 
         let restored = db::open(&restored_path).unwrap();
@@ -3462,6 +3496,14 @@ mod integration_tests {
             )
             .unwrap();
         assert_eq!(out_state, "unconfirmed", "restored in-flight external send must be marked unconfirmed before allowing sends");
+        let queued_state: String = conn
+            .query_row(
+                "SELECT delivery_state FROM outbox WHERE dedupe_key='restore-queued-2'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(queued_state, "held", "restored pre-backup queued external send must be held to prevent duplicate replay");
         let (req_state, lease_owner): (String, Option<String>) = conn
             .query_row(
                 "SELECT admission_state, lease_owner FROM inbound_requests WHERE id='req_res_1'",
