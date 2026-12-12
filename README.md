@@ -51,7 +51,7 @@ yori serve --open
 
 <p align="center">
   <a href="https://github.com/veerupandey/yori/releases/download/v0.3.1/yori-imessage-demo.mp4">
-    <img src="assets/imessage-demo-poster.jpg" alt="Watch Yori live iMessage demo — researching kageha.ca, spawning 2 researchers and 2 imagineers, and delivering 5 festive campaign slides using real product photography" width="100%" />
+    <img src="assets/imessage-demo.gif" alt="Yori live 20s iMessage demo — researching kageha.ca, spawning 2 researchers and 2 imagineers, following up for real product photos, and delivering 5 festive campaign slides" width="100%" />
   </a>
 </p>
 
