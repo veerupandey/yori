@@ -119,6 +119,21 @@ pub fn parse_webhook(
         .as_str()
         .or_else(|| data["reply_to_id"].as_str())
         .map(str::to_string);
+    let is_group = data["chat"]["is_group"].as_bool() == Some(true)
+        || data["is_group"].as_bool() == Some(true)
+        || data["chat"]["type"]
+            .as_str()
+            .is_some_and(|t| t.eq_ignore_ascii_case("group"))
+        || data["chat"]["handles"]
+            .as_array()
+            .is_some_and(|h| h.len() > 2);
+    let provider_account = data["to"]
+        .as_str()
+        .or_else(|| data["phone_number"].as_str())
+        .or_else(|| data["recipient_handle"]["handle"].as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
 
     LinqWebhookOutcome::Accepted(InboundMessage {
         tenant_id: tenant_id.to_string(),
@@ -129,6 +144,13 @@ pub fn parse_webhook(
         reply_to_external_id,
         media,
         received_at: now_ms(),
+        provider_account,
+        sender_id: Some(sender_identity),
+        conversation_kind: if is_group {
+            "group".into()
+        } else {
+            "private".into()
+        },
     })
 }
 

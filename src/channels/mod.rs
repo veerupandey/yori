@@ -22,6 +22,16 @@ pub struct InboundMessage {
     pub reply_to_external_id: Option<String>,
     pub media: Vec<Value>,
     pub received_at: i64,
+    #[serde(default)]
+    pub provider_account: String,
+    #[serde(default)]
+    pub sender_id: Option<String>,
+    #[serde(default = "default_private_kind")]
+    pub conversation_kind: String,
+}
+
+fn default_private_kind() -> String {
+    "private".into()
 }
 
 #[derive(Debug, Clone)]
@@ -63,8 +73,9 @@ pub fn classify_http_status(prefix: &str, status: u16, body: &str) -> ChannelSen
     }
 }
 
-enum DispatchOutcome {
+pub enum DispatchOutcome {
     Accepted(Option<String>),
+    Held(&'static str),
     Unconfirmed(String),
     Retryable(String),
     Permanent(String),
@@ -134,58 +145,65 @@ pub fn spawn_outbox_dispatcher(db: Db, cfg: Arc<Config>) {
             };
 
             for row in batch {
-                let outcome = dispatch_one(&http, &db, &cfg, &row).await;
-                if let Ok(conn) = db.lock() {
-                    match outcome {
-                        DispatchOutcome::Accepted(ext_id) => {
-                            let _ =
-                                outbound_gate::mark_accepted(&conn, &row, ext_id.as_deref());
-                            if let (Some(eid), Some(tid)) = (ext_id, row.thread_id.as_deref()) {
-                                let _ = conn.execute(
-                                    "UPDATE messages SET external_msg_id=?1
-                                     WHERE id=(
-                                         SELECT id FROM messages
-                                         WHERE tenant_id=?2 AND thread_id=?3 AND channel_id=?4
-                                           AND direction='out' AND external_msg_id IS NULL
-                                         ORDER BY created_at DESC LIMIT 1
-                                     )",
-                                    rusqlite::params![eid, row.tenant_id, tid, row.channel_id],
-                                );
-                            }
-                        }
-                        DispatchOutcome::Unconfirmed(reason) => {
-                            eprintln!(
-                                "Outbox dispatch unconfirmed ({} / {}): {}",
-                                row.channel_id, row.id, reason
-                            );
-                            let _ = outbound_gate::mark_unconfirmed(&conn, &row, &reason);
-                        }
-                        DispatchOutcome::Retryable(err) => {
-                            eprintln!(
-                                "Outbox dispatch retryable failure ({} / {}): {}",
-                                row.channel_id, row.id, err
-                            );
-                            let _ = outbound_gate::mark_retry_or_fail(
-                                &conn,
-                                &row.id,
-                                row.attempts,
-                                &err,
-                            );
-                        }
-                        DispatchOutcome::Permanent(err) => {
-                            eprintln!(
-                                "Outbox dispatch permanent failure ({} / {}): {}",
-                                row.channel_id, row.id, err
-                            );
-                            let _ = outbound_gate::mark_retry_or_fail(&conn, &row.id, 5, &err);
-                        }
-                    }
-                }
+                dispatch_claimed_row(&http, &db, &cfg, &row).await;
             }
 
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
     });
+}
+
+pub async fn dispatch_claimed_row(
+    http: &reqwest::Client,
+    db: &Db,
+    cfg: &Config,
+    row: &OutboxRow,
+) -> DispatchOutcome {
+    let outcome = dispatch_one(http, db, cfg, row).await;
+    if let Ok(conn) = db.lock() {
+        match &outcome {
+            DispatchOutcome::Accepted(ext_id) => {
+                let _ = outbound_gate::mark_accepted(&conn, row, ext_id.as_deref());
+                if let (Some(eid), Some(tid)) = (ext_id.as_deref(), row.thread_id.as_deref()) {
+                    let _ = conn.execute(
+                        "UPDATE messages SET external_msg_id=?1
+                         WHERE id=(
+                             SELECT id FROM messages
+                             WHERE tenant_id=?2 AND thread_id=?3 AND channel_id=?4
+                               AND direction='out' AND external_msg_id IS NULL
+                             ORDER BY created_at DESC LIMIT 1
+                         )",
+                        rusqlite::params![eid, row.tenant_id, tid, row.channel_id],
+                    );
+                }
+            }
+            DispatchOutcome::Held(reason) => {
+                let _ = outbound_gate::hold_outbox_row(&conn, &row.id, reason);
+            }
+            DispatchOutcome::Unconfirmed(reason) => {
+                eprintln!(
+                    "Outbox dispatch unconfirmed ({} / {}): {}",
+                    row.channel_id, row.id, reason
+                );
+                let _ = outbound_gate::mark_unconfirmed(&conn, row, reason);
+            }
+            DispatchOutcome::Retryable(err) => {
+                eprintln!(
+                    "Outbox dispatch retryable failure ({} / {}): {}",
+                    row.channel_id, row.id, err
+                );
+                let _ = outbound_gate::mark_retry_or_fail(&conn, &row.id, row.attempts, err);
+            }
+            DispatchOutcome::Permanent(err) => {
+                eprintln!(
+                    "Outbox dispatch permanent failure ({} / {}): {}",
+                    row.channel_id, row.id, err
+                );
+                let _ = outbound_gate::mark_retry_or_fail(&conn, &row.id, 5, err);
+            }
+        }
+    }
+    outcome
 }
 
 async fn dispatch_one(
@@ -194,6 +212,22 @@ async fn dispatch_one(
     cfg: &Config,
     row: &OutboxRow,
 ) -> DispatchOutcome {
+    // Revalidate exact destination link immediately before each external send (fail-closed)
+    // so revoking a link after outbox claim stops every subsequent delivery.
+    if row.channel_id != "desk" && row.category != "verify_reply" {
+        let now = crate::db::now_ms();
+        let authorized = match db.lock() {
+            Ok(conn) => outbound_gate::is_destination_authorized(&conn, row, now),
+            Err(_) => {
+                return DispatchOutcome::Retryable("db_unavailable_during_auth_check".into());
+            }
+        };
+        match authorized {
+            Ok(true) => {}
+            Ok(false) => return DispatchOutcome::Held("link_revoked_or_expired"),
+            Err(_) => return DispatchOutcome::Retryable("link_verification_query_failed".into()),
+        }
+    }
     let media: Vec<Value> = serde_json::from_str(&row.media_json).unwrap_or_default();
     match row.channel_id.as_str() {
         "telegram" => {

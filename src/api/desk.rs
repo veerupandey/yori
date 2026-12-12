@@ -222,6 +222,9 @@ pub async fn send_message(
         reply_to_external_id: body["reply_to"].as_str().map(str::to_string),
         media: body["media"].as_array().cloned().unwrap_or_default(),
         received_at: db::now_ms(),
+        provider_account: String::new(),
+        sender_id: Some("owner".into()),
+        conversation_kind: "private".into(),
     };
     match router::handle_inbound(st.db.clone(), st.cfg.clone(), st.queues.clone(), msg).await {
         Ok(reply) => {
@@ -1482,6 +1485,14 @@ pub fn allowed_kageha_proxy_path(subpath: &str) -> bool {
         || clean == "integrations"
         || clean.starts_with("integrations/")
         || clean == "permissions"
+        || clean == "grants"
+        || clean.starts_with("grants/")
+        || clean == "responsibilities"
+        || clean.starts_with("responsibilities/")
+        || clean == "monitoring"
+        || clean.starts_with("monitoring/")
+        || clean == "continuity"
+        || clean.starts_with("continuity/")
         || clean == "media-providers"
         || clean.starts_with("media-providers/")
         || clean == "extensions/skills"
@@ -1820,6 +1831,126 @@ pub async fn test_channel(
         Err(e) => (
             StatusCode::BAD_REQUEST,
             Json(json!({ "ok": false, "error": e })),
+        )
+            .into_response(),
+    }
+}
+
+pub async fn list_channel_links(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    let tenant = match tenant_for(&st, &headers) {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    let Ok(conn) = st.db.lock() else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let links = db::list_verified_links(&conn, &tenant.id).unwrap_or_default();
+    let preferred_link_id = db::get_preferred_link_id(&conn, &tenant.id)
+        .ok()
+        .flatten();
+    Json(json!({
+        "ok": true,
+        "links": links,
+        "preferred_link_id": preferred_link_id,
+    }))
+    .into_response()
+}
+
+pub async fn issue_channel_link_challenge(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    let tenant = match tenant_for(&st, &headers) {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    let channel_id = body["channel_id"].as_str().unwrap_or("").trim();
+    let provider_account = body["provider_account"].as_str().unwrap_or("").trim();
+    let peer_id = body["peer_id"].as_str().unwrap_or("").trim();
+    let conversation_kind = body["conversation_kind"].as_str().unwrap_or("private").trim();
+    let ttl_ms = body["ttl_ms"]
+        .as_i64()
+        .unwrap_or(crate::auth::LINK_CHALLENGE_TTL_MS);
+    let Ok(conn) = st.db.lock() else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    match crate::auth::issue_channel_link_challenge(
+        &conn,
+        &st.cfg.auth_secret,
+        &tenant.id,
+        channel_id,
+        provider_account,
+        peer_id,
+        conversation_kind,
+        "owner",
+        ttl_ms,
+    ) {
+        Ok((code, expires_at)) => Json(json!({
+            "ok": true,
+            "code": code,
+            "expires_at": expires_at,
+            "instruction": format!("Send `verify {code}` from your private {channel_id} chat to complete linking."),
+        }))
+        .into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))).into_response(),
+    }
+}
+
+pub async fn revoke_channel_link(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(link_id): Path<String>,
+) -> Response {
+    let tenant = match tenant_for(&st, &headers) {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    let Ok(mut conn) = st.db.lock() else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    match crate::auth::revoke_channel_link(&mut conn, &tenant.id, &link_id) {
+        Ok(true) => {
+            st.notify(&tenant.id, "update");
+            Json(json!({ "ok": true, "revoked": true, "id": link_id })).into_response()
+        }
+        Ok(false) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "Channel link not found" })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": e })),
+        )
+            .into_response(),
+    }
+}
+
+pub async fn update_owner_preferences(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    let tenant = match tenant_for(&st, &headers) {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    let preferred_link_id = body["preferred_link_id"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let Ok(conn) = st.db.lock() else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    match db::set_preferred_link(&conn, &tenant.id, preferred_link_id) {
+        Ok(()) => {
+            st.notify(&tenant.id, "update");
+            Json(json!({ "ok": true, "preferred_link_id": preferred_link_id })).into_response()
+        }
+        Err(_) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "preferred_link_id must reference an active verified channel link" })),
         )
             .into_response(),
     }

@@ -39,6 +39,10 @@ pub fn parse_inbound_form(
         return None;
     }
 
+    let provider_account = form
+        .get("To")
+        .map(|s| s.strip_prefix("whatsapp:").unwrap_or(s).to_string())
+        .unwrap_or_default();
     Some(InboundMessage {
         tenant_id: tenant_id.to_string(),
         channel_id: if whatsapp {
@@ -46,6 +50,7 @@ pub fn parse_inbound_form(
         } else {
             "twilio_sms".into()
         },
+        sender_id: Some(peer_id.clone()),
         peer_id,
         text,
         external_msg_id: form
@@ -55,6 +60,8 @@ pub fn parse_inbound_form(
         reply_to_external_id: None,
         media,
         received_at: now_ms(),
+        provider_account,
+        conversation_kind: "private".into(),
     })
 }
 

@@ -16,10 +16,70 @@ pub fn legacy_status_for(delivery_state: &str) -> &'static str {
         "sending" => "claimed",
         "accepted" | "delivered" => "sent",
         "unconfirmed" => "unconfirmed",
+        "held" => "held",
         "suppressed" => "suppressed",
         "failed" => "failed",
         _ => "queued",
     }
+}
+
+/// Inserts an outbound item directly in `held` state (e.g., preferred verified link revoked/expired)
+/// so the update is preserved for the owner without guessing an unverified destination.
+pub fn enqueue_held(
+    conn: &Connection,
+    req: &OutboundRequest<'_>,
+    meta: &DeliveryMeta<'_>,
+    reason: &str,
+    now_millis: i64,
+) -> rusqlite::Result<Option<OutboxRow>> {
+    if let Some(key) = req.dedupe_key {
+        let exists: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM outbox WHERE tenant_id=?1 AND dedupe_key=?2)",
+            params![req.tenant.id, key],
+            |r| r.get(0),
+        )?;
+        if exists {
+            return Ok(None);
+        }
+    }
+    let id = format!("out_{}", uuid::Uuid::new_v4().simple());
+    let provider_request_key = format!("yori-{id}");
+    let media_json = serde_json::to_string(req.media).unwrap_or_else(|_| "[]".into());
+    conn.execute(
+        "INSERT INTO outbox(
+            id, tenant_id, channel_id, peer_id, thread_id, category, dedupe_key, body, media_json,
+            status, suppression_reason, attempts, next_attempt_at, created_at,
+            result_ref, part_index, provider_request_key, delivery_state, source_due_at, notification_created_at,
+            destination_link_id, provider_account
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'held', ?10, 0, ?11, ?12, ?13, ?14, ?15, 'held', ?16, ?17, ?18, ?19)",
+        params![
+            id,
+            req.tenant.id,
+            req.channel_id,
+            req.peer_id,
+            req.thread_id,
+            req.category.as_str(),
+            req.dedupe_key,
+            req.body,
+            media_json,
+            reason,
+            now_millis,
+            now_millis,
+            meta.result_ref,
+            meta.part_index,
+            provider_request_key,
+            req.source_due_at,
+            meta.notification_created_at,
+            meta.destination_link_id,
+            meta.provider_account,
+        ],
+    )?;
+    conn.query_row(
+        &format!("SELECT {OUTBOX_SELECT_COLS} FROM outbox WHERE id=?1"),
+        [&id],
+        map_outbox,
+    )
+    .map(Some)
 }
 
 #[derive(Debug, Clone, Default)]
@@ -27,6 +87,8 @@ pub struct DeliveryMeta<'a> {
     pub result_ref: Option<&'a str>,
     pub part_index: i64,
     pub notification_created_at: Option<i64>,
+    pub destination_link_id: Option<&'a str>,
+    pub provider_account: &'a str,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,6 +100,7 @@ pub enum MessageCategory {
     Reminder,
     Event,
     Digest,
+    VerifyReply,
 }
 
 impl MessageCategory {
@@ -49,6 +112,7 @@ impl MessageCategory {
             Self::Reminder => "reminder",
             Self::Event => "event",
             Self::Digest => "digest",
+            Self::VerifyReply => "verify_reply",
         }
     }
 
@@ -216,8 +280,9 @@ pub fn enqueue_gated_with_meta(
         "INSERT INTO outbox(
             id, tenant_id, channel_id, peer_id, thread_id, category, dedupe_key, body, media_json,
             status, suppression_reason, attempts, next_attempt_at, created_at,
-            result_ref, part_index, provider_request_key, delivery_state, source_due_at, notification_created_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
+            result_ref, part_index, provider_request_key, delivery_state, source_due_at, notification_created_at,
+            destination_link_id, provider_account
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
         params![
             id,
             req.tenant.id,
@@ -238,6 +303,8 @@ pub fn enqueue_gated_with_meta(
             delivery_state,
             req.source_due_at,
             meta.notification_created_at,
+            meta.destination_link_id,
+            meta.provider_account,
         ],
     )?;
 
@@ -306,6 +373,58 @@ pub fn claim_due_outbox(
     claim_due_outbox_with_cap(conn, channel_filter, tenant_filter, limit, 3)
 }
 
+/// Fail-closed authorization check executed both at claim time and immediately prior to
+/// each external provider dispatch. Binds strictly to `destination_link_id` when present so a
+/// newly created replacement link never automatically authorizes old queued/claimed content.
+pub fn is_destination_authorized(
+    conn: &Connection,
+    row: &OutboxRow,
+    now: i64,
+) -> rusqlite::Result<bool> {
+    if row.channel_id == "desk" || row.category == "verify_reply" {
+        return Ok(true);
+    }
+    if let Some(link_id) = row.destination_link_id.as_deref() {
+        return crate::db::is_verified_link_active_by_id(conn, &row.tenant_id, link_id, now);
+    }
+    let active = crate::db::find_active_verified_link(
+        conn,
+        &row.channel_id,
+        &row.provider_account,
+        &row.peer_id,
+        now,
+    )?;
+    if let Some(link) = active {
+        return Ok(link.tenant_id == row.tenant_id);
+    }
+    // Fail closed if this tenant has any revoked/expired link or any verified link configured;
+    // preserve legacy single-owner rows ONLY when zero verified links exist for the tenant.
+    let has_any_links: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM verified_channel_links WHERE tenant_id=?1)",
+        [&row.tenant_id],
+        |r| r.get(0),
+    )?;
+    Ok(!has_any_links)
+}
+
+pub fn hold_outbox_row(conn: &Connection, row_id: &str, reason: &str) -> rusqlite::Result<()> {
+    let now = now_ms();
+    conn.execute(
+        "UPDATE outbox SET delivery_state='held', status='held', suppression_reason=?1 WHERE id=?2",
+        params![reason, row_id],
+    )?;
+    let _ = conn.execute(
+        "UPDATE delivery_attempts SET outcome='held', error_detail=?1, finished_at=?2
+         WHERE outbox_id=?3 AND outcome='sending'",
+        params![reason, now, row_id],
+    );
+    let _ = conn.execute(
+        "UPDATE schedule_deliveries SET delivery_state='held' WHERE outbox_id=?1",
+        [row_id],
+    );
+    Ok(())
+}
+
 pub fn claim_due_outbox_with_cap(
     conn: &Connection,
     channel_filter: Option<&str>,
@@ -355,6 +474,18 @@ pub fn claim_due_outbox_with_cap(
     let mut batch_proactive: std::collections::HashMap<(String, String), usize> =
         std::collections::HashMap::new();
     for mut row in rows {
+        // Fail-closed revalidation of verified destination link before claiming for external dispatch.
+        match is_destination_authorized(conn, &row, now) {
+            Ok(true) => {}
+            Ok(false) => {
+                let _ = hold_outbox_row(conn, &row.id, "link_revoked_or_expired");
+                continue;
+            }
+            Err(_) => {
+                // Fail closed on verification query errors — do NOT dispatch.
+                continue;
+            }
+        }
         let is_proactive = matches!(row.category.as_str(), "reminder" | "event" | "digest");
         if is_proactive {
             // Re-enforce 24h expiry (using source_due_at when known), quiet hours, and rolling hourly cap at dispatch time

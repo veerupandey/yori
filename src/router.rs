@@ -55,6 +55,7 @@ pub enum ControlCommand {
     ListSchedules,
     Approve(Option<String>),
     Deny(Option<String>),
+    VerifyLink(String),
 }
 
 pub fn parse_control(text: &str) -> Option<ControlCommand> {
@@ -119,6 +120,16 @@ pub fn parse_control(text: &str) -> Option<ControlCommand> {
             return Some(ControlCommand::Deny(Some(id.to_string())));
         }
     }
+    if let Some(code) = trimmed
+        .strip_prefix("verify ")
+        .or_else(|| trimmed.strip_prefix("Verify "))
+        .or_else(|| trimmed.strip_prefix("/verify "))
+    {
+        let code = code.trim();
+        if !code.is_empty() && !code.contains(' ') {
+            return Some(ControlCommand::VerifyLink(code.to_string()));
+        }
+    }
     None
 }
 
@@ -132,16 +143,31 @@ pub async fn handle_inbound(
     db: Db,
     cfg: Arc<Config>,
     queues: Arc<ChannelQueues>,
-    msg: InboundMessage,
+    mut msg: InboundMessage,
 ) -> Result<String, String> {
     let intake = {
         let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
-        db::record_inbound_request(
+        // Resolve authoritative tenant BEFORE durable intake so crash recovery loads the exact owner.
+        if msg.channel_id != "desk" {
+            let now = db::now_ms();
+            if let Ok(Some(link)) = db::find_active_verified_link(
+                &conn,
+                &msg.channel_id,
+                &msg.provider_account,
+                &msg.peer_id,
+                now,
+            ) {
+                msg.tenant_id = link.tenant_id;
+            }
+        }
+        db::record_inbound_request_with_meta(
             &conn,
             &msg.tenant_id,
             &msg.channel_id,
-            "",
+            &msg.provider_account,
             &msg.peer_id,
+            msg.sender_id.as_deref().unwrap_or(""),
+            &msg.conversation_kind,
             msg.external_msg_id.as_deref(),
             &msg.text,
             &msg.media,
@@ -176,24 +202,208 @@ pub async fn handle_durable_inbound(
         let peer_lock = queues.lock_for(&msg.tenant_id, &msg.channel_id, &msg.peer_id);
         let _guard = peer_lock.lock().await;
 
+        // 0. Channel verification challenge (`verify <code>`) must be processed directly from
+        //    the actual private channel before any owner-scoped history or command access.
+        if let Some(ControlCommand::VerifyLink(code)) = parse_control(&msg.text) {
+            let is_group_peer = req.conversation_kind != "private"
+                || msg.conversation_kind != "private"
+                || msg.peer_id.starts_with('-')
+                || msg.peer_id.contains("@g.us");
+            let conv_kind = if is_group_peer { "group" } else { "private" };
+            let verify_res = {
+                let mut conn = db.lock().map_err(|_| "db poisoned".to_string())?;
+                crate::auth::verify_channel_link_from_channel(
+                    &mut conn,
+                    &cfg.auth_secret,
+                    &msg.channel_id,
+                    &req.provider_account,
+                    &msg.peer_id,
+                    conv_kind,
+                    &code,
+                    &format!("{}:{}", msg.channel_id, msg.peer_id),
+                )
+            };
+            let (reply, result_status, resolved_tenant_id, link_id_opt) = match verify_res {
+                Ok(link) => {
+                    // Bind the verified sender_id from the channel adapter onto the verified link!
+                    let actual_sender = msg
+                        .sender_id
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| (!req.sender_id.is_empty()).then_some(req.sender_id.as_str()))
+                        .unwrap_or(&msg.peer_id);
+                    if let Ok(conn) = db.lock() {
+                        let _ = conn.execute(
+                            "UPDATE verified_channel_links SET sender_id=?1 WHERE id=?2",
+                            rusqlite::params![actual_sender, link.id],
+                        );
+                    }
+                    (
+                        format!(
+                            "Verified! This {} conversation is now linked to your Yori assistant (link {}).",
+                            link.channel_id, link.id
+                        ),
+                        "verified",
+                        link.tenant_id,
+                        Some(link.id),
+                    )
+                }
+                Err(err) => (
+                    format!("Could not verify this channel: {err}"),
+                    "rejected",
+                    msg.tenant_id.clone(),
+                    None,
+                ),
+            };
+            let tenant_for_reply = {
+                let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
+                db::get_tenant(&conn, &resolved_tenant_id)
+                    .map_err(|e| e.to_string())?
+                    .ok_or_else(|| format!("Unknown tenant {resolved_tenant_id}"))?
+            };
+            {
+                let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
+                let _ = conn.execute(
+                    "UPDATE inbound_requests
+                     SET tenant_id=?1, admission_state='finished', result_status=?2, result_summary=?3,
+                         lease_owner=NULL, lease_expires_at=0, updated_at=?4
+                     WHERE id=?5",
+                    rusqlite::params![
+                        tenant_for_reply.id,
+                        result_status,
+                        reply,
+                        db::now_ms(),
+                        req.id
+                    ],
+                );
+            }
+            let dedupe = format!("verify:{}:{}", tenant_for_reply.id, req.id);
+            enqueue_verify_reply_deduped(
+                &db,
+                &cfg,
+                &tenant_for_reply,
+                &msg,
+                &req.provider_account,
+                link_id_opt.as_deref(),
+                Some(&dedupe),
+                &reply,
+            )?;
+            return Ok(reply);
+        }
+
+        // Resolve verified owner binding BEFORE tenant/thread selection so shared numbers/bots
+        // route cleanly and unverified/revoked/group senders NEVER access owner commands, history, or Kageha.
+        let now = db::now_ms();
+        let (effective_tenant_id, is_verified_owner, active_link_id) = {
+            let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
+            if msg.channel_id == "desk" {
+                (msg.tenant_id.clone(), true, None)
+            } else {
+                let is_group = req.conversation_kind != "private"
+                    || msg.conversation_kind != "private"
+                    || msg.peer_id.starts_with('-')
+                    || msg.peer_id.contains("@g.us");
+                if is_group {
+                    let reply = "Group conversations cannot control your personal assistant. Message me directly in a verified private chat.".to_string();
+                    let _ = conn.execute(
+                        "UPDATE inbound_requests
+                         SET admission_state='rejected', result_status='rejected', result_summary=?1,
+                             lease_owner=NULL, lease_expires_at=0, updated_at=?2
+                         WHERE id=?3",
+                        rusqlite::params![reply, now, req.id],
+                    );
+                    return Ok(reply);
+                }
+                if let Some(link) = db::find_active_verified_link(
+                    &conn,
+                    &msg.channel_id,
+                    &req.provider_account,
+                    &msg.peer_id,
+                    now,
+                )
+                .map_err(|e| e.to_string())?
+                {
+                    // Enforce authenticated sender identity against the verified link's bound sender_id!
+                    let actual_sender = msg
+                        .sender_id
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| (!req.sender_id.is_empty()).then_some(req.sender_id.as_str()));
+                    if !link.sender_id.is_empty()
+                        && actual_sender.is_some_and(|s| !s.eq_ignore_ascii_case(&link.sender_id))
+                    {
+                        let reply = "Sender identity does not match the verified owner for this conversation.".to_string();
+                        let _ = conn.execute(
+                            "UPDATE inbound_requests
+                             SET admission_state='rejected', result_status='rejected', result_summary=?1,
+                                 lease_owner=NULL, lease_expires_at=0, updated_at=?2
+                             WHERE id=?3",
+                            rusqlite::params![reply, now, req.id],
+                        );
+                        return Ok(reply);
+                    }
+                    // Pin `origin_link_id` & authoritative tenant onto the durable inbound request so
+                    // in-flight turns NEVER transfer to a replacement link if this link is revoked mid-turn!
+                    let _ = conn.execute(
+                        "UPDATE inbound_requests SET tenant_id=?1, origin_link_id=COALESCE(origin_link_id, ?2), updated_at=?3 WHERE id=?4",
+                        rusqlite::params![link.tenant_id, link.id, now, req.id],
+                    );
+                    (link.tenant_id, true, Some(link.id))
+                } else {
+                    let was_revoked = db::is_channel_peer_revoked_or_expired(
+                        &conn,
+                        &msg.tenant_id,
+                        &msg.channel_id,
+                        &req.provider_account,
+                        &msg.peer_id,
+                        now,
+                    )
+                    .unwrap_or(false);
+                    let reply = if was_revoked {
+                        "This channel link was revoked or expired. Generate a fresh verification code in Owner Desk and reply `verify <code>` here to reconnect.".to_string()
+                    } else {
+                        "This channel is not verified yet. Generate a verification code in Owner Desk and reply `verify <code>` here to link it.".to_string()
+                    };
+                    let _ = conn.execute(
+                        "UPDATE inbound_requests
+                         SET admission_state='rejected', result_status='rejected', result_summary=?1,
+                             lease_owner=NULL, lease_expires_at=0, updated_at=?2
+                         WHERE id=?3",
+                        rusqlite::params![reply, now, req.id],
+                    );
+                    return Ok(reply);
+                }
+            }
+        };
+
         let tenant = {
             let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
-            db::get_tenant(&conn, &msg.tenant_id)
+            db::get_tenant(&conn, &effective_tenant_id)
                 .map_err(|e| e.to_string())?
-                .ok_or_else(|| format!("Unknown tenant {}", msg.tenant_id))?
+                .ok_or_else(|| format!("Unknown tenant {effective_tenant_id}"))?
         };
 
         let kageha = KagehaClient::new(&tenant.kageha_url, &tenant.kageha_token);
+        // Verified owners carry responsibilities across all their verified channels.
         let threads = {
             let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
-            db::list_threads_for_peer(&conn, &tenant.id, &msg.channel_id, &msg.peer_id, 12)
-                .map_err(|e| e.to_string())?
+            db::list_threads_for_tenant(&conn, &tenant.id, 16).map_err(|e| e.to_string())?
         };
 
         // 1. Deterministic controls (no model call needed)
         if let Some(cmd) = parse_control(&msg.text) {
-            if let Some(reply) =
-                execute_control(&db, &cfg, &tenant, &kageha, &msg, &threads, cmd).await?
+            if let Some(reply) = execute_control(
+                &db,
+                &cfg,
+                &tenant,
+                &kageha,
+                &msg,
+                &threads,
+                is_verified_owner,
+                active_link_id.as_deref(),
+                cmd,
+            )
+            .await?
             {
                 {
                     let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
@@ -399,6 +609,7 @@ fn record_desk_exchange(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn execute_control(
     db: &Db,
     cfg: &Config,
@@ -406,6 +617,8 @@ async fn execute_control(
     kageha: &KagehaClient,
     msg: &InboundMessage,
     threads: &[ThreadRow],
+    is_verified_owner: bool,
+    active_link_id: Option<&str>,
     cmd: ControlCommand,
 ) -> Result<Option<String>, String> {
     let focused = threads.first();
@@ -721,11 +934,36 @@ async fn execute_control(
             Err(e) => Ok(Some(format!("Couldn't fetch schedules from Kageha: {e}"))),
         },
         ControlCommand::Approve(explicit_id) => {
-            handle_approval_control(db, cfg, tenant, msg, threads, kageha, true, explicit_id).await
+            handle_approval_control(
+                db,
+                cfg,
+                tenant,
+                msg,
+                threads,
+                is_verified_owner,
+                active_link_id,
+                kageha,
+                true,
+                explicit_id,
+            )
+            .await
         }
         ControlCommand::Deny(explicit_id) => {
-            handle_approval_control(db, cfg, tenant, msg, threads, kageha, false, explicit_id).await
+            handle_approval_control(
+                db,
+                cfg,
+                tenant,
+                msg,
+                threads,
+                is_verified_owner,
+                active_link_id,
+                kageha,
+                false,
+                explicit_id,
+            )
+            .await
         }
+        ControlCommand::VerifyLink(_) => Ok(None),
     }
 }
 
@@ -736,6 +974,8 @@ async fn handle_approval_control(
     tenant: &Tenant,
     msg: &InboundMessage,
     threads: &[ThreadRow],
+    is_verified_owner: bool,
+    active_link_id: Option<&str>,
     kageha: &KagehaClient,
     is_approve: bool,
     explicit_id: Option<String>,
@@ -743,14 +983,19 @@ async fn handle_approval_control(
     let now = db::now_ms();
     let pending_list = {
         let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
-        db::list_pending_decisions_for_peer(
-            &conn,
-            &tenant.id,
-            &msg.channel_id,
-            &msg.peer_id,
-            Some("approval"),
-        )
-        .map_err(|e| e.to_string())?
+        if is_verified_owner {
+            db::list_pending_decisions(&conn, &tenant.id, Some("approval"))
+                .map_err(|e| e.to_string())?
+        } else {
+            db::list_pending_decisions_for_peer(
+                &conn,
+                &tenant.id,
+                &msg.channel_id,
+                &msg.peer_id,
+                Some("approval"),
+            )
+            .map_err(|e| e.to_string())?
+        }
     };
 
     // Resolve the single verified pending approval (strict binding; never guess when >1 pending).
@@ -815,10 +1060,15 @@ async fn handle_approval_control(
         }
         let target = if let Some(ref eid) = explicit_id {
             let needle = format!("approval:{eid}");
-            legacy_waiting
+            let matched = legacy_waiting
                 .into_iter()
-                .find(|t| t.waiting_for.as_deref() == Some(needle.as_str()))
-                .or_else(|| threads.first())
+                .find(|t| t.waiting_for.as_deref() == Some(needle.as_str()));
+            if matched.is_none() {
+                return Ok(Some(format!(
+                    "No pending approval matched ID \"{eid}\"."
+                )));
+            }
+            matched
         } else {
             legacy_waiting.first().copied()
         };
@@ -854,6 +1104,24 @@ async fn handle_approval_control(
             return Ok(Some(format!(
                 "Approval {approval_id} has expired and was not executed."
             )));
+        }
+    }
+
+    // Revalidate the initiating external channel link IMMEDIATELY before submitting to Kageha.
+    if msg.channel_id != "desk" {
+        let still_active = {
+            let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
+            match active_link_id {
+                Some(lid) => db::is_verified_link_active_by_id(&conn, &tenant.id, lid, db::now_ms())
+                    .map_err(|e| e.to_string())?,
+                None => false,
+            }
+        };
+        if !still_active {
+            return Ok(Some(
+                "This channel link was revoked or expired before approval submission; the action was not approved."
+                    .into(),
+            ));
         }
     }
 
@@ -1109,9 +1377,24 @@ pub fn enqueue_reply_deduped(
         .map_err(|e| e.to_string())?;
     }
     let now = db::now_ms();
+    let dest_link_id = if msg.channel_id == "desk" {
+        None
+    } else {
+        db::find_active_verified_link(
+            &conn,
+            &msg.channel_id,
+            &msg.provider_account,
+            &msg.peer_id,
+            now,
+        )
+        .ok()
+        .flatten()
+        .filter(|l| l.tenant_id == tenant.id)
+        .map(|l| l.id)
+    };
     for (idx, chunk) in rendered.chunks.iter().enumerate() {
         let dedupe_key = dedupe_prefix.map(|p| format!("{p}:part:{idx}"));
-        outbound_gate::enqueue_gated(
+        outbound_gate::enqueue_gated_with_meta(
             &conn,
             &OutboundRequest {
                 tenant,
@@ -1125,10 +1408,58 @@ pub fn enqueue_reply_deduped(
                 source_due_at: None,
                 proactive_cap_per_hour: cfg.proactive_cap_per_hour,
             },
+            &crate::outbound_gate::DeliveryMeta {
+                result_ref: None,
+                part_index: idx as i64,
+                notification_created_at: None,
+                destination_link_id: dest_link_id.as_deref(),
+                provider_account: &msg.provider_account,
+            },
             now,
         )
         .map_err(|e| e.to_string())?;
     }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn enqueue_verify_reply_deduped(
+    db: &Db,
+    cfg: &Config,
+    tenant: &Tenant,
+    msg: &InboundMessage,
+    provider_account: &str,
+    destination_link_id: Option<&str>,
+    dedupe_prefix: Option<&str>,
+    text: &str,
+) -> Result<(), String> {
+    let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
+    let now = db::now_ms();
+    let dedupe_key = dedupe_prefix.map(|p| format!("{p}:part:0"));
+    outbound_gate::enqueue_gated_with_meta(
+        &conn,
+        &OutboundRequest {
+            tenant,
+            channel_id: &msg.channel_id,
+            peer_id: &msg.peer_id,
+            thread_id: None,
+            category: MessageCategory::VerifyReply,
+            dedupe_key: dedupe_key.as_deref(),
+            body: text,
+            media: &[],
+            source_due_at: None,
+            proactive_cap_per_hour: cfg.proactive_cap_per_hour,
+        },
+        &crate::outbound_gate::DeliveryMeta {
+            result_ref: None,
+            part_index: 0,
+            notification_created_at: None,
+            destination_link_id,
+            provider_account,
+        },
+        now,
+    )
+    .map_err(|e| e.to_string())?;
     Ok(())
 }
 

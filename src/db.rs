@@ -276,7 +276,51 @@ fn init(conn: &Connection) -> rusqlite::Result<()> {
              finished_at INTEGER
          );
          CREATE INDEX IF NOT EXISTS idx_delivery_attempts_outbox
-             ON delivery_attempts(outbox_id, attempt_no DESC);",
+             ON delivery_attempts(outbox_id, attempt_no DESC);
+
+         CREATE TABLE IF NOT EXISTS channel_link_challenges (
+             code_hash TEXT PRIMARY KEY,
+             tenant_id TEXT NOT NULL DEFAULT 'default' REFERENCES tenants(id) ON DELETE CASCADE,
+             channel_id TEXT NOT NULL,
+             provider_account TEXT NOT NULL DEFAULT '',
+             peer_id TEXT NOT NULL,
+             conversation_kind TEXT NOT NULL DEFAULT 'private',
+             issued_by TEXT NOT NULL DEFAULT 'owner',
+             attempts INTEGER NOT NULL DEFAULT 0,
+             max_attempts INTEGER NOT NULL DEFAULT 5,
+             expires_at INTEGER NOT NULL,
+             used_at INTEGER,
+             revoked_at INTEGER,
+             created_at INTEGER NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_link_challenges_binding
+             ON channel_link_challenges(tenant_id, channel_id, provider_account, peer_id);
+
+         CREATE TABLE IF NOT EXISTS verified_channel_links (
+             id TEXT PRIMARY KEY,
+             tenant_id TEXT NOT NULL DEFAULT 'default' REFERENCES tenants(id) ON DELETE CASCADE,
+             owner_id TEXT NOT NULL DEFAULT 'owner',
+             channel_id TEXT NOT NULL,
+             provider_account TEXT NOT NULL DEFAULT '',
+             peer_id TEXT NOT NULL,
+             display_label TEXT NOT NULL DEFAULT '',
+             status TEXT NOT NULL DEFAULT 'active',
+             verified_at INTEGER NOT NULL,
+             revoked_at INTEGER,
+             expires_at INTEGER,
+             updated_at INTEGER NOT NULL
+         );
+         CREATE UNIQUE INDEX IF NOT EXISTS idx_verified_active_binding
+             ON verified_channel_links(channel_id, provider_account, peer_id)
+             WHERE status='active';
+         CREATE INDEX IF NOT EXISTS idx_verified_links_tenant
+             ON verified_channel_links(tenant_id, status, updated_at DESC);
+
+         CREATE TABLE IF NOT EXISTS owner_preferences (
+             tenant_id TEXT PRIMARY KEY REFERENCES tenants(id) ON DELETE CASCADE,
+             preferred_link_id TEXT REFERENCES verified_channel_links(id),
+             updated_at INTEGER NOT NULL
+         );",
     )?;
     // Idempotent migrations for existing databases.
     let cols: Vec<String> = conn
@@ -310,10 +354,40 @@ fn init(conn: &Connection) -> rusqlite::Result<()> {
         ("confirmed_at", "INTEGER"),
         ("source_due_at", "INTEGER"),
         ("notification_created_at", "INTEGER"),
+        ("destination_link_id", "TEXT"),
+        ("provider_account", "TEXT NOT NULL DEFAULT ''"),
     ] {
         if !outbox_cols.iter().any(|c| c == name) {
             conn.execute(&format!("ALTER TABLE outbox ADD COLUMN {name} {def}"), [])?;
         }
+    }
+    let inbound_cols: Vec<String> = conn
+        .prepare("PRAGMA table_info(inbound_requests)")?
+        .query_map([], |r| r.get::<_, String>(1))?
+        .flatten()
+        .collect();
+    for (name, def) in [
+        ("sender_id", "TEXT NOT NULL DEFAULT ''"),
+        ("conversation_kind", "TEXT NOT NULL DEFAULT 'private'"),
+        ("origin_link_id", "TEXT"),
+    ] {
+        if !inbound_cols.iter().any(|c| c == name) {
+            conn.execute(
+                &format!("ALTER TABLE inbound_requests ADD COLUMN {name} {def}"),
+                [],
+            )?;
+        }
+    }
+    let vlink_cols: Vec<String> = conn
+        .prepare("PRAGMA table_info(verified_channel_links)")?
+        .query_map([], |r| r.get::<_, String>(1))?
+        .flatten()
+        .collect();
+    if !vlink_cols.iter().any(|c| c == "sender_id") {
+        conn.execute(
+            "ALTER TABLE verified_channel_links ADD COLUMN sender_id TEXT NOT NULL DEFAULT ''",
+            [],
+        )?;
     }
     if !had_delivery_state {
         conn.execute_batch(
@@ -419,6 +493,10 @@ pub struct OutboxRow {
     pub source_due_at: Option<i64>,
     #[serde(default)]
     pub notification_created_at: Option<i64>,
+    #[serde(default)]
+    pub destination_link_id: Option<String>,
+    #[serde(default)]
+    pub provider_account: String,
 }
 
 fn default_delivery_state() -> String {
@@ -457,6 +535,16 @@ pub struct InboundRequestRow {
     pub received_at: i64,
     pub created_at: i64,
     pub updated_at: i64,
+    #[serde(default)]
+    pub sender_id: String,
+    #[serde(default = "default_conversation_kind")]
+    pub conversation_kind: String,
+    #[serde(default)]
+    pub origin_link_id: Option<String>,
+}
+
+fn default_conversation_kind() -> String {
+    "private".into()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -474,6 +562,24 @@ pub struct PendingDecisionRow {
     pub expires_at: Option<i64>,
     pub created_at: i64,
     pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VerifiedChannelLink {
+    pub id: String,
+    pub tenant_id: String,
+    pub owner_id: String,
+    pub channel_id: String,
+    pub provider_account: String,
+    pub peer_id: String,
+    pub display_label: String,
+    pub status: String,
+    pub verified_at: i64,
+    pub revoked_at: Option<i64>,
+    pub expires_at: Option<i64>,
+    pub updated_at: i64,
+    #[serde(default)]
+    pub sender_id: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -760,6 +866,7 @@ pub fn resolve_pending_linq_sender(
     Ok(allowed)
 }
 
+#[allow(dead_code)]
 pub fn list_threads_for_peer(
     conn: &Connection,
     tenant_id: &str,
@@ -946,7 +1053,7 @@ fn map_thread(r: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadRow> {
     })
 }
 
-pub const OUTBOX_SELECT_COLS: &str = "id, tenant_id, channel_id, peer_id, thread_id, category, dedupe_key, body, media_json, status, suppression_reason, attempts, next_attempt_at, created_at, result_ref, part_index, provider_request_key, provider_receipt, delivery_state, sent_at, confirmed_at, source_due_at, notification_created_at";
+pub const OUTBOX_SELECT_COLS: &str = "id, tenant_id, channel_id, peer_id, thread_id, category, dedupe_key, body, media_json, status, suppression_reason, attempts, next_attempt_at, created_at, result_ref, part_index, provider_request_key, provider_receipt, delivery_state, sent_at, confirmed_at, source_due_at, notification_created_at, destination_link_id, provider_account";
 
 pub fn map_outbox(r: &rusqlite::Row<'_>) -> rusqlite::Result<OutboxRow> {
     Ok(OutboxRow {
@@ -975,10 +1082,12 @@ pub fn map_outbox(r: &rusqlite::Row<'_>) -> rusqlite::Result<OutboxRow> {
         confirmed_at: r.get(20).ok().flatten(),
         source_due_at: r.get(21).ok().flatten(),
         notification_created_at: r.get(22).ok().flatten(),
+        destination_link_id: r.get(23).ok().flatten(),
+        provider_account: r.get::<_, String>(24).unwrap_or_default(),
     })
 }
 
-const INBOUND_REQUEST_COLS: &str = "id, tenant_id, channel_id, provider_account, peer_id, provider_event_id, local_message_id, client_request_id, thread_id, kageha_session_id, turn_id, raw_text, media_json, reply_to_external_id, payload_json, admission_state, waiting_for, waiting_id, last_event_seq, lease_owner, lease_generation, lease_expires_at, next_check_at, attempts, result_status, result_summary, error_detail, received_at, created_at, updated_at";
+const INBOUND_REQUEST_COLS: &str = "id, tenant_id, channel_id, provider_account, peer_id, provider_event_id, local_message_id, client_request_id, thread_id, kageha_session_id, turn_id, raw_text, media_json, reply_to_external_id, payload_json, admission_state, waiting_for, waiting_id, last_event_seq, lease_owner, lease_generation, lease_expires_at, next_check_at, attempts, result_status, result_summary, error_detail, received_at, created_at, updated_at, sender_id, conversation_kind, origin_link_id";
 
 fn map_inbound_request(r: &rusqlite::Row<'_>) -> rusqlite::Result<InboundRequestRow> {
     Ok(InboundRequestRow {
@@ -1012,6 +1121,11 @@ fn map_inbound_request(r: &rusqlite::Row<'_>) -> rusqlite::Result<InboundRequest
         received_at: r.get(27)?,
         created_at: r.get(28)?,
         updated_at: r.get(29)?,
+        sender_id: r.get::<_, String>(30).unwrap_or_default(),
+        conversation_kind: r
+            .get::<_, String>(31)
+            .unwrap_or_else(|_| "private".into()),
+        origin_link_id: r.get(32).ok().flatten(),
     })
 }
 
@@ -1034,9 +1148,45 @@ pub fn record_inbound_request(
     reply_to_external_id: Option<&str>,
     received_at: i64,
 ) -> rusqlite::Result<IntakeOutcome> {
+    record_inbound_request_with_meta(
+        conn,
+        tenant_id,
+        channel_id,
+        provider_account,
+        peer_id,
+        "",
+        "private",
+        provider_event_id,
+        raw_text,
+        media,
+        reply_to_external_id,
+        received_at,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn record_inbound_request_with_meta(
+    conn: &Connection,
+    tenant_id: &str,
+    channel_id: &str,
+    provider_account: &str,
+    peer_id: &str,
+    sender_id: &str,
+    conversation_kind: &str,
+    provider_event_id: Option<&str>,
+    raw_text: &str,
+    media: &[Value],
+    reply_to_external_id: Option<&str>,
+    received_at: i64,
+) -> rusqlite::Result<IntakeOutcome> {
     let clean_event = provider_event_id
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    let conv_kind = if conversation_kind.trim().is_empty() {
+        "private"
+    } else {
+        conversation_kind.trim()
+    };
     if let Some(ev_id) = clean_event {
         let existing = conn
             .query_row(
@@ -1062,8 +1212,9 @@ pub fn record_inbound_request(
         "INSERT OR IGNORE INTO inbound_requests(
             id, tenant_id, channel_id, provider_account, peer_id, provider_event_id,
             client_request_id, raw_text, media_json, reply_to_external_id,
-            admission_state, next_check_at, received_at, created_at, updated_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'received', ?11, ?12, ?13, ?14)",
+            admission_state, next_check_at, received_at, created_at, updated_at,
+            sender_id, conversation_kind
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'received', ?11, ?12, ?13, ?14, ?15, ?16)",
         params![
             id,
             tenant_id,
@@ -1078,7 +1229,9 @@ pub fn record_inbound_request(
             now,
             received_at,
             now,
-            now
+            now,
+            sender_id,
+            conv_kind,
         ],
     )?;
     if inserted == 0 {
@@ -1386,4 +1539,166 @@ pub fn resolve_pending_decision(
             decision_id
         ],
     )
+}
+
+fn map_verified_link(r: &rusqlite::Row<'_>) -> rusqlite::Result<VerifiedChannelLink> {
+    Ok(VerifiedChannelLink {
+        id: r.get(0)?,
+        tenant_id: r.get(1)?,
+        owner_id: r.get(2)?,
+        channel_id: r.get(3)?,
+        provider_account: r.get(4)?,
+        peer_id: r.get(5)?,
+        display_label: r.get(6)?,
+        status: r.get(7)?,
+        verified_at: r.get(8)?,
+        revoked_at: r.get(9)?,
+        expires_at: r.get(10)?,
+        updated_at: r.get(11)?,
+        sender_id: r.get::<_, String>(12).unwrap_or_default(),
+    })
+}
+
+const VERIFIED_LINK_COLS: &str = "id, tenant_id, owner_id, channel_id, provider_account, peer_id, display_label, status, verified_at, revoked_at, expires_at, updated_at, sender_id";
+
+pub fn list_verified_links(
+    conn: &Connection,
+    tenant_id: &str,
+) -> rusqlite::Result<Vec<VerifiedChannelLink>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {VERIFIED_LINK_COLS} FROM verified_channel_links
+         WHERE tenant_id=?1 ORDER BY updated_at DESC"
+    ))?;
+    let rows = stmt.query_map([tenant_id], map_verified_link)?;
+    rows.collect()
+}
+
+pub fn find_active_verified_link(
+    conn: &Connection,
+    channel_id: &str,
+    provider_account: &str,
+    peer_id: &str,
+    now: i64,
+) -> rusqlite::Result<Option<VerifiedChannelLink>> {
+    conn.query_row(
+        &format!(
+            "SELECT {VERIFIED_LINK_COLS} FROM verified_channel_links
+             WHERE channel_id=?1 AND provider_account=?2 AND peer_id=?3
+               AND status='active'
+               AND (expires_at IS NULL OR expires_at > ?4)
+             LIMIT 1"
+        ),
+        params![channel_id, provider_account, peer_id, now],
+        map_verified_link,
+    )
+    .optional()
+}
+
+pub fn is_verified_link_active_by_id(
+    conn: &Connection,
+    tenant_id: &str,
+    link_id: &str,
+    now: i64,
+) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM verified_channel_links
+            WHERE id=?1 AND tenant_id=?2 AND status='active'
+              AND (expires_at IS NULL OR expires_at > ?3)
+         )",
+        params![link_id, tenant_id, now],
+        |r| r.get(0),
+    )
+}
+
+pub fn retire_expired_verified_links(conn: &Connection, now: i64) -> rusqlite::Result<usize> {
+    conn.execute(
+        "UPDATE verified_channel_links
+         SET status='expired', updated_at=?1
+         WHERE status='active' AND expires_at IS NOT NULL AND expires_at <= ?1",
+        params![now],
+    )
+}
+
+/// Returns true if this `(tenant_id, channel_id, provider_account, peer_id)` previously had a verified link
+/// that is now revoked or expired (and has no currently active replacement link).
+pub fn is_channel_peer_revoked_or_expired(
+    conn: &Connection,
+    tenant_id: &str,
+    channel_id: &str,
+    provider_account: &str,
+    peer_id: &str,
+    now: i64,
+) -> rusqlite::Result<bool> {
+    if let Some(active) = find_active_verified_link(conn, channel_id, provider_account, peer_id, now)? {
+        if active.tenant_id == tenant_id {
+            return Ok(false);
+        }
+    }
+    conn.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM verified_channel_links
+            WHERE tenant_id=?1 AND channel_id=?2 AND provider_account=?3 AND peer_id=?4
+              AND (status != 'active' OR (expires_at IS NOT NULL AND expires_at <= ?5))
+         )",
+        params![tenant_id, channel_id, provider_account, peer_id, now],
+        |r| r.get(0),
+    )
+}
+
+pub fn get_preferred_link_id(
+    conn: &Connection,
+    tenant_id: &str,
+) -> rusqlite::Result<Option<String>> {
+    conn.query_row(
+        "SELECT preferred_link_id FROM owner_preferences WHERE tenant_id=?1",
+        [tenant_id],
+        |r| r.get(0),
+    )
+    .optional()
+    .map(|o| o.flatten())
+}
+
+pub fn set_preferred_link(
+    conn: &Connection,
+    tenant_id: &str,
+    link_id: Option<&str>,
+) -> rusqlite::Result<()> {
+    if let Some(lid) = link_id {
+        let valid: bool = conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM verified_channel_links
+                WHERE id=?1 AND tenant_id=?2 AND status='active'
+                  AND (expires_at IS NULL OR expires_at > ?3)
+             )",
+            params![lid, tenant_id, now_ms()],
+            |r| r.get(0),
+        )?;
+        if !valid {
+            return Err(rusqlite::Error::QueryReturnedNoRows);
+        }
+    }
+    conn.execute(
+        "INSERT INTO owner_preferences(tenant_id, preferred_link_id, updated_at)
+         VALUES (?1, ?2, ?3)
+         ON CONFLICT(tenant_id) DO UPDATE SET preferred_link_id=excluded.preferred_link_id, updated_at=excluded.updated_at",
+        params![tenant_id, link_id, now_ms()],
+    )?;
+    Ok(())
+}
+
+pub fn get_verified_link_by_id(
+    conn: &Connection,
+    tenant_id: &str,
+    link_id: &str,
+) -> rusqlite::Result<Option<VerifiedChannelLink>> {
+    conn.query_row(
+        &format!(
+            "SELECT {VERIFIED_LINK_COLS} FROM verified_channel_links
+             WHERE tenant_id=?1 AND id=?2"
+        ),
+        params![tenant_id, link_id],
+        map_verified_link,
+    )
+    .optional()
 }

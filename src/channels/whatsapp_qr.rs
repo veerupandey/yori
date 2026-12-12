@@ -17,6 +17,17 @@ pub fn parse_webhook(payload: &Value, tenant_id: &str) -> Option<InboundMessage>
     if text.is_empty() && media.is_empty() {
         return None;
     }
+    let is_group = payload["is_group"].as_bool() == Some(true) || peer_id.ends_with("@g.us");
+    let sender_id = payload["sender"]
+        .as_str()
+        .or_else(|| payload["from"].as_str())
+        .map(str::to_string)
+        .or_else(|| Some(peer_id.clone()));
+    let provider_account = payload["account"]
+        .as_str()
+        .unwrap_or("")
+        .trim()
+        .to_string();
     Some(InboundMessage {
         tenant_id: tenant_id.to_string(),
         channel_id: "whatsapp_qr".into(),
@@ -26,6 +37,13 @@ pub fn parse_webhook(payload: &Value, tenant_id: &str) -> Option<InboundMessage>
         reply_to_external_id: payload["reply_to_id"].as_str().map(str::to_string),
         media,
         received_at: now_ms(),
+        provider_account,
+        sender_id,
+        conversation_kind: if is_group {
+            "group".into()
+        } else {
+            "private".into()
+        },
     })
 }
 

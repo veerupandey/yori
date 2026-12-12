@@ -1480,8 +1480,35 @@ fn emit_waiting(
     };
     let clean_body = renderer::normalize_phone_text(body);
     let mut conn = db.lock().map_err(|_| "db poisoned".to_string())?;
+    let (reply_channel_id, reply_provider_account, reply_peer_id, origin_link_id) = lease
+        .and_then(|l| db::get_inbound_request(&conn, &l.request_id).ok().flatten())
+        .map(|r| (r.channel_id, r.provider_account, r.peer_id, r.origin_link_id))
+        .unwrap_or_else(|| (thread.channel_id.clone(), String::new(), thread.peer_id.clone(), None));
     let tx = conn.transaction().map_err(|e| e.to_string())?;
     let now = db::now_ms();
+    // Preserve the exact `origin_link_id` from when the request was authenticated — NEVER re-resolve
+    // to a replacement link mid-flight! If the original link was revoked, hold the result.
+    let (dest_link_id, link_revoked_in_flight) = if reply_channel_id == "desk" {
+        (None, false)
+    } else if let Some(ref orig_id) = origin_link_id {
+        let still_active = db::is_verified_link_active_by_id(&tx, &tenant.id, orig_id, now)
+            .unwrap_or(false);
+        (Some(orig_id.clone()), !still_active)
+    } else {
+        let active = db::find_active_verified_link(
+            &tx,
+            &reply_channel_id,
+            &reply_provider_account,
+            &reply_peer_id,
+            now,
+        )
+        .ok()
+        .flatten()
+        .filter(|l| l.tenant_id == tenant.id)
+        .map(|l| l.id);
+        let revoked = active.is_none();
+        (active, revoked)
+    };
     if let Some(l) = lease {
         let updated = tx
             .execute(
@@ -1528,34 +1555,37 @@ fn emit_waiting(
         &tx,
         &tenant.id,
         &thread.id,
-        &thread.channel_id,
+        &reply_channel_id,
         None,
         "out",
         &clean_body,
         &[],
         None,
     );
-    let _ = outbound_gate::enqueue_gated_with_meta(
-        &tx,
-        &OutboundRequest {
-            tenant,
-            channel_id: &thread.channel_id,
-            peer_id: &thread.peer_id,
-            thread_id: Some(&thread.id),
-            category,
-            dedupe_key: Some(dedupe_key),
-            body: &clean_body,
-            media: &[],
-            source_due_at: None,
-            proactive_cap_per_hour: cfg.proactive_cap_per_hour,
-        },
-        &DeliveryMeta {
-            result_ref: lease.map(|l| l.request_id.as_str()),
-            part_index: 0,
-            notification_created_at: None,
-        },
-        now,
-    );
+    let out_req = OutboundRequest {
+        tenant,
+        channel_id: &reply_channel_id,
+        peer_id: &reply_peer_id,
+        thread_id: Some(&thread.id),
+        category,
+        dedupe_key: Some(dedupe_key),
+        body: &clean_body,
+        media: &[],
+        source_due_at: None,
+        proactive_cap_per_hour: cfg.proactive_cap_per_hour,
+    };
+    let out_meta = DeliveryMeta {
+        result_ref: lease.map(|l| l.request_id.as_str()),
+        part_index: 0,
+        notification_created_at: None,
+        destination_link_id: dest_link_id.as_deref(),
+        provider_account: &reply_provider_account,
+    };
+    if link_revoked_in_flight {
+        let _ = outbound_gate::enqueue_held(&tx, &out_req, &out_meta, "origin_link_revoked_in_flight", now);
+    } else {
+        let _ = outbound_gate::enqueue_gated_with_meta(&tx, &out_req, &out_meta, now);
+    }
     tx.commit().map_err(|e| e.to_string())?;
     Ok(clean_body)
 }
@@ -1592,8 +1622,17 @@ async fn finish_turn(
         }
     }
 
+    // Reply ALWAYS routes back to the initiating request's channel, peer & EXACT authenticated origin_link_id.
+    let (reply_channel_id, reply_provider_account, reply_peer_id, origin_link_id) = {
+        let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
+        lease
+            .and_then(|l| db::get_inbound_request(&conn, &l.request_id).ok().flatten())
+            .map(|r| (r.channel_id, r.provider_account, r.peer_id, r.origin_link_id))
+            .unwrap_or_else(|| (thread.channel_id.clone(), String::new(), thread.peer_id.clone(), None))
+    };
+
     let public_url = db::effective_public_url(tenant, &cfg.public_url);
-    let linq_is_local_test = thread.channel_id == "linq"
+    let linq_is_local_test = reply_channel_id == "linq"
         && db
             .lock()
             .ok()
@@ -1606,7 +1645,7 @@ async fn finish_turn(
             .unwrap_or(false);
 
     let mut reply_text = answer.to_string();
-    let outbound_media: Vec<Value> = if thread.channel_id == "linq"
+    let outbound_media: Vec<Value> = if reply_channel_id == "linq"
         && !channel_media.is_empty()
         && !public_url.starts_with("https://")
         && !linq_is_local_test
@@ -1617,7 +1656,7 @@ async fn finish_turn(
         ));
         Vec::new()
     } else {
-        if !skipped_names.is_empty() && thread.channel_id != "desk" {
+        if !skipped_names.is_empty() && reply_channel_id != "desk" {
             reply_text.push_str(&format!(
                 "\n\nSaved {} to Owner Desk -> Files.",
                 skipped_names.join(", ")
@@ -1672,7 +1711,7 @@ async fn finish_turn(
         &tx,
         &tenant.id,
         &thread.id,
-        &thread.channel_id,
+        &reply_channel_id,
         None,
         "out",
         &clean_text,
@@ -1682,6 +1721,42 @@ async fn finish_turn(
     .map_err(|e| e.to_string())?;
 
     let result_ref = lease.map(|l| l.request_id.as_str());
+    // Preserve exact `origin_link_id` from intake so a replacement link NEVER inherits in-flight results!
+    let (dest_link_id, link_revoked_in_flight) = if reply_channel_id == "desk" {
+        (None, false)
+    } else if let Some(ref orig_id) = origin_link_id {
+        let still_active = db::is_verified_link_active_by_id(&tx, &tenant.id, orig_id, now)
+            .unwrap_or(false);
+        (Some(orig_id.clone()), !still_active)
+    } else {
+        let active = db::find_active_verified_link(
+            &tx,
+            &reply_channel_id,
+            &reply_provider_account,
+            &reply_peer_id,
+            now,
+        )
+        .ok()
+        .flatten()
+        .filter(|l| l.tenant_id == tenant.id)
+        .map(|l| l.id);
+        let revoked = active.is_none();
+        (active, revoked)
+    };
+    let enqueue_part = |tx: &rusqlite::Transaction<'_>,
+                        req: &OutboundRequest<'_>,
+                        meta: &DeliveryMeta<'_>|
+     -> Result<(), String> {
+        if link_revoked_in_flight {
+            outbound_gate::enqueue_held(tx, req, meta, "origin_link_revoked_in_flight", now)
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        } else {
+            outbound_gate::enqueue_gated_with_meta(tx, req, meta, now)
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        }
+    };
     let mut part_idx: i64 = 0;
 
     if rendered.chunks.is_empty() && !outbound_media.is_empty() {
@@ -1689,15 +1764,15 @@ async fn finish_turn(
             let dedupe_key = result_ref.map(|r| {
                 format!(
                     "res:{}:{}:{}:{}:part:{}",
-                    tenant.id, r, thread.channel_id, thread.peer_id, part_idx
+                    tenant.id, r, reply_channel_id, reply_peer_id, part_idx
                 )
             });
-            outbound_gate::enqueue_gated_with_meta(
+            enqueue_part(
                 &tx,
                 &OutboundRequest {
                     tenant,
-                    channel_id: &thread.channel_id,
-                    peer_id: &thread.peer_id,
+                    channel_id: &reply_channel_id,
+                    peer_id: &reply_peer_id,
                     thread_id: Some(&thread.id),
                     category: MessageCategory::Reply,
                     dedupe_key: dedupe_key.as_deref(),
@@ -1710,17 +1785,17 @@ async fn finish_turn(
                     result_ref,
                     part_index: part_idx,
                     notification_created_at: None,
+                    destination_link_id: dest_link_id.as_deref(),
+                    provider_account: &reply_provider_account,
                 },
-                now,
-            )
-            .map_err(|e| e.to_string())?;
+            )?;
             part_idx += 1;
         }
     } else {
         // Channels where text and media are separate provider API calls (Telegram, AppleScript, WhatsApp QR)
         // must NEVER combine text + media into one outbox row, so a media retry can never duplicate accepted text.
         let atomic_text_and_media = matches!(
-            thread.channel_id.as_str(),
+            reply_channel_id.as_str(),
             "linq" | "twilio_sms" | "twilio_whatsapp" | "desk"
         );
         let single_media_attached_to_last = atomic_text_and_media && outbound_media.len() == 1;
@@ -1734,15 +1809,15 @@ async fn finish_turn(
             let dedupe_key = result_ref.map(|r| {
                 format!(
                     "res:{}:{}:{}:{}:part:{}",
-                    tenant.id, r, thread.channel_id, thread.peer_id, part_idx
+                    tenant.id, r, reply_channel_id, reply_peer_id, part_idx
                 )
             });
-            outbound_gate::enqueue_gated_with_meta(
+            enqueue_part(
                 &tx,
                 &OutboundRequest {
                     tenant,
-                    channel_id: &thread.channel_id,
-                    peer_id: &thread.peer_id,
+                    channel_id: &reply_channel_id,
+                    peer_id: &reply_peer_id,
                     thread_id: Some(&thread.id),
                     category: MessageCategory::Reply,
                     dedupe_key: dedupe_key.as_deref(),
@@ -1755,10 +1830,10 @@ async fn finish_turn(
                     result_ref,
                     part_index: part_idx,
                     notification_created_at: None,
+                    destination_link_id: dest_link_id.as_deref(),
+                    provider_account: &reply_provider_account,
                 },
-                now,
-            )
-            .map_err(|e| e.to_string())?;
+            )?;
             part_idx += 1;
         }
         // Enqueue remaining media files as independent parts so each provider operation has its own receipt & retry.
@@ -1767,15 +1842,15 @@ async fn finish_turn(
                 let dedupe_key = result_ref.map(|r| {
                     format!(
                         "res:{}:{}:{}:{}:part:{}",
-                        tenant.id, r, thread.channel_id, thread.peer_id, part_idx
+                        tenant.id, r, reply_channel_id, reply_peer_id, part_idx
                     )
                 });
-                outbound_gate::enqueue_gated_with_meta(
+                enqueue_part(
                     &tx,
                     &OutboundRequest {
                         tenant,
-                        channel_id: &thread.channel_id,
-                        peer_id: &thread.peer_id,
+                        channel_id: &reply_channel_id,
+                        peer_id: &reply_peer_id,
                         thread_id: Some(&thread.id),
                         category: MessageCategory::Reply,
                         dedupe_key: dedupe_key.as_deref(),
@@ -1788,10 +1863,10 @@ async fn finish_turn(
                         result_ref,
                         part_index: part_idx,
                         notification_created_at: None,
+                        destination_link_id: dest_link_id.as_deref(),
+                        provider_account: &reply_provider_account,
                     },
-                    now,
-                )
-                .map_err(|e| e.to_string())?;
+                )?;
                 part_idx += 1;
             }
         }
@@ -1905,6 +1980,9 @@ async fn reconcile_leased_request(
             reply_to_external_id: req.reply_to_external_id.clone(),
             media: serde_json::from_str(&req.media_json).unwrap_or_default(),
             received_at: req.received_at,
+            provider_account: req.provider_account.clone(),
+            sender_id: (!req.sender_id.is_empty()).then(|| req.sender_id.clone()),
+            conversation_kind: req.conversation_kind.clone(),
         };
         if let Ok(conn) = db.lock() {
             let _ = db::release_inbound_request_lease(&conn, &req.id, req.lease_generation, db::now_ms());

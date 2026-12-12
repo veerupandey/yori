@@ -83,25 +83,35 @@ pub fn spawn_local_watcher(db: Db, cfg: Arc<Config>, queues: Arc<ChannelQueues>)
                         last_rowid = next_rowid;
                         continue;
                     }
+                    let conv_kind = if row.is_group || row.handle.contains(";+;") {
+                        "group".to_string()
+                    } else {
+                        "private".to_string()
+                    };
                     let msg = InboundMessage {
                         tenant_id: DEFAULT_TENANT.into(),
                         channel_id: "mac_imessage".into(),
+                        sender_id: Some(row.handle.clone()),
                         peer_id: row.handle,
                         text: row.text,
                         external_msg_id: Some(row.guid),
                         reply_to_external_id: row.reply_guid,
                         media: vec![],
                         received_at: now_ms(),
+                        provider_account: "local".into(),
+                        conversation_kind: conv_kind,
                     };
                     // Durably persist intake BEFORE advancing ROWID cursor; halt on error so
                     // contiguous updates are never skipped.
                     let intake = match db.lock() {
-                        Ok(conn) => crate::db::record_inbound_request(
+                        Ok(conn) => crate::db::record_inbound_request_with_meta(
                             &conn,
                             &msg.tenant_id,
                             &msg.channel_id,
-                            "local",
+                            &msg.provider_account,
                             &msg.peer_id,
+                            msg.sender_id.as_deref().unwrap_or(""),
+                            &msg.conversation_kind,
                             msg.external_msg_id.as_deref(),
                             &msg.text,
                             &msg.media,
@@ -321,6 +331,7 @@ struct MacChatRow {
     handle: String,
     text: String,
     reply_guid: Option<String>,
+    is_group: bool,
 }
 
 fn read_new_messages(path: &PathBuf, after_rowid: i64) -> rusqlite::Result<Vec<MacChatRow>> {
@@ -330,20 +341,26 @@ fn read_new_messages(path: &PathBuf, after_rowid: i64) -> rusqlite::Result<Vec<M
     )?;
     let _ = conn.busy_timeout(Duration::from_secs(3));
     let mut stmt = conn.prepare(
-        "SELECT m.ROWID, m.guid, h.id, COALESCE(m.text, ''), m.thread_originator_guid
+        "SELECT m.ROWID, m.guid, h.id, COALESCE(m.text, ''), m.thread_originator_guid,
+                COALESCE(c.style, 45), COALESCE(c.guid, '')
          FROM message m
          JOIN handle h ON m.handle_id = h.ROWID
+         LEFT JOIN chat_message_join cmj ON cmj.message_id = m.ROWID
+         LEFT JOIN chat c ON c.ROWID = cmj.chat_id
          WHERE m.ROWID > ?1 AND m.is_from_me = 0
          ORDER BY m.ROWID ASC
          LIMIT 50",
     )?;
     let rows = stmt.query_map([after_rowid], |r| {
+        let style: i64 = r.get(5).unwrap_or(45);
+        let chat_guid: String = r.get(6).unwrap_or_default();
         Ok(MacChatRow {
             rowid: r.get(0)?,
             guid: r.get(1)?,
             handle: r.get(2)?,
             text: r.get(3)?,
             reply_guid: r.get(4)?,
+            is_group: style == 43 || chat_guid.contains(";+;"),
         })
     })?;
     rows.collect()

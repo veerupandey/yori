@@ -636,11 +636,17 @@ mod integration_tests {
     async fn full_end_to_end_turn_approval_and_desk_flow() {
         let kageha_url = spawn_mock_kageha().await;
         let db = db::open_memory().unwrap();
-        {
-            let conn = db.lock().unwrap();
-            db::ensure_default_tenant(&conn, &kageha_url, "", "America/Toronto", 22, 8).unwrap();
-        }
         let cfg = Arc::new(Config::from_env());
+        {
+            let mut conn = db.lock().unwrap();
+            db::ensure_default_tenant(&conn, &kageha_url, "", "America/Toronto", 22, 8).unwrap();
+            let (code, _) = auth::issue_channel_link_challenge(
+                &conn, &cfg.auth_secret, db::DEFAULT_TENANT, "telegram", "", "1001", "private", "owner", 600_000,
+            ).unwrap();
+            auth::verify_channel_link_from_channel(
+                &mut conn, &cfg.auth_secret, "telegram", "", "1001", "private", &code, "tg:1001",
+            ).unwrap();
+        }
         let queues = Arc::new(ChannelQueues::default());
 
         // 1. Inbound message routes to Kageha and queues phone reply
@@ -653,6 +659,9 @@ mod integration_tests {
             reply_to_external_id: None,
             media: vec![],
             received_at: db::now_ms(),
+            provider_account: String::new(),
+            sender_id: Some("1001".into()),
+            conversation_kind: "private".into(),
         };
         let reply = router::handle_inbound(db.clone(), cfg.clone(), queues.clone(), msg)
             .await
@@ -669,6 +678,9 @@ mod integration_tests {
             reply_to_external_id: None,
             media: vec![],
             received_at: db::now_ms(),
+            provider_account: String::new(),
+            sender_id: Some("1001".into()),
+            conversation_kind: "private".into(),
         };
         let approval_prompt = router::handle_inbound(db.clone(), cfg.clone(), queues.clone(), msg2)
             .await
@@ -685,6 +697,9 @@ mod integration_tests {
             reply_to_external_id: None,
             media: vec![],
             received_at: db::now_ms(),
+            provider_account: String::new(),
+            sender_id: Some("1001".into()),
+            conversation_kind: "private".into(),
         };
         let approved = router::handle_inbound(db.clone(), cfg.clone(), queues.clone(), approve_msg)
             .await
@@ -823,7 +838,16 @@ mod integration_tests {
         assert_eq!(br["tenant_id"], tenant_id);
         let bridge_token = br["bridge_token"].as_str().unwrap();
 
-        // 4. Push inbound iMessage through Mac bridge -> pull outbox -> ACK
+        // 4. Verify the iMessage peer for this tenant, then push inbound iMessage through Mac bridge -> pull outbox -> ACK
+        {
+            let mut conn = db.lock().unwrap();
+            let (code, _) = auth::issue_channel_link_challenge(
+                &conn, &cfg.auth_secret, tenant_id, "mac_imessage", "bridge", "+15551234567", "private", "owner", 600_000,
+            ).unwrap();
+            auth::verify_channel_link_from_channel(
+                &mut conn, &cfg.auth_secret, "mac_imessage", "bridge", "+15551234567", "private", &code, "imsg:owner",
+            ).unwrap();
+        }
         let push = client
             .post(format!("http://{addr}/api/hub/bridge/inbound"))
             .bearer_auth(bridge_token)
@@ -1850,6 +1874,9 @@ mod integration_tests {
             reply_to_external_id: None,
             media: vec![],
             received_at: db::now_ms(),
+            provider_account: String::new(),
+            sender_id: Some("owner".into()),
+            conversation_kind: "private".into(),
         };
         let reply = router::handle_inbound(db.clone(), cfg.clone(), queues.clone(), msg)
             .await
@@ -2278,9 +2305,15 @@ mod integration_tests {
         let cfg = Arc::new(Config::from_env());
         let queues = Arc::new(ChannelQueues::default());
         let (t1_id, t2_id) = {
-            let conn = db.lock().unwrap();
+            let mut conn = db.lock().unwrap();
             db::ensure_default_tenant(&conn, &format!("http://{mock_addr}"), "", "UTC", 22, 8)
                 .unwrap();
+            let (code, _) = auth::issue_channel_link_challenge(
+                &conn, &cfg.auth_secret, "default", "telegram", "", "99", "private", "owner", 600_000,
+            ).unwrap();
+            auth::verify_channel_link_from_channel(
+                &mut conn, &cfg.auth_secret, "telegram", "", "99", "private", &code, "tg:99",
+            ).unwrap();
             let t1 = db::create_thread(&conn, "default", "telegram", "99", "sess_app", "Job app")
                 .unwrap();
             let t2 =
@@ -2315,6 +2348,9 @@ mod integration_tests {
                 reply_to_external_id: None,
                 media: vec![],
                 received_at: db::now_ms(),
+                provider_account: String::new(),
+                sender_id: Some("99".into()),
+                conversation_kind: "private".into(),
             },
         )
         .await
@@ -2336,6 +2372,9 @@ mod integration_tests {
                 reply_to_external_id: None,
                 media: vec![],
                 received_at: db::now_ms(),
+                provider_account: String::new(),
+                sender_id: Some("99".into()),
+                conversation_kind: "private".into(),
             },
         )
         .await
@@ -2361,6 +2400,9 @@ mod integration_tests {
                 reply_to_external_id: None,
                 media: vec![],
                 received_at: db::now_ms(),
+                provider_account: String::new(),
+                sender_id: Some("99".into()),
+                conversation_kind: "private".into(),
             },
         )
         .await
@@ -2381,6 +2423,12 @@ mod integration_tests {
             db::ensure_default_tenant(&conn, "http://127.0.0.1:8787", "", "UTC", 0, 0).unwrap();
         let thread =
             db::create_thread(&conn, "default", "telegram", "55", "sess_orig", "Flight").unwrap();
+            let (code, _) = auth::issue_channel_link_challenge(
+                &conn, &cfg.auth_secret, "default", "telegram", "", "55", "private", "owner", 600_000,
+            ).unwrap();
+            auth::verify_channel_link_from_channel(
+                &mut conn, &cfg.auth_secret, "telegram", "", "55", "private", &code, "tg:55",
+            ).unwrap();
 
         // 1. Kageha notification uses epoch seconds (due_at vs created_at):
         //    must convert once to ms so a fresh notification is NOT falsely suppressed as >24h expired,
@@ -2658,5 +2706,308 @@ mod integration_tests {
             .unwrap();
         assert_eq!(st_final, "finished");
         let _ = queues;
+    }
+
+    #[tokio::test]
+    async fn m2_verified_channel_links_cross_channel_continuity_revocation_and_proactive_hold() {
+        use axum::{
+            routing::{get, post},
+            Json, Router,
+        };
+
+        let mock = Router::new()
+            .route("/api/sessions", post(|| async { Json(json!({"session_id": "sess_m2_shared"})) }))
+            .route("/api/permissions", post(|| async { Json(json!({"ok": true})) }))
+            .route(
+                "/api/decide",
+                post(|| async {
+                    Json(json!({"ok": true, "value": {"action": "continue", "thread_id": null}}))
+                }),
+            )
+            .route(
+                "/api/chat/stream",
+                post(|Json(body): Json<Value>| async move {
+                    let msg = body["message"].as_str().unwrap_or("");
+                    Json(json!({
+                        "turn_id": format!("turn_{}", msg.len()),
+                        "answer": format!("Handled: {msg}")
+                    }))
+                }),
+            )
+            .route(
+                "/api/sessions/{sid}/events",
+                get(|| async {
+                    Json(json!({"events": [], "next_after": 1, "has_more": false, "turn": {"running": false, "native_status": "done"}, "live": {}}))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+
+        let db = db::open_memory().unwrap();
+        let cfg = Arc::new(Config::from_env());
+        let queues = Arc::new(ChannelQueues::default());
+        {
+            let conn = db.lock().unwrap();
+            db::ensure_default_tenant(&conn, &format!("http://{mock_addr}"), "", "UTC", 0, 0)
+                .unwrap();
+        }
+
+        // 1. Issue verification challenges for Telegram & Linq (rejecting group chats!).
+        let (tg_code, linq_code) = {
+            let conn = db.lock().unwrap();
+            assert!(auth::issue_channel_link_challenge(
+                &conn, &cfg.auth_secret, "default", "telegram", "", "-100999", "group", "owner", 600_000
+            )
+            .is_err());
+            let (c1, _) = auth::issue_channel_link_challenge(
+                &conn, &cfg.auth_secret, "default", "telegram", "", "tg_owner_1", "private", "owner", 600_000
+            )
+            .unwrap();
+            let (c2, _) = auth::issue_channel_link_challenge(
+                &conn, &cfg.auth_secret, "default", "linq", "", "+15550001111", "private", "owner", 600_000
+            )
+            .unwrap();
+            (c1, c2)
+        };
+
+        // 2. Verify both channels directly from the channels (`verify <code>`).
+        //    First confirm an UNVERIFIED sender cannot run owner commands (`schedules`) or Kageha!
+        let unverified = router::handle_inbound(
+            db.clone(), cfg.clone(), queues.clone(),
+            channels::InboundMessage {
+                tenant_id: "default".into(), channel_id: "telegram".into(), peer_id: "stranger_999".into(),
+                text: "schedules".into(), external_msg_id: Some("ev-stranger".into()),
+                reply_to_external_id: None, media: vec![], received_at: db::now_ms(),
+                provider_account: String::new(), sender_id: Some("stranger_999".into()),
+                conversation_kind: "private".into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(unverified.contains("not verified yet"));
+
+        let v_tg = router::handle_inbound(
+            db.clone(), cfg.clone(), queues.clone(),
+            channels::InboundMessage {
+                tenant_id: "default".into(), channel_id: "telegram".into(), peer_id: "tg_owner_1".into(),
+                text: format!("verify {tg_code}"), external_msg_id: Some("ev-v1".into()),
+                reply_to_external_id: None, media: vec![], received_at: db::now_ms(),
+                provider_account: String::new(), sender_id: Some("tg_owner_1".into()),
+                conversation_kind: "private".into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(v_tg.contains("Verified!"));
+
+        // Single-use: replaying the same code fails AND records result_status='rejected'!
+        let v_tg_replay = router::handle_inbound(
+            db.clone(), cfg.clone(), queues.clone(),
+            channels::InboundMessage {
+                tenant_id: "default".into(), channel_id: "telegram".into(), peer_id: "tg_owner_1".into(),
+                text: format!("verify {tg_code}"), external_msg_id: Some("ev-v1-replay".into()),
+                reply_to_external_id: None, media: vec![], received_at: db::now_ms(),
+                provider_account: String::new(), sender_id: Some("tg_owner_1".into()),
+                conversation_kind: "private".into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(v_tg_replay.contains("Could not verify"));
+        {
+            let conn = db.lock().unwrap();
+            let rs: String = conn.query_row(
+                "SELECT result_status FROM inbound_requests WHERE provider_event_id='ev-v1-replay'",
+                [],
+                |r| r.get(0),
+            ).unwrap();
+            assert_eq!(rs, "rejected");
+        }
+
+        let v_linq = router::handle_inbound(
+            db.clone(), cfg.clone(), queues.clone(),
+            channels::InboundMessage {
+                tenant_id: "default".into(), channel_id: "linq".into(), peer_id: "+15550001111".into(),
+                text: format!("verify {linq_code}"), external_msg_id: Some("ev-v2".into()),
+                reply_to_external_id: None, media: vec![], received_at: db::now_ms(),
+                provider_account: String::new(), sender_id: Some("+15550001111".into()),
+                conversation_kind: "private".into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(v_linq.contains("Verified!"));
+
+        // 3. Start a task on Telegram, then continue it from verified Linq ->
+        //    must reuse the same Kageha session/thread AND deliver the reply to Linq (initiating channel)!
+        let r_tg = router::handle_inbound(
+            db.clone(), cfg.clone(), queues.clone(),
+            channels::InboundMessage {
+                tenant_id: "default".into(), channel_id: "telegram".into(), peer_id: "tg_owner_1".into(),
+                text: "Start job application".into(), external_msg_id: Some("ev-t1".into()),
+                reply_to_external_id: None, media: vec![], received_at: db::now_ms(),
+                provider_account: String::new(), sender_id: Some("tg_owner_1".into()),
+                conversation_kind: "private".into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_tg, "Handled: Start job application");
+
+        let r_linq = router::handle_inbound(
+            db.clone(), cfg.clone(), queues.clone(),
+            channels::InboundMessage {
+                tenant_id: "default".into(), channel_id: "linq".into(), peer_id: "+15550001111".into(),
+                text: "What is the status of my application?".into(), external_msg_id: Some("ev-t2".into()),
+                reply_to_external_id: None, media: vec![], received_at: db::now_ms(),
+                provider_account: String::new(), sender_id: Some("+15550001111".into()),
+                conversation_kind: "private".into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_linq, "Handled: What is the status of my application?");
+
+        {
+            let conn = db.lock().unwrap();
+            let threads = db::list_threads_for_tenant(&conn, "default", 10).unwrap();
+            assert_eq!(threads.len(), 1, "cross-channel follow-up should reuse the verified owner's thread");
+            // Outbox reply for the Linq follow-up must target Linq (+15550001111), NOT Telegram!
+            let (out_ch, out_peer): (String, String) = conn
+                .query_row(
+                    "SELECT channel_id, peer_id FROM outbox WHERE body LIKE '%status of my application%'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(out_ch, "linq");
+            assert_eq!(out_peer, "+15550001111");
+        }
+
+        // 4. Preferred proactive destination is Telegram (set automatically on first verified link),
+        //    so even though Linq was most recently active, proactive notifications go to Telegram!
+        let (tg_link_id, claimed_row) = {
+            let mut conn = db.lock().unwrap();
+            let tenant = db::get_tenant(&conn, "default").unwrap().unwrap();
+            let now_sec = db::now_ms() / 1000;
+            proactive::ingest_kageha_notifications(
+                &mut conn,
+                &cfg,
+                &tenant,
+                &[
+                    json!({"id":"notif-pref-1","kind":"schedule_run","title":"Update","body":"Quote arrived","created_at":now_sec,"due_at":now_sec}),
+                    json!({"id":"notif-claimed-race","kind":"schedule_run","title":"Race","body":"Already claimed before revoke","created_at":now_sec,"due_at":now_sec}),
+                ],
+                Some("seconds"),
+                now_sec * 1000,
+            )
+            .unwrap();
+            let (p_ch, p_peer, p_state): (String, String, String) = conn
+                .query_row(
+                    "SELECT channel_id, peer_id, delivery_state FROM outbox WHERE result_ref='notif-pref-1'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!(p_ch, "telegram");
+            assert_eq!(p_peer, "tg_owner_1");
+            assert_eq!(p_state, "queued");
+            // Simulate dispatcher claiming `notif-claimed-race` right before link revocation!
+            let claimed = outbound_gate::claim_due_outbox_with_cap(&conn, Some("telegram"), Some("default"), 20, 10)
+                .unwrap();
+            let race_row = claimed
+                .into_iter()
+                .find(|r| r.result_ref.as_deref() == Some("notif-claimed-race"))
+                .expect("claimed race row");
+            // Re-queue notif-pref-1 so we also test revocation holding queued rows directly.
+            conn.execute(
+                "UPDATE outbox SET delivery_state='queued', status='queued' WHERE result_ref='notif-pref-1'",
+                [],
+            ).unwrap();
+            let lid = db::get_preferred_link_id(&conn, "default").unwrap().unwrap();
+            (lid, race_row)
+        };
+
+        // 5. Revoke Telegram link immediately:
+        //    - existing queued Telegram outbox rows become `held`
+        //    - ALREADY-CLAIMED outbox row (`claimed_row`) is held on dispatch with ZERO external send!
+        //    - even after creating a fresh REPLACEMENT link for the same peer, old `claimed_row` stays held!
+        //    - new proactive updates are `held` (not routed to another peer by guessing)
+        //    - commands from revoked Telegram peer are rejected immediately!
+        {
+            let mut conn = db.lock().unwrap();
+            assert!(auth::revoke_channel_link(&mut conn, "default", &tg_link_id).unwrap());
+            let held_existing: String = conn
+                .query_row(
+                    "SELECT delivery_state FROM outbox WHERE result_ref='notif-pref-1'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(held_existing, "held");
+
+            let tenant = db::get_tenant(&conn, "default").unwrap().unwrap();
+            let now_sec = db::now_ms() / 1000;
+            proactive::ingest_kageha_notifications(
+                &mut conn,
+                &cfg,
+                &tenant,
+                &[json!({"id":"notif-held-2","kind":"schedule_run","title":"Update 2","body":"Hold me","created_at":now_sec,"due_at":now_sec})],
+                Some("seconds"),
+                now_sec * 1000,
+            )
+            .unwrap();
+            let held_new: String = conn
+                .query_row(
+                    "SELECT delivery_state FROM outbox WHERE result_ref='notif-held-2'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(held_new, "held");
+        }
+
+        // Dispatch the ALREADY-CLAIMED row after revocation -> MUST be held, ZERO external send!
+        let http = reqwest::Client::new();
+        let outcome = channels::dispatch_claimed_row(&http, &db, &cfg, &claimed_row).await;
+        assert!(matches!(outcome, channels::DispatchOutcome::Held(_)));
+        {
+            let conn = db.lock().unwrap();
+            let st: String = conn.query_row(
+                "SELECT delivery_state FROM outbox WHERE id=?1",
+                [&claimed_row.id],
+                |r| r.get(0),
+            ).unwrap();
+            assert_eq!(st, "held");
+        }
+
+        let blocked = router::handle_inbound(
+            db.clone(), cfg.clone(), queues.clone(),
+            channels::InboundMessage {
+                tenant_id: "default".into(), channel_id: "telegram".into(), peer_id: "tg_owner_1".into(),
+                text: "status".into(), external_msg_id: Some("ev-revoked".into()),
+                reply_to_external_id: None, media: vec![], received_at: db::now_ms(),
+                provider_account: String::new(), sender_id: Some("tg_owner_1".into()),
+                conversation_kind: "private".into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(blocked.contains("revoked or expired"));
+
+        // Verify a replacement link does NOT automatically authorize the old link's claimed row!
+        {
+            let mut conn = db.lock().unwrap();
+            let (new_code, _) = auth::issue_channel_link_challenge(
+                &conn, &cfg.auth_secret, "default", "telegram", "", "tg_owner_1", "private", "owner", 600_000,
+            ).unwrap();
+            let new_link = auth::verify_channel_link_from_channel(
+                &mut conn, &cfg.auth_secret, "telegram", "", "tg_owner_1", "private", &new_code, "tg:replacement",
+            ).unwrap();
+            assert_ne!(new_link.id, tg_link_id);
+            let old_authorized = outbound_gate::is_destination_authorized(&conn, &claimed_row, db::now_ms()).unwrap();
+            assert!(!old_authorized, "replacement link must NOT authorize content bound to revoked link");
+        }
     }
 }

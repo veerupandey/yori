@@ -176,6 +176,261 @@ pub fn verify_bridge_token(conn: &Connection, bearer: &str) -> rusqlite::Result<
     .optional()
 }
 
+pub const LINK_CHALLENGE_TTL_MS: i64 = 10 * 60 * 1000; // 10 minutes
+
+fn keyed_challenge_hash(secret: &str, code: &str) -> String {
+    let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).expect("hmac key");
+    mac.update(b"link-challenge:");
+    mac.update(code.trim().to_ascii_uppercase().as_bytes());
+    hex::encode(mac.finalize().into_bytes())
+}
+
+/// Issues a short-lived, single-use, cryptographically random channel verification challenge
+/// from an authenticated owner session, bound strictly to `(tenant_id, channel_id, provider_account, peer_id)`
+/// and private conversations only.
+#[allow(clippy::too_many_arguments)]
+pub fn issue_channel_link_challenge(
+    conn: &Connection,
+    secret: &str,
+    tenant_id: &str,
+    channel_id: &str,
+    provider_account: &str,
+    peer_id: &str,
+    conversation_kind: &str,
+    issued_by: &str,
+    ttl_ms: i64,
+) -> Result<(String, i64), String> {
+    if conversation_kind != "private" {
+        return Err("Channel verification challenges are only allowed for private conversations".into());
+    }
+    if channel_id.trim().is_empty() || peer_id.trim().is_empty() {
+        return Err("channel_id and peer_id are required".into());
+    }
+    let raw = random_token(8).to_ascii_uppercase(); // 16 hex chars (64-bit entropy)
+    let code = format!("{}-{}", &raw[0..4], &raw[4..8]);
+    let full_code = format!("{code}-{}-{}", &raw[8..12], &raw[12..16]);
+    let hash = keyed_challenge_hash(secret, &full_code);
+    let now = now_ms();
+    let expires_at = now + ttl_ms.clamp(60_000, 30 * 60 * 1000);
+    // Invalidate any prior unused challenge for this exact binding.
+    let _ = conn.execute(
+        "UPDATE channel_link_challenges SET revoked_at=?1
+         WHERE tenant_id=?2 AND channel_id=?3 AND provider_account=?4 AND peer_id=?5
+           AND used_at IS NULL AND revoked_at IS NULL",
+        params![now, tenant_id, channel_id, provider_account, peer_id],
+    );
+    conn.execute(
+        "INSERT INTO channel_link_challenges(
+            code_hash, tenant_id, channel_id, provider_account, peer_id,
+            conversation_kind, issued_by, attempts, max_attempts, expires_at, created_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, 'private', ?6, 0, 5, ?7, ?8)",
+        params![
+            hash,
+            tenant_id,
+            channel_id,
+            provider_account,
+            peer_id,
+            issued_by,
+            expires_at,
+            now
+        ],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok((full_code, expires_at))
+}
+
+/// Verifies a challenge arriving directly from the actual channel `(channel_id, provider_account, peer_id)`.
+/// Enforces single-use atomic consumption, attempt limits, expiry, private conversation binding,
+/// and cross-tenant uniqueness.
+pub fn verify_channel_link_from_channel(
+    conn: &mut Connection,
+    secret: &str,
+    channel_id: &str,
+    provider_account: &str,
+    peer_id: &str,
+    conversation_kind: &str,
+    code: &str,
+    display_label: &str,
+) -> Result<crate::db::VerifiedChannelLink, String> {
+    if conversation_kind != "private" {
+        return Err("Verification must be sent in a private direct conversation".into());
+    }
+    let now = now_ms();
+    let hash = keyed_challenge_hash(secret, code);
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+
+    // Check attempt limit on any open challenge for this binding on wrong code too.
+    let found: Option<(String, String, i64, i64, i64, Option<i64>, Option<i64>)> = tx
+        .query_row(
+            "SELECT tenant_id, conversation_kind, attempts, max_attempts, expires_at, used_at, revoked_at
+             FROM channel_link_challenges
+             WHERE code_hash=?1 AND channel_id=?2 AND provider_account=?3 AND peer_id=?4",
+            params![hash, channel_id, provider_account, peer_id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+
+    let Some((tenant_id, kind, attempts, max_attempts, expires_at, used_at, revoked_at)) = found
+    else {
+        // Increment attempt counter on any active challenge for this peer to rate-limit brute force.
+        let _ = tx.execute(
+            "UPDATE channel_link_challenges
+             SET attempts = attempts + 1,
+                 revoked_at = CASE WHEN attempts + 1 >= max_attempts THEN ?1 ELSE revoked_at END
+             WHERE channel_id=?2 AND provider_account=?3 AND peer_id=?4
+               AND used_at IS NULL AND revoked_at IS NULL AND expires_at >= ?1",
+            params![now, channel_id, provider_account, peer_id],
+        );
+        let _ = tx.commit();
+        return Err("Invalid or expired verification code".into());
+    };
+
+    if kind != "private" || used_at.is_some() || revoked_at.is_some() || expires_at < now || attempts >= max_attempts {
+        return Err("Verification code is expired, revoked, or already used".into());
+    }
+
+    // Atomically consume the challenge.
+    let consumed = tx
+        .execute(
+            "UPDATE channel_link_challenges
+             SET used_at=?1, attempts=attempts+1
+             WHERE code_hash=?2 AND used_at IS NULL AND revoked_at IS NULL AND expires_at >= ?1 AND attempts < max_attempts",
+            params![now, hash],
+        )
+        .map_err(|e| e.to_string())?;
+    if consumed != 1 {
+        return Err("Verification code was already consumed".into());
+    }
+
+    // Retire any expired active links first so expired cross-tenant bindings never block reassignment.
+    let _ = crate::db::retire_expired_verified_links(&tx, now);
+
+    // Check if another tenant holds an active verified link for this exact shared identity.
+    let other_tenant: Option<String> = tx
+        .query_row(
+            "SELECT tenant_id FROM verified_channel_links
+             WHERE channel_id=?1 AND provider_account=?2 AND peer_id=?3
+               AND status='active' AND tenant_id != ?4
+               AND (expires_at IS NULL OR expires_at > ?5)
+             LIMIT 1",
+            params![channel_id, provider_account, peer_id, tenant_id, now],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    if other_tenant.is_some() {
+        return Err("This channel identity is already linked to another owner; unlink it first".into());
+    }
+
+    // Revoke any previous link for this same tenant+channel+account+peer before inserting the fresh verified link.
+    let _ = tx.execute(
+        "UPDATE verified_channel_links
+         SET status='revoked', revoked_at=COALESCE(revoked_at, ?1), updated_at=?1
+         WHERE tenant_id=?2 AND channel_id=?3 AND provider_account=?4 AND peer_id=?5 AND status='active'",
+        params![now, tenant_id, channel_id, provider_account, peer_id],
+    );
+
+    let link_id = format!("lnk_{}", uuid::Uuid::new_v4().simple());
+    tx.execute(
+        "INSERT INTO verified_channel_links(
+            id, tenant_id, owner_id, channel_id, provider_account, peer_id,
+            display_label, status, verified_at, updated_at, sender_id
+         ) VALUES (?1, ?2, 'owner', ?3, ?4, ?5, ?6, 'active', ?7, ?7, ?8)",
+        params![
+            link_id,
+            tenant_id,
+            channel_id,
+            provider_account,
+            peer_id,
+            display_label,
+            now,
+            peer_id,
+        ],
+    )
+    .map_err(|e| e.to_string())?;
+
+    // Set preferred link automatically if owner has not chosen one yet.
+    let _ = tx.execute(
+        "INSERT OR IGNORE INTO owner_preferences(tenant_id, preferred_link_id, updated_at)
+         VALUES (?1, ?2, ?3)",
+        params![tenant_id, link_id, now],
+    );
+
+    tx.commit().map_err(|e| e.to_string())?;
+    crate::db::get_verified_link_by_id(conn, &tenant_id, &link_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "Verified link creation failed".into())
+}
+
+/// Immediately revokes a verified channel link and invalidates all open challenges for that binding.
+pub fn revoke_channel_link(
+    conn: &mut Connection,
+    tenant_id: &str,
+    link_id: &str,
+) -> Result<bool, String> {
+    let now = now_ms();
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    let binding: Option<(String, String, String)> = tx
+        .query_row(
+            "SELECT channel_id, provider_account, peer_id FROM verified_channel_links
+             WHERE id=?1 AND tenant_id=?2",
+            params![link_id, tenant_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    let Some((channel_id, provider_account, peer_id)) = binding else {
+        return Ok(false);
+    };
+    tx.execute(
+        "UPDATE verified_channel_links
+         SET status='revoked', revoked_at=COALESCE(revoked_at, ?1), updated_at=?1
+         WHERE id=?2 AND tenant_id=?3",
+        params![now, link_id, tenant_id],
+    )
+    .map_err(|e| e.to_string())?;
+    let _ = tx.execute(
+        "UPDATE channel_link_challenges
+         SET revoked_at=COALESCE(revoked_at, ?1)
+         WHERE tenant_id=?2 AND channel_id=?3 AND provider_account=?4 AND peer_id=?5
+           AND used_at IS NULL",
+        params![now, tenant_id, channel_id, provider_account, peer_id],
+    );
+    // Hold any queued outbox rows targeted at this revoked link immediately (by link ID or binding).
+    let _ = tx.execute(
+        "UPDATE outbox
+         SET delivery_state='held', status='held', suppression_reason='link_revoked_or_expired'
+         WHERE delivery_state='queued'
+           AND (destination_link_id=?1
+                OR (tenant_id=?2 AND channel_id=?3 AND provider_account=?4 AND peer_id=?5))",
+        params![link_id, tenant_id, channel_id, provider_account, peer_id],
+    );
+    let _ = tx.execute(
+        "UPDATE schedule_deliveries
+         SET delivery_state='held'
+         WHERE outbox_id IN (
+             SELECT id FROM outbox
+             WHERE delivery_state='held'
+               AND (destination_link_id=?1
+                    OR (tenant_id=?2 AND channel_id=?3 AND provider_account=?4 AND peer_id=?5))
+         )",
+        params![link_id, tenant_id, channel_id, provider_account, peer_id],
+    );
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
 pub fn parse_cookie<'a>(cookie_header: &'a str, name: &str) -> Option<&'a str> {
     for part in cookie_header.split(';') {
         let trimmed = part.trim();

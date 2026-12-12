@@ -51,6 +51,18 @@ pub fn parse_update(update: &Value, tenant_id: &str, allowed: &[String]) -> Opti
     let reply_to_external_id = msg["reply_to_message"]["message_id"]
         .as_i64()
         .map(|n| n.to_string());
+    let sender_id = msg["from"]["id"]
+        .as_i64()
+        .map(|n| n.to_string())
+        .or_else(|| msg["from"]["id"].as_str().map(str::to_string));
+    let chat_type = msg["chat"]["type"].as_str().unwrap_or("");
+    let conversation_kind = if matches!(chat_type, "group" | "supergroup" | "channel")
+        || (chat_type.is_empty() && chat_id.starts_with('-'))
+    {
+        "group".to_string()
+    } else {
+        "private".to_string()
+    };
 
     Some(InboundMessage {
         tenant_id: tenant_id.to_string(),
@@ -61,6 +73,9 @@ pub fn parse_update(update: &Value, tenant_id: &str, allowed: &[String]) -> Opti
         reply_to_external_id,
         media,
         received_at: now_ms(),
+        provider_account: String::new(),
+        sender_id,
+        conversation_kind,
     })
 }
 
@@ -188,19 +203,34 @@ pub fn spawn_poller(db: Db, cfg: Arc<Config>, queues: Arc<ChannelQueues>) {
                                     }
                                     // Persist durable intake BEFORE advancing poll offset; stop advancing
                                     // on the first persistence failure so updates are never skipped.
+                                    let mut msg = msg;
+                                    msg.provider_account = account_key.clone();
                                     let intake = match db.lock() {
-                                        Ok(conn) => crate::db::record_inbound_request(
-                                            &conn,
-                                            &msg.tenant_id,
-                                            &msg.channel_id,
-                                            &account_key,
-                                            &msg.peer_id,
-                                            msg.external_msg_id.as_deref(),
-                                            &msg.text,
-                                            &msg.media,
-                                            msg.reply_to_external_id.as_deref(),
-                                            msg.received_at,
-                                        ),
+                                        Ok(conn) => {
+                                            if let Ok(Some(link)) = crate::db::find_active_verified_link(
+                                                &conn,
+                                                &msg.channel_id,
+                                                &account_key,
+                                                &msg.peer_id,
+                                                now_ms(),
+                                            ) {
+                                                msg.tenant_id = link.tenant_id;
+                                            }
+                                            crate::db::record_inbound_request_with_meta(
+                                                &conn,
+                                                &msg.tenant_id,
+                                                &msg.channel_id,
+                                                &account_key,
+                                                &msg.peer_id,
+                                                msg.sender_id.as_deref().unwrap_or(""),
+                                                &msg.conversation_kind,
+                                                msg.external_msg_id.as_deref(),
+                                                &msg.text,
+                                                &msg.media,
+                                                msg.reply_to_external_id.as_deref(),
+                                                msg.received_at,
+                                            )
+                                        }
                                         Err(_) => break,
                                     };
                                     let Ok(outcome) = intake else {

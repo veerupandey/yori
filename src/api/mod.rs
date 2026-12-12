@@ -79,6 +79,10 @@ pub fn build_router(state: AppState) -> Router {
             post(desk::resolve_linq_pending),
         )
         .route("/api/desk/channels/test", post(desk::test_channel))
+        .route("/api/desk/links", get(desk::list_channel_links))
+        .route("/api/desk/links/challenge", post(desk::issue_channel_link_challenge))
+        .route("/api/desk/links/{id}/revoke", post(desk::revoke_channel_link))
+        .route("/api/desk/preferences", put(desk::update_owner_preferences))
         .route("/api/desk/tunnel", get(desk::tunnel_status))
         .route("/api/desk/tunnel/start", post(desk::tunnel_start))
         .route("/api/desk/tunnel/stop", post(desk::tunnel_stop))
@@ -477,19 +481,40 @@ async fn auth_me(State(st): State<AppState>, headers: HeaderMap) -> Response {
 
 fn persist_webhook_inbound(
     st: &AppState,
-    msg: crate::channels::InboundMessage,
+    mut msg: crate::channels::InboundMessage,
     provider_account: &str,
 ) -> Result<(), StatusCode> {
+    let eff_account = if msg.provider_account.is_empty() {
+        provider_account.to_string()
+    } else {
+        msg.provider_account.clone()
+    };
+    msg.provider_account = eff_account.clone();
     let intake = {
         let Ok(conn) = st.db.lock() else {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         };
-        db::record_inbound_request(
+        // Resolve authoritative tenant BEFORE durable intake so crash recovery always loads the right owner.
+        if msg.channel_id != "desk" {
+            let now = db::now_ms();
+            if let Ok(Some(link)) = db::find_active_verified_link(
+                &conn,
+                &msg.channel_id,
+                &eff_account,
+                &msg.peer_id,
+                now,
+            ) {
+                msg.tenant_id = link.tenant_id;
+            }
+        }
+        db::record_inbound_request_with_meta(
             &conn,
             &msg.tenant_id,
             &msg.channel_id,
-            provider_account,
+            &eff_account,
             &msg.peer_id,
+            msg.sender_id.as_deref().unwrap_or(""),
+            &msg.conversation_kind,
             msg.external_msg_id.as_deref(),
             &msg.text,
             &msg.media,

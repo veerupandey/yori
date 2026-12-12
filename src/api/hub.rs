@@ -175,26 +175,45 @@ pub async fn bridge_inbound(
         )
             .into_response();
     }
-    let msg = InboundMessage {
+    let conv_kind = if peer_id.contains(";+;") {
+        "group".to_string()
+    } else {
+        "private".to_string()
+    };
+    let mut msg = InboundMessage {
         tenant_id,
         channel_id: "mac_imessage".into(),
+        sender_id: Some(peer_id.clone()),
         peer_id,
         text,
         external_msg_id: body["external_msg_id"].as_str().map(str::to_string),
         reply_to_external_id: body["reply_to_external_id"].as_str().map(str::to_string),
         media: body["media"].as_array().cloned().unwrap_or_default(),
         received_at: db::now_ms(),
+        provider_account: "bridge".into(),
+        conversation_kind: conv_kind,
     };
     let intake = {
         let Ok(conn) = st.db.lock() else {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         };
-        match db::record_inbound_request(
+        if let Ok(Some(link)) = db::find_active_verified_link(
+            &conn,
+            &msg.channel_id,
+            &msg.provider_account,
+            &msg.peer_id,
+            db::now_ms(),
+        ) {
+            msg.tenant_id = link.tenant_id;
+        }
+        match db::record_inbound_request_with_meta(
             &conn,
             &msg.tenant_id,
             &msg.channel_id,
-            "bridge",
+            &msg.provider_account,
             &msg.peer_id,
+            msg.sender_id.as_deref().unwrap_or(""),
+            &msg.conversation_kind,
             msg.external_msg_id.as_deref(),
             &msg.text,
             &msg.media,
