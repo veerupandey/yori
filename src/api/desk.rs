@@ -1441,6 +1441,7 @@ pub async fn list_integrations(State(st): State<AppState>, headers: HeaderMap) -
         "media_providers": media_providers.unwrap_or_else(|_| json!({})),
         "models": {
             "default": models_json["default"],
+            "credentials_locked": models_json["credentials_locked"].as_bool().unwrap_or(false),
             "ready": ready_models,
             "channel_models": st.cfg.channel_models,
         }

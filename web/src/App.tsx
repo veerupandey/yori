@@ -501,6 +501,25 @@ export default function App() {
           </div>
         </div>
       )}
+      {kagehaReachable && integrations?.models?.credentials_locked && (
+        <div className="callout warn" role="alert" style={{ marginBottom: 12 }}>
+          <div className="between">
+            <span>Kageha’s credential vault is locked (macOS Keychain). Unlock it so saved AI models can run.</span>
+            <button
+              type="button"
+              className="primary"
+              onClick={() =>
+                runAction(
+                  () => api("/api/desk/kageha/provider-setup/unlock", { method: "POST", body: "{}" }),
+                  "Kageha credential vault unlocked."
+                )
+              }
+            >
+              Unlock Vault
+            </button>
+          </div>
+        </div>
+      )}
       {error && <div className="error" role="alert">{error}</div>}
       {notice && <div className="notice" role="status">{notice}</div>}
 

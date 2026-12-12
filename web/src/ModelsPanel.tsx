@@ -90,6 +90,7 @@ export function ModelsPanel({
   onError,
 }: Props) {
   const [setup, setSetup] = useState<ProviderSetup | null>(null);
+  const [vaultLocked, setVaultLocked] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [roles, setRoles] = useState({ default: "", planner: "", worker: "" });
   const [provider, setProvider] = useState<BuiltinProvider>("openai");
@@ -135,11 +136,24 @@ export function ModelsPanel({
     await run(
       "load",
       async () => {
-        const [data, sk] = await Promise.all([
-          api<ProviderSetup>("/api/desk/kageha/provider-setup"),
+        const [setupRes, sk] = await Promise.all([
+          api<ProviderSetup>("/api/desk/kageha/provider-setup")
+            .then((data) => ({ ok: true as const, data }))
+            .catch((err: any) => ({ ok: false as const, error: err })),
           api<any>("/api/desk/kageha/extensions/skills").catch(() => null),
         ]);
-        applySetup(data);
+        if (setupRes.ok) {
+          setVaultLocked(Boolean(setupRes.data?.credentials?.locked));
+          applySetup(setupRes.data);
+        } else {
+          const msg = String(setupRes.error?.message || "");
+          if (/locked|keychain|-25293/i.test(msg)) {
+            setVaultLocked(true);
+            onError(msg);
+          } else {
+            throw setupRes.error;
+          }
+        }
         const list = Array.isArray(sk) ? sk : sk?.skills || sk?.items || [];
         setSkills(list);
       },
@@ -232,11 +246,11 @@ export function ModelsPanel({
         </p>
       </div>
 
-      {setup?.credentials?.locked && (
+      {(vaultLocked || setup?.credentials?.locked) && (
         <div className="card between" style={{ borderColor: "var(--warn)" }}>
           <div>
             <h2 style={{ margin: "0 0 4px" }}>Kageha Vault Locked</h2>
-            <p className="muted" style={{ margin: 0 }}>Unlock Kageha's keychain to load saved API keys.</p>
+            <p className="muted" style={{ margin: 0 }}>Unlock Kageha's macOS Keychain to load saved models &amp; API keys.</p>
           </div>
           <button
             className="primary"
@@ -245,6 +259,7 @@ export function ModelsPanel({
             onClick={() =>
               run("unlock", async () => {
                 await post("unlock");
+                setVaultLocked(false);
                 onNotice("Kageha credential vault unlocked.");
                 await refresh();
               })
