@@ -1343,6 +1343,7 @@ pub enum IntakeOutcome {
     Duplicate(InboundRequestRow),
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn record_inbound_request(
     conn: &Connection,

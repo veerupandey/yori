@@ -393,6 +393,7 @@ fn identity_matches(expected: &str, actual: &str) -> bool {
 /// Verifies a challenge arriving directly from the actual channel `(channel_id, provider_account, peer_id)`.
 /// Enforces single-use atomic consumption, attempt limits, expiry, private conversation binding,
 /// and cross-tenant uniqueness.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn verify_channel_link_from_channel(
     conn: &mut Connection,

@@ -161,7 +161,7 @@ export function OwnerControlsPanel({
                 <div className="item" key={l.id}>
                   <div className="between" style={{ marginBottom: 6 }}>
                     <div>
-                      <strong>{l.channel_id}</strong> · <code>{l.peer_id}</code>{" "}
+                      <strong>{l.channel_id}</strong> · <code>{l.display_label ? l.display_label.replace(`${l.channel_id}:`, "") : l.peer_id}</code>{" "}
                       {isPref && <span className="badge working">Preferred</span>}
                       <span className="badge active" style={{ marginLeft: 4 }}>Verified</span>
                     </div>

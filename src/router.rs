@@ -207,6 +207,39 @@ pub async fn handle_durable_inbound(
     req: db::InboundRequestRow,
     msg: InboundMessage,
 ) -> Result<String, String> {
+    // Claim the `"inline"` lease BEFORE thread routing so the background recovery loop never
+    // races against `choose_thread` while an inbound message is actively being routed.
+    let initial_gen = {
+        let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
+        match db::claim_inbound_request_lease(&conn, &req.id, "inline", 120_000, db::now_ms())
+            .map_err(|e| e.to_string())?
+        {
+            Some(leased) => leased.lease_generation,
+            None => return Ok(String::new()),
+        }
+    };
+    let req_id = req.id.clone();
+    let res = handle_durable_inbound_leased(db.clone(), cfg, queues, req, msg).await;
+    if res.is_err() {
+        if let Ok(conn) = db.lock() {
+            let _ = db::release_inbound_request_lease(
+                &conn,
+                &req_id,
+                initial_gen,
+                db::now_ms() + 3_000,
+            );
+        }
+    }
+    res
+}
+
+async fn handle_durable_inbound_leased(
+    db: Db,
+    cfg: Arc<Config>,
+    queues: Arc<ChannelQueues>,
+    req: db::InboundRequestRow,
+    msg: InboundMessage,
+) -> Result<String, String> {
     // Hold the per-peer lock ONLY during fast control handling and thread routing,
     // then release it before Kageha polling so stop/pause/approve and unrelated tasks stay fast.
     let (tenant, kageha, thread, prompt_text, answer_question_id) = {
@@ -522,7 +555,7 @@ pub async fn handle_durable_inbound(
                     req.id
                 ],
             );
-            db::claim_inbound_request_lease(&conn, &req.id, "inline-question", 240_000, db::now_ms())
+            db::claim_inbound_request_lease(&conn, &req.id, "inline", 240_000, db::now_ms())
                 .ok()
                 .flatten()
                 .map(|r| turn_runner::RequestLease {
