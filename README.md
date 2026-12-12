@@ -47,6 +47,19 @@ yori serve --open
 
 ## In Action
 
+### Live iMessage Demo — Real Multi-Agent Campaign End-to-End
+
+<p align="center">
+  <a href="https://github.com/veerupandey/yori/releases/download/v0.3.1/yori-imessage-demo.mp4">
+    <img src="assets/imessage-demo-poster.jpg" alt="Watch Yori live iMessage demo — researching kageha.ca, spawning 2 researchers and 2 imagineers, and delivering 5 festive campaign slides using real product photography" width="100%" />
+  </a>
+</p>
+
+<p align="center">
+  <em>Live iPhone Mirroring capture (32s, 1080p): texting Yori on iMessage to research <code>kageha.ca</code>, spawn 2 researchers + 2 imagineers, and deliver 5 festive campaign slides built from authentic Kageha Signature Ceremonial Matcha product photography.</em><br />
+  <a href="https://github.com/veerupandey/yori/releases/download/v0.3.1/yori-imessage-demo.mp4"><strong>▶ Watch / Download Full 1080p MP4 Demo</strong></a>
+</p>
+
 <p align="center">
   <img src="assets/showcase.jpg" alt="Yori running on iMessage and the embedded Owner Desk PWA" width="100%" />
 </p>
