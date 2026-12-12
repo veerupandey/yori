@@ -89,6 +89,78 @@ fn tenant_for(st: &AppState, headers: &HeaderMap) -> Result<Tenant, Response> {
         .ok_or_else(|| StatusCode::NOT_FOUND.into_response())
 }
 
+fn query_json_rows<F>(conn: &rusqlite::Connection, sql: &str, tenant_id: &str, f: F) -> Vec<Value>
+where
+    F: FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<Value>,
+{
+    conn.prepare(sql)
+        .ok()
+        .and_then(|mut s| {
+            s.query_map([tenant_id], f)
+                .ok()
+                .map(|rows| rows.flatten().collect())
+        })
+        .unwrap_or_default()
+}
+
+fn raw_proxy_response(
+    status: u16,
+    content_type: Option<String>,
+    location: Option<String>,
+    bytes: Vec<u8>,
+) -> Response {
+    let code = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
+    let mut b = Response::builder().status(code);
+    if let Some(c) = content_type {
+        b = b.header(header::CONTENT_TYPE, c);
+    }
+    if let Some(loc) = location {
+        b = b.header(header::LOCATION, loc);
+    }
+    b.body(axum::body::Body::from(bytes))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+async fn fetch_voice_carrier_sid(kageha: &KagehaClient, call_id: &str) -> Option<String> {
+    kageha
+        .proxy_raw(
+            reqwest::Method::GET,
+            &format!("voice/calls/{call_id}"),
+            None,
+            Vec::new(),
+            None,
+        )
+        .await
+        .ok()
+        .and_then(|(s, _, _, b)| (200..300).contains(&s).then_some(b))
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .and_then(|v| {
+            v["call"]["carrier_leg_id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+}
+
+pub(crate) async fn post_voice_event(
+    kageha: &KagehaClient,
+    call_id: &str,
+    body: &Value,
+) -> Result<(u16, Option<String>, Vec<u8>), String> {
+    let payload = serde_json::to_vec(body).unwrap_or_default();
+    kageha
+        .proxy_raw(
+            reqwest::Method::POST,
+            &format!("voice/calls/{call_id}/event"),
+            None,
+            payload,
+            Some("application/json"),
+        )
+        .await
+        .map(|(s, ct, _, b)| (s, ct, b))
+}
+
 pub async fn overview(State(st): State<AppState>, headers: HeaderMap) -> Response {
     let tenant = match tenant_for(&st, &headers) {
         Ok(t) => t,
@@ -99,100 +171,80 @@ pub async fn overview(State(st): State<AppState>, headers: HeaderMap) -> Respons
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         };
         let threads = db::list_threads_for_tenant(&conn, &tenant.id, 30).unwrap_or_default();
-        let reminders: Vec<Value> = conn
-            .prepare(
-                "SELECT id, title, due_at, status, channel_id FROM reminders
-                 WHERE tenant_id=?1 ORDER BY due_at ASC LIMIT 30",
-            )
-            .ok()
-            .and_then(|mut s| {
-                s.query_map([&tenant.id], |r| {
-                    Ok(json!({
-                        "id": r.get::<_, String>(0)?,
-                        "title": r.get::<_, String>(1)?,
-                        "due_at": r.get::<_, i64>(2)?,
-                        "status": r.get::<_, String>(3)?,
-                        "channel_id": r.get::<_, String>(4)?,
-                    }))
-                })
-                .ok()
-                .map(|rows| rows.flatten().collect())
-            })
-            .unwrap_or_default();
-        let events: Vec<Value> = conn
-            .prepare(
-                "SELECT id, title, start_at, timezone, location, status FROM event_follows
-                 WHERE tenant_id=?1 AND status='active' ORDER BY start_at ASC LIMIT 20",
-            )
-            .ok()
-            .and_then(|mut s| {
-                s.query_map([&tenant.id], |r| {
-                    Ok(json!({
-                        "id": r.get::<_, String>(0)?,
-                        "title": r.get::<_, String>(1)?,
-                        "start_at": r.get::<_, i64>(2)?,
-                        "timezone": r.get::<_, String>(3)?,
-                        "location": r.get::<_, Option<String>>(4)?,
-                        "status": r.get::<_, String>(5)?,
-                    }))
-                })
-                .ok()
-                .map(|rows| rows.flatten().collect())
-            })
-            .unwrap_or_default();
-        let recent_messages: Vec<Value> = conn
-            .prepare(
-                "SELECT id, thread_id, channel_id, direction, body, media_json, created_at FROM messages
-                 WHERE tenant_id=?1 ORDER BY created_at DESC LIMIT 40",
-            )
-            .ok()
-            .and_then(|mut s| {
-                s.query_map([&tenant.id], |r| {
-                    let media_raw = r.get::<_, String>(5).unwrap_or_else(|_| "[]".into());
-                    let media: Value = serde_json::from_str(&media_raw).unwrap_or_else(|_| json!([]));
-                    Ok(json!({
-                        "id": r.get::<_, String>(0)?,
-                        "thread_id": r.get::<_, String>(1)?,
-                        "channel_id": r.get::<_, String>(2)?,
-                        "direction": r.get::<_, String>(3)?,
-                        "body": r.get::<_, String>(4)?,
-                        "media": media,
-                        "created_at": r.get::<_, i64>(6)?,
-                    }))
-                })
-                .ok()
-                .map(|rows| rows.flatten().collect())
-            })
-            .unwrap_or_default();
+        let reminders = query_json_rows(
+            &conn,
+            "SELECT id, title, due_at, status, channel_id FROM reminders
+             WHERE tenant_id=?1 ORDER BY due_at ASC LIMIT 30",
+            &tenant.id,
+            |r| {
+                Ok(json!({
+                    "id": r.get::<_, String>(0)?,
+                    "title": r.get::<_, String>(1)?,
+                    "due_at": r.get::<_, i64>(2)?,
+                    "status": r.get::<_, String>(3)?,
+                    "channel_id": r.get::<_, String>(4)?,
+                }))
+            },
+        );
+        let events = query_json_rows(
+            &conn,
+            "SELECT id, title, start_at, timezone, location, status FROM event_follows
+             WHERE tenant_id=?1 AND status='active' ORDER BY start_at ASC LIMIT 20",
+            &tenant.id,
+            |r| {
+                Ok(json!({
+                    "id": r.get::<_, String>(0)?,
+                    "title": r.get::<_, String>(1)?,
+                    "start_at": r.get::<_, i64>(2)?,
+                    "timezone": r.get::<_, String>(3)?,
+                    "location": r.get::<_, Option<String>>(4)?,
+                    "status": r.get::<_, String>(5)?,
+                }))
+            },
+        );
+        let recent_messages = query_json_rows(
+            &conn,
+            "SELECT id, thread_id, channel_id, direction, body, media_json, created_at FROM messages
+             WHERE tenant_id=?1 ORDER BY created_at DESC LIMIT 40",
+            &tenant.id,
+            |r| {
+                let media_raw = r.get::<_, String>(5).unwrap_or_else(|_| "[]".into());
+                let media: Value = serde_json::from_str(&media_raw).unwrap_or_else(|_| json!([]));
+                Ok(json!({
+                    "id": r.get::<_, String>(0)?,
+                    "thread_id": r.get::<_, String>(1)?,
+                    "channel_id": r.get::<_, String>(2)?,
+                    "direction": r.get::<_, String>(3)?,
+                    "body": r.get::<_, String>(4)?,
+                    "media": media,
+                    "created_at": r.get::<_, i64>(6)?,
+                }))
+            },
+        );
         let pending_decisions = db::list_pending_decisions(&conn, &tenant.id, None).unwrap_or_default();
-        let deliveries: Vec<Value> = conn
-            .prepare(
-                "SELECT id, thread_id, channel_id, peer_id, category, delivery_state,
-                        provider_receipt, suppression_reason, created_at, sent_at, confirmed_at
-                 FROM outbox
-                 WHERE tenant_id=?1 ORDER BY created_at DESC LIMIT 30",
-            )
-            .ok()
-            .and_then(|mut s| {
-                s.query_map([&tenant.id], |r| {
-                    Ok(json!({
-                        "id": r.get::<_, String>(0)?,
-                        "thread_id": r.get::<_, Option<String>>(1)?,
-                        "channel_id": r.get::<_, String>(2)?,
-                        "peer_id": r.get::<_, String>(3)?,
-                        "category": r.get::<_, String>(4)?,
-                        "delivery_state": r.get::<_, String>(5)?,
-                        "provider_receipt": r.get::<_, Option<String>>(6)?,
-                        "suppression_reason": r.get::<_, Option<String>>(7)?,
-                        "created_at": r.get::<_, i64>(8)?,
-                        "sent_at": r.get::<_, Option<i64>>(9)?,
-                        "confirmed_at": r.get::<_, Option<i64>>(10)?,
-                    }))
-                })
-                .ok()
-                .map(|rows| rows.flatten().collect())
-            })
-            .unwrap_or_default();
+        let deliveries = query_json_rows(
+            &conn,
+            "SELECT id, thread_id, channel_id, peer_id, category, delivery_state,
+                    provider_receipt, suppression_reason, created_at, sent_at, confirmed_at
+             FROM outbox
+             WHERE tenant_id=?1 ORDER BY created_at DESC LIMIT 30",
+            &tenant.id,
+            |r| {
+                Ok(json!({
+                    "id": r.get::<_, String>(0)?,
+                    "thread_id": r.get::<_, Option<String>>(1)?,
+                    "channel_id": r.get::<_, String>(2)?,
+                    "peer_id": r.get::<_, String>(3)?,
+                    "category": r.get::<_, String>(4)?,
+                    "delivery_state": r.get::<_, String>(5)?,
+                    "provider_receipt": r.get::<_, Option<String>>(6)?,
+                    "suppression_reason": r.get::<_, Option<String>>(7)?,
+                    "created_at": r.get::<_, i64>(8)?,
+                    "sent_at": r.get::<_, Option<i64>>(9)?,
+                    "confirmed_at": r.get::<_, Option<i64>>(10)?,
+                }))
+            },
+        );
         let links = db::list_verified_links(&conn, &tenant.id).unwrap_or_default();
         let preferred_link_id = db::get_preferred_link_id(&conn, &tenant.id)
             .ok()
@@ -1719,17 +1771,7 @@ async fn forward_public_integration(
             if status < 400 {
                 st.notify(&tenant.id, "update");
             }
-            let code = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
-            let mut builder = Response::builder().status(code);
-            if let Some(c) = content_type {
-                builder = builder.header(header::CONTENT_TYPE, c);
-            }
-            if let Some(loc) = location {
-                builder = builder.header(header::LOCATION, loc);
-            }
-            builder
-                .body(axum::body::Body::from(bytes))
-                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+            raw_proxy_response(status, content_type, location, bytes)
         }
         Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": e }))).into_response(),
     }
@@ -1776,17 +1818,7 @@ pub async fn proxy_kageha(
         .await
     {
         Ok((status, content_type, location, bytes)) => {
-            let code = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
-            let mut builder = Response::builder().status(code);
-            if let Some(c) = content_type {
-                builder = builder.header(header::CONTENT_TYPE, c);
-            }
-            if let Some(loc) = location {
-                builder = builder.header(header::LOCATION, loc);
-            }
-            builder
-                .body(axum::body::Body::from(bytes))
-                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+            raw_proxy_response(status, content_type, location, bytes)
         }
         Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": e }))).into_response(),
     }
@@ -2219,14 +2251,7 @@ pub async fn start_delegated_voice_call(
         Err(e) => return (StatusCode::BAD_GATEWAY, Json(json!({ "error": e }))).into_response(),
     };
     if !(200..300).contains(&status) || !should_dial {
-        let code = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
-        let mut b = Response::builder().status(code);
-        if let Some(c) = ct {
-            b = b.header(header::CONTENT_TYPE, c);
-        }
-        return b
-            .body(axum::body::Body::from(bytes))
-            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+        return raw_proxy_response(status, ct, None, bytes);
     }
 
     let mut created: Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({}));
@@ -2250,21 +2275,16 @@ pub async fn start_delegated_voice_call(
     match twilio::place_call(&st.http, &st.cfg.twilio, &destination, &twiml_url, &status_url).await
     {
         Ok(call_sid) => {
-            let ev_body = serde_json::to_vec(&json!({
-                "event_id": format!("dial:{call_sid}"),
-                "kind": "dialed",
-                "carrier_leg_id": call_sid,
-            }))
-            .unwrap_or_default();
-            if let Ok((200..=299, _, _, ev_bytes)) = kageha
-                .proxy_raw(
-                    reqwest::Method::POST,
-                    &format!("voice/calls/{call_id}/event"),
-                    None,
-                    ev_body,
-                    Some("application/json"),
-                )
-                .await
+            if let Ok((200..=299, _, ev_bytes)) = post_voice_event(
+                &kageha,
+                &call_id,
+                &json!({
+                    "event_id": format!("dial:{call_sid}"),
+                    "kind": "dialed",
+                    "carrier_leg_id": call_sid,
+                }),
+            )
+            .await
             {
                 if let Ok(ev_json) = serde_json::from_slice::<Value>(&ev_bytes) {
                     if ev_json.get("call").is_some() {
@@ -2278,21 +2298,16 @@ pub async fn start_delegated_voice_call(
             Json(created).into_response()
         }
         Err(err) => {
-            let term_body = serde_json::to_vec(&json!({
-                "event_id": format!("dial-fail:{call_id}"),
-                "kind": "terminated",
-                "error": err,
-            }))
-            .unwrap_or_default();
-            let _ = kageha
-                .proxy_raw(
-                    reqwest::Method::POST,
-                    &format!("voice/calls/{call_id}/event"),
-                    None,
-                    term_body,
-                    Some("application/json"),
-                )
-                .await;
+            let _ = post_voice_event(
+                &kageha,
+                &call_id,
+                &json!({
+                    "event_id": format!("dial-fail:{call_id}"),
+                    "kind": "terminated",
+                    "error": err,
+                }),
+            )
+            .await;
             (
                 StatusCode::BAD_GATEWAY,
                 Json(json!({
@@ -2327,25 +2342,7 @@ pub async fn takeover_voice_call(
         .filter(|s| !s.is_empty())
     {
         if st.cfg.twilio.voice_configured() {
-            let carrier_sid = kageha
-                .proxy_raw(
-                    reqwest::Method::GET,
-                    &format!("voice/calls/{call_id}"),
-                    None,
-                    Vec::new(),
-                    None,
-                )
-                .await
-                .ok()
-                .and_then(|(_, _, _, b)| serde_json::from_slice::<Value>(&b).ok())
-                .and_then(|v| {
-                    v["call"]["carrier_leg_id"]
-                        .as_str()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string)
-                });
-            if let Some(sid) = carrier_sid {
+            if let Some(sid) = fetch_voice_carrier_sid(&kageha, &call_id).await {
                 let public_url = db::effective_public_url(&tenant, &st.cfg.public_url);
                 let status_url = format!(
                     "{public_url}/hooks/twilio/voice/status/{call_id}?tenant={}",
@@ -2353,9 +2350,7 @@ pub async fn takeover_voice_call(
                 );
                 let twiml = twilio::voice_twiml_bridge(owner_phone, &status_url);
                 match twilio::update_call_twiml(&st.http, &st.cfg.twilio, &sid, &twiml).await {
-                    Ok(()) => {
-                        body["owner_leg_verified"] = json!(true);
-                    }
+                    Ok(()) => body["owner_leg_verified"] = json!(true),
                     Err(e) => {
                         transfer_error = Some(e);
                         body["owner_leg_verified"] = json!(false);
@@ -2400,54 +2395,23 @@ pub async fn hangup_voice_call(
     };
     let kageha = KagehaClient::new(&tenant.kageha_url, &tenant.kageha_token);
     if st.cfg.twilio.voice_configured() {
-        if let Ok((200..=299, _, _, bytes)) = kageha
-            .proxy_raw(
-                reqwest::Method::GET,
-                &format!("voice/calls/{call_id}"),
-                None,
-                Vec::new(),
-                None,
-            )
-            .await
-        {
-            if let Some(sid) = serde_json::from_slice::<Value>(&bytes)
-                .ok()
-                .and_then(|v| {
-                    v["call"]["carrier_leg_id"]
-                        .as_str()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string)
-                })
-            {
-                let _ = twilio::terminate_call(&st.http, &st.cfg.twilio, &sid).await;
-            }
+        if let Some(sid) = fetch_voice_carrier_sid(&kageha, &call_id).await {
+            let _ = twilio::terminate_call(&st.http, &st.cfg.twilio, &sid).await;
         }
     }
-    let payload = serde_json::to_vec(&json!({
-        "event_id": format!("hangup:{call_id}:{}", db::now_ms()),
-        "kind": "terminated",
-    }))
-    .unwrap_or_default();
-    match kageha
-        .proxy_raw(
-            reqwest::Method::POST,
-            &format!("voice/calls/{call_id}/event"),
-            None,
-            payload,
-            Some("application/json"),
-        )
-        .await
+    match post_voice_event(
+        &kageha,
+        &call_id,
+        &json!({
+            "event_id": format!("hangup:{call_id}:{}", db::now_ms()),
+            "kind": "terminated",
+        }),
+    )
+    .await
     {
-        Ok((status, ct, _, bytes)) => {
+        Ok((status, ct, bytes)) => {
             st.notify(&tenant.id, "update");
-            let code = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
-            let mut b = Response::builder().status(code);
-            if let Some(c) = ct {
-                b = b.header(header::CONTENT_TYPE, c);
-            }
-            b.body(axum::body::Body::from(bytes))
-                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+            raw_proxy_response(status, ct, None, bytes)
         }
         Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": e }))).into_response(),
     }

@@ -11,6 +11,10 @@ use axum::Json;
 use rusqlite::params;
 use serde_json::{json, Value};
 
+fn json_err(code: StatusCode, msg: impl Into<String>) -> Response {
+    (code, Json(json!({ "error": msg.into() }))).into_response()
+}
+
 fn require_admin(st: &AppState, headers: &HeaderMap) -> Result<(), StatusCode> {
     if let Some(admin) = st.cfg.admin_token.as_deref() {
         let provided = headers
@@ -56,11 +60,7 @@ pub async fn list_tenants(State(st): State<AppState>, headers: HeaderMap) -> Res
     };
     match db::list_tenants(&conn) {
         Ok(tenants) => Json(json!({ "tenants": tenants })).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": e.to_string() })),
-        )
-            .into_response(),
+        Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }
 
@@ -75,11 +75,7 @@ pub async fn create_tenant(
     let slug = body["slug"].as_str().unwrap_or("").trim().to_lowercase();
     let kageha_url = body["kageha_url"].as_str().unwrap_or("").trim();
     if slug.is_empty() || kageha_url.is_empty() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error": "slug and kageha_url are required"})),
-        )
-            .into_response();
+        return json_err(StatusCode::BAD_REQUEST, "slug and kageha_url are required");
     }
     let id = format!("ten_{}", uuid::Uuid::new_v4().simple());
     let kageha_token = body["kageha_token"].as_str().unwrap_or("");
@@ -92,7 +88,7 @@ pub async fn create_tenant(
          VALUES (?1, ?2, ?3, ?4, ?5, 22, 8, ?6)",
         params![id, slug, kageha_url, kageha_token, timezone, db::now_ms()],
     ) {
-        return (StatusCode::CONFLICT, Json(json!({ "error": e.to_string() }))).into_response();
+        return json_err(StatusCode::CONFLICT, e.to_string());
     }
     let invite = auth::create_invite(&conn, &id, 7 * 24 * 60 * 60 * 1000).ok();
     let invite_url = invite
@@ -126,11 +122,7 @@ pub async fn create_invite(
             "invite_url": format!("{}/desk/#invite={code}", st.cfg.public_url),
         }))
         .into_response(),
-        Err(e) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": e.to_string() })),
-        )
-            .into_response(),
+        Err(e) => json_err(StatusCode::BAD_REQUEST, e.to_string()),
     }
 }
 
@@ -149,11 +141,7 @@ pub async fn issue_bridge_token(State(st): State<AppState>, headers: HeaderMap) 
             "hub_url": st.cfg.public_url,
         }))
         .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": e.to_string() })),
-        )
-            .into_response(),
+        Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }
 
@@ -341,11 +329,7 @@ pub async fn provision_redeem(
         .filter(|s| !s.is_empty())
         .unwrap_or("owner");
     if code.is_empty() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error": "code is required"})),
-        )
-            .into_response();
+        return json_err(StatusCode::BAD_REQUEST, "code is required");
     }
     let email_domain = std::env::var("YORI_MANAGED_EMAIL_DOMAIN")
         .unwrap_or_else(|_| "yori.local".into());
@@ -365,23 +349,11 @@ pub async fn provision_redeem(
     let op = match claim {
         Ok(auth::ProvisionClaimOutcome::Created(op))
         | Ok(auth::ProvisionClaimOutcome::IdempotentExisting(op)) => op,
-        Ok(auth::ProvisionClaimOutcome::Conflict(msg)) => {
-            return (StatusCode::CONFLICT, Json(json!({"error": msg}))).into_response();
-        }
+        Ok(auth::ProvisionClaimOutcome::Conflict(msg)) => return json_err(StatusCode::CONFLICT, msg),
         Ok(auth::ProvisionClaimOutcome::InvalidOrExpired) => {
-            return (
-                StatusCode::UNAUTHORIZED,
-                Json(json!({"error": "Invalid or expired invitation code"})),
-            )
-                .into_response();
+            return json_err(StatusCode::UNAUTHORIZED, "Invalid or expired invitation code");
         }
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"error": e})),
-            )
-                .into_response();
-        }
+        Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, e),
     };
     advance_provisioning_op(&st, op, body["simulate_interrupt"].as_bool().unwrap_or(false)).await
 }
@@ -397,20 +369,8 @@ pub async fn provision_retry(
         };
         match db::get_provisioning_op(&conn, &op_id) {
             Ok(Some(o)) => o,
-            Ok(None) => {
-                return (
-                    StatusCode::NOT_FOUND,
-                    Json(json!({"error": "Provisioning operation not found"})),
-                )
-                    .into_response();
-            }
-            Err(e) => {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({"error": e.to_string()})),
-                )
-                    .into_response();
-            }
+            Ok(None) => return json_err(StatusCode::NOT_FOUND, "Provisioning operation not found"),
+            Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
         }
     };
     if let Ok(conn) = st.db.lock() {

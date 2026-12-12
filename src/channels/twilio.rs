@@ -140,14 +140,7 @@ pub async fn send(
     Ok(receipt)
 }
 
-/// Initiates an outbound Twilio Voice call and returns the carrier `CallSid` receipt.
-pub async fn place_call(
-    http: &reqwest::Client,
-    cfg: &TwilioConfig,
-    to: &str,
-    twiml_url: &str,
-    status_callback_url: &str,
-) -> Result<String, String> {
+fn twilio_creds(cfg: &TwilioConfig) -> Result<(&str, &str), String> {
     let sid = cfg
         .account_sid
         .as_deref()
@@ -156,13 +149,47 @@ pub async fn place_call(
         .auth_token
         .as_deref()
         .ok_or_else(|| "TWILIO_AUTH_TOKEN is not configured".to_string())?;
+    Ok((sid, auth))
+}
+
+async fn post_twilio_form(
+    http: &reqwest::Client,
+    cfg: &TwilioConfig,
+    endpoint_suffix: &str,
+    form: &[(&str, &str)],
+    op: &str,
+) -> Result<String, String> {
+    let (sid, auth) = twilio_creds(cfg)?;
+    let url = format!(
+        "{}/2010-04-01/Accounts/{sid}/{endpoint_suffix}",
+        cfg.effective_api_base()
+    );
+    let res = http
+        .post(url)
+        .basic_auth(sid, Some(auth))
+        .form(form)
+        .send()
+        .await
+        .map_err(|e| format!("{op} failed: {e}"))?;
+    let status = res.status();
+    let body = res.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(format!("{op} HTTP {}: {body}", status.as_u16()));
+    }
+    Ok(body)
+}
+
+/// Initiates an outbound Twilio Voice call and returns the carrier `CallSid` receipt.
+pub async fn place_call(
+    http: &reqwest::Client,
+    cfg: &TwilioConfig,
+    to: &str,
+    twiml_url: &str,
+    status_callback_url: &str,
+) -> Result<String, String> {
     let from = cfg
         .effective_voice_from()
         .ok_or_else(|| "TWILIO_VOICE_FROM (or TWILIO_SMS_FROM) is not configured".to_string())?;
-    let url = format!(
-        "{}/2010-04-01/Accounts/{sid}/Calls.json",
-        cfg.effective_api_base()
-    );
     let form = [
         ("To", to),
         ("From", from),
@@ -175,18 +202,7 @@ pub async fn place_call(
         ("StatusCallbackEvent", "answered"),
         ("StatusCallbackEvent", "completed"),
     ];
-    let res = http
-        .post(url)
-        .basic_auth(sid, Some(auth))
-        .form(&form)
-        .send()
-        .await
-        .map_err(|e| format!("Twilio Calls API failed: {e}"))?;
-    let status = res.status();
-    let body = res.text().await.unwrap_or_default();
-    if !status.is_success() {
-        return Err(format!("Twilio Calls API HTTP {}: {body}", status.as_u16()));
-    }
+    let body = post_twilio_form(http, cfg, "Calls.json", &form, "Twilio Calls API").await?;
     let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
     parsed["sid"]
         .as_str()
@@ -203,31 +219,15 @@ pub async fn update_call_twiml(
     call_sid: &str,
     twiml: &str,
 ) -> Result<(), String> {
-    let sid = cfg
-        .account_sid
-        .as_deref()
-        .ok_or_else(|| "TWILIO_ACCOUNT_SID is not configured".to_string())?;
-    let auth = cfg
-        .auth_token
-        .as_deref()
-        .ok_or_else(|| "TWILIO_AUTH_TOKEN is not configured".to_string())?;
-    let url = format!(
-        "{}/2010-04-01/Accounts/{sid}/Calls/{call_sid}.json",
-        cfg.effective_api_base()
-    );
-    let res = http
-        .post(url)
-        .basic_auth(sid, Some(auth))
-        .form(&[("Twiml", twiml)])
-        .send()
-        .await
-        .map_err(|e| format!("Twilio call update failed: {e}"))?;
-    if !res.status().is_success() {
-        let code = res.status().as_u16();
-        let body = res.text().await.unwrap_or_default();
-        return Err(format!("Twilio call update HTTP {code}: {body}"));
-    }
-    Ok(())
+    post_twilio_form(
+        http,
+        cfg,
+        &format!("Calls/{call_sid}.json"),
+        &[("Twiml", twiml)],
+        "Twilio call update",
+    )
+    .await
+    .map(|_| ())
 }
 
 /// Terminates an active Twilio call at the carrier immediately.
@@ -236,31 +236,15 @@ pub async fn terminate_call(
     cfg: &TwilioConfig,
     call_sid: &str,
 ) -> Result<(), String> {
-    let sid = cfg
-        .account_sid
-        .as_deref()
-        .ok_or_else(|| "TWILIO_ACCOUNT_SID is not configured".to_string())?;
-    let auth = cfg
-        .auth_token
-        .as_deref()
-        .ok_or_else(|| "TWILIO_AUTH_TOKEN is not configured".to_string())?;
-    let url = format!(
-        "{}/2010-04-01/Accounts/{sid}/Calls/{call_sid}.json",
-        cfg.effective_api_base()
-    );
-    let res = http
-        .post(url)
-        .basic_auth(sid, Some(auth))
-        .form(&[("Status", "completed")])
-        .send()
-        .await
-        .map_err(|e| format!("Twilio call terminate failed: {e}"))?;
-    if !res.status().is_success() {
-        let code = res.status().as_u16();
-        let body = res.text().await.unwrap_or_default();
-        return Err(format!("Twilio call terminate HTTP {code}: {body}"));
-    }
-    Ok(())
+    post_twilio_form(
+        http,
+        cfg,
+        &format!("Calls/{call_sid}.json"),
+        &[("Status", "completed")],
+        "Twilio call terminate",
+    )
+    .await
+    .map(|_| ())
 }
 
 fn xml_escape(raw: &str) -> String {
