@@ -56,8 +56,8 @@ yori serve --open
 </p>
 
 <p align="center">
-  <em>Live iPhone Mirroring capture (32s, 1080p): texting Yori on iMessage to research <code>kageha.ca</code>, spawn 2 researchers + 2 imagineers, and deliver 5 festive campaign slides built from authentic Kageha Signature Ceremonial Matcha product photography.</em><br />
-  <a href="https://github.com/veerupandey/yori/releases/download/v0.3.1/yori-imessage-demo.mp4"><strong>▶ Watch / Download Full 1080p MP4 Demo</strong></a>
+  <em>Live iPhone Mirroring reel (20s, 1080p · Video made by Yori): from the initial iMessage prompt → live <code>kageha.ca</code> research &amp; v1 concept draft → follow-up asking for real product photos → all 5 upgraded festive campaign slides with authentic Kageha Signature Ceremonial Matcha packaging.</em><br />
+  <a href="https://github.com/veerupandey/yori/releases/download/v0.3.1/yori-imessage-demo.mp4"><strong>▶ Watch / Download 20s 1080p MP4 Demo</strong></a>
 </p>
 
 <p align="center">
