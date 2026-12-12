@@ -1,6 +1,6 @@
 use crate::api::{bearer_token, err_json, extract_session, serve_blob_response, AppState};
 use crate::auth;
-use crate::channels::{linq, mac_messages, telegram, twilio, whatsapp_qr, InboundMessage};
+use crate::channels::{email, linq, mac_messages, telegram, twilio, whatsapp_qr, InboundMessage};
 use crate::db::{self, Tenant};
 use crate::kageha::KagehaClient;
 use crate::outbound_gate::{self, MessageCategory, OutboundRequest};
@@ -392,7 +392,10 @@ pub async fn send_message(
             st.notify(tid, "update");
             Json(json!({ "ok": true, "reply": reply })).into_response()
         }
-        Err(e) => err_json(StatusCode::BAD_GATEWAY, e),
+        Err(e) => {
+            st.notify(tid, "update");
+            err_json(StatusCode::BAD_GATEWAY, e)
+        }
     }
 }
 
@@ -646,16 +649,25 @@ pub async fn delete_schedule(
 pub async fn channels_status(State(st): State<AppState>, headers: HeaderMap) -> Response {
     let tenant = require_tenant!(st, headers);
     let public_url = db::effective_public_url(&tenant, &st.cfg.public_url);
-    let ((linq_cfg, pending_senders), (tg_cfg, mut tg_username)) = st
+    let ((linq_cfg, pending_senders), (tg_cfg, mut tg_username), (wa_cfg, wa_allow_self), email_cfg) = st
         .db
         .lock()
         .map(|conn| {
             (
                 db::resolve_linq_config(&conn, &tenant.id, &st.cfg.linq),
                 db::resolve_telegram_config(&conn, &tenant.id, &st.cfg.telegram),
+                db::resolve_whatsapp_qr_config(&conn, &tenant.id, &st.cfg.whatsapp_qr),
+                db::resolve_email_config(&conn, &tenant.id),
             )
         })
-        .unwrap_or_else(|_| ((st.cfg.linq.clone(), Vec::new()), (st.cfg.telegram.clone(), None)));
+        .unwrap_or_else(|_| {
+            (
+                (st.cfg.linq.clone(), Vec::new()),
+                (st.cfg.telegram.clone(), None),
+                (st.cfg.whatsapp_qr.clone(), true),
+                email::EmailConfig::default(),
+            )
+        });
     if tg_username.is_none() {
         if let Some(tok) = tg_cfg.bot_token.as_deref() {
             if let Ok((_, Some(uname))) = telegram::get_me(&st.http, tok).await {
@@ -663,7 +675,13 @@ pub async fn channels_status(State(st): State<AppState>, headers: HeaderMap) -> 
             }
         }
     }
-    let wa = whatsapp_qr::status(&st.http, &st.cfg.whatsapp_qr).await;
+    let mut wa = whatsapp_qr::status(&st.http, &wa_cfg).await;
+    if let Some(obj) = wa.as_object_mut() {
+        obj.insert("configured".into(), json!(wa_cfg.enabled));
+        obj.insert("sidecar_url".into(), json!(wa_cfg.sidecar_url));
+        obj.insert("allow_self".into(), json!(wa_allow_self));
+        obj.insert("managed_running".into(), json!(st.whatsapp.is_running().await));
+    }
     Json(json!({
         "public_url": public_url,
         "public_url_is_https": public_url.starts_with("https://"),
@@ -687,11 +705,209 @@ pub async fn channels_status(State(st): State<AppState>, headers: HeaderMap) -> 
                 "allowed_chat_ids": tg_cfg.allowed_chat_ids,
                 "webhook_url": format!("{public_url}/hooks/telegram"),
             },
+            "email": {
+                "configured": email_cfg.enabled && !email_cfg.agent_email.is_empty(),
+                "enabled": email_cfg.enabled,
+                "provider": email_cfg.provider,
+                "agent_email": email_cfg.agent_email,
+                "inbox_id": email_cfg.inbox_id.unwrap_or_default(),
+                "polling": email_cfg.poll,
+                "has_api_key": email_cfg.api_key.is_some(),
+                "has_webhook_secret": email_cfg.webhook_secret.is_some(),
+                "webhook_url": format!("{public_url}/hooks/email"),
+            },
             "twilio_sms": { "configured": st.cfg.twilio.account_sid.is_some() && st.cfg.twilio.sms_from.is_some() },
             "twilio_whatsapp": { "configured": st.cfg.twilio.account_sid.is_some() && st.cfg.twilio.whatsapp_from.is_some() },
             "twilio_voice": { "configured": st.cfg.twilio.voice_configured(), "from": st.cfg.twilio.effective_voice_from().unwrap_or("") },
             "whatsapp_qr": wa,
         }
+    }))
+    .into_response()
+}
+
+pub async fn update_whatsapp_channel(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    let tenant = require_tenant!(st, headers);
+    let conn = lock_db!(st);
+    let mut saved = db::get_channel_config(&conn, &tenant.id, "whatsapp_qr")
+        .ok()
+        .flatten()
+        .filter(|v| v.is_object())
+        .unwrap_or_else(|| json!({}));
+    if let Some(enabled) = body["enabled"].as_bool() {
+        saved["enabled"] = json!(enabled);
+    }
+    if let Some(url) = body["sidecar_url"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        if !(url.starts_with("http://") || url.starts_with("https://")) {
+            return err_json(StatusCode::BAD_REQUEST, "sidecar_url must start with http:// or https://");
+        }
+        saved["sidecar_url"] = json!(url.trim_end_matches('/'));
+    }
+    if let Some(sec) = body["shared_secret"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        saved["shared_secret"] = json!(sec);
+    }
+    if let Some(v) = body["allow_self"].as_bool() {
+        saved["allow_self"] = json!(v);
+    }
+    if let Err(e) = db::upsert_channel_config(&conn, &tenant.id, "whatsapp_qr", &saved) {
+        return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+    let (wa_cfg, allow_self) = db::resolve_whatsapp_qr_config(&conn, &tenant.id, &st.cfg.whatsapp_qr);
+    drop(conn);
+    st.notify(&tenant.id, "update");
+    Json(json!({ "ok": true, "enabled": wa_cfg.enabled, "sidecar_url": wa_cfg.sidecar_url, "allow_self": allow_self }))
+        .into_response()
+}
+
+pub async fn start_whatsapp_sidecar(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    body: Option<Json<Value>>,
+) -> Response {
+    let tenant = require_tenant!(st, headers);
+    let req_body = body.map(|b| b.0).unwrap_or_else(|| json!({}));
+    let (wa_cfg, allow_self) = {
+        let conn = lock_db!(st);
+        let mut saved = db::get_channel_config(&conn, &tenant.id, "whatsapp_qr")
+            .ok()
+            .flatten()
+            .filter(|v| v.is_object())
+            .unwrap_or_else(|| json!({}));
+        saved["enabled"] = json!(true);
+        if saved["sidecar_url"].as_str().is_none_or(str::is_empty) {
+            saved["sidecar_url"] = json!("http://127.0.0.1:4143");
+        }
+        if saved["shared_secret"].as_str().is_none_or(str::is_empty) {
+            saved["shared_secret"] = json!(format!("wa_{}", auth::random_token(16)));
+        }
+        if let Some(v) = req_body["allow_self"].as_bool() {
+            saved["allow_self"] = json!(v);
+        } else if saved.get("allow_self").is_none() {
+            saved["allow_self"] = json!(true);
+        }
+        if let Err(e) = db::upsert_channel_config(&conn, &tenant.id, "whatsapp_qr", &saved) {
+            return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+        }
+        db::resolve_whatsapp_qr_config(&conn, &tenant.id, &st.cfg.whatsapp_qr)
+    };
+    let port = wa_cfg
+        .sidecar_url
+        .rsplit_once(':')
+        .and_then(|(_, p)| p.split('/').next())
+        .and_then(|p| p.parse::<u16>().ok())
+        .unwrap_or(4143);
+    if req_body["restart"].as_bool() == Some(true) {
+        st.whatsapp.stop().await;
+    }
+    if let Err(e) = st
+        .whatsapp
+        .start(&st.cfg.data_dir, &st.cfg.bind, port, wa_cfg.shared_secret.as_deref(), allow_self)
+        .await
+    {
+        return err_json(StatusCode::BAD_REQUEST, e);
+    }
+    // Wait briefly for Baileys HTTP server & initial QR code to become available.
+    let mut status = json!({ "enabled": true, "connected": false });
+    for _ in 0..10 {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        status = whatsapp_qr::status(&st.http, &wa_cfg).await;
+        if status["connected"] == true || status["qrDataUrl"].is_string() {
+            break;
+        }
+    }
+    st.notify(&tenant.id, "update");
+    Json(json!({ "ok": true, "whatsapp_qr": status })).into_response()
+}
+
+pub async fn stop_whatsapp_sidecar(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    let tenant = require_tenant!(st, headers);
+    st.whatsapp.stop().await;
+    if let Ok(conn) = st.db.lock() {
+        let mut saved = db::get_channel_config(&conn, &tenant.id, "whatsapp_qr")
+            .ok()
+            .flatten()
+            .filter(|v| v.is_object())
+            .unwrap_or_else(|| json!({}));
+        saved["enabled"] = json!(false);
+        let _ = db::upsert_channel_config(&conn, &tenant.id, "whatsapp_qr", &saved);
+    }
+    st.notify(&tenant.id, "update");
+    Json(json!({ "ok": true, "stopped": true })).into_response()
+}
+
+pub async fn update_email_channel(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    let tenant = require_tenant!(st, headers);
+    let conn = lock_db!(st);
+    let mut saved = db::get_channel_config(&conn, &tenant.id, "email")
+        .ok()
+        .flatten()
+        .filter(|v| v.is_object())
+        .unwrap_or_else(|| json!({}));
+    if let Some(enabled) = body["enabled"].as_bool() {
+        saved["enabled"] = json!(enabled);
+    } else if saved.get("enabled").is_none() {
+        saved["enabled"] = json!(true);
+    }
+    if let Some(provider) = body["provider"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        if !matches!(provider, "agentmail" | "resend") {
+            return err_json(StatusCode::BAD_REQUEST, "provider must be agentmail or resend");
+        }
+        saved["provider"] = json!(provider);
+    }
+    if let Some(addr) = body["agent_email"].as_str().map(str::trim) {
+        if !addr.is_empty() && !addr.contains('@') {
+            return err_json(StatusCode::BAD_REQUEST, "agent_email must be a valid email address");
+        }
+        saved["agent_email"] = json!(addr.to_ascii_lowercase());
+    }
+    if let Some(inbox) = body["inbox_id"].as_str().map(str::trim) {
+        saved["inbox_id"] = json!(inbox);
+    }
+    if let Some(base) = body["api_base"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        saved["api_base"] = json!(base.trim_end_matches('/'));
+    }
+    if let Some(poll) = body["poll"].as_bool() {
+        saved["poll"] = json!(poll);
+    }
+    for (field, clear_key) in [("api_key", "clear_api_key"), ("webhook_secret", "clear_webhook_secret")] {
+        if let Some(val) = body[field].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            saved[field] = json!(val);
+        }
+        if body[clear_key].as_bool() == Some(true) {
+            if let Some(m) = saved.as_object_mut() {
+                m.remove(field);
+            }
+        }
+    }
+    if let Err(e) = db::upsert_channel_config(&conn, &tenant.id, "email", &saved) {
+        return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+    let resolved = db::resolve_email_config(&conn, &tenant.id);
+    if !resolved.agent_email.is_empty() {
+        let _ = conn.execute(
+            "UPDATE tenants SET assigned_email=?1 WHERE id=?2",
+            params![resolved.agent_email, tenant.id],
+        );
+    }
+    drop(conn);
+    st.notify(&tenant.id, "update");
+    Json(json!({
+        "ok": true,
+        "configured": resolved.enabled && !resolved.agent_email.is_empty(),
+        "enabled": resolved.enabled,
+        "provider": resolved.provider,
+        "agent_email": resolved.agent_email,
+        "inbox_id": resolved.inbox_id.unwrap_or_default(),
+        "polling": resolved.poll,
+        "has_api_key": resolved.api_key.is_some(),
+        "has_webhook_secret": resolved.webhook_secret.is_some(),
     }))
     .into_response()
 }
@@ -1647,7 +1863,26 @@ pub async fn test_channel(
             if target.is_empty() {
                 Err("Specify a WhatsApp phone/JID in `to`".into())
             } else {
-                whatsapp_qr::send(&st.http, &st.cfg.whatsapp_qr, target, ping, &[])
+                let wa_cfg = st
+                    .db
+                    .lock()
+                    .map(|conn| db::resolve_whatsapp_qr_config(&conn, &tenant.id, &st.cfg.whatsapp_qr).0)
+                    .unwrap_or_else(|_| st.cfg.whatsapp_qr.clone());
+                whatsapp_qr::send(&st.http, &wa_cfg, target, ping, &[])
+                    .await
+                    .map_err(|e| e.into_message())
+            }
+        }
+        "email" => {
+            if target.is_empty() || !target.contains('@') {
+                Err("Specify a destination email address in `to`".into())
+            } else {
+                let email_cfg = st
+                    .db
+                    .lock()
+                    .map(|conn| db::resolve_email_config(&conn, &tenant.id))
+                    .unwrap_or_default();
+                email::send(&st.http, &email_cfg, target, "Yori Email Test", None, ping, &[])
                     .await
                     .map_err(|e| e.into_message())
             }

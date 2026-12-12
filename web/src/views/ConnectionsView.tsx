@@ -51,7 +51,8 @@ const DRAWER_META: Record<string, [string, string]> = {
   linq: ["iMessage over Linq", "Live webhook, API token, and sender allowlist"],
   telegram: ["Telegram", "Live BotFather token, polling, and 1-tap verification"],
   twilio_sms: ["Twilio SMS & Voice", "Test SMS delivery and carrier settings"],
-  whatsapp_qr: ["WhatsApp", "Scan QR code or send a test ping"],
+  whatsapp_qr: ["WhatsApp", "Scan live QR code, self-chat toggle, and test ping"],
+  email: ["Dedicated Agent Email", "Email Yori to run tasks, schedules, and receive threaded replies"],
   mac_bridge: ["Mac Messages Bridge", "Relay macOS Messages.app to Yori"],
   gmail: ["Gmail & Email Commands", "Google OAuth accounts, labels, and inbox pairing"],
   social: ["Instagram & Meta", "Graph API setup and connected social accounts"],
@@ -102,6 +103,8 @@ export function ConnectionsView({
 
   const linq = channels.linq || {};
   const tg = channels.telegram || {};
+  const wa = channels.whatsapp_qr || {};
+  const emailCh = channels.email || {};
   const gmail = integrations.providers?.gmail || {};
   const emailCmd = integrations.email_commands || {};
   const igSetup = integrations.instagram_setup || {};
@@ -127,6 +130,11 @@ export function ConnectionsView({
       linqAllowed: Array.isArray(linq.allowed_senders) ? linq.allowed_senders.join(", ") : p.linqAllowed || "",
       tgAllowed: Array.isArray(tg.allowed_chat_ids) ? tg.allowed_chat_ids.join(", ") : p.tgAllowed || "",
       tgPoll: tg.polling !== undefined ? Boolean(tg.polling) : p.tgPoll ?? true,
+      waAllowSelf: wa.allow_self !== undefined ? Boolean(wa.allow_self) : p.waAllowSelf ?? true,
+      emProvider: emailCh.provider || p.emProvider || "agentmail",
+      emAddr: emailCh.agent_email || p.emAddr || "",
+      emInbox: emailCh.inbox_id || p.emInbox || "",
+      emPoll: emailCh.polling !== undefined ? Boolean(emailCh.polling) : p.emPoll ?? true,
       pairMailbox: p.pairMailbox || emailCmd.mailbox || "",
       pairOwner: p.pairOwner || emailCmd.owner || "",
       igClientId: p.igClientId || igSetup.client_id || "",
@@ -137,7 +145,13 @@ export function ConnectionsView({
       shopVer: shopSetup.api_version || p.shopVer || "2026-07",
       shopMode: shopSetup.mode || p.shopMode || "oauth",
     }));
-  }, [publicUrl, linq.from_number, tg.bot_username, tg.polling, emailCmd.mailbox, igSetup.client_id, metaSetup.client_id, shopSetup.client_id]);
+  }, [publicUrl, linq.from_number, tg.bot_username, tg.polling, wa.allow_self, emailCh.agent_email, emailCh.provider, emailCmd.mailbox, igSetup.client_id, metaSetup.client_id, shopSetup.client_id]);
+
+  useEffect(() => {
+    if (drawer !== "whatsapp_qr" || wa.connected) return;
+    const id = window.setInterval(() => { void onUpdated(); }, 2500);
+    return () => window.clearInterval(id);
+  }, [drawer, wa.connected, onUpdated]);
 
   useEffect(() => {
     if (mode === "local") api<TunnelInfo>("/api/desk/tunnel").then(setTunnel).catch(() => {});
@@ -183,7 +197,8 @@ export function ConnectionsView({
     { id: "linq", name: "iMessage (Linq)", desc: linq.from_number ? `From ${linq.from_number}` : "Native iMessage webhook & allowlist", ready: Boolean(linq.configured), alert: pendingSenders.length, icon: <MessageCircle size={18} /> },
     { id: "telegram", name: "Telegram", desc: tg.bot_username ? `@${tg.bot_username} · ${tg.polling ? "live polling" : "webhook"}` : "Private bot chat & instant commands", ready: Boolean(tg.configured || tg.connected), alert: 0, icon: <Send size={18} /> },
     { id: "twilio_sms", name: "SMS & Voice (Twilio)", desc: "Programmable SMS & delegated voice", ready: Boolean(channels.twilio_sms?.configured || channels.twilio_sms?.connected), alert: 0, icon: <Phone size={18} /> },
-    { id: "whatsapp_qr", name: "WhatsApp", desc: "Linked-device QR bridge", ready: Boolean(channels.whatsapp_qr?.connected || channels.whatsapp_qr?.configured), alert: 0, icon: <MessageSquare size={18} /> },
+    { id: "whatsapp_qr", name: "WhatsApp", desc: wa.connected ? `Connected${wa.me ? ` (${wa.me.split(":")[0]})` : ""}` : "Linked-device QR bridge (no tunnel needed)", ready: Boolean(wa.connected || wa.configured), alert: 0, icon: <MessageSquare size={18} /> },
+    { id: "email", name: "Agent Email", desc: emailCh.agent_email ? emailCh.agent_email : "Email Yori to execute tasks & schedules", ready: Boolean(emailCh.configured), alert: 0, icon: <Mail size={18} /> },
     { id: "mac_bridge", name: "Mac Messages Bridge", desc: "Relay Messages.app from macOS", ready: Boolean(channels.mac_imessage?.local_enabled || channels.mac_imessage?.configured), alert: 0, icon: <Smartphone size={18} /> },
   ];
 
@@ -480,7 +495,8 @@ export function ConnectionsView({
                 <label>Channel</label>
                 <select {...inp("vChannel", "linq")}>
                   <option value="linq">iMessage (Linq)</option><option value="telegram">Telegram</option>
-                  <option value="twilio_sms">SMS (Twilio)</option><option value="whatsapp_qr">WhatsApp</option><option value="mac_imessage">Mac Messages Bridge</option>
+                  <option value="whatsapp_qr">WhatsApp</option><option value="email">Email (Dedicated Agent Address)</option>
+                  <option value="twilio_sms">SMS (Twilio)</option><option value="mac_imessage">Mac Messages Bridge</option>
                 </select>
               </div>
               <div className="field" style={{ marginBottom: 0 }}><label>Phone Number or Chat ID</label><input placeholder="+15551234567" {...inp("vPeer")} /></div>
@@ -616,15 +632,123 @@ export function ConnectionsView({
           </div>
         )}
 
-        {(drawer === "twilio_sms" || drawer === "whatsapp_qr") && (
+        {drawer === "whatsapp_qr" && (
+          <div className="stack">
+            <div className="subcard between">
+              <div>
+                <strong>{wa.connected ? `Connected${wa.me ? ` · ${wa.me.split(":")[0]}` : ""}` : wa.managed_running ? "Waiting for QR scan…" : "Sidecar stopped"}</strong>
+                <div className="subtle">{wa.lastError ? wa.lastError : "WhatsApp → Settings → Linked Devices → Link a Device"}</div>
+              </div>
+              <span className={`pill ${wa.connected ? "ok" : wa.managed_running ? "warn" : ""}`}>
+                {wa.connected ? "Connected" : wa.managed_running ? "QR Ready" : "Off"}
+              </span>
+            </div>
+            <label className="row" style={{ fontSize: 13, cursor: "pointer" }}>
+              <input type="checkbox" checked={Boolean(f.waAllowSelf ?? true)} onChange={(e) => set("waAllowSelf", e.target.checked)} style={{ width: "auto" }} />
+              Allow messaging yourself ("Message Yourself" self-chat, with echo-loop guard)
+            </label>
+            <div className="row">
+              <button type="button" className="btn primary" disabled={busy !== null} onClick={() => run("wa_start", () => api("/api/desk/channels/whatsapp/start", { method: "POST", body: JSON.stringify({ allow_self: Boolean(f.waAllowSelf ?? true), restart: Boolean(wa.managed_running && !wa.connected) }) }), "WhatsApp sidecar started — scan QR below.")}>
+                {wa.managed_running ? "Refresh QR / Restart" : "Start & Show QR"}
+              </button>
+              {(wa.managed_running || wa.enabled) && (
+                <button type="button" className="btn danger sm" disabled={busy !== null} onClick={() => run("wa_stop", () => api("/api/desk/channels/whatsapp/stop", { method: "POST", body: "{}" }), "Stopped WhatsApp sidecar.")}>Stop</button>
+              )}
+            </div>
+            {wa.qrDataUrl && !wa.connected && (
+              <div className="subcard" style={{ textAlign: "center" }}>
+                <img src={wa.qrDataUrl} alt="WhatsApp QR" style={{ maxWidth: 230, borderRadius: 10, background: "#fff", padding: 8 }} />
+                <div className="subtle" style={{ marginTop: 8 }}>Auto-refreshing live… once scanned, link your number via <strong>Link Channel</strong>.</div>
+              </div>
+            )}
+            {wa.connected && (
+              <div className="subcard stack">
+                <div className="row">
+                  <input style={{ flex: 1 }} placeholder="Phone (+15551234567) or JID" {...inp("ping_whatsapp_qr")} />
+                  <button type="button" className="btn sm" disabled={busy !== null} onClick={() => run("p_whatsapp_qr", async () => { const r = await api<any>("/api/desk/channels/test", { method: "POST", body: JSON.stringify({ channel: "whatsapp_qr", to: val("ping_whatsapp_qr") }) }); onNotice(r.message || "Test ping sent via WhatsApp."); })}>Test Ping</button>
+                </div>
+                <button type="button" className="btn sm primary" onClick={() => { set("vChannel", "whatsapp_qr"); setDrawer("verify_link"); }}>Link Verified WhatsApp Chat →</button>
+              </div>
+            )}
+          </div>
+        )}
+
+        {drawer === "email" && (
+          <div className="stack">
+            <div className="subcard between">
+              <div>
+                <strong>{emailCh.agent_email || "Dedicated Agent Email"}</strong>
+                <div className="subtle">{emailCh.configured ? `${emailCh.provider} · ${emailCh.polling ? "live polling" : "webhook"}` : "Email Yori tasks, schedules, or questions and get threaded replies"}</div>
+              </div>
+              <span className={`pill ${emailCh.configured ? "ok" : ""}`}>{emailCh.configured ? "Active" : "Not set up"}</span>
+            </div>
+            {emailCh.agent_email && copyRow(emailCh.agent_email, "agent email address", true)}
+            <form className="stack" onSubmit={(e) => {
+              e.preventDefault();
+              void run("em_save", async () => {
+                await api("/api/desk/channels/email", {
+                  method: "PUT",
+                  body: JSON.stringify({
+                    enabled: true,
+                    provider: val("emProvider", "agentmail"),
+                    agent_email: val("emAddr").trim(),
+                    inbox_id: val("emInbox").trim(),
+                    api_key: val("emKey").trim() || undefined,
+                    webhook_secret: val("emSec").trim() || undefined,
+                    poll: val("emProvider", "agentmail") === "agentmail" ? Boolean(f.emPoll ?? true) : false,
+                  }),
+                });
+                set("emKey", ""); set("emSec", "");
+              }, "Saved dedicated agent email live.");
+            }}>
+              <div className="field" style={{ marginBottom: 0 }}>
+                <label>Email Provider</label>
+                <select {...inp("emProvider", "agentmail")}>
+                  <option value="agentmail">AgentMail (instant inbox + localhost polling, zero DNS)</option>
+                  <option value="resend">Resend + Inbound Webhook (custom domain e.g. yori@yourdomain.com)</option>
+                </select>
+              </div>
+              <div className="field" style={{ marginBottom: 0 }}>
+                <label>Agent Email Address</label>
+                <input placeholder={val("emProvider", "agentmail") === "agentmail" ? "yori@agentmail.to" : "yori@yourdomain.com"} {...inp("emAddr")} />
+              </div>
+              <div className="field" style={{ marginBottom: 0 }}>
+                <label>Provider API Key {emailCh.has_api_key && <span className="pill ok">Saved</span>}</label>
+                <input type="password" placeholder={emailCh.has_api_key ? "Leave blank to keep saved key" : "Paste AgentMail or Resend API key"} {...inp("emKey")} />
+              </div>
+              {val("emProvider", "agentmail") === "agentmail" ? (
+                <>
+                  <div className="field" style={{ marginBottom: 0 }}><label>Inbox ID (optional — defaults to email address)</label><input placeholder="Leave blank if same as email" {...inp("emInbox")} /></div>
+                  <label className="row" style={{ fontSize: 13, cursor: "pointer" }}><input type="checkbox" checked={Boolean(f.emPoll ?? true)} onChange={(e) => set("emPoll", e.target.checked)} style={{ width: "auto" }} /> Poll inbox automatically every 6s (works on localhost)</label>
+                </>
+              ) : (
+                <>
+                  {copyRow(emailCh.webhook_url || `${publicUrl}/hooks/email`, "email webhook URL")}
+                  <div className="field" style={{ marginBottom: 0 }}><label>Webhook Secret {emailCh.has_webhook_secret && <span className="pill ok">Saved</span>}</label><input type="password" placeholder="Header: x-yori-email-secret" {...inp("emSec")} /></div>
+                </>
+              )}
+              <button type="submit" className="btn primary" disabled={busy !== null || !val("emAddr").trim()}>Save &amp; Activate Email</button>
+            </form>
+            {emailCh.configured && (
+              <div className="subcard stack">
+                <div className="row">
+                  <input style={{ flex: 1 }} placeholder="Your personal email for test ping" {...inp("ping_email")} />
+                  <button type="button" className="btn sm" disabled={busy !== null} onClick={() => run("p_email", async () => { const r = await api<any>("/api/desk/channels/test", { method: "POST", body: JSON.stringify({ channel: "email", to: val("ping_email") }) }); onNotice(r.message || "Test email sent."); })}>Test Email</button>
+                </div>
+                <button type="button" className="btn sm primary" onClick={() => { set("vChannel", "email"); set("vAcct", emailCh.agent_email || ""); setDrawer("verify_link"); }}>Verify Your Sender Email →</button>
+              </div>
+            )}
+          </div>
+        )}
+
+        {drawer === "twilio_sms" && (
           <div className="stack">
             <div className="subcard between">
               <span>Status</span>
-              <span className={`pill ${channels[drawer]?.configured || channels[drawer]?.connected ? "ok" : ""}`}>{channels[drawer]?.connected ? "Connected" : channels[drawer]?.configured ? "Configured" : "Not configured"}</span>
+              <span className={`pill ${channels.twilio_sms?.configured ? "ok" : ""}`}>{channels.twilio_sms?.configured ? "Configured" : "Not configured"}</span>
             </div>
-            {drawer === "whatsapp_qr" && channels.whatsapp_qr?.qrDataUrl && <div className="subcard" style={{ textAlign: "center" }}><img src={channels.whatsapp_qr.qrDataUrl} alt="WhatsApp QR" style={{ maxWidth: 220, borderRadius: 10 }} /></div>}
-            <input placeholder="+15551234567" {...inp(`ping_${drawer}`)} />
-            <button type="button" className="btn primary" disabled={busy !== null} onClick={() => run(`p_${drawer}`, async () => { const r = await api<any>("/api/desk/channels/test", { method: "POST", body: JSON.stringify({ channel: drawer, to: val(`ping_${drawer}`) }) }); onNotice(r.message || `Test ping sent via ${channelLabel(drawer)}.`); })}>Send Test Ping</button>
+            <input placeholder="+15551234567" {...inp("ping_twilio_sms")} />
+            <button type="button" className="btn primary" disabled={busy !== null} onClick={() => run("p_twilio_sms", async () => { const r = await api<any>("/api/desk/channels/test", { method: "POST", body: JSON.stringify({ channel: "twilio_sms", to: val("ping_twilio_sms") }) }); onNotice(r.message || "Test ping sent via SMS."); })}>Send Test Ping</button>
           </div>
         )}
 
@@ -679,17 +803,49 @@ export function ConnectionsView({
                 <button type="submit" className="btn primary sm" disabled={busy !== null || !val("gmCid").trim()}>Save Google OAuth</button>
               </form>
             </div>
-            {connectedGmail.length > 0 && (
-              <div className="subcard stack">
-                <strong style={{ fontSize: 13 }}>Email-to-Assistant Pairing</strong>
-                <input placeholder="Assistant mailbox" {...inp("pairMailbox")} />
-                <input placeholder="Your personal email" {...inp("pairOwner")} />
-                <div className="row">
-                  <button type="button" className="btn sm primary" onClick={() => run("em_on", () => api("/api/desk/kageha/email-commands", { method: "POST", body: JSON.stringify({ enabled: true, mailbox: val("pairMailbox").trim(), owner: val("pairOwner").trim() }) }), "Enabled email commands.")}>Enable</button>
-                  {emailCmd.enabled && <button type="button" className="btn sm" onClick={() => run("em_off", () => api("/api/desk/kageha/email-commands", { method: "POST", body: JSON.stringify({ enabled: false }) }), "Disabled email commands.")}>Disable</button>}
-                </div>
+            <div className="subcard stack">
+              <div className="between">
+                <strong style={{ fontSize: 13 }}>Gmail Email-to-Assistant Pairing</strong>
+                <span className={`pill ${emailCmd.state === "enabled" ? "ok" : emailCmd.state === "reconnect" ? "warn" : ""}`}>{emailCmd.state || "unconfigured"}</span>
               </div>
-            )}
+              {emailCmd.mailbox_email && emailCmd.owner_email && (
+                <div className="subtle">Paired: <strong>{emailCmd.owner_email}</strong> → <strong>{emailCmd.mailbox_email}</strong>{emailCmd.held ? ` · ${emailCmd.held} held` : ""}</div>
+              )}
+              {emailCmd.error && <div className="subtle" style={{ color: "var(--warn)" }}>{emailCmd.error}</div>}
+              {Array.isArray(emailCmd.accounts) && emailCmd.accounts.length >= 2 ? (
+                <>
+                  <div className="field" style={{ marginBottom: 0 }}>
+                    <label>Dedicated Agent Gmail (with send scope)</label>
+                    <select {...inp("pairMailbox", emailCmd.mailbox || "")}>
+                      <option value="">Choose agent mailbox…</option>
+                      {emailCmd.accounts.map((a: any) => <option key={a.id} value={a.id}>{a.email}{a.send_enabled ? "" : " (needs send scope)"}</option>)}
+                    </select>
+                  </div>
+                  <div className="field" style={{ marginBottom: 0 }}>
+                    <label>Your Owner Gmail</label>
+                    <select {...inp("pairOwner", emailCmd.owner || "")}>
+                      <option value="">Choose owner Gmail…</option>
+                      {emailCmd.accounts.map((a: any) => <option key={a.id} value={a.id}>{a.email}</option>)}
+                    </select>
+                  </div>
+                </>
+              ) : (
+                <p className="subtle" style={{ margin: 0 }}>Sign in to two Gmail accounts above (your personal Gmail + a dedicated agent Gmail with send scope) to enable native Gmail email commands.</p>
+              )}
+              <div className="row">
+                {emailCmd.state !== "enabled" && (
+                  <button type="button" className="btn sm primary" disabled={busy !== null} onClick={() => run("em_on", async () => {
+                    if (val("pairMailbox").trim() && val("pairOwner").trim()) {
+                      await api("/api/desk/kageha/email-commands", { method: "POST", body: JSON.stringify({ op: "configure", mailbox: val("pairMailbox").trim(), owner: val("pairOwner").trim() }) });
+                    }
+                    await api("/api/desk/kageha/email-commands", { method: "POST", body: JSON.stringify({ op: "enable" }) });
+                  }, "Enabled Gmail email-to-assistant commands.")}>Enable Email Commands</button>
+                )}
+                {emailCmd.state === "enabled" && (
+                  <button type="button" className="btn sm" disabled={busy !== null} onClick={() => run("em_off", () => api("/api/desk/kageha/email-commands", { method: "POST", body: JSON.stringify({ op: "pause" }) }), "Paused Gmail email commands.")}>Pause</button>
+                )}
+              </div>
+            </div>
           </div>
         )}
 

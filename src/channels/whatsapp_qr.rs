@@ -2,6 +2,144 @@ use crate::channels::InboundMessage;
 use crate::config::WhatsappQrConfig;
 use crate::db::now_ms;
 use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use tokio::process::{Child, Command};
+use tokio::sync::Mutex;
+
+#[derive(Default)]
+pub struct WhatsappSidecarManager {
+    child: Mutex<Option<Child>>,
+}
+
+impl WhatsappSidecarManager {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub async fn start(
+        &self,
+        data_dir: &Path,
+        yori_bind: &str,
+        port: u16,
+        shared_secret: Option<&str>,
+        allow_self: bool,
+    ) -> Result<(), String> {
+        let mut guard = self.child.lock().await;
+        if let Some(ref mut c) = *guard {
+            if c.try_wait().ok().flatten().is_none() {
+                return Ok(());
+            }
+            *guard = None;
+        }
+        let script = discover_sidecar_script().ok_or_else(|| {
+            "WhatsApp sidecar script not found (expected sidecars/whatsapp-qr/server.mjs)".to_string()
+        })?;
+        let sidecar_dir = script.parent().unwrap_or_else(|| Path::new("."));
+        if !sidecar_dir.join("node_modules").is_dir() {
+            return Err(format!(
+                "WhatsApp sidecar dependencies missing — run `npm --prefix {} install`",
+                sidecar_dir.display()
+            ));
+        }
+        let node_bin = find_node_bin().ok_or_else(|| "Node.js (`node`) not found in PATH".to_string())?;
+        let auth_dir = data_dir.join("whatsapp-auth");
+        let _ = std::fs::create_dir_all(&auth_dir);
+        let yori_url = format!("http://{yori_bind}");
+        let mut cmd = Command::new(node_bin);
+        cmd.arg(&script)
+            .current_dir(sidecar_dir)
+            .env("YORI_WHATSAPP_QR_PORT", port.to_string())
+            .env("YORI_URL", yori_url)
+            .env("YORI_WHATSAPP_AUTH_DIR", auth_dir)
+            .env("YORI_WHATSAPP_ALLOW_SELF", if allow_self { "1" } else { "0" })
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .kill_on_drop(true);
+        if let Some(sec) = shared_secret {
+            cmd.env("YORI_WHATSAPP_QR_SECRET", sec);
+        }
+        let child = cmd
+            .spawn()
+            .map_err(|e| format!("Failed to start WhatsApp sidecar: {e}"))?;
+        *guard = Some(child);
+        Ok(())
+    }
+
+    pub async fn stop(&self) {
+        let mut guard = self.child.lock().await;
+        if let Some(mut c) = guard.take() {
+            let _ = c.kill().await;
+            let _ = c.wait().await;
+        }
+    }
+
+    pub async fn is_running(&self) -> bool {
+        let mut guard = self.child.lock().await;
+        if let Some(ref mut c) = *guard {
+            if c.try_wait().ok().flatten().is_none() {
+                return true;
+            }
+            *guard = None;
+        }
+        false
+    }
+}
+
+fn discover_sidecar_script() -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Ok(p) = std::env::var("YORI_WHATSAPP_SIDECAR_SCRIPT") {
+        candidates.push(PathBuf::from(p));
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("sidecars/whatsapp-qr/server.mjs"));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let mut cur = exe.parent();
+        for _ in 0..4 {
+            if let Some(d) = cur {
+                candidates.push(d.join("sidecars/whatsapp-qr/server.mjs"));
+                cur = d.parent();
+            }
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        candidates.push(PathBuf::from(home).join(".yori/sidecars/whatsapp-qr/server.mjs"));
+    }
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+fn find_node_bin() -> Option<PathBuf> {
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let c = dir.join("node");
+            if c.is_file() {
+                return Some(c);
+            }
+        }
+    }
+    for fixed in ["/opt/homebrew/bin/node", "/usr/local/bin/node"] {
+        let p = PathBuf::from(fixed);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let nvm_dir = PathBuf::from(home).join(".nvm/versions/node");
+        if let Ok(entries) = std::fs::read_dir(nvm_dir) {
+            let mut dirs: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+            dirs.sort();
+            dirs.reverse();
+            for d in dirs {
+                let c = d.join("bin/node");
+                if c.is_file() {
+                    return Some(c);
+                }
+            }
+        }
+    }
+    None
+}
 
 pub fn parse_webhook(payload: &Value, tenant_id: &str) -> Option<InboundMessage> {
     let peer_id = payload["peer_id"]

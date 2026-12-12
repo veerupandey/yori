@@ -1,3 +1,4 @@
+pub mod email;
 pub mod linq;
 pub mod mac_messages;
 pub mod telegram;
@@ -305,7 +306,39 @@ async fn dispatch_one(
             DispatchOutcome::Held("voice_outbox_requires_verified_messaging_or_carrier_receipt")
         }
         "whatsapp_qr" => {
-            whatsapp_qr::send(http, &cfg.whatsapp_qr, &row.peer_id, &row.body, &media)
+            let wa_cfg = db
+                .lock()
+                .map(|conn| crate::db::resolve_whatsapp_qr_config(&conn, &row.tenant_id, &cfg.whatsapp_qr).0)
+                .unwrap_or_else(|_| cfg.whatsapp_qr.clone());
+            whatsapp_qr::send(http, &wa_cfg, &row.peer_id, &row.body, &media)
+                .await
+                .into()
+        }
+        "email" => {
+            let (email_cfg, subject, reply_to) = db
+                .lock()
+                .map(|conn| {
+                    let ecfg = crate::db::resolve_email_config(&conn, &row.tenant_id);
+                    let subj = row
+                        .thread_id
+                        .as_deref()
+                        .and_then(|tid| crate::db::get_thread(&conn, tid).ok().flatten())
+                        .map(|t| t.title)
+                        .unwrap_or_else(|| "Yori".into());
+                    let last_in: Option<String> = row.thread_id.as_deref().and_then(|tid| {
+                        conn.query_row(
+                            "SELECT external_msg_id FROM messages
+                             WHERE tenant_id=?1 AND thread_id=?2 AND direction='in' AND external_msg_id IS NOT NULL
+                             ORDER BY created_at DESC LIMIT 1",
+                            rusqlite::params![row.tenant_id, tid],
+                            |r| r.get(0),
+                        )
+                        .ok()
+                    });
+                    (ecfg, subj, last_in)
+                })
+                .unwrap_or_else(|_| (email::EmailConfig::default(), "Yori".into(), None));
+            email::send(http, &email_cfg, &row.peer_id, &subject, reply_to.as_deref(), &row.body, &media)
                 .await
                 .into()
         }

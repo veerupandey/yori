@@ -33,7 +33,8 @@ async fn main() {
             }
         }
         "init" => {
-            if let Err(e) = cli::run_init() {
+            let advanced = args.iter().any(|a| a == "--advanced" || a == "-a");
+            if let Err(e) = cli::run_init(advanced) {
                 eprintln!("yori init error: {e}");
                 std::process::exit(1);
             }
@@ -130,7 +131,7 @@ async fn main() {
                 env!("CARGO_PKG_VERSION")
             );
             println!("Commands:");
-            println!("  yori init                        Interactive first-run setup wizard (~/.yori/.env)");
+            println!("  yori init [--advanced]           Quick setup wizard (~/.yori/.env)");
             println!("  yori serve [--open]              Start Yori server (optionally opens Owner Desk)");
             println!(
                 "  yori models [list|set-default|set-key|test|unlock]  Configure & test AI models"
@@ -161,6 +162,7 @@ async fn run_serve(open_browser: bool) -> Result<(), String> {
     // Never crash on startup if Kageha isn't installed yet — boot Owner Desk cleanly with guidance.
     let mut supervisor: Option<KagehaSupervisor> = None;
     let mut kageha_missing_hint = false;
+    let mut kageha_spawn_failed = false;
     let (kageha_url, kageha_token) = if let Some(url) = cfg.kageha_url.clone() {
         (url, cfg.kageha_token.clone().unwrap_or_default())
     } else if cfg.mode == Mode::Local {
@@ -181,7 +183,7 @@ async fn run_serve(open_browser: bool) -> Result<(), String> {
                 }
                 Err(e) => {
                     eprintln!("Warning: could not auto-spawn kageha-loop ({e}). Continuing in setup mode.");
-                    kageha_missing_hint = true;
+                    kageha_spawn_failed = true;
                     (
                         "http://127.0.0.1:8787".to_string(),
                         cfg.kageha_token.clone().unwrap_or_default(),
@@ -264,12 +266,32 @@ async fn run_serve(open_browser: bool) -> Result<(), String> {
     channels::spawn_outbox_dispatcher(db.clone(), cfg.clone());
     turn_runner::spawn_recovery_loop(db.clone(), cfg.clone(), queues.clone());
     channels::telegram::spawn_poller(db.clone(), cfg.clone(), queues.clone());
+    channels::email::spawn_poller(db.clone(), cfg.clone(), queues.clone());
     channels::mac_messages::spawn_local_watcher(db.clone(), cfg.clone(), queues.clone());
     proactive::spawn_proactive_loop(db.clone(), cfg.clone());
 
     let (events, _) = tokio::sync::broadcast::channel(128);
     let tunnel = Arc::new(tunnel::TunnelManager::new());
     let workers = Arc::new(kageha::WorkerPool::new());
+    let whatsapp = Arc::new(channels::whatsapp_qr::WhatsappSidecarManager::new());
+    if let Ok(conn) = db.lock() {
+        let (wa_cfg, allow_self) = db::resolve_whatsapp_qr_config(&conn, db::DEFAULT_TENANT, &cfg.whatsapp_qr);
+        if wa_cfg.enabled {
+            let wa_mgr = whatsapp.clone();
+            let data_dir = cfg.data_dir.clone();
+            let bind = cfg.bind.clone();
+            let port = wa_cfg
+                .sidecar_url
+                .rsplit_once(':')
+                .and_then(|(_, p)| p.split('/').next())
+                .and_then(|p| p.parse::<u16>().ok())
+                .unwrap_or(4143);
+            let sec = wa_cfg.shared_secret.clone();
+            tokio::spawn(async move {
+                let _ = wa_mgr.start(&data_dir, &bind, port, sec.as_deref(), allow_self).await;
+            });
+        }
+    }
     let state = AppState {
         db,
         cfg: cfg.clone(),
@@ -282,6 +304,7 @@ async fn run_serve(open_browser: bool) -> Result<(), String> {
         events,
         tunnel: tunnel.clone(),
         workers: workers.clone(),
+        whatsapp: whatsapp.clone(),
     };
 
     let app = api::build_router(state);
@@ -299,7 +322,9 @@ async fn run_serve(open_browser: bool) -> Result<(), String> {
     );
     if kageha_missing_hint {
         eprintln!("Note: No local `kageha-loop` binary found and KAGEHA_URL is unset.");
-        eprintln!("      Install Kageha (https://github.com/veerupandey/kageha) or connect a Kageha URL inside Owner Desk.");
+        eprintln!("      Install Kageha (https://github.com/veerupandey/kageha) or connect a Kageha URL in Personal Desk -> Settings -> Runtime.");
+    } else if kageha_spawn_failed {
+        eprintln!("Note: Local `kageha-loop` failed to start. Check the warning above or configure KAGEHA_URL in Personal Desk -> Settings -> Runtime.");
     }
     if cfg.mode == Mode::Local {
         let magic = auth::sign_magic_token(&cfg.auth_secret, db::DEFAULT_TENANT, db::now_ms());
@@ -422,7 +447,7 @@ async fn run_doctor() {
     println!(
         "  LLM Env Keys:  {}",
         if env_llm_keys.is_empty() {
-            "none (use `yori models set-key` or Owner Desk -> Models)".to_string()
+            "none (use `yori models set-key` or Personal Desk -> Settings -> AI Models)".to_string()
         } else {
             env_llm_keys.join(", ")
         }
@@ -476,15 +501,25 @@ async fn run_doctor() {
                 );
             }
         }
-        Err(e) => println!("  Kageha ({url}): UNREACHABLE ({e})"),
+        Err(e) => {
+            if cfg.kageha_url.is_none() && cfg.kageha_bin.is_some() {
+                println!(
+                    "  Kageha:        stopped (auto-started by `yori serve --open` or `yori service install`)"
+                );
+            } else {
+                println!("  Kageha ({url}): UNREACHABLE ({e})");
+            }
+        }
     }
     println!("  Channels:");
     println!(
         "    - Mac Messages:    {}",
         if cfg.mac_messages_local {
             "built-in local watcher (YORI_MAC_MESSAGES=1)"
-        } else {
+        } else if cfg!(target_os = "macos") {
             "ready via `yori mac-bridge` (or set YORI_MAC_MESSAGES=1 locally)"
+        } else {
+            "remote relay via `yori mac-bridge` on a Mac"
         }
     );
     println!(
@@ -789,6 +824,7 @@ mod integration_tests {
             events,
             tunnel: Arc::new(tunnel::TunnelManager::new()),
             workers: Arc::new(kageha::WorkerPool::new()),
+            whatsapp: Arc::new(channels::whatsapp_qr::WhatsappSidecarManager::new()),
         };
         let app = api::build_router(state);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -857,6 +893,7 @@ mod integration_tests {
             events,
             tunnel: Arc::new(tunnel::TunnelManager::new()),
             workers: Arc::new(kageha::WorkerPool::new()),
+            whatsapp: Arc::new(channels::whatsapp_qr::WhatsappSidecarManager::new()),
         };
         let app = api::build_router(state);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1067,6 +1104,7 @@ mod integration_tests {
             events,
             tunnel: Arc::new(tunnel::TunnelManager::new()),
             workers: Arc::new(kageha::WorkerPool::new()),
+            whatsapp: Arc::new(channels::whatsapp_qr::WhatsappSidecarManager::new()),
         };
         let app = api::build_router(state);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1169,6 +1207,7 @@ mod integration_tests {
             events,
             tunnel: Arc::new(tunnel::TunnelManager::new()),
             workers: Arc::new(kageha::WorkerPool::new()),
+            whatsapp: Arc::new(channels::whatsapp_qr::WhatsappSidecarManager::new()),
         };
         let app = api::build_router(state);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1272,6 +1311,7 @@ mod integration_tests {
             events,
             tunnel: Arc::new(tunnel::TunnelManager::new()),
             workers: Arc::new(kageha::WorkerPool::new()),
+            whatsapp: Arc::new(channels::whatsapp_qr::WhatsappSidecarManager::new()),
         };
         let app = api::build_router(state);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1547,6 +1587,7 @@ mod integration_tests {
             events,
             tunnel: Arc::new(tunnel::TunnelManager::new()),
             workers: Arc::new(kageha::WorkerPool::new()),
+            whatsapp: Arc::new(channels::whatsapp_qr::WhatsappSidecarManager::new()),
         };
         let app = api::build_router(state);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1931,6 +1972,7 @@ mod integration_tests {
             events,
             tunnel: Arc::new(tunnel::TunnelManager::new()),
             workers: Arc::new(kageha::WorkerPool::new()),
+            whatsapp: Arc::new(channels::whatsapp_qr::WhatsappSidecarManager::new()),
         };
         let app = api::build_router(state);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3121,6 +3163,7 @@ mod integration_tests {
             events,
             tunnel: Arc::new(tunnel::TunnelManager::new()),
             workers: Arc::new(kageha::WorkerPool::new()),
+            whatsapp: Arc::new(channels::whatsapp_qr::WhatsappSidecarManager::new()),
             local_bootstrap_token: String::new(),
         };
         let app = api::build_router(state);
@@ -3230,6 +3273,7 @@ mod integration_tests {
             events,
             tunnel: Arc::new(tunnel::TunnelManager::new()),
             workers: Arc::new(kageha::WorkerPool::new()),
+            whatsapp: Arc::new(channels::whatsapp_qr::WhatsappSidecarManager::new()),
             local_bootstrap_token: String::new(),
         };
         let app = api::build_router(state);
@@ -3732,6 +3776,7 @@ mod integration_tests {
             events: events_tx,
             tunnel: Arc::new(tunnel::TunnelManager::new()),
             workers: Arc::new(kageha::WorkerPool::new()),
+            whatsapp: Arc::new(channels::whatsapp_qr::WhatsappSidecarManager::new()),
         };
         let app = api::build_router(state);
         tokio::spawn(async move { axum::serve(yori_listener, app).await.unwrap() });
@@ -3963,6 +4008,7 @@ httpd.serve_forever()
             events: events_tx,
             tunnel: Arc::new(tunnel::TunnelManager::new()),
             workers: workers.clone(),
+            whatsapp: Arc::new(channels::whatsapp_qr::WhatsappSidecarManager::new()),
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -4053,5 +4099,194 @@ httpd.serve_forever()
         assert_eq!(td["status"], "teardown");
 
         workers.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn no_model_error_resets_working_thread_and_returns_friendly_hint() {
+        let mock_kageha = axum::Router::new()
+            .route("/api/sessions", post(|| async { axum::Json(json!({"session_id": "sess_nomodel"})) }))
+            .route("/api/permissions", post(|| async { axum::Json(json!({"ok": true})) }))
+            .route(
+                "/api/chat/stream",
+                post(|| async {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        axum::Json(json!({"error": "Configure a ready model or select a default model"})),
+                    )
+                }),
+            );
+        let kl = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let kurl = format!("http://{}", kl.local_addr().unwrap());
+        tokio::spawn(async move {
+            let _ = axum::serve(kl, mock_kageha).await;
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let db = db::open(&tmp.path().join("yori.sqlite")).unwrap();
+        {
+            let conn = db.lock().unwrap();
+            db::ensure_default_tenant(&conn, &kurl, "", "UTC", 22, 8).unwrap();
+        }
+        let mut cfg = Config::from_env();
+        cfg.data_dir = tmp.path().to_path_buf();
+        cfg.kageha_url = Some(kurl);
+        let queues = Arc::new(ChannelQueues::default());
+        let msg = channels::InboundMessage {
+            tenant_id: db::DEFAULT_TENANT.into(),
+            channel_id: "desk".into(),
+            peer_id: "owner".into(),
+            text: "Hello Yori".into(),
+            external_msg_id: Some("desk-nomodel-1".into()),
+            reply_to_external_id: None,
+            media: vec![],
+            received_at: db::now_ms(),
+            provider_account: String::new(),
+            sender_id: Some("owner".into()),
+            conversation_kind: "private".into(),
+        };
+
+        let err = router::handle_inbound(db.clone(), Arc::new(cfg), queues, msg)
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("Settings -> AI Models"),
+            "expected friendly AI model setup hint, got: {err}"
+        );
+        let conn = db.lock().unwrap();
+        let threads = db::list_threads_for_tenant(&conn, db::DEFAULT_TENANT, 5).unwrap();
+        assert_eq!(threads.len(), 1);
+        assert_eq!(threads[0].state, "active");
+    }
+
+    #[tokio::test]
+    async fn dedicated_email_channel_verify_and_threaded_reply() {
+        use axum::{routing::post, Json, Router};
+        use serde_json::{json, Value};
+        use std::sync::Mutex;
+
+        let sent_emails: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let sent_c = sent_emails.clone();
+        let mail_app = Router::new().route(
+            "/emails",
+            post(move |Json(body): Json<Value>| {
+                let sent_c = sent_c.clone();
+                async move {
+                    sent_c.lock().unwrap().push(body);
+                    Json(json!({ "id": "re_email_receipt_001" }))
+                }
+            }),
+        );
+        let mail_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mail_addr = mail_listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(mail_listener, mail_app).await.unwrap() });
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = config::Config::from_env();
+        cfg.data_dir = dir.path().to_path_buf();
+        cfg.auth_secret = "test-email-secret".into();
+        let cfg = Arc::new(cfg);
+        let db = db::open(&cfg.db_path()).unwrap();
+        {
+            let conn = db.lock().unwrap();
+            db::ensure_default_tenant(&conn, "http://127.0.0.1:1", "", "UTC", 22, 8).unwrap();
+        }
+        let (events, _) = tokio::sync::broadcast::channel(32);
+        let state = api::AppState {
+            db: db.clone(),
+            cfg: cfg.clone(),
+            queues: Arc::new(router::ChannelQueues::default()),
+            http: reqwest::Client::new(),
+            local_bootstrap_token: "boot-email-tok".into(),
+            events,
+            tunnel: Arc::new(tunnel::TunnelManager::new()),
+            workers: Arc::new(kageha::WorkerPool::new()),
+            whatsapp: Arc::new(channels::whatsapp_qr::WhatsappSidecarManager::new()),
+        };
+        let app = api::build_router(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::new();
+
+        let saved: Value = client
+            .put(format!("{base}/api/desk/channels/email"))
+            .bearer_auth("boot-email-tok")
+            .json(&json!({
+                "enabled": true,
+                "provider": "resend",
+                "agent_email": "yori@myagent.test",
+                "api_key": "re_test_key",
+                "webhook_secret": "wh_email_sec",
+                "api_base": format!("http://{mail_addr}"),
+                "poll": false
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(saved["configured"], true);
+        assert_eq!(saved["agent_email"], "yori@myagent.test");
+
+        let chal: Value = client
+            .post(format!("{base}/api/desk/links/challenge"))
+            .bearer_auth("boot-email-tok")
+            .json(&json!({
+                "channel_id": "email",
+                "provider_account": "yori@myagent.test",
+                "peer_id": "owner@myagent.test",
+                "conversation_kind": "private"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let code = chal["code"].as_str().unwrap();
+
+        let unauth = client
+            .post(format!("{base}/hooks/email"))
+            .json(&json!({ "from": "owner@myagent.test", "to": "yori@myagent.test", "subject": format!("verify {code}") }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), 401);
+
+        let ok_hook = client
+            .post(format!("{base}/hooks/email"))
+            .header("x-yori-email-secret", "wh_email_sec")
+            .json(&json!({
+                "from": "Owner <owner@myagent.test>",
+                "to": "yori@myagent.test",
+                "subject": format!("verify {code}"),
+                "text": "verifying my email",
+                "message_id": "<verify-msg-1@myagent.test>"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_hook.status(), 200);
+
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let outbox_row = {
+            let conn = db.lock().unwrap();
+            let links = db::list_verified_links(&conn, db::DEFAULT_TENANT).unwrap();
+            assert!(links.iter().any(|l| l.channel_id == "email" && l.peer_id == "owner@myagent.test" && l.status == "active"));
+            outbound_gate::claim_due_outbox_with_cap(&conn, Some("email"), None, 5, 10)
+                .unwrap()
+                .into_iter()
+                .next()
+                .expect("expected email verify_reply outbox row")
+        };
+
+        let outcome = channels::dispatch_claimed_row(&client, &db, &cfg, &outbox_row).await;
+        assert!(matches!(outcome, channels::DispatchOutcome::Accepted(Some(ref r)) if r == "re_email_receipt_001"));
+        let sent = sent_emails.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["from"], "yori@myagent.test");
+        assert_eq!(sent[0]["to"][0], "owner@myagent.test");
     }
 }

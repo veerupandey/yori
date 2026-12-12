@@ -180,7 +180,7 @@ impl Config {
 
         let whatsapp_qr = WhatsappQrConfig {
             enabled: env_bool("YORI_WHATSAPP_QR_ENABLED"),
-            sidecar_url: env_url("YORI_WHATSAPP_QR_URL", "http://127.0.0.1:4142"),
+            sidecar_url: env_url("YORI_WHATSAPP_QR_URL", "http://127.0.0.1:4143"),
             shared_secret: non_empty_env("YORI_WHATSAPP_QR_SECRET"),
         };
 

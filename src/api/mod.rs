@@ -2,7 +2,7 @@ pub mod desk;
 pub mod hub;
 
 use crate::auth;
-use crate::channels::{linq, telegram, twilio, whatsapp_qr};
+use crate::channels::{email, linq, telegram, twilio, whatsapp_qr};
 use crate::config::Config;
 use crate::db::{self, Db};
 use crate::kageha::KagehaClient;
@@ -37,6 +37,7 @@ pub struct AppState {
     pub events: broadcast::Sender<DeskEvent>,
     pub tunnel: Arc<crate::tunnel::TunnelManager>,
     pub workers: Arc<crate::kageha::WorkerPool>,
+    pub whatsapp: Arc<whatsapp_qr::WhatsappSidecarManager>,
 }
 
 impl AppState {
@@ -76,6 +77,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/desk/channels", get(desk::channels_status))
         .route("/api/desk/channels/linq", put(desk::update_linq_channel))
         .route("/api/desk/channels/telegram", put(desk::update_telegram_channel))
+        .route("/api/desk/channels/whatsapp", put(desk::update_whatsapp_channel))
+        .route("/api/desk/channels/whatsapp/start", post(desk::start_whatsapp_sidecar))
+        .route("/api/desk/channels/whatsapp/stop", post(desk::stop_whatsapp_sidecar))
+        .route("/api/desk/channels/email", put(desk::update_email_channel))
         .route(
             "/api/desk/channels/linq/pending",
             post(desk::resolve_linq_pending),
@@ -152,6 +157,7 @@ pub fn build_router(state: AppState) -> Router {
             post(hook_twilio_voice_status),
         )
         .route("/hooks/whatsapp-qr", post(hook_whatsapp_qr))
+        .route("/hooks/email", post(hook_email))
         // Embedded Owner Desk PWA
         .route("/", get(serve_desk_index))
         .route("/desk", get(serve_desk_index))
@@ -984,7 +990,13 @@ async fn hook_whatsapp_qr(
     Query(q): Query<HashMap<String, String>>,
     Json(payload): Json<Value>,
 ) -> StatusCode {
-    if let Some(secret) = st.cfg.whatsapp_qr.shared_secret.as_deref() {
+    let tenant_id = q.get("tenant").map(String::as_str).unwrap_or(db::DEFAULT_TENANT);
+    let wa_cfg = st
+        .db
+        .lock()
+        .map(|conn| db::resolve_whatsapp_qr_config(&conn, tenant_id, &st.cfg.whatsapp_qr).0)
+        .unwrap_or_else(|_| st.cfg.whatsapp_qr.clone());
+    if let Some(secret) = wa_cfg.shared_secret.as_deref() {
         let provided = headers
             .get("x-yori-sidecar-secret")
             .and_then(|v| v.to_str().ok())
@@ -993,12 +1005,51 @@ async fn hook_whatsapp_qr(
             return StatusCode::UNAUTHORIZED;
         }
     }
-    let tenant_id = q
-        .get("tenant")
-        .map(String::as_str)
-        .unwrap_or(db::DEFAULT_TENANT);
     if let Some(msg) = whatsapp_qr::parse_webhook(&payload, tenant_id) {
-        if let Err(code) = persist_webhook_inbound(&st, msg, "sidecar") {
+        let account = if msg.provider_account.is_empty() {
+            "sidecar".to_string()
+        } else {
+            msg.provider_account.clone()
+        };
+        if let Err(code) = persist_webhook_inbound(&st, msg, &account) {
+            return code;
+        }
+    }
+    StatusCode::OK
+}
+
+async fn hook_email(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+    Json(payload): Json<Value>,
+) -> StatusCode {
+    let tenant_id = q.get("tenant").map(String::as_str).unwrap_or(db::DEFAULT_TENANT);
+    let email_cfg = st
+        .db
+        .lock()
+        .map(|conn| db::resolve_email_config(&conn, tenant_id))
+        .unwrap_or_default();
+    if let Some(secret) = email_cfg.webhook_secret.as_deref() {
+        let provided = headers
+            .get("x-yori-email-secret")
+            .and_then(|v| v.to_str().ok())
+            .or_else(|| bearer_token(&headers))
+            .unwrap_or("");
+        if !auth::ct_eq(secret.as_bytes(), provided.as_bytes()) {
+            return StatusCode::UNAUTHORIZED;
+        }
+    }
+    if let Some(msg) = email::parse_webhook(&payload, tenant_id, &email_cfg.agent_email) {
+        if !email_cfg.agent_email.is_empty() && msg.peer_id == email_cfg.agent_email {
+            return StatusCode::OK;
+        }
+        let account = if msg.provider_account.is_empty() {
+            email_cfg.agent_email.clone()
+        } else {
+            msg.provider_account.clone()
+        };
+        if let Err(code) = persist_webhook_inbound(&st, msg, &account) {
             return code;
         }
     }

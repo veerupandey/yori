@@ -1,24 +1,64 @@
+import fs from "node:fs";
 import http from "node:http";
+import os from "node:os";
 import path from "node:path";
 import makeWASocket, {
   DisconnectReason,
-  useMultiFileAuthState,
+  downloadMediaMessage,
   fetchLatestBaileysVersion,
+  useMultiFileAuthState,
 } from "@whiskeysockets/baileys";
 import QRCode from "qrcode";
 
-const PORT = Number(process.env.YORI_WHATSAPP_QR_PORT || 4142);
-const YORI_URL = (process.env.YORI_URL || "http://127.0.0.1:4141").replace(/\/+$/, "");
+const PORT = Number(process.env.YORI_WHATSAPP_QR_PORT || 4143);
+const YORI_URL = (process.env.YORI_URL || "http://127.0.0.1:4142").replace(/\/+$/, "");
 const SECRET = process.env.YORI_WHATSAPP_QR_SECRET || "";
 const AUTH_DIR = process.env.YORI_WHATSAPP_AUTH_DIR || path.resolve("./auth_info");
+const ALLOW_SELF = ["1", "true", "yes"].includes(String(process.env.YORI_WHATSAPP_ALLOW_SELF || "1").toLowerCase());
 
 let sock = null;
-let state = { connected: false, qrDataUrl: null, me: null, lastError: null };
+let state = { connected: false, qrDataUrl: null, me: null, allowSelf: ALLOW_SELF, lastError: null };
+const sentIds = new Map();
+
+function rememberSent(id) {
+  if (!id) return;
+  const now = Date.now();
+  sentIds.set(id, now);
+  for (const [k, ts] of sentIds) {
+    if (now - ts > 120_000) sentIds.delete(k);
+  }
+}
+
+function normJid(jid) {
+  return String(jid || "").replace(/:\d+(?=@)/, "").toLowerCase();
+}
+
+async function extractInboundMedia(msg) {
+  const m = msg.message || {};
+  const mediaPart = m.imageMessage || m.videoMessage || m.documentMessage || m.audioMessage;
+  if (!mediaPart) return [];
+  try {
+    const buf = await downloadMediaMessage(msg, "buffer", {});
+    if (!buf || !buf.length) return [];
+    const mime = mediaPart.mimetype || "application/octet-stream";
+    const ext = (mime.split("/")[1] || "bin").split(";")[0].replace(/[^a-z0-9]/gi, "") || "bin";
+    const name = mediaPart.fileName || `whatsapp-${msg.key.id || Date.now()}.${ext}`;
+    const dir = path.join(os.tmpdir(), "yori-wa-media");
+    fs.mkdirSync(dir, { recursive: true });
+    const filePath = path.join(dir, `${Date.now()}-${name.replace(/[^a-zA-Z0-9._-]/g, "_")}`);
+    fs.writeFileSync(filePath, buf);
+    return [{ path: filePath, name, mime_type: mime }];
+  } catch (err) {
+    console.error("WhatsApp media download failed:", err?.message || err);
+    return [];
+  }
+}
 
 async function startSocket() {
+  fs.mkdirSync(AUTH_DIR, { recursive: true });
   const { state: authState, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
   const { version } = await fetchLatestBaileysVersion();
-  sock = makeWASocket({ version, auth: authState, printQRInTerminal: true });
+  sock = makeWASocket({ version, auth: authState, printQRInTerminal: false });
   sock.ev.on("creds.update", saveCreds);
 
   sock.ev.on("connection.update", async ({ connection, lastDisconnect, qr }) => {
@@ -43,15 +83,26 @@ async function startSocket() {
 
   sock.ev.on("messages.upsert", async ({ messages, type }) => {
     if (type !== "notify") return;
+    const myNorm = normJid(sock?.user?.id);
     for (const msg of messages) {
-      if (!msg.message || msg.key.fromMe) continue;
+      if (!msg.message) continue;
+      if (sentIds.has(msg.key.id)) continue;
+      const remote = msg.key.remoteJid || "";
+      if (!remote || remote === "status@broadcast") continue;
+      const isSelfChat = myNorm && normJid(remote) === myNorm;
+      if (msg.key.fromMe && !(ALLOW_SELF && isSelfChat)) continue;
+
       const text =
         msg.message.conversation ||
         msg.message.extendedTextMessage?.text ||
         msg.message.imageMessage?.caption ||
+        msg.message.videoMessage?.caption ||
+        msg.message.documentMessage?.caption ||
         "";
+      const media = await extractInboundMedia(msg);
+      if (!text.trim() && !media.length) continue;
+
       const replyTo = msg.message.extendedTextMessage?.contextInfo?.stanzaId || null;
-      if (!text.trim()) continue;
       const headers = { "content-type": "application/json" };
       if (SECRET) headers["x-yori-sidecar-secret"] = SECRET;
       await fetch(`${YORI_URL}/hooks/whatsapp-qr`, {
@@ -59,10 +110,13 @@ async function startSocket() {
         headers,
         body: JSON.stringify({
           id: msg.key.id,
-          from: msg.key.remoteJid,
+          from: remote,
+          sender: msg.key.participant || remote,
+          account: myNorm || "",
+          is_group: remote.endsWith("@g.us"),
           text,
           reply_to_id: replyTo,
-          media: [],
+          media,
         }),
       }).catch((err) => console.error("Forward to Yori failed:", err));
     }
@@ -75,32 +129,63 @@ function authorized(req) {
 }
 
 const server = http.createServer(async (req, res) => {
-  if (!authorized(req)) {
-    res.writeHead(401, { "content-type": "application/json" });
-    return res.end(JSON.stringify({ error: "unauthorized" }));
-  }
+  const sendJson = (code, obj) => {
+    res.writeHead(code, { "content-type": "application/json" });
+    res.end(JSON.stringify(obj));
+  };
+  if (!authorized(req)) return sendJson(401, { error: "unauthorized" });
   if (req.method === "GET" && req.url === "/status") {
-    res.writeHead(200, { "content-type": "application/json" });
-    return res.end(JSON.stringify({ enabled: true, ...state }));
+    return sendJson(200, { enabled: true, ...state });
+  }
+  if (req.method === "POST" && req.url === "/logout") {
+    try {
+      await sock?.logout().catch(() => {});
+      fs.rmSync(AUTH_DIR, { recursive: true, force: true });
+      state = { connected: false, qrDataUrl: null, me: null, allowSelf: ALLOW_SELF, lastError: null };
+      setTimeout(() => startSocket().catch((e) => (state.lastError = String(e))), 500);
+      return sendJson(200, { ok: true });
+    } catch (e) {
+      return sendJson(500, { error: String(e) });
+    }
   }
   if (req.method === "POST" && req.url === "/send") {
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
     const body = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
-    if (!sock || !state.connected) {
-      res.writeHead(503, { "content-type": "application/json" });
-      return res.end(JSON.stringify({ error: "WhatsApp not connected" }));
+    if (!sock || !state.connected) return sendJson(503, { error: "WhatsApp not connected" });
+
+    const jid = body.to.includes("@") ? body.to : `${String(body.to).replace(/\D/g, "")}@s.whatsapp.net`;
+    let firstId = null;
+    const text = String(body.text || "").trim();
+    if (text) {
+      const sent = await sock.sendMessage(jid, { text });
+      firstId = sent?.key?.id || null;
+      rememberSent(firstId);
     }
-    const jid = body.to.includes("@") ? body.to : `${body.to.replace(/\D/g, "")}@s.whatsapp.net`;
-    await sock.sendMessage(jid, { text: String(body.text || "") });
-    res.writeHead(200, { "content-type": "application/json" });
-    return res.end(JSON.stringify({ ok: true }));
+    const media = Array.isArray(body.media) ? body.media : [];
+    for (const item of media) {
+      const localPath = item?.local_path;
+      if (!localPath || !fs.existsSync(localPath)) continue;
+      const buf = fs.readFileSync(localPath);
+      const mime = String(item.mime_type || "application/octet-stream");
+      const name = String(item.name || path.basename(localPath));
+      const payload = mime.startsWith("image/")
+        ? { image: buf, mimetype: mime }
+        : mime.startsWith("video/")
+          ? { video: buf, mimetype: mime }
+          : { document: buf, mimetype: mime, fileName: name };
+      const sent = await sock.sendMessage(jid, payload);
+      const mid = sent?.key?.id || null;
+      rememberSent(mid);
+      if (!firstId) firstId = mid;
+    }
+    return sendJson(200, { ok: true, id: firstId });
   }
   res.writeHead(404).end();
 });
 
 server.listen(PORT, "127.0.0.1", () => {
-  console.log(`Yori WhatsApp QR sidecar listening on 127.0.0.1:${PORT}`);
+  console.log(`Yori WhatsApp QR sidecar listening on 127.0.0.1:${PORT} (forwarding to ${YORI_URL})`);
   startSocket().catch((err) => {
     state.lastError = String(err);
     console.error("Baileys startup error:", err);

@@ -1070,6 +1070,60 @@ pub fn resolve_telegram_config(
     (cfg, bot_username)
 }
 
+pub fn resolve_whatsapp_qr_config(
+    conn: &Connection,
+    tenant_id: &str,
+    fallback: &crate::config::WhatsappQrConfig,
+) -> (crate::config::WhatsappQrConfig, bool) {
+    let mut cfg = fallback.clone();
+    let mut allow_self = true;
+    if let Ok(Some(saved)) = get_channel_config(conn, tenant_id, "whatsapp_qr") {
+        if let Some(enabled) = saved["enabled"].as_bool() {
+            cfg.enabled = enabled;
+        }
+        if let Some(url) = saved["sidecar_url"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            cfg.sidecar_url = url.trim_end_matches('/').to_string();
+        }
+        if let Some(sec) = saved["shared_secret"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            cfg.shared_secret = Some(sec.to_string());
+        }
+        if let Some(v) = saved["allow_self"].as_bool() {
+            allow_self = v;
+        }
+    }
+    (cfg, allow_self)
+}
+
+pub fn resolve_email_config(
+    conn: &Connection,
+    tenant_id: &str,
+) -> crate::channels::email::EmailConfig {
+    let mut cfg = crate::channels::email::EmailConfig::default();
+    if let Ok(Some(saved)) = get_channel_config(conn, tenant_id, "email") {
+        cfg.enabled = saved["enabled"].as_bool().unwrap_or(false);
+        if let Some(p) = saved["provider"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            cfg.provider = p.to_ascii_lowercase();
+        }
+        if let Some(addr) = saved["agent_email"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            cfg.agent_email = addr.to_ascii_lowercase();
+        }
+        if let Some(k) = saved["api_key"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            cfg.api_key = Some(k.to_string());
+        }
+        if let Some(inbox) = saved["inbox_id"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            cfg.inbox_id = Some(inbox.to_string());
+        }
+        if let Some(sec) = saved["webhook_secret"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            cfg.webhook_secret = Some(sec.to_string());
+        }
+        if let Some(base) = saved["api_base"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            cfg.api_base = Some(base.trim_end_matches('/').to_string());
+        }
+        cfg.poll = saved["poll"].as_bool().unwrap_or(cfg.provider == "agentmail");
+    }
+    cfg
+}
+
 pub fn record_pending_linq_sender(
     conn: &Connection,
     tenant_id: &str,
