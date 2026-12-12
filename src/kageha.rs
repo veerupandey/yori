@@ -1,7 +1,10 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::PathBuf;
+use std::process::Stdio;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 
 #[derive(Debug, Clone)]
@@ -886,6 +889,58 @@ fn resolve_or_create_vault_key(
     Ok(Some(key_path))
 }
 
+pub(crate) fn parse_listening_addr(line: &str) -> Option<String> {
+    let lower = line.to_ascii_lowercase();
+    let idx = lower.find("listening on ")?;
+    let token = line[idx + "listening on ".len()..]
+        .split_whitespace()
+        .next()?
+        .trim_end_matches(&['.', ',', ';'][..]);
+    let host_port = token
+        .strip_prefix("http://")
+        .or_else(|| token.strip_prefix("https://"))
+        .unwrap_or(token);
+    let (host, port) = host_port.rsplit_once(':')?;
+    if host.is_empty() || port.parse::<u16>().is_err() {
+        return None;
+    }
+    Some(if token.starts_with("http://") || token.starts_with("https://") {
+        token.to_string()
+    } else {
+        format!("http://{token}")
+    })
+}
+
+fn spawn_output_watcher<R>(
+    reader: R,
+    discovered: Arc<StdMutex<Option<String>>>,
+    last_err: Option<Arc<StdMutex<Option<String>>>>,
+) where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+{
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(reader).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            if let Some(url) = parse_listening_addr(&line) {
+                if let Ok(mut g) = discovered.lock() {
+                    if g.is_none() {
+                        *g = Some(url);
+                    }
+                }
+            }
+            if let Some(ref err_slot) = last_err {
+                let trimmed = line.trim();
+                if !trimmed.is_empty() {
+                    if let Ok(mut g) = err_slot.lock() {
+                        *g = Some(trimmed.to_string());
+                    }
+                    eprintln!("{line}");
+                }
+            }
+        }
+    });
+}
+
 impl KagehaSupervisor {
     pub async fn spawn(
         bin: PathBuf,
@@ -911,6 +966,8 @@ impl KagehaSupervisor {
             .arg("127.0.0.1:0")
             .env("KAGEHA_SERVER_TOKEN", &token)
             .env("KAGEHA_LOCAL_READY_FILE", &ready_file)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .kill_on_drop(true);
         if let Some(key_path) = vault_key {
             cmd.env("KAGEHA_CREDENTIAL_KEY_FILE", key_path);
@@ -933,28 +990,53 @@ impl KagehaSupervisor {
                 }
             }
         }
-        let child = cmd
+        let mut child = cmd
             .spawn()
             .map_err(|e| format!("Failed to spawn kageha-loop ({}): {e}", bin.display()))?;
 
-        // Wait up to 15s for KAGEHA_LOCAL_READY_FILE to report the bound address
+        let discovered = Arc::new(StdMutex::new(None));
+        let last_err = Arc::new(StdMutex::new(None));
+        if let Some(stdout) = child.stdout.take() {
+            spawn_output_watcher(stdout, discovered.clone(), None);
+        }
+        if let Some(stderr) = child.stderr.take() {
+            spawn_output_watcher(stderr, discovered.clone(), Some(last_err.clone()));
+        }
+
+        // Wait up to 15s for KAGEHA_LOCAL_READY_FILE or `listening on <addr>` output
         for _ in 0..150 {
-            if let Ok(addr) = std::fs::read_to_string(&ready_file) {
-                let addr = addr.trim();
-                if !addr.is_empty() {
+            let ready_url = std::fs::read_to_string(&ready_file)
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .map(|addr| {
                     let _ = std::fs::remove_file(&ready_file);
-                    let url = if addr.starts_with("http://") || addr.starts_with("https://") {
-                        addr.to_string()
+                    if addr.starts_with("http://") || addr.starts_with("https://") {
+                        addr
                     } else {
                         format!("http://{addr}")
-                    };
-                    return Ok(Self {
-                        child,
-                        browser_child,
-                        url,
-                        token,
-                    });
+                    }
+                })
+                .or_else(|| discovered.lock().ok().and_then(|g| g.clone()));
+            if let Some(url) = ready_url {
+                return Ok(Self {
+                    child,
+                    browser_child,
+                    url,
+                    token,
+                });
+            }
+            if let Ok(Some(status)) = child.try_wait() {
+                if let Some(mut b) = browser_child {
+                    let _ = b.kill().await;
                 }
+                let detail = last_err
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone())
+                    .map(|l| format!(": {l}"))
+                    .unwrap_or_default();
+                return Err(format!("local kageha-loop exited early ({status}){detail}"));
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
@@ -1058,7 +1140,21 @@ impl WorkerPool {
 
 #[cfg(test)]
 mod vault_key_tests {
-    use super::resolve_or_create_vault_key;
+    use super::{parse_listening_addr, resolve_or_create_vault_key};
+
+    #[test]
+    fn parses_kageha_listening_address_from_output() {
+        assert_eq!(
+            parse_listening_addr("Rust chat service listening on 127.0.0.1:60207"),
+            Some("http://127.0.0.1:60207".into())
+        );
+        assert_eq!(
+            parse_listening_addr("Listening on http://127.0.0.1:8787."),
+            Some("http://127.0.0.1:8787".into())
+        );
+        assert_eq!(parse_listening_addr("starting up..."), None);
+        assert_eq!(parse_listening_addr("listening on not-a-port"), None);
+    }
 
     #[test]
     fn creates_32_byte_private_vault_key_for_fresh_install_and_preserves_legacy_keychain_vault() {

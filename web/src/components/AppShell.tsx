@@ -19,6 +19,7 @@ interface Props {
   onOpenModels: () => void;
   onOpenDiagnostics: () => void;
   activeModel: string | null;
+  readyModelCount: number | null;
   pendingCount: number;
   scheduleCount: number;
   fileCount: number;
@@ -37,7 +38,7 @@ const THEMES = [
 
 export function AppShell({
   space, onSelectSpace, mode, liveConnected, syncing, onSync, theme, onThemeChange,
-  onOpenPalette, onOpenModels, onOpenDiagnostics, activeModel, pendingCount, scheduleCount,
+  onOpenPalette, onOpenModels, onOpenDiagnostics, activeModel, readyModelCount, pendingCount, scheduleCount,
   fileCount, staleScreen, kagehaReachable, vaultLocked, onUnlockVault, children,
 }: Props) {
   const navItems: Array<{ id: NavSpace; label: string; shortLabel: string; icon: React.ReactNode; badge?: number; alert?: boolean }> = [
@@ -53,6 +54,7 @@ export function AppShell({
     staleScreen && { key: "stale", icon: <AlertTriangle size={16} />, text: "Live stream interrupted — some items may be stale.", action: "Reconnect", primary: true, onClick: onSync },
     !kagehaReachable && { key: "kageha", icon: <AlertTriangle size={16} />, text: "Kageha runtime is unreachable. Check runtime connection diagnostics.", action: "Diagnostics", primary: false, onClick: onOpenDiagnostics },
     kagehaReachable && vaultLocked && { key: "vault", icon: <Lock size={16} />, text: "Kageha’s credential vault is locked. Unlock it so saved AI models can run.", action: "Unlock Vault", primary: true, onClick: onUnlockVault },
+    kagehaReachable && !vaultLocked && readyModelCount === 0 && { key: "no_model", icon: <Cpu size={16} />, text: "Connect an AI model to start chatting (OpenAI, Anthropic, Gemini, ChatGPT Codex, or local Ollama).", action: "Set Up Model", primary: true, onClick: onOpenModels },
   ].filter(Boolean) as Array<{ key: string; icon: React.ReactNode; text: string; action: string; primary: boolean; onClick: () => void }>;
 
   return (
@@ -89,7 +91,7 @@ export function AppShell({
         <div className="rail-footer">
           <button type="button" className="rail-model-btn" onClick={onOpenModels} title="Configure AI models and providers">
             <Cpu size={14} style={{ color: "var(--accent)", flexShrink: 0 }} />
-            <span className="rail-model-name">{activeModel || "Auto model"}</span>
+            <span className="rail-model-name">{activeModel || (readyModelCount === 0 ? "No model set" : "Auto model")}</span>
           </button>
 
           <div className="rail-footer-row">

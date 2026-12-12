@@ -221,6 +221,7 @@ export default function App() {
   }
 
   const activeModel: string | null = integrations?.models?.default || integrations?.models?.default_model || integrations?.models?.roles?.default || null;
+  const readyModelCount: number | null = Array.isArray(integrations?.models?.ready) ? integrations.models.ready.length : null;
 
   const commandActions: CommandAction[] = useMemo(() => [
     { id: "n-desk", label: "Go to Desk", group: "Navigate", icon: <MessageSquare size={15} />, run: () => setSpace("desk") },
@@ -265,7 +266,7 @@ export default function App() {
         onOpenPalette={() => setPaletteOpen(true)}
         onOpenModels={() => { setSpace("settings"); setSettingsSubTab("models"); }}
         onOpenDiagnostics={() => { setSpace("settings"); setSettingsSubTab("runtime"); }}
-        activeModel={activeModel} pendingCount={overview?.pending_decisions?.length || 0}
+        activeModel={activeModel} readyModelCount={readyModelCount} pendingCount={overview?.pending_decisions?.length || 0}
         scheduleCount={(overview?.reminders.length || 0) + schedules.length} fileCount={files.length}
         staleScreen={staleScreen} kagehaReachable={kagehaReachable}
         vaultLocked={Boolean(integrations?.models?.credentials_locked)}
@@ -273,7 +274,7 @@ export default function App() {
       >
         {space === "desk" && (
           <DeskView
-            overview={overview} profile={profile} responsibilities={responsibilities} activeModel={activeModel}
+            overview={overview} profile={profile} responsibilities={responsibilities} activeModel={activeModel} readyModelCount={readyModelCount}
             draft={draft} setDraft={setDraft} attachedFiles={attachedFiles}
             onRemoveAttachment={(tok) => setAttachedFiles((p) => p.filter((f) => f.token !== tok))}
             onUploadAndAttach={async (file) => { const up = await uploadFile(file); if (up) setAttachedFiles((p) => (p.some((f) => f.token === up.token) ? p : [...p, up])); }}
@@ -281,6 +282,7 @@ export default function App() {
             onDecideApproval={(id, decision, sid, tid) => runAction(() => api("/api/desk/approvals", { method: "POST", body: JSON.stringify({ approval_id: id, decision, session_id: sid, thread_id: tid }) }), decision === "approve" ? "Approved." : "Denied.")}
             onAnswerQuestion={(id, sid, tid, answer, skip = false) => runAction(() => api("/api/desk/questions", { method: "POST", body: JSON.stringify({ question_id: id, session_id: sid, thread_id: tid, answer: skip ? undefined : answer, skip }) }), skip ? "Skipped question." : "Answer sent.")}
             onControlThread={(tid, action) => runAction(() => api(`/api/desk/threads/${tid}/control`, { method: "POST", body: JSON.stringify({ action }) }))}
+            onOpenModels={() => { setSpace("settings"); setSettingsSubTab("models"); }}
             onGoConnections={() => { setSpace("connections"); setConnSubTab("messaging"); setConnDrawer("verify_link"); }}
             checklistDismissed={checklistDismissed}
             onDismissChecklist={() => { localStorage.setItem("yori_checklist_dismissed", "1"); setChecklistDismissed(true); }}

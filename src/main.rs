@@ -4159,6 +4159,81 @@ httpd.serve_forever()
     }
 
     #[tokio::test]
+    async fn continue_forwards_to_kageha_when_no_paginated_text_pending() {
+        let mock_kageha = axum::Router::new()
+            .route(
+                "/api/sessions",
+                post(|| async { axum::Json(json!({"session_id": "sess_cont"})) }),
+            )
+            .route(
+                "/api/permissions",
+                post(|| async { axum::Json(json!({"ok": true})) }),
+            )
+            .route(
+                "/api/chat/stream",
+                post(|axum::Json(body): axum::Json<Value>| async move {
+                    let msg = body["message"].as_str().unwrap_or("");
+                    axum::Json(json!({"answer": format!("Resumed with: {msg}")}))
+                }),
+            );
+        let kl = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let kurl = format!("http://{}", kl.local_addr().unwrap());
+        tokio::spawn(async move {
+            let _ = axum::serve(kl, mock_kageha).await;
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let db = db::open(&tmp.path().join("yori.sqlite")).unwrap();
+        {
+            let conn = db.lock().unwrap();
+            db::ensure_default_tenant(&conn, &kurl, "", "UTC", 22, 8).unwrap();
+            db::create_thread(
+                &conn,
+                db::DEFAULT_TENANT,
+                "desk",
+                "owner",
+                "sess_cont",
+                "AMD job",
+            )
+            .unwrap();
+        }
+        let mut cfg = Config::from_env();
+        cfg.data_dir = tmp.path().to_path_buf();
+        cfg.kageha_url = Some(kurl);
+        let queues = Arc::new(ChannelQueues::default());
+
+        let mk = |text: &str, id: &str| channels::InboundMessage {
+            tenant_id: db::DEFAULT_TENANT.into(),
+            channel_id: "desk".into(),
+            peer_id: "owner".into(),
+            text: text.into(),
+            external_msg_id: Some(id.into()),
+            reply_to_external_id: None,
+            media: vec![],
+            received_at: db::now_ms(),
+            provider_account: String::new(),
+            sender_id: Some("owner".into()),
+            conversation_kind: "private".into(),
+        };
+
+        let more_reply = router::handle_inbound(
+            db.clone(),
+            Arc::new(cfg.clone()),
+            queues.clone(),
+            mk("more", "m-1"),
+        )
+        .await
+        .unwrap();
+        assert!(more_reply.contains("no more text pending"));
+
+        let cont_reply =
+            router::handle_inbound(db, Arc::new(cfg), queues, mk("Continue", "m-2"))
+                .await
+                .unwrap();
+        assert_eq!(cont_reply, "Resumed with: Continue");
+    }
+
+    #[tokio::test]
     async fn dedicated_email_channel_verify_and_threaded_reply() {
         use axum::{routing::post, Json, Router};
         use serde_json::{json, Value};

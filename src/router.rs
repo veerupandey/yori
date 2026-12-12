@@ -491,9 +491,15 @@ async fn handle_durable_inbound_leased(
             .filter(|id| !id.is_empty() && *id != "pending")
             .map(str::to_string);
 
+        let local_msg_id = if let Some(existing_id) = req
+            .local_message_id
+            .as_deref()
+            .filter(|s| !s.is_empty())
         {
+            existing_id.to_string()
+        } else {
             let conn = lock_db(&db)?;
-            let local_msg_id = db::record_message(
+            db::record_message(
                 &conn,
                 &tenant.id,
                 &thread.id,
@@ -504,7 +510,10 @@ async fn handle_durable_inbound_leased(
                 &msg.media,
                 msg.reply_to_external_id.as_deref(),
             )
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| e.to_string())?
+        };
+        {
+            let conn = lock_db(&db)?;
             let _ = conn.execute(
                 "UPDATE inbound_requests
                  SET local_message_id=?1, thread_id=?2, kageha_session_id=?3,
@@ -527,19 +536,28 @@ async fn handle_durable_inbound_leased(
 
     // 2b. If the chosen thread is waiting on a Kageha `ask_human` question, answer it directly
     // via POST /api/sessions/{sid}/questions/{qid} and resume polling the turn.
+    let reset_working = |db: &Db, tid: &str| {
+        if let Ok(conn) = db.lock() {
+            let _ = db::update_thread_state(&conn, tid, "active", None, None);
+        }
+    };
     if let Some(qid) = answer_question_id {
         let skip = matches!(
             prompt_text.trim().to_ascii_lowercase().as_str(),
             "skip" | "/skip"
         );
-        kageha
+        if let Err(e) = kageha
             .answer_question(
                 &thread.kageha_session_id,
                 &qid,
                 if skip { None } else { Some(&prompt_text) },
                 skip,
             )
-            .await?;
+            .await
+        {
+            reset_working(&db, &thread.id);
+            return Err(e);
+        }
         let lease = {
             let conn = lock_db(&db)?;
             let _ = db::resolve_pending_decision(
@@ -570,7 +588,7 @@ async fn handle_durable_inbound_leased(
                     lease_generation: r.lease_generation,
                 })
         };
-        let outcome = turn_runner::poll_until_settled(
+        let res = turn_runner::poll_until_settled(
             db.clone(),
             cfg.clone(),
             tenant.clone(),
@@ -580,14 +598,17 @@ async fn handle_durable_inbound_leased(
             thread.last_turn_id.clone(),
             thread.last_event_seq,
         )
-        .await?;
-        return Ok(outcome);
+        .await;
+        if res.is_err() {
+            reset_working(&db, &thread.id);
+        }
+        return res;
     }
 
     // 3. Serialize admission per Kageha session while dispatching durable turn
     let _sess_lock = queues.session_lock(&tenant.id, &thread.kageha_session_id);
     let _sess_guard = _sess_lock.lock().await;
-    let outcome = turn_runner::run_durable_turn(
+    let res = turn_runner::run_durable_turn(
         db.clone(),
         cfg.clone(),
         tenant.clone(),
@@ -597,9 +618,11 @@ async fn handle_durable_inbound_leased(
         prompt_text,
         msg.media.clone(),
     )
-    .await?;
-
-    Ok(outcome)
+    .await;
+    if res.is_err() {
+        reset_working(&db, &thread.id);
+    }
+    res
 }
 
 fn record_desk_exchange(
@@ -720,12 +743,21 @@ async fn execute_control(ctx: &ControlCtx<'_>, cmd: ControlCommand) -> Result<Op
             Ok(Some(format!("Active topics:\n{}", lines.join("\n"))))
         }
         ControlCommand::More => {
+            let is_continue = ctx.msg.text.trim().eq_ignore_ascii_case("continue");
             let Some(t) = focused else {
-                return Ok(Some("No additional text queued.".into()));
+                return Ok(if is_continue {
+                    None
+                } else {
+                    Some("No additional text queued.".into())
+                });
             };
             let rest = t.pending_rest.clone();
             let Some(remainder) = rest.filter(|s| !s.is_empty()) else {
-                return Ok(Some("That was everything — no more text pending.".into()));
+                return Ok(if is_continue {
+                    None
+                } else {
+                    Some("That was everything — no more text pending.".into())
+                });
             };
             let rendered = renderer::render_for_phone(&remainder);
             {
@@ -1195,27 +1227,43 @@ async fn choose_thread(
         return Ok(new_topic(&msg.text));
     }
 
-    // Fast path: a single recently active non-waiting thread (< 10 min) continues directly without an extra
-    // `/api/decide` round-trip (avoids unnecessary multi-second latency on back-and-forth chats).
-    if candidates.len() == 1 && candidates[0].state != "waiting" {
-        let recent_window_ms = 10 * 60 * 1000;
-        if msg.received_at.saturating_sub(candidates[0].updated_at) <= recent_window_ms {
-            return Ok(RouteChoice::Existing(Box::new(candidates[0].clone())));
-        }
+    // Warm-cache burst window: stay in the most recent active thread with zero `/api/decide`
+    // call when idle < 30 min and not `working`/`waiting`. When idle >= 30 min (cache cold)
+    // or busy (`working`/`waiting`), use `/api/decide` with recent message context so follow-ups
+    // stay continuous while unrelated tasks rotate cleanly or run in parallel.
+    const ACTIVE_BURST_MS: i64 = 30 * 60 * 1000;
+    if !matches!(candidates[0].state.as_str(), "waiting" | "working")
+        && msg.received_at.saturating_sub(candidates[0].updated_at) <= ACTIVE_BURST_MS
+    {
+        return Ok(RouteChoice::Existing(Box::new(candidates[0].clone())));
     }
 
-    // 5. Model-assisted `/api/decide` topic routing with configured `channel_models` fallback
-    let topic_rows: Vec<Value> = candidates
-        .iter()
-        .map(|t| {
-            json!({
-                "id": t.id,
-                "title": display_title(t),
-                "state": t.state,
-                "waiting_for": t.waiting_for,
+    // 5. Model-assisted `/api/decide` topic routing with last-message context
+    let topic_rows: Vec<Value> = {
+        let conn = lock_db(db)?;
+        candidates
+            .iter()
+            .map(|t| {
+                let last_msg: Option<String> = conn
+                    .query_row(
+                        "SELECT body FROM messages WHERE thread_id=?1 ORDER BY created_at DESC LIMIT 1",
+                        rusqlite::params![t.id],
+                        |r| r.get(0),
+                    )
+                    .ok()
+                    .map(|s: String| s.chars().take(160).collect());
+                let idle_mins = msg.received_at.saturating_sub(t.updated_at) / 60_000;
+                json!({
+                    "id": t.id,
+                    "title": display_title(t),
+                    "state": t.state,
+                    "waiting_for": t.waiting_for,
+                    "idle_mins": idle_mins,
+                    "last_message": last_msg,
+                })
             })
-        })
-        .collect();
+            .collect()
+    };
 
     let schema = json!({
         "type": "object",
@@ -1227,7 +1275,7 @@ async fn choose_thread(
         "required": ["action"],
         "additionalProperties": false
     });
-    let instructions = "Decide if the owner's new message continues one of the existing topics or starts a new unrelated topic. Prefer continuing an active/waiting topic when the message is a follow-up, answer, or refinement. Start a new topic when the subject clearly shifts.";
+    let instructions = "Decide whether the new message continues an existing topic or starts a fresh topic. Continue an existing topic if it is a follow-up, answer, retry, or refinement. Start a new topic when the subject shifts—especially if the prior topic is idle (>=30m) or currently working/waiting so unrelated work runs cleanly in parallel without bloating context.";
     let input = json!({
         "message": msg.text,
         "has_attachments": !msg.media.is_empty(),

@@ -299,6 +299,12 @@ pub async fn run_durable_turn(
                 Ok("Kageha hit a temporary server error — I saved your request and will check whether it started before taking any next step.".into())
             } else {
                 update_request_admission(&db, &lease, "rejected", Some("rejected"), Some(&err), None);
+                let lower = message.to_ascii_lowercase();
+                if status == 400
+                    && (lower.contains("ready model") || lower.contains("default model"))
+                {
+                    return Err("No AI model is configured yet. Open Settings -> AI Models to add an API key, sign in with ChatGPT Codex, or connect Ollama.".into());
+                }
                 Err(format!("send_chat {err}"))
             }
         }
@@ -363,11 +369,38 @@ fn build_personal_context(
     if !recent_artifacts.is_empty() {
         ctx["recent_artifacts"] = json!(recent_artifacts);
     }
+    let recent_topics = load_recent_sibling_topics(db, &tenant.id, &thread.id);
+    if !recent_topics.is_empty() {
+        ctx["recent_topics"] = json!(recent_topics);
+    }
 
     if autonomy == "full" && !tenant.kageha_token.trim().is_empty() {
         ctx["scene_video"] = json!("generate");
     }
     ctx
+}
+
+fn load_recent_sibling_topics(db: &Db, tenant_id: &str, current_thread_id: &str) -> Vec<Value> {
+    let Ok(conn) = db.lock() else { return Vec::new() };
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT t.title, t.state,
+                (SELECT substr(m.body, 1, 140) FROM messages m WHERE m.thread_id=t.id ORDER BY m.created_at DESC LIMIT 1)
+         FROM threads t
+         WHERE t.tenant_id=?1 AND t.id!=?2 AND t.state!='archived'
+         ORDER BY t.updated_at DESC LIMIT 3",
+    ) else {
+        return Vec::new();
+    };
+    stmt.query_map(params![tenant_id, current_thread_id], |r| {
+        Ok(json!({
+            "title": r.get::<_, String>(0)?,
+            "state": r.get::<_, String>(1)?,
+            "last": r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+        }))
+    })
+    .ok()
+    .map(|rows| rows.flatten().collect())
+    .unwrap_or_default()
 }
 
 fn first_str<'a>(val: &'a Value, keys: &[&str]) -> Option<&'a str> {
@@ -602,7 +635,7 @@ pub async fn poll_until_settled(
         PollOutcome::Settled(reply) => Ok(reply),
         PollOutcome::TimedOut(last_seq) => {
             let timeout_msg =
-                "Still working on this — I'll text you as soon as it's ready, or you can watch live in Owner Desk.";
+                "Still working on this — I'll text you as soon as it's ready, or you can watch live in Personal Desk.";
             {
                 let mut conn = db.lock().map_err(|_| "db poisoned".to_string())?;
                 if let Ok(tx) = conn.transaction() {

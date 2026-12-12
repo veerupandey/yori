@@ -35,12 +35,12 @@
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/veerupandey/yori/main/install.sh | sh
-yori init
+export PATH="$HOME/.local/bin:$PATH"
 yori serve --open
 ```
 
-- **Zero toolchain required** — downloads the prebuilt macOS (`arm64`/`x86_64`) or Linux (`x86_64`/`arm64`) binary with SHA-256 verification and automatic source-build fallback.
-- **Zero-ceremony local setup** — `yori init` saves `~/.yori/.env` (auto-loaded on every run), auto-discovers `kageha-loop`, and `--open` launches Owner Desk with a signed one-click session.
+- **Zero toolchain required** — downloads prebuilt macOS (`arm64`/`x86_64`) or Linux (`x86_64`/`arm64`) Yori binaries (plus prebuilt Kageha bundles on macOS `arm64` & Linux `x86_64`) with SHA-256 verification and automatic source-build fallback. On Intel Mac or Linux `arm64`, install Kageha from source or connect an existing `KAGEHA_URL` in **Settings → Runtime**.
+- **Zero-ceremony local setup** — `yori serve --open` auto-starts `kageha-loop`, detects your timezone, and opens Personal Desk with a signed one-click session to connect your AI model and channels. Prefer terminal setup? Run `yori init` (or `yori init --advanced`).
 - **Always on in the background** — run `yori service install` to install a macOS LaunchAgent or Linux `systemd --user` service.
 
 ---
@@ -114,8 +114,8 @@ Yori separates **who you are** from **how to get things done** — without ever 
 
 Yori delegates model execution and encrypted API-key storage directly to Kageha — zero secrets are duplicated in Yori. Configure models in whichever way you prefer:
 
-- **Owner Desk → Models (recommended):** Connect **OpenAI**, **Anthropic**, or **Google Gemini** API keys straight into Kageha's encrypted vault, connect **Ollama / OpenRouter / LM Studio / vLLM** with live model discovery, sign in with **ChatGPT Codex**, choose `default` / `planner` / `worker` models, and run a 1-click live test.
-- **Interactive setup wizard:** `yori init` prompts for your preferred provider (`OpenAI`, `Anthropic`, `Google Gemini`, `OpenRouter`, `Ollama`, or `Codex`) and writes keys to `0600` `~/.yori/.env`.
+- **Personal Desk → Settings → AI Models (recommended):** Connect **OpenAI**, **Anthropic**, or **Google Gemini** API keys straight into Kageha's encrypted vault, connect **Ollama / OpenRouter / LM Studio / vLLM** with live model discovery, sign in with **ChatGPT Codex**, choose `default` / `planner` / `worker` models, and run a 1-click live test.
+- **Interactive setup wizard:** `yori init` prompts for your preferred provider (`OpenAI`, `Anthropic`, `Google Gemini`, `OpenRouter`, `Ollama`, or `Codex` in Desk) with masked key entry and writes `0600` `~/.yori/.env`.
 - **Terminal CLI:**
   ```bash
   yori models                             # List ready models & current default
@@ -178,7 +178,7 @@ Multi-stage `Dockerfile` (Node 22 PWA builder → Rust 1.88 release builder → 
 <summary><strong>macOS Messages.app (Local vs. Remote Hub)</strong></summary>
 
 - **Local Mac (zero second terminal):** Enable `YORI_MAC_MESSAGES=1` during `yori init` and grant Full Disk Access + Automation for Messages. Yori watches `~/Library/Messages/chat.db` and sends replies in-process.
-- **Remote VPS Hub:** Click **Generate Bridge Command** in **Owner Desk → Channels** and run `yori mac-bridge` on your Mac.
+- **Remote VPS Hub:** Click **Generate Bridge Command** in **Personal Desk → Connections** and run `yori mac-bridge` on your Mac.
 
 </details>
 

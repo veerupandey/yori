@@ -150,16 +150,36 @@ else
   fi
 fi
 
+PATH_MISSING=0
 case ":${PATH}:" in
   *":$INSTALL_DIR:"*) ;;
   *)
-    say ""
-    say "Add $INSTALL_DIR to your PATH (e.g. in ~/.zshrc or ~/.bashrc):"
-    say "  export PATH=\"$INSTALL_DIR:\$PATH\""
+    PATH_MISSING=1
+    if [ "${YORI_NO_MODIFY_PATH:-0}" != "1" ]; then
+      RC_FILE=""
+      case "${SHELL:-}" in
+        */zsh)  RC_FILE="$HOME/.zshrc" ;;
+        */bash) RC_FILE="$HOME/.bashrc" ;;
+        *)
+          if [ "$OS" = "Darwin" ]; then RC_FILE="$HOME/.zshrc"; else RC_FILE="$HOME/.profile"; fi
+          ;;
+      esac
+      if [ -n "$RC_FILE" ]; then
+        if [ ! -f "$RC_FILE" ] || ! grep -Fq "$INSTALL_DIR" "$RC_FILE" 2>/dev/null; then
+          printf '\nexport PATH="%s:$PATH"\n' "$INSTALL_DIR" >> "$RC_FILE"
+          say ""
+          say "Added $INSTALL_DIR to PATH in $RC_FILE."
+        fi
+      fi
+    fi
     ;;
 esac
 
 say ""
-say "Yori is ready! Run:"
-say "  yori init"
+say "Yori is ready! Start Personal Desk:"
+if [ "$PATH_MISSING" = "1" ]; then
+  say "  export PATH=\"$INSTALL_DIR:\$PATH\""
+fi
 say "  yori serve --open"
+say ""
+say "Optional CLI wizard: yori init (or configure models & channels in Personal Desk)."

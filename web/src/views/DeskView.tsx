@@ -13,6 +13,7 @@ interface Props {
   profile: OwnerProfile;
   responsibilities: any[];
   activeModel: string | null;
+  readyModelCount: number | null;
   draft: string;
   setDraft: (v: string) => void;
   attachedFiles: FileItem[];
@@ -24,6 +25,7 @@ interface Props {
   onDecideApproval: (approvalId: string, decision: "approve" | "deny", sessionId: string, threadId: string) => Promise<void>;
   onAnswerQuestion: (questionId: string, sessionId: string, threadId: string, answer: string, skip?: boolean) => Promise<void>;
   onControlThread: (threadId: string, action: "pause" | "resume" | "stop") => Promise<void>;
+  onOpenModels: () => void;
   onGoConnections: () => void;
   checklistDismissed: boolean;
   onDismissChecklist: () => void;
@@ -53,9 +55,9 @@ function dayBucket(ts: number): string {
 }
 
 export function DeskView({
-  overview, profile, responsibilities, activeModel, draft, setDraft, attachedFiles,
+  overview, profile, responsibilities, activeModel, readyModelCount, draft, setDraft, attachedFiles,
   onRemoveAttachment, onUploadAndAttach, uploading, sending, onSend,
-  onDecideApproval, onAnswerQuestion, onControlThread, onGoConnections,
+  onDecideApproval, onAnswerQuestion, onControlThread, onOpenModels, onGoConnections,
   checklistDismissed, onDismissChecklist,
 }: Props) {
   const [qDrafts, setQDrafts] = useState<Record<string, string>>({});
@@ -201,7 +203,7 @@ export function DeskView({
 
         <div className="desk-stream">
           <div className="desk-stream-inner">
-            {!checklistDismissed && (!messages.length || !activeLinks.length) && (
+            {!checklistDismissed && (readyModelCount === 0 || !messages.length || !activeLinks.length) && (
               <div className="card" style={{ marginBottom: 4 }}>
                 <div className="between" style={{ marginBottom: 10 }}>
                   <div className="card-title"><Sparkles size={16} style={{ color: "var(--accent)" }} /> Getting Started</div>
@@ -209,8 +211,12 @@ export function DeskView({
                 </div>
                 <div className="stack" style={{ gap: 8 }}>
                   <div className="between">
+                    <span className="row" style={{ fontSize: 13 }}><CheckCircle2 size={15} style={{ color: readyModelCount && readyModelCount > 0 ? "var(--success)" : "var(--ink-tertiary)" }} /> Connect an AI model</span>
+                    {readyModelCount && readyModelCount > 0 ? <span className="pill ok">Done</span> : <button type="button" className="btn primary sm" onClick={onOpenModels}>Set Up Model</button>}
+                  </div>
+                  <div className="between">
                     <span className="row" style={{ fontSize: 13 }}><CheckCircle2 size={15} style={{ color: messages.length ? "var(--success)" : "var(--ink-tertiary)" }} /> Send your first message below</span>
-                    <span className={`pill ${messages.length ? "ok" : ""}`}>{messages.length ? "Done" : "Ready"}</span>
+                    <span className={`pill ${messages.length ? "ok" : ""}`}>{messages.length ? "Done" : readyModelCount === 0 ? "Next" : "Ready"}</span>
                   </div>
                   <div className="between">
                     <span className="row" style={{ fontSize: 13 }}><CheckCircle2 size={15} style={{ color: activeLinks.length ? "var(--success)" : "var(--ink-tertiary)" }} /> Verify a private messaging channel</span>

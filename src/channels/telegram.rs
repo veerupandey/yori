@@ -369,6 +369,8 @@ pub fn spawn_poller(db: Db, cfg: Arc<Config>, queues: Arc<ChannelQueues>) {
                                         let (http_c, tok_c, peer_c) = (http.clone(), token.clone(), msg.peer_id.clone());
                                         tokio::spawn(async move {
                                             send_typing(&http_c, &tok_c, &peer_c).await;
+                                        });
+                                        tokio::spawn(async move {
                                             if let Err(e) = router::handle_durable_inbound(db_c, cfg_c, q_c, req_row, msg).await {
                                                 eprintln!("Telegram inbound error: {e}");
                                             }

@@ -7,7 +7,7 @@ Yori supports five messaging channels alongside the embedded Owner Desk PWA (`/d
 Relays your personal macOS Messages.app inbox and outbound replies. Grant **Full Disk Access** (for read-only `~/Library/Messages/chat.db` polling) and **Automation → Messages** permission to the terminal or LaunchAgent running Yori.
 
 - **Local Mac (recommended, zero second terminal):** Set `YORI_MAC_MESSAGES=1` (and optionally `YORI_MAC_ALLOWED_HANDLE=+15551234567`) in `~/.yori/.env` or during `yori init`. Yori polls and replies in-process.
-- **Remote Yori Hub:** In **Owner Desk → Channels**, click **Generate Bridge Command** (or call `POST /api/hub/bridge/token`) and run the printed command on your Mac:
+- **Remote Yori Hub:** In **Personal Desk → Connections**, click **Generate Bridge Command** (or call `POST /api/hub/bridge/token`) and run the printed command on your Mac:
   ```bash
   YORI_HUB_URL=https://yori.example.com \
   YORI_BRIDGE_TOKEN=yori_br_... \
@@ -17,16 +17,16 @@ Relays your personal macOS Messages.app inbox and outbound replies. Grant **Full
 
 ## 2. Linq iMessage
 
-Configure live in **Owner Desk → Channels** (zero restart required) or via `yori init` / `~/.yori/.env`:
+Configure live in **Personal Desk → Connections** (zero restart required) or via `yori init --advanced` / `~/.yori/.env`:
 
 1. Set `LINQ_API_TOKEN`, `LINQ_WEBHOOK_SECRET` (**required** for inbound webhook verification), and optionally `LINQ_FROM_NUMBER` and `LINQ_ALLOWED_SENDERS`.
-2. Ensure Yori has a public HTTPS URL — either click **Start Cloudflare Quick Tunnel** / **Start Tailscale Funnel** in **Owner Desk → Channels** (local mode) or set `YORI_PUBLIC_URL=https://...`.
+2. Ensure Yori has a public HTTPS URL — either click **Start Cloudflare Quick Tunnel** / **Start Tailscale Funnel** in **Personal Desk → Connections** (local mode) or set `YORI_PUBLIC_URL=https://...`.
 3. Configure your Linq webhook URL to `https://<YORI_PUBLIC_URL>/hooks/linq` and subscribe to `message.received`.
 4. Yori rejects unsigned webhooks (`401`), verifies `X-Webhook-Signature` (`HMAC-SHA256(timestamp + "." + body)`), ignores outbound/echo events, and holds messages from unapproved senders until you click **Approve Sender** in Owner Desk (or add them to `LINQ_ALLOWED_SENDERS`).
 
 ## Connected Accounts (Gmail, Instagram, Shopify, Calendar, Drive, GitHub, LinkedIn, X, MCP)
 
-All OAuth accounts and MCP servers are managed through **Owner Desk → Channels** and stored strictly in Kageha's encrypted vault. Yori exposes a strictly allowlisted root passthrough (`/api/integrations/{provider}/callback` and signed provider webhooks) so callbacks work directly on Yori's fixed port or public HTTPS URL:
+All OAuth accounts and MCP servers are managed through **Personal Desk → Connections** and stored strictly in Kageha's encrypted vault. Yori exposes a strictly allowlisted root passthrough (`/api/integrations/{provider}/callback` and signed provider webhooks) so callbacks work directly on Yori's fixed port or public HTTPS URL:
 
 - **Dual Gmail (Yori Mailbox + Personal Gmail):** Connect two Gmail accounts (e.g. labeled `Yori` with Send enabled and `Personal`), then pair them in the **Email Yori Directly** card (backed by Kageha's `/api/email-commands`).
 - **Instagram / Meta & Shopify:** Requires a public `https://` URL (use the 1-click HTTPS tunnel or your reverse proxy), then paste your app credentials once and click **Connect**.
@@ -59,4 +59,4 @@ YORI_WHATSAPP_QR_SECRET=change-me \
 npm --prefix sidecars/whatsapp-qr start
 ```
 
-Set `YORI_WHATSAPP_QR_ENABLED=1` and `YORI_WHATSAPP_QR_SECRET=change-me` in Yori's environment, then scan the QR code displayed in **Owner Desk → Channels** (or the sidecar terminal). Always block `/hooks/whatsapp-qr*` from the public internet in your reverse proxy (see `deploy/Caddyfile.example`).
+Set `YORI_WHATSAPP_QR_ENABLED=1` and `YORI_WHATSAPP_QR_SECRET=change-me` in Yori's environment, then scan the QR code displayed in **Personal Desk → Connections** (or the sidecar terminal). Always block `/hooks/whatsapp-qr*` from the public internet in your reverse proxy (see `deploy/Caddyfile.example`).
