@@ -349,41 +349,25 @@ async fn auth_local_login(
     Json(body): Json<Value>,
 ) -> Response {
     if st.cfg.mode != crate::config::Mode::Local {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({"error": "Local login disabled in hub mode"})),
-        )
-            .into_response();
+        return err_json(StatusCode::FORBIDDEN, "Local login disabled in hub mode");
     }
     let token = body["token"].as_str().unwrap_or("");
     if !token.is_empty() {
         if !auth::ct_eq(token.as_bytes(), st.local_bootstrap_token.as_bytes()) {
-            return (
-                StatusCode::UNAUTHORIZED,
-                Json(json!({"error": "Invalid local token"})),
-            )
-                .into_response();
+            return err_json(StatusCode::UNAUTHORIZED, "Invalid local token");
         }
     } else if !is_loopback_host(&headers)
         || extensions
             .get::<ConnectInfo<SocketAddr>>()
             .is_some_and(|ConnectInfo(addr)| !addr.ip().is_loopback())
     {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({"error": "Local sign-in requires localhost or a valid bootstrap token"})),
-        )
-            .into_response();
+        return err_json(StatusCode::FORBIDDEN, "Local sign-in requires localhost or a valid bootstrap token");
     }
     let raw = match st.db.lock() {
         Ok(conn) => match auth::create_session(&conn, db::DEFAULT_TENANT, "owner") {
             Ok(r) => r,
             Err(e) => {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({"error": e.to_string()})),
-                )
-                    .into_response()
+                return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
             }
         },
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
@@ -404,21 +388,13 @@ async fn auth_magic_exchange(
 ) -> Response {
     let token = body["token"].as_str().unwrap_or("");
     let Some(tenant_id) = auth::verify_magic_token(&st.cfg.auth_secret, token, db::now_ms()) else {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({"error": "Invalid or expired sign-in link"})),
-        )
-            .into_response();
+        return err_json(StatusCode::UNAUTHORIZED, "Invalid or expired sign-in link");
     };
     let raw = match st.db.lock() {
         Ok(conn) => match auth::create_session(&conn, &tenant_id, "owner") {
             Ok(r) => r,
             Err(e) => {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({"error": e.to_string()})),
-                )
-                    .into_response()
+                return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
             }
         },
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
@@ -442,18 +418,10 @@ async fn auth_invite_redeem(
         Ok(conn) => match auth::redeem_invite(&conn, code) {
             Ok(Some(t)) => t,
             Ok(None) => {
-                return (
-                    StatusCode::UNAUTHORIZED,
-                    Json(json!({"error": "Invalid or expired invite"})),
-                )
-                    .into_response()
+                return err_json(StatusCode::UNAUTHORIZED, "Invalid or expired invite")
             }
             Err(e) => {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({"error": e.to_string()})),
-                )
-                    .into_response()
+                return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
             }
         },
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
@@ -462,11 +430,7 @@ async fn auth_invite_redeem(
         Ok(conn) => match auth::create_session(&conn, &tenant_id, "owner") {
             Ok(r) => r,
             Err(e) => {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({"error": e.to_string()})),
-                )
-                    .into_response()
+                return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
             }
         },
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
@@ -724,6 +688,10 @@ fn verify_twilio_req(
         .unwrap_or_else(|| st.cfg.public_url.clone());
     let full_url = format!("{public_url}{path_and_query}");
     auth::verify_twilio_signature(token, &full_url, &pairs, sig)
+}
+
+fn err_json(code: StatusCode, msg: impl Into<String>) -> Response {
+    (code, Json(json!({ "ok": false, "error": msg.into() }))).into_response()
 }
 
 fn xml_ok(body: impl Into<String>) -> Response {

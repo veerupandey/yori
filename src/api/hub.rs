@@ -11,6 +11,23 @@ use axum::Json;
 use rusqlite::params;
 use serde_json::{json, Value};
 
+macro_rules! lock_db {
+    ($st:expr) => {
+        match $st.db.lock() {
+            Ok(c) => c,
+            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        }
+    };
+}
+
+macro_rules! require_admin_guard {
+    ($st:expr, $headers:expr) => {
+        if let Err(code) = require_admin(&$st, &$headers) {
+            return code.into_response();
+        }
+    };
+}
+
 fn json_err(code: StatusCode, msg: impl Into<String>) -> Response {
     (code, Json(json!({ "error": msg.into() }))).into_response()
 }
@@ -52,12 +69,8 @@ fn require_bridge(st: &AppState, headers: &HeaderMap) -> Result<String, StatusCo
 }
 
 pub async fn list_tenants(State(st): State<AppState>, headers: HeaderMap) -> Response {
-    if let Err(code) = require_admin(&st, &headers) {
-        return code.into_response();
-    }
-    let Ok(conn) = st.db.lock() else {
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-    };
+    require_admin_guard!(st, headers);
+    let conn = lock_db!(st);
     match db::list_tenants(&conn) {
         Ok(tenants) => Json(json!({ "tenants": tenants })).into_response(),
         Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
@@ -69,9 +82,7 @@ pub async fn create_tenant(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    if let Err(code) = require_admin(&st, &headers) {
-        return code.into_response();
-    }
+    require_admin_guard!(st, headers);
     let slug = body["slug"].as_str().unwrap_or("").trim().to_lowercase();
     let kageha_url = body["kageha_url"].as_str().unwrap_or("").trim();
     if slug.is_empty() || kageha_url.is_empty() {
@@ -80,9 +91,7 @@ pub async fn create_tenant(
     let id = format!("ten_{}", uuid::Uuid::new_v4().simple());
     let kageha_token = body["kageha_token"].as_str().unwrap_or("");
     let timezone = body["timezone"].as_str().unwrap_or(&st.cfg.timezone);
-    let Ok(conn) = st.db.lock() else {
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-    };
+    let conn = lock_db!(st);
     if let Err(e) = conn.execute(
         "INSERT INTO tenants(id, slug, kageha_url, kageha_token, timezone, quiet_start, quiet_end, created_at)
          VALUES (?1, ?2, ?3, ?4, ?5, 22, 8, ?6)",
@@ -108,14 +117,10 @@ pub async fn create_invite(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    if let Err(code) = require_admin(&st, &headers) {
-        return code.into_response();
-    }
+    require_admin_guard!(st, headers);
     let tenant_id = body["tenant_id"].as_str().unwrap_or(db::DEFAULT_TENANT);
     let ttl_hours = body["ttl_hours"].as_i64().unwrap_or(168).clamp(1, 720);
-    let Ok(conn) = st.db.lock() else {
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-    };
+    let conn = lock_db!(st);
     match auth::create_invite(&conn, tenant_id, ttl_hours * 3_600_000) {
         Ok(code) => Json(json!({
             "invite_code": code,
@@ -131,9 +136,7 @@ pub async fn issue_bridge_token(State(st): State<AppState>, headers: HeaderMap) 
         Ok(s) => s,
         Err(code) => return code.into_response(),
     };
-    let Ok(conn) = st.db.lock() else {
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-    };
+    let conn = lock_db!(st);
     match auth::issue_bridge_token(&conn, &sess.tenant_id) {
         Ok(token) => Json(json!({
             "tenant_id": sess.tenant_id,
@@ -157,11 +160,7 @@ pub async fn bridge_inbound(
     let peer_id = body["peer_id"].as_str().unwrap_or("").trim().to_string();
     let text = body["text"].as_str().unwrap_or("").trim().to_string();
     if peer_id.is_empty() || text.is_empty() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error": "peer_id and text required"})),
-        )
-            .into_response();
+        return json_err(StatusCode::BAD_REQUEST, "peer_id and text required");
     }
     let conv_kind = if peer_id.contains(";+;") {
         "group".to_string()
@@ -194,11 +193,7 @@ pub async fn bridge_inbound(
         ) {
             // Never allow an authenticated bridge token to switch to another tenant!
             if link.tenant_id != msg.tenant_id {
-                return (
-                    StatusCode::FORBIDDEN,
-                    Json(json!({"error": "Cross-tenant bridge routing rejected"})),
-                )
-                    .into_response();
+                return json_err(StatusCode::FORBIDDEN, "Cross-tenant bridge routing rejected");
             }
         }
         match db::record_inbound_request_with_meta(
@@ -247,9 +242,7 @@ pub async fn bridge_outbox(State(st): State<AppState>, headers: HeaderMap) -> Re
         Ok(t) => t,
         Err(code) => return code.into_response(),
     };
-    let Ok(conn) = st.db.lock() else {
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-    };
+    let conn = lock_db!(st);
     let rows = outbound_gate::claim_due_outbox_with_cap(
         &conn,
         Some("mac_imessage"),
@@ -291,9 +284,7 @@ pub async fn bridge_ack(
     let receipt = body["receipt"]
         .as_str()
         .or_else(|| body["external_msg_id"].as_str());
-    let Ok(conn) = st.db.lock() else {
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-    };
+    let conn = lock_db!(st);
     let row = conn
         .query_row(
             &format!(
@@ -334,9 +325,7 @@ pub async fn provision_redeem(
     let email_domain = std::env::var("YORI_MANAGED_EMAIL_DOMAIN")
         .unwrap_or_else(|_| "yori.local".into());
     let claim = {
-        let Ok(mut conn) = st.db.lock() else {
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-        };
+        let mut conn = lock_db!(st);
         auth::claim_invite_for_provisioning(
             &mut conn,
             code,
@@ -364,9 +353,7 @@ pub async fn provision_retry(
     axum::extract::Path(op_id): axum::extract::Path<String>,
 ) -> Response {
     let op = {
-        let Ok(conn) = st.db.lock() else {
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-        };
+        let conn = lock_db!(st);
         match db::get_provisioning_op(&conn, &op_id) {
             Ok(Some(o)) => o,
             Ok(None) => return json_err(StatusCode::NOT_FOUND, "Provisioning operation not found"),
@@ -413,7 +400,7 @@ async fn advance_provisioning_op(
         }
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error": e.to_string(), "operation_id": op.id})),
+            Json(json!({ "error": e.to_string(), "operation_id": op.id })),
         )
             .into_response();
     }
@@ -439,9 +426,7 @@ async fn advance_provisioning_op(
 
     // 2. Ensure isolated per-tenant Kageha worker is running and healthy before activation.
     let mut tenant = {
-        let Ok(conn) = st.db.lock() else {
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-        };
+        let conn = lock_db!(st);
         match db::get_tenant(&conn, &op.tenant_id).ok().flatten() {
             Some(t) => t,
             None => return json_err(StatusCode::NOT_FOUND, "Tenant not found"),
@@ -501,9 +486,7 @@ async fn advance_provisioning_op(
 
     // 3. Mark healthy -> active and issue a tenant-bound gateway delivery token.
     let gw_token = {
-        let Ok(conn) = st.db.lock() else {
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-        };
+        let conn = lock_db!(st);
         let now = db::now_ms();
         let _ = conn.execute(
             "UPDATE tenant_provisioning_ops SET state='active', last_error=NULL, updated_at=?1 WHERE id=?2",
@@ -526,9 +509,7 @@ async fn advance_provisioning_op(
 }
 
 pub async fn list_workers(State(st): State<AppState>, headers: HeaderMap) -> Response {
-    if let Err(code) = require_admin(&st, &headers) {
-        return code.into_response();
-    }
+    require_admin_guard!(st, headers);
     let workers = st.workers.list_workers().await;
     Json(json!({ "ok": true, "workers": workers })).into_response()
 }
@@ -539,14 +520,10 @@ pub async fn provision_reap(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    if let Err(code) = require_admin(&st, &headers) {
-        return code.into_response();
-    }
+    require_admin_guard!(st, headers);
     let max_age_ms = body["max_age_ms"].as_i64().unwrap_or(30 * 60 * 1000).max(0);
     let cutoff = db::now_ms() - max_age_ms;
-    let Ok(conn) = st.db.lock() else {
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-    };
+    let conn = lock_db!(st);
     let released = conn
         .execute(
             "UPDATE tenant_provisioning_ops SET state='released', updated_at=?1
@@ -563,13 +540,9 @@ pub async fn suspend_tenant(
     headers: HeaderMap,
     axum::extract::Path(tenant_id): axum::extract::Path<String>,
 ) -> Response {
-    if let Err(code) = require_admin(&st, &headers) {
-        return code.into_response();
-    }
+    require_admin_guard!(st, headers);
     let updated = {
-        let Ok(conn) = st.db.lock() else {
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-        };
+        let conn = lock_db!(st);
         db::set_tenant_status(&conn, &tenant_id, "suspended")
     };
     match updated {
@@ -594,14 +567,10 @@ pub async fn teardown_tenant(
     headers: HeaderMap,
     axum::extract::Path(tenant_id): axum::extract::Path<String>,
 ) -> Response {
-    if let Err(code) = require_admin(&st, &headers) {
-        return code.into_response();
-    }
+    require_admin_guard!(st, headers);
     let worker_stopped = st.workers.stop_worker(&tenant_id).await;
     let res = {
-        let Ok(mut conn) = st.db.lock() else {
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-        };
+        let mut conn = lock_db!(st);
         db::teardown_tenant_access(&mut conn, &tenant_id)
     };
     match res {
@@ -630,9 +599,7 @@ pub async fn gateway_deliver(
         .map(str::trim)
         .unwrap_or("");
     let auth_tenant_id = {
-        let Ok(conn) = st.db.lock() else {
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-        };
+        let conn = lock_db!(st);
         match auth::verify_gateway_token(&conn, bearer, "deliver") {
             Ok(Some(tid)) => tid,
             Ok(None) => return StatusCode::UNAUTHORIZED.into_response(),
@@ -641,11 +608,7 @@ pub async fn gateway_deliver(
     };
     let claimed_tenant = body["tenant_id"].as_str().unwrap_or(&auth_tenant_id);
     if claimed_tenant != auth_tenant_id {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({"error": "Cross-tenant delivery request rejected"})),
-        )
-            .into_response();
+        return json_err(StatusCode::FORBIDDEN, "Cross-tenant delivery request rejected");
     }
     let channel_id = body["channel_id"].as_str().unwrap_or("").trim();
     let peer_id = body["peer_id"].as_str().unwrap_or("").trim();
@@ -654,24 +617,14 @@ pub async fn gateway_deliver(
     let text = body["body"].as_str().unwrap_or("");
     let dedupe_key = body["dedupe_key"].as_str().map(str::trim).filter(|s| !s.is_empty());
     if channel_id.is_empty() || peer_id.is_empty() || text.is_empty() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error": "channel_id, peer_id, and body are required"})),
-        )
-            .into_response();
+        return json_err(StatusCode::BAD_REQUEST, "channel_id, peer_id, and body are required");
     }
-    let Ok(conn) = st.db.lock() else {
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-    };
+    let conn = lock_db!(st);
     let Some(tenant) = db::get_tenant(&conn, &auth_tenant_id).ok().flatten() else {
         return StatusCode::NOT_FOUND.into_response();
     };
     if tenant.status != "active" {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({"error": "Tenant routing is paused or torn down"})),
-        )
-            .into_response();
+        return json_err(StatusCode::FORBIDDEN, "Tenant routing is paused or torn down");
     }
     let now = db::now_ms();
     // Require an active verified link belonging strictly to THIS tenant AND matching the FULL
@@ -694,11 +647,7 @@ pub async fn gateway_deliver(
             .is_some_and(|l| l.tenant_id == auth_tenant_id)
     };
     if !link_ok {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({"error": "Destination channel link is not verified or has been revoked"})),
-        )
-            .into_response();
+        return json_err(StatusCode::FORBIDDEN, "Destination channel link is not verified or has been revoked");
     }
     match outbound_gate::enqueue_gated_with_meta(
         &conn,
@@ -730,11 +679,7 @@ pub async fn gateway_deliver(
         }))
         .into_response(),
         Ok(None) => Json(json!({ "ok": true, "deduped": true })).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error": e.to_string()})),
-        )
-            .into_response(),
+        Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }
 
@@ -745,9 +690,7 @@ pub async fn shared_email_inbound(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    if let Err(code) = require_admin(&st, &headers) {
-        return code.into_response();
-    }
+    require_admin_guard!(st, headers);
     let to_addr = body["to"].as_str().unwrap_or("").trim().to_ascii_lowercase();
     let from_addr = body["from"].as_str().unwrap_or("").trim().to_ascii_lowercase();
     let text = body["body"]
@@ -758,31 +701,17 @@ pub async fn shared_email_inbound(
         .to_string();
     let msg_id = body["message_id"].as_str().map(str::to_string);
     if to_addr.is_empty() || from_addr.is_empty() || text.is_empty() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error": "to, from, and body are required"})),
-        )
-            .into_response();
+        return json_err(StatusCode::BAD_REQUEST, "to, from, and body are required");
     }
     let tenant = {
-        let Ok(conn) = st.db.lock() else {
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-        };
+        let conn = lock_db!(st);
         match db::get_tenant_by_email(&conn, &to_addr) {
             Ok(Some(t)) if t.status == "active" => t,
             Ok(Some(_)) => {
-                return (
-                    StatusCode::FORBIDDEN,
-                    Json(json!({"error": "Destination assistant is suspended or torn down"})),
-                )
-                    .into_response();
+                return json_err(StatusCode::FORBIDDEN, "Destination assistant is suspended or torn down");
             }
             Ok(None) => {
-                return (
-                    StatusCode::NOT_FOUND,
-                    Json(json!({"error": "No assistant matched destination email address"})),
-                )
-                    .into_response();
+                return json_err(StatusCode::NOT_FOUND, "No assistant matched destination email address");
             }
             Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         }
@@ -802,6 +731,6 @@ pub async fn shared_email_inbound(
     };
     match router::handle_inbound(st.db.clone(), st.cfg.clone(), st.queues.clone(), msg).await {
         Ok(reply) => Json(json!({ "ok": true, "reply": reply })).into_response(),
-        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": e }))).into_response(),
+        Err(e) => json_err(StatusCode::BAD_GATEWAY, e),
     }
 }

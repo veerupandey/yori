@@ -14,6 +14,10 @@ use tokio::sync::Mutex as AsyncMutex;
 /// Per-(tenant, channel, peer) routing lock (released before Kageha polling)
 /// plus per-(tenant, session) submission lock so concurrent writes to one Kageha
 /// session serialize cleanly without blocking controls or unrelated tasks.
+fn lock_db(db: &Db) -> Result<std::sync::MutexGuard<'_, rusqlite::Connection>, String> {
+    db.lock().map_err(|_| "db poisoned".to_string())
+}
+
 #[derive(Default)]
 pub struct ChannelQueues {
     locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
@@ -146,7 +150,7 @@ pub async fn handle_inbound(
     mut msg: InboundMessage,
 ) -> Result<String, String> {
     let intake = {
-        let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
+        let conn = lock_db(&db)?;
         // Resolve authoritative tenant BEFORE durable intake so crash recovery loads the exact owner.
         if msg.channel_id != "desk" {
             let now = db::now_ms();
@@ -210,7 +214,7 @@ pub async fn handle_durable_inbound(
     // Claim the `"inline"` lease BEFORE thread routing so the background recovery loop never
     // races against `choose_thread` while an inbound message is actively being routed.
     let initial_gen = {
-        let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
+        let conn = lock_db(&db)?;
         match db::claim_inbound_request_lease(&conn, &req.id, "inline", 120_000, db::now_ms())
             .map_err(|e| e.to_string())?
         {
@@ -260,7 +264,7 @@ async fn handle_durable_inbound_leased(
                 .filter(|s| !s.is_empty())
                 .or_else(|| (!req.sender_id.is_empty()).then_some(req.sender_id.as_str()));
             let verify_res = {
-                let mut conn = db.lock().map_err(|_| "db poisoned".to_string())?;
+                let mut conn = lock_db(&db)?;
                 crate::auth::verify_channel_link_from_channel_with_sender(
                     &mut conn,
                     &cfg.auth_secret,
@@ -291,13 +295,13 @@ async fn handle_durable_inbound_leased(
                 ),
             };
             let tenant_for_reply = {
-                let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
+                let conn = lock_db(&db)?;
                 db::get_tenant(&conn, &resolved_tenant_id)
                     .map_err(|e| e.to_string())?
                     .ok_or_else(|| format!("Unknown tenant {resolved_tenant_id}"))?
             };
             {
-                let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
+                let conn = lock_db(&db)?;
                 let _ = conn.execute(
                     "UPDATE inbound_requests
                      SET tenant_id=?1, admission_state='finished', result_status=?2, result_summary=?3,
@@ -330,7 +334,7 @@ async fn handle_durable_inbound_leased(
         // route cleanly and unverified/revoked/group senders NEVER access owner commands, history, or Kageha.
         let now = db::now_ms();
         let (effective_tenant_id, is_verified_owner, active_link_id) = {
-            let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
+            let conn = lock_db(&db)?;
             if msg.channel_id == "desk" {
                 (msg.tenant_id.clone(), true, None)
             } else {
@@ -399,7 +403,7 @@ async fn handle_durable_inbound_leased(
         };
 
         let tenant = {
-            let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
+            let conn = lock_db(&db)?;
             db::get_tenant(&conn, &effective_tenant_id)
                 .map_err(|e| e.to_string())?
                 .ok_or_else(|| format!("Unknown tenant {effective_tenant_id}"))?
@@ -415,7 +419,7 @@ async fn handle_durable_inbound_leased(
         let kageha = KagehaClient::new(&tenant.kageha_url, &tenant.kageha_token);
         // Verified owners carry responsibilities across all their verified channels.
         let threads = {
-            let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
+            let conn = lock_db(&db)?;
             db::list_threads_for_tenant(&conn, &tenant.id, 16).map_err(|e| e.to_string())?
         };
 
@@ -435,7 +439,7 @@ async fn handle_durable_inbound_leased(
             .await?
             {
                 {
-                    let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
+                    let conn = lock_db(&db)?;
                     let _ = conn.execute(
                         "UPDATE inbound_requests
                          SET admission_state='finished', result_status='verified', result_summary=?1,
@@ -463,7 +467,7 @@ async fn handle_durable_inbound_leased(
                     let _ = kageha
                         .set_session_permissions(&session_id, &tenant.autonomy)
                         .await;
-                    let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
+                    let conn = lock_db(&db)?;
                     let created = db::create_thread(
                         &conn,
                         &tenant.id,
@@ -485,7 +489,7 @@ async fn handle_durable_inbound_leased(
             .map(str::to_string);
 
         {
-            let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
+            let conn = lock_db(&db)?;
             let local_msg_id = db::record_message(
                 &conn,
                 &tenant.id,
@@ -534,7 +538,7 @@ async fn handle_durable_inbound_leased(
             )
             .await?;
         let lease = {
-            let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
+            let conn = lock_db(&db)?;
             let _ = db::resolve_pending_decision(
                 &conn,
                 &tenant.id,
@@ -657,7 +661,7 @@ async fn execute_control(
                 return Ok(Some("Nothing is running right now.".into()));
             };
             let _ = kageha.cancel_chat(&t.kageha_session_id).await;
-            let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
+            let conn = lock_db(&db)?;
             db::update_thread_state(&conn, &t.id, "done", None, None).map_err(|e| e.to_string())?;
             let now = db::now_ms();
             let _ = conn.execute(
@@ -681,7 +685,7 @@ async fn execute_control(
                 return Ok(Some("Nothing active to pause.".into()));
             };
             let _ = kageha.cancel_chat(&t.kageha_session_id).await;
-            let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
+            let conn = lock_db(&db)?;
             db::update_thread_state(&conn, &t.id, "paused", None, None)
                 .map_err(|e| e.to_string())?;
             Ok(Some(format!(
@@ -695,7 +699,7 @@ async fn execute_control(
                 return Ok(Some("No paused topic to resume.".into()));
             };
             {
-                let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
+                let conn = lock_db(&db)?;
                 db::update_thread_state(&conn, &t.id, "active", None, None)
                     .map_err(|e| e.to_string())?;
             }
@@ -732,7 +736,7 @@ async fn execute_control(
             };
             let rendered = renderer::render_for_phone(&remainder);
             {
-                let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
+                let conn = lock_db(&db)?;
                 conn.execute(
                     "UPDATE threads SET pending_rest=?1, updated_at=?2 WHERE id=?3",
                     rusqlite::params![rendered.remainder, db::now_ms(), t.id],
@@ -746,7 +750,7 @@ async fn execute_control(
             let _ = kageha
                 .set_session_permissions(&session_id, &tenant.autonomy)
                 .await;
-            let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
+            let conn = lock_db(&db)?;
             db::create_thread(
                 &conn,
                 &tenant.id,
@@ -764,7 +768,7 @@ async fn execute_control(
         }
         ControlCommand::ListReminders => {
             let local_rows: Vec<(String, String, i64)> = {
-                let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
+                let conn = lock_db(&db)?;
                 let mut stmt = conn
                     .prepare(
                         "SELECT id, title, due_at FROM reminders
@@ -836,7 +840,7 @@ async fn execute_control(
             let trimmed_q = query.trim();
             let lower_q = trimmed_q.to_lowercase();
             let local_matches: Vec<(String, String)> = {
-                let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
+                let conn = lock_db(&db)?;
                 let mut stmt = conn
                     .prepare(
                         "SELECT id, title FROM reminders
@@ -881,7 +885,7 @@ async fn execute_control(
 
             // Exact ID match always takes precedence and is unambiguous.
             if let Some((id, title)) = local_matches.iter().find(|(id, _)| id == trimmed_q) {
-                let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
+                let conn = lock_db(&db)?;
                 conn.execute(
                     "UPDATE reminders SET status='cancelled' WHERE tenant_id=?1 AND id=?2",
                     rusqlite::params![tenant.id, id],
@@ -917,7 +921,7 @@ async fn execute_control(
             }
 
             if let Some((id, title)) = local_matches.first() {
-                let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
+                let conn = lock_db(&db)?;
                 conn.execute(
                     "UPDATE reminders SET status='cancelled' WHERE tenant_id=?1 AND id=?2",
                     rusqlite::params![tenant.id, id],
@@ -1011,7 +1015,7 @@ async fn handle_approval_control(
 ) -> Result<Option<String>, String> {
     let now = db::now_ms();
     let pending_list = {
-        let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
+        let conn = lock_db(&db)?;
         if is_verified_owner {
             db::list_pending_decisions(&conn, &tenant.id, Some("approval"))
                 .map_err(|e| e.to_string())?
@@ -1053,7 +1057,7 @@ async fn handle_approval_control(
         };
 
         let thread = {
-            let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
+            let conn = lock_db(&db)?;
             db::get_thread(&conn, &chosen.thread_id)
                 .map_err(|e| e.to_string())?
         };
@@ -1121,7 +1125,7 @@ async fn handle_approval_control(
     if let Some(exp) = expires_at {
         let exp_ms = proactive::normalize_epoch_ms(exp, None);
         if exp_ms > 0 && now > exp_ms {
-            let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
+            let conn = lock_db(&db)?;
             let _ = db::resolve_pending_decision(
                 &conn,
                 &tenant.id,
@@ -1139,7 +1143,7 @@ async fn handle_approval_control(
     // Revalidate the initiating external channel link IMMEDIATELY before submitting to Kageha.
     if msg.channel_id != "desk" {
         let still_active = {
-            let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
+            let conn = lock_db(&db)?;
             match active_link_id {
                 Some(lid) => db::is_verified_link_active_by_id(&conn, &tenant.id, lid, db::now_ms())
                     .map_err(|e| e.to_string())?,
@@ -1159,7 +1163,7 @@ async fn handle_approval_control(
         .submit_approval(&approval_id, decision, Some(&target_thread.kageha_session_id))
         .await?;
     {
-        let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
+        let conn = lock_db(&db)?;
         let _ = db::resolve_pending_decision(
             &conn,
             &tenant.id,
@@ -1243,7 +1247,7 @@ async fn choose_thread(
 
     // 1. Quoted reply always binds directly to the quoted message's thread (scoped to same peer)
     if let Some(ref reply_to) = msg.reply_to_external_id {
-        let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
+        let conn = lock_db(&db)?;
         if let Some(found) = db::find_thread_by_external_msg(
             &conn,
             &tenant.id,
@@ -1385,7 +1389,7 @@ pub fn enqueue_reply_deduped(
     text: &str,
 ) -> Result<(), String> {
     let rendered = renderer::render_for_phone(text);
-    let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
+    let conn = lock_db(&db)?;
     if let Some(tid) = thread_id {
         conn.execute(
             "UPDATE threads SET pending_rest=?1, updated_at=?2 WHERE id=?3",
@@ -1450,7 +1454,7 @@ fn enqueue_verify_reply_deduped(
     dedupe_prefix: Option<&str>,
     text: &str,
 ) -> Result<(), String> {
-    let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
+    let conn = lock_db(&db)?;
     let now = db::now_ms();
     let dedupe_key = dedupe_prefix.map(|p| format!("{p}:part:0"));
     outbound_gate::enqueue_gated_with_meta(
