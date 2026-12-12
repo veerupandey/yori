@@ -1301,6 +1301,7 @@ async fn stage_turn_artifacts(
     });
 
     let mut staged = Vec::new();
+    let mut seen_hashes = std::collections::HashSet::<(String, String)>::new();
     for item in ordered.into_iter().take(MAX_OUTBOUND_ARTIFACTS) {
         if item["url"]
             .as_str()
@@ -1326,6 +1327,12 @@ async fn stage_turn_artifacts(
             .filter(|s| !s.is_empty())
             .map(sanitize_filename)
             .unwrap_or_else(|| clean_artifact_filename(kpath));
+        // Deduplicate identical files surfaced under multiple Kageha paths (e.g. `workspace/foo.png` & `<hex>-foo.png`).
+        use sha2::{Digest, Sha256};
+        let content_hash = hex::encode(Sha256::digest(&bytes));
+        if !seen_hashes.insert((filename.to_ascii_lowercase(), content_hash)) {
+            continue;
+        }
         let mime = infer_mime_for_filename(&filename, &mime);
         let token = format!("fil_{}", auth::random_token(16));
         let disk_path = media_dir.join(&token);
