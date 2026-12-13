@@ -9,14 +9,53 @@ use axum::response::{Html, IntoResponse, Response};
 use axum::Json;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
+use tokio::sync::oneshot;
 use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message as UpstreamWsMsg};
 
-static BURNED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+type RelayRegistry = HashMap<String, Vec<(String, oneshot::Sender<()>)>>;
 
-fn burned() -> &'static Mutex<HashSet<String>> {
-    BURNED.get_or_init(|| Mutex::new(HashSet::new()))
+static ACTIVE_RELAYS: OnceLock<Mutex<RelayRegistry>> = OnceLock::new();
+
+fn active_relays() -> &'static Mutex<RelayRegistry> {
+    ACTIVE_RELAYS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn register_relay(tenant_id: &str, token_hash: &str) -> oneshot::Receiver<()> {
+    let (tx, rx) = oneshot::channel();
+    if let Ok(mut map) = active_relays().lock() {
+        map.entry(token_hash.to_string()).or_default().push((tenant_id.to_string(), tx));
+    }
+    rx
+}
+
+fn revoke_relays(token_hash: &str) {
+    if let Ok(mut map) = active_relays().lock() {
+        if let Some(entries) = map.remove(token_hash) {
+            for (_, tx) in entries {
+                let _ = tx.send(());
+            }
+        }
+    }
+}
+
+/// Immediately closes all active browser-handoff WebSocket relays belonging to a suspended or torn-down tenant.
+pub fn revoke_tenant_relays(tenant_id: &str) {
+    if let Ok(mut map) = active_relays().lock() {
+        map.retain(|_, entries| {
+            let mut keep = Vec::new();
+            for (tid, tx) in entries.drain(..) {
+                if tid == tenant_id {
+                    let _ = tx.send(());
+                } else {
+                    keep.push((tid, tx));
+                }
+            }
+            *entries = keep;
+            !entries.is_empty()
+        });
+    }
 }
 
 struct HandoffCtx {
@@ -24,23 +63,32 @@ struct HandoffCtx {
     session_id: String,
     thread_id: String,
     kageha: KagehaClient,
+    token_hash: String,
 }
 
 fn resolve(st: &AppState, token: &str) -> Result<HandoffCtx, Response> {
-    if burned().lock().map(|b| b.contains(token)).unwrap_or(false) {
-        return Err((StatusCode::GONE, "This handoff link was already completed.").into_response());
-    }
+    let token_hash = auth::sha256_hex(token);
     let Some((tenant_id, session_id, thread_id)) = auth::verify_handoff_token(&st.cfg.auth_secret, token) else {
         return Err((StatusCode::NOT_FOUND, "Expired or invalid browser handoff link.").into_response());
     };
-    let tenant = st
+    let conn = st
         .db
         .lock()
-        .ok()
-        .and_then(|c| db::get_tenant(&c, &tenant_id).ok().flatten())
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Database unavailable.").into_response())?;
+    let burned = db::is_handoff_burned(&conn, &token_hash)
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Could not verify handoff state.").into_response())?;
+    if burned {
+        return Err((StatusCode::GONE, "This handoff link was already completed.").into_response());
+    }
+    let tenant = db::get_tenant(&conn, &tenant_id)
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Could not load workspace.").into_response())?
         .ok_or_else(|| (StatusCode::NOT_FOUND, "Tenant not found.").into_response())?;
+    if tenant.status != "active" {
+        revoke_relays(&token_hash);
+        return Err((StatusCode::FORBIDDEN, "Workspace is not active.").into_response());
+    }
     let kageha = KagehaClient::new(&tenant.kageha_url, &tenant.kageha_token);
-    Ok(HandoffCtx { tenant, session_id, thread_id, kageha })
+    Ok(HandoffCtx { tenant, session_id, thread_id, kageha, token_hash })
 }
 
 fn raw_resp(status: u16, ct: Option<String>, bytes: Vec<u8>) -> Response {
@@ -102,50 +150,135 @@ pub async fn done(
     Json(body): Json<Value>,
 ) -> Response {
     let ctx = match resolve(&st, &token) { Ok(c) => c, Err(r) => return r };
+    // Atomically claim recoverable in-progress handback ownership (`state='claiming'`) so concurrent
+    // `/done` requests cannot race, while a process crash before lease confirmation remains recoverable.
+    let claimed = match st.db.lock() {
+        Ok(conn) => match db::claim_handoff_completion(&conn, &ctx.tenant.id, &ctx.token_hash) {
+            Ok(won) => won,
+            Err(_) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "ok": false, "error": "Could not persist handoff completion state." })),
+                )
+                    .into_response();
+            }
+        },
+        Err(_) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": "Database unavailable." })),
+            )
+                .into_response();
+        }
+    };
+    if !claimed {
+        return (StatusCode::CONFLICT, "Handoff completion is already in progress or completed.").into_response();
+    }
+
     let mut lease_body = json!({"action": "return"});
     for k in ["bindingId", "controlGeneration", "handoffId"] {
         if !body[k].is_null() { lease_body[k] = body[k].clone(); }
     }
-    let _ = ctx.kageha.proxy_raw(
+    match ctx.kageha.proxy_raw(
         reqwest::Method::POST,
         &format!("sessions/{}/browser/lease", ctx.session_id),
         None,
         serde_json::to_vec(&lease_body).unwrap_or_default(),
         Some("application/json"),
-    ).await;
-
-    if let Ok(mut b) = burned().lock() {
-        if b.len() > 512 { b.clear(); }
-        b.insert(token);
+    ).await {
+        Ok((status, _, _, _)) if (200..300).contains(&status) => {}
+        Ok((status, _, _, bytes)) => {
+            if let Ok(conn) = st.db.lock() {
+                let _ = db::unburn_handoff_token(&conn, &ctx.token_hash);
+            }
+            let detail = String::from_utf8_lossy(&bytes).trim().to_string();
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({
+                    "ok": false,
+                    "error": format!("Kageha rejected browser handback (HTTP {status}): {detail}"),
+                })),
+            )
+                .into_response();
+        }
+        Err(err) => {
+            if let Ok(conn) = st.db.lock() {
+                let _ = db::unburn_handoff_token(&conn, &ctx.token_hash);
+            }
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({ "ok": false, "error": format!("Could not return browser control to Kageha: {err}") })),
+            )
+                .into_response();
+        }
     }
 
-    // Wake a waiting turn or nudge an idle thread so Yori continues automatically.
-    let thread = st.db.lock().ok().and_then(|c| {
-        if !ctx.thread_id.is_empty() {
+    // Mark handoff permanently completed only after Kageha acknowledged lease return.
+    if let Ok(conn) = st.db.lock() {
+        if db::complete_handoff_burn(&conn, &ctx.token_hash).is_err() {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": "Lease returned, but failed to persist final handoff state." })),
+            )
+                .into_response();
+        }
+    }
+
+    // Immediately terminate any open WebSocket relays bound to this completed handoff token.
+    revoke_relays(&ctx.token_hash);
+
+    let handoff_id = body["handoffId"].as_str().filter(|s| !s.is_empty());
+    // Wake the authoritative leased recovery path for a waiting handoff, or idempotently nudge an idle thread.
+    let wake = st.db.lock().ok().and_then(|c| {
+        let t = if !ctx.thread_id.is_empty() {
             db::get_thread(&c, &ctx.thread_id).ok().flatten().filter(|t| t.tenant_id == ctx.tenant.id)
         } else {
             db::list_threads_for_tenant(&c, &ctx.tenant.id, 30)
                 .ok()
                 .and_then(|ts| ts.into_iter().find(|t| t.kageha_session_id == ctx.session_id))
-        }
+        }?;
+        let has_durable = db::thread_has_inbound_requests(&c, &ctx.tenant.id, &t.id).unwrap_or(true);
+        let req_id = if t.state == "waiting" {
+            let now = db::now_ms();
+            if let Some(hid) = handoff_id {
+                let _ = db::resolve_pending_decision(&c, &ctx.tenant.id, &ctx.session_id, "browser_handoff", hid, "resolved");
+            }
+            let woken = db::wake_waiting_inbound_request(&c, &ctx.tenant.id, &t.id, "browser_handoff", handoff_id, now)
+                .ok()
+                .flatten();
+            if woken.is_some() || !has_durable {
+                let _ = db::update_thread_state(&c, &t.id, "working", None, t.last_turn_id.as_deref());
+            }
+            woken
+        } else {
+            None
+        };
+        Some((t, req_id, has_durable))
     });
-    if let Some(t) = thread {
-        if t.state == "waiting" {
+    if let Some((t, req_id, has_durable)) = wake {
+        if let Some(rid) = req_id {
+            let (db_c, cfg_c, q_c, ev_c, tid_owner) = (st.db.clone(), st.cfg.clone(), st.queues.clone(), st.events.clone(), ctx.tenant.id.clone());
+            tokio::spawn(async move {
+                let _ = turn_runner::reconcile_request_by_id_with_queues(&db_c, &cfg_c, &q_c, &rid).await;
+                let _ = ev_c.send(crate::api::DeskEvent { tenant_id: tid_owner, kind: "update" });
+            });
+        } else if t.state == "waiting" && !has_durable {
             let (db_c, cfg_c, ev_c, tenant, kageha) = (st.db.clone(), st.cfg.clone(), st.events.clone(), ctx.tenant, ctx.kageha);
             tokio::spawn(async move {
                 let tid_owner = tenant.id.clone();
                 let _ = turn_runner::poll_until_settled(db_c, cfg_c, tenant, kageha, t.clone(), None, t.last_turn_id.clone(), t.last_event_seq).await;
                 let _ = ev_c.send(crate::api::DeskEvent { tenant_id: tid_owner, kind: "update" });
             });
-        } else if t.state != "working" {
+        } else if t.state != "working" && t.state != "waiting" {
             let (db_c, cfg_c, q_c, ev_c, tid_owner) = (st.db.clone(), st.cfg.clone(), st.queues.clone(), st.events.clone(), ctx.tenant.id.clone());
+            let ext_id = format!("handoff-done-{}", &ctx.token_hash[..16]);
             tokio::spawn(async move {
                 let msg = InboundMessage {
                     tenant_id: tid_owner.clone(),
                     channel_id: t.channel_id,
                     peer_id: t.peer_id,
                     text: "I completed the browser handoff — inspect the current tab and continue.".into(),
-                    external_msg_id: Some(format!("handoff-done-{}", db::now_ms())),
+                    external_msg_id: Some(ext_id),
                     reply_to_external_id: None,
                     media: Vec::new(),
                     received_at: db::now_ms(),
@@ -173,7 +306,8 @@ fn ws_proxy(st: AppState, token: &str, ws: WebSocketUpgrade, suffix: &str) -> Re
     let ctx = match resolve(&st, token) { Ok(c) => c, Err(r) => return r };
     let url = ctx.kageha.ws_url(&format!("sessions/{}/browser/{suffix}", ctx.session_id));
     let auth = ctx.kageha.token().to_string();
-    ws.on_upgrade(move |cli| relay_ws(cli, url, auth))
+    let cancel_rx = register_relay(&ctx.tenant.id, &ctx.token_hash);
+    ws.on_upgrade(move |cli| relay_ws(cli, url, auth, cancel_rx))
 }
 
 fn to_up(m: AxumWsMsg) -> Option<UpstreamWsMsg> {
@@ -183,7 +317,7 @@ fn to_cli(m: UpstreamWsMsg) -> Option<AxumWsMsg> {
     Some(match m { UpstreamWsMsg::Text(t) => AxumWsMsg::Text(t.as_str().into()), UpstreamWsMsg::Binary(b) => AxumWsMsg::Binary(b), UpstreamWsMsg::Ping(b) => AxumWsMsg::Ping(b), UpstreamWsMsg::Pong(b) => AxumWsMsg::Pong(b), UpstreamWsMsg::Frame(_) | UpstreamWsMsg::Close(_) => return None })
 }
 
-async fn relay_ws(mut cli: WebSocket, upstream_url: String, auth_token: String) {
+async fn relay_ws(mut cli: WebSocket, upstream_url: String, auth_token: String, mut cancel_rx: oneshot::Receiver<()>) {
     let Ok(mut req) = upstream_url.into_client_request() else { let _ = cli.close().await; return; };
     if !auth_token.is_empty() {
         if let Ok(v) = HeaderValue::from_str(&format!("Bearer {auth_token}")) { req.headers_mut().insert(header::AUTHORIZATION, v); }
@@ -193,6 +327,11 @@ async fn relay_ws(mut cli: WebSocket, upstream_url: String, auth_token: String) 
     let (mut u_tx, mut u_rx) = up.split();
     loop {
         tokio::select! {
+            _ = &mut cancel_rx => {
+                let _ = u_tx.close().await;
+                let _ = c_tx.close().await;
+                break;
+            }
             m = c_rx.next() => match m.transpose() {
                 Ok(Some(msg)) => match to_up(msg) {
                     Some(u) => if u_tx.send(u).await.is_err() { break; },
@@ -278,7 +417,7 @@ view.addEventListener('wheel',e=>{e.preventDefault();const p=pt(e);if(!p)return;
 view.addEventListener('keydown',e=>{if(e.isComposing||['Meta','Control','Shift','Alt'].includes(e.key))return;if((e.metaKey||e.ctrlKey)&&!e.altKey&&e.key.toLowerCase()==='v')return;if(!e.metaKey&&!e.ctrlKey&&!e.altKey&&e.key.length===1){e.preventDefault();sendWs('type',{text:e.key});return;}if(e.metaKey||e.ctrlKey||e.altKey||['Enter','Backspace','Tab','Escape','ArrowUp','ArrowDown','ArrowLeft','ArrowRight','PageUp','PageDown','Delete','Home','End'].includes(e.key)){e.preventDefault();sendWs('press',{key:combo(e)});}});
 document.addEventListener('paste',e=>{if(document.activeElement===txt)return;const t=e.clipboardData?.getData('text');if(t){e.preventDefault();sendWs('type',{text:t});}});
 txt.addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();sendText();}});
-async function finish(){alive=false;clearTimeout(snapTm);clearTimeout(resizeTm);stopLive();stopIn();await httpQ;await post('/done',{bindingId,controlGeneration:gen,handoffId});document.body.innerHTML='<h2 style="margin:40px auto;color:#6ee7b7">Handed back to Yori. You can close this tab.</h2>';}
+async function finish(){await httpQ;const r=await post('/done',{bindingId,controlGeneration:gen,handoffId});if(!r.ok){const j=await r.json().catch(()=>({}));showErr(j.error||'Could not hand control back to Yori — please try again.');return;}alive=false;clearTimeout(snapTm);clearTimeout(resizeTm);stopLive();stopIn();document.body.innerHTML='<h2 style="margin:40px auto;color:#6ee7b7">Handed back to Yori. You can close this tab.</h2>';}
 syncState(true).then(()=>{if(!hasLive)snapTm=setTimeout(fetchSnap,150);});
 setInterval(()=>{if(alive&&gen!=null)post('/op/lease',{action:'renew',controlGeneration:gen}).catch(()=>{});},20000);
 setInterval(()=>{if(alive&&(!liveWs||liveWs.readyState!==1))syncState(false);},5000);
@@ -286,7 +425,7 @@ setInterval(()=>{if(alive&&(!liveWs||liveWs.readyState!==1))syncState(false);},5
 
 #[cfg(test)]
 mod tests {
-    use super::{burned, HANDOFF_HTML};
+    use super::HANDOFF_HTML;
     use crate::{api, auth, config::Config, db, kageha::{KagehaClient, WorkerPool}, router::ChannelQueues, tunnel};
     use std::sync::Arc;
     use tokio_tungstenite::tungstenite::Error as WsErr;
@@ -313,7 +452,8 @@ mod tests {
         db::ensure_default_tenant(&db.lock().unwrap(), "http://127.0.0.1:1", "", "America/Toronto", 22, 8).unwrap();
         let valid = auth::sign_handoff_token(&cfg.auth_secret, db::DEFAULT_TENANT, "s1", "t1", 60_000);
         let used = auth::sign_handoff_token(&cfg.auth_secret, db::DEFAULT_TENANT, "s1", "t2", 60_000);
-        burned().lock().unwrap().insert(used.clone());
+        assert!(db::claim_handoff_completion(&db.lock().unwrap(), db::DEFAULT_TENANT, &auth::sha256_hex(&used)).unwrap());
+        db::complete_handoff_burn(&db.lock().unwrap(), &auth::sha256_hex(&used)).unwrap();
         let (events, _) = tokio::sync::broadcast::channel(8);
         let state = api::AppState {
             db, cfg, queues: Arc::new(ChannelQueues::default()), http: reqwest::Client::new(),
@@ -330,5 +470,63 @@ mod tests {
             }
         }
         assert!(reqwest::get(format!("http://{addr}/handoff/{valid}")).await.unwrap().text().await.unwrap().contains("<canvas id=\"view\""));
+    }
+
+    #[tokio::test]
+    async fn p0_handoff_done_requires_kageha_lease_ok_persists_burn_and_blocks_suspended() {
+        use axum::{http::StatusCode, routing::post, Json, Router};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let lease_ok = Arc::new(AtomicBool::new(false));
+        let ok_c = lease_ok.clone();
+        let mock_kag = Router::new().route(
+            "/api/sessions/{sid}/browser/lease",
+            post(move || {
+                let flag = ok_c.clone();
+                async move {
+                    if flag.load(Ordering::SeqCst) {
+                        (StatusCode::OK, Json(serde_json::json!({"ok": true})))
+                    } else {
+                        (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": "lease busy"})))
+                    }
+                }
+            }),
+        );
+        let kl = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let kaddr = kl.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(kl, mock_kag).await.unwrap() });
+
+        let (db, cfg) = (db::open_memory().unwrap(), Arc::new(Config::from_env()));
+        db::ensure_default_tenant(&db.lock().unwrap(), &format!("http://{kaddr}"), "tok", "UTC", 22, 8).unwrap();
+        let token = auth::sign_handoff_token(&cfg.auth_secret, db::DEFAULT_TENANT, "s1", "t1", 60_000);
+        let (events, _) = tokio::sync::broadcast::channel(8);
+        let state = api::AppState {
+            db: db.clone(), cfg: cfg.clone(), queues: Arc::new(ChannelQueues::default()), http: reqwest::Client::new(),
+            local_bootstrap_token: "test".into(), events, tunnel: Arc::new(tunnel::TunnelManager::new()),
+            workers: Arc::new(WorkerPool::new()), whatsapp: Arc::new(crate::channels::whatsapp_qr::WhatsappSidecarManager::new()),
+        };
+        let yl = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let yaddr = yl.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(yl, api::build_router(state)).await.unwrap() });
+
+        let cli = reqwest::Client::new();
+        // 1. Failing upstream lease return must return 502 and NOT burn the token.
+        let r1 = cli.post(format!("http://{yaddr}/handoff/{token}/done")).json(&serde_json::json!({})).send().await.unwrap();
+        assert_eq!(r1.status(), 502);
+        assert!(!db::is_handoff_burned(&db.lock().unwrap(), &auth::sha256_hex(&token)).unwrap());
+
+        // 2. Retry succeeds once Kageha accepts lease return, and persists burn in SQLite -> subsequent call returns 410.
+        lease_ok.store(true, Ordering::SeqCst);
+        let r2 = cli.post(format!("http://{yaddr}/handoff/{token}/done")).json(&serde_json::json!({})).send().await.unwrap();
+        assert_eq!(r2.status(), 200);
+        assert!(db::is_handoff_burned(&db.lock().unwrap(), &auth::sha256_hex(&token)).unwrap());
+        let r3 = cli.post(format!("http://{yaddr}/handoff/{token}/done")).json(&serde_json::json!({})).send().await.unwrap();
+        assert_eq!(r3.status(), 410);
+
+        // 3. Suspended tenant is rejected with 403 on fresh valid handoff tokens.
+        let tok2 = auth::sign_handoff_token(&cfg.auth_secret, db::DEFAULT_TENANT, "s1", "t2", 60_000);
+        db.lock().unwrap().execute("UPDATE tenants SET status='suspended' WHERE id='default'", []).unwrap();
+        let r4 = cli.get(format!("http://{yaddr}/handoff/{tok2}")).send().await.unwrap();
+        assert_eq!(r4.status(), 403);
     }
 }

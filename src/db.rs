@@ -437,7 +437,14 @@ fn init(conn: &Connection) -> rusqlite::Result<()> {
              created_at INTEGER NOT NULL
          );
          CREATE INDEX IF NOT EXISTS idx_gateway_tokens_tenant
-             ON managed_gateway_tokens(tenant_id, revoked_at);",
+             ON managed_gateway_tokens(tenant_id, revoked_at);
+
+         CREATE TABLE IF NOT EXISTS burned_handoffs (
+             token_hash TEXT PRIMARY KEY,
+             tenant_id TEXT NOT NULL DEFAULT 'default' REFERENCES tenants(id) ON DELETE CASCADE,
+             state TEXT NOT NULL DEFAULT 'completed',
+             burned_at INTEGER NOT NULL
+         );",
     )?;
     // Idempotent migrations for existing databases.
     ensure_columns(
@@ -1442,12 +1449,14 @@ pub fn claim_due_inbound_requests(
     now: i64,
 ) -> rusqlite::Result<Vec<InboundRequestRow>> {
     let mut stmt = conn.prepare(
-        "SELECT id FROM inbound_requests
-         WHERE (admission_state IN ('received','routing','submitting','accepted','waiting','uncertain')
-                OR (admission_state = 'interrupted' AND result_summary IS NULL))
-           AND next_check_at <= ?1
-           AND (lease_expires_at <= ?1 OR lease_owner IS NULL)
-         ORDER BY next_check_at ASC, created_at ASC
+        "SELECT ir.id FROM inbound_requests ir
+         JOIN tenants t ON t.id = ir.tenant_id
+         WHERE t.status = 'active'
+           AND (ir.admission_state IN ('received','routing','submitting','accepted','waiting','uncertain')
+                OR (ir.admission_state = 'interrupted' AND ir.result_summary IS NULL))
+           AND ir.next_check_at <= ?1
+           AND (ir.lease_expires_at <= ?1 OR ir.lease_owner IS NULL)
+         ORDER BY ir.next_check_at ASC, ir.created_at ASC
          LIMIT ?2",
     )?;
     let ids: Vec<String> = stmt
@@ -1460,6 +1469,124 @@ pub fn claim_due_inbound_requests(
         }
     }
     Ok(claimed)
+}
+
+/// Wakes ONLY the exact waiting inbound request matching `(kind, decision_id)` in a thread,
+/// atomically incrementing `lease_generation` to fence out any prior worker.
+/// When `decision_id` is `Some`, an exact match is strictly required (no fallback to other
+/// waiting requests). When `decision_id` is `None`, legacy ID-less wakeup is allowed ONLY if
+/// there is strictly one unambiguous waiting candidate of that kind.
+pub fn wake_waiting_inbound_request(
+    conn: &Connection,
+    tenant_id: &str,
+    thread_id: &str,
+    kind: &str,
+    decision_id: Option<&str>,
+    now: i64,
+) -> rusqlite::Result<Option<String>> {
+    let target_id: Option<String> = if let Some(did) = decision_id.filter(|s| !s.is_empty()) {
+        let exact_wf = format!("{kind}:{did}");
+        let kind_pattern = if kind == "browser_handoff" {
+            "browser_handoff%".to_string()
+        } else {
+            format!("{kind}:%")
+        };
+        conn.query_row(
+            "SELECT id FROM inbound_requests
+             WHERE tenant_id=?1 AND thread_id=?2 AND admission_state='waiting'
+               AND (waiting_for=?4 OR (waiting_id=?3 AND (waiting_for LIKE ?5 OR waiting_for=?6)))
+             ORDER BY updated_at DESC LIMIT 1",
+            params![tenant_id, thread_id, did, exact_wf, kind_pattern, kind],
+            |r| r.get(0),
+        )
+        .optional()?
+    } else {
+        let pattern = if kind == "browser_handoff" {
+            "browser_handoff".to_string()
+        } else {
+            format!("{kind}:%")
+        };
+        let mut stmt = conn.prepare(
+            "SELECT id FROM inbound_requests
+             WHERE tenant_id=?1 AND thread_id=?2 AND admission_state='waiting'
+               AND waiting_for LIKE ?3
+             ORDER BY updated_at DESC LIMIT 2",
+        )?;
+        let matches: Vec<String> = stmt
+            .query_map(params![tenant_id, thread_id, pattern], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if matches.len() == 1 {
+            matches.into_iter().next()
+        } else {
+            None
+        }
+    };
+    let Some(req_id) = target_id else {
+        return Ok(None);
+    };
+    let changed = conn.execute(
+        "UPDATE inbound_requests
+         SET admission_state='accepted', waiting_for=NULL, waiting_id=NULL,
+             lease_owner=NULL, lease_expires_at=0, lease_generation=lease_generation+1,
+             next_check_at=?1, updated_at=?1
+         WHERE id=?2 AND tenant_id=?3 AND admission_state='waiting'",
+        params![now, req_id, tenant_id],
+    )?;
+    Ok((changed == 1).then_some(req_id))
+}
+
+pub fn thread_has_inbound_requests(conn: &Connection, tenant_id: &str, thread_id: &str) -> rusqlite::Result<bool> {
+    let cnt: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM inbound_requests WHERE tenant_id=?1 AND thread_id=?2",
+        params![tenant_id, thread_id],
+        |r| r.get(0),
+    )?;
+    Ok(cnt > 0)
+}
+
+pub fn is_handoff_burned(conn: &Connection, token_hash: &str) -> rusqlite::Result<bool> {
+    Ok(conn
+        .query_row(
+            "SELECT 1 FROM burned_handoffs WHERE token_hash=?1 AND state='completed'",
+            [token_hash],
+            |_| Ok(true),
+        )
+        .optional()?
+        .unwrap_or(false))
+}
+
+/// Atomically claims in-progress handback ownership (`state='claiming'`).
+/// Returns `Ok(true)` for the single winning caller; stale in-progress claims (> 30s, e.g. crash
+/// before Kageha lease confirmation) can be recovered, while `'completed'` handoffs stay permanently burned.
+pub fn claim_handoff_completion(conn: &Connection, tenant_id: &str, token_hash: &str) -> rusqlite::Result<bool> {
+    let now = now_ms();
+    let stale_before = now - 30_000;
+    let inserted = conn.execute(
+        "INSERT OR IGNORE INTO burned_handoffs(token_hash, tenant_id, state, burned_at) VALUES (?1, ?2, 'claiming', ?3)",
+        params![token_hash, tenant_id, now],
+    )?;
+    if inserted == 1 {
+        return Ok(true);
+    }
+    let reclaimed = conn.execute(
+        "UPDATE burned_handoffs SET burned_at=?1
+         WHERE token_hash=?2 AND state='claiming' AND burned_at <= ?3",
+        params![now, token_hash, stale_before],
+    )?;
+    Ok(reclaimed == 1)
+}
+
+pub fn complete_handoff_burn(conn: &Connection, token_hash: &str) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE burned_handoffs SET state='completed', burned_at=?1 WHERE token_hash=?2",
+        params![now_ms(), token_hash],
+    )?;
+    Ok(())
+}
+
+pub fn unburn_handoff_token(conn: &Connection, token_hash: &str) -> rusqlite::Result<()> {
+    conn.execute("DELETE FROM burned_handoffs WHERE token_hash=?1 AND state='claiming'", [token_hash])?;
+    Ok(())
 }
 
 pub fn release_inbound_request_lease(

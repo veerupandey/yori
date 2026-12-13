@@ -251,38 +251,47 @@ fn resume_thread_after_decision(
     status: &str,
     record_answer: Option<&str>,
 ) {
-    let resumed_thread = thread_id.and_then(|tid| {
+    let wake = thread_id.and_then(|tid| {
         let conn = st.db.lock().ok()?;
         let t = db::get_thread(&conn, tid).ok()??;
         if t.tenant_id != tenant.id {
             return None;
         }
+        let now = db::now_ms();
         let _ = db::resolve_pending_decision(&conn, &tenant.id, &t.kageha_session_id, kind, decision_id, status);
-        let _ = conn.execute(
-            "UPDATE inbound_requests
-             SET admission_state='accepted', waiting_for=NULL, waiting_id=NULL,
-                 lease_owner=NULL, lease_expires_at=0, next_check_at=?1, updated_at=?1
-             WHERE tenant_id=?2 AND thread_id=?3 AND admission_state='waiting'",
-            params![db::now_ms(), tenant.id, tid],
-        );
-        let _ = db::update_thread_state(&conn, tid, "working", None, t.last_turn_id.as_deref());
+        let req_id = db::wake_waiting_inbound_request(&conn, &tenant.id, tid, kind, Some(decision_id), now)
+            .ok()
+            .flatten();
+        let has_durable = db::thread_has_inbound_requests(&conn, &tenant.id, tid).unwrap_or(true);
+        if req_id.is_some() || !has_durable {
+            let _ = db::update_thread_state(&conn, tid, "working", None, t.last_turn_id.as_deref());
+        }
         if let Some(ans) = record_answer.filter(|s| !s.is_empty()) {
             let _ = db::record_message(&conn, &tenant.id, tid, "desk", None, "in", ans, &[], None);
         }
-        Some(t)
+        Some((t, req_id, has_durable))
     });
     st.notify(&tenant.id, "update");
-    if let Some(t) = resumed_thread {
-        let (db_c, cfg_c, ev_c) = (st.db.clone(), st.cfg.clone(), st.events.clone());
+    if let Some((t, req_id, has_durable)) = wake {
+        let (db_c, cfg_c, q_c, ev_c) = (st.db.clone(), st.cfg.clone(), st.queues.clone(), st.events.clone());
         let tid_owner = tenant.id.clone();
-        let kageha = kageha_for(&tenant);
-        tokio::spawn(async move {
-            let _ = turn_runner::poll_until_settled(
-                db_c, cfg_c, tenant, kageha, t.clone(), None, t.last_turn_id.clone(), t.last_event_seq,
-            )
-            .await;
-            let _ = ev_c.send(crate::api::DeskEvent { tenant_id: tid_owner, kind: "update" });
-        });
+        if let Some(rid) = req_id {
+            // Wake the single authoritative leased recovery path for this specific request.
+            tokio::spawn(async move {
+                let _ = turn_runner::reconcile_request_by_id_with_queues(&db_c, &cfg_c, &q_c, &rid).await;
+                let _ = ev_c.send(crate::api::DeskEvent { tenant_id: tid_owner, kind: "update" });
+            });
+        } else if !has_durable {
+            // Legacy fixture path with zero durable `inbound_requests` rows.
+            let kageha = kageha_for(&tenant);
+            tokio::spawn(async move {
+                let _ = turn_runner::poll_until_settled(
+                    db_c, cfg_c, tenant, kageha, t.clone(), None, t.last_turn_id.clone(), t.last_event_seq,
+                )
+                .await;
+                let _ = ev_c.send(crate::api::DeskEvent { tenant_id: tid_owner, kind: "update" });
+            });
+        }
     }
 }
 
@@ -457,12 +466,20 @@ pub async fn answer_question(State(st): State<AppState>, headers: HeaderMap, Jso
     let session_id = body["session_id"].as_str().unwrap_or("").trim();
     let skip = body["skip"].as_bool().unwrap_or(false);
     let answer = body["answer"].as_str().map(str::trim);
-    if question_id.is_empty() || session_id.is_empty() || (!skip && answer.is_none_or(str::is_empty)) {
-        return bad_req("question_id, session_id, and answer (or skip=true) required");
+    let structured = body.get("answers").filter(|v| v.is_object());
+    if question_id.is_empty()
+        || session_id.is_empty()
+        || (!skip && answer.is_none_or(str::is_empty) && structured.is_none())
+    {
+        return bad_req("question_id, session_id, and answer/answers (or skip=true) required");
     }
-    match kageha_for(&tenant).answer_question(session_id, question_id, answer, skip).await {
+    match kageha_for(&tenant)
+        .answer_question_structured(session_id, question_id, answer, structured, skip)
+        .await
+    {
         Ok(val) => {
-            resume_thread_after_decision(&st, tenant, body["thread_id"].as_str(), "question", question_id, "resolved", answer);
+            let summary = answer.filter(|s| !s.is_empty()).or_else(|| structured.map(|_| "(structured answer)"));
+            resume_thread_after_decision(&st, tenant, body["thread_id"].as_str(), "question", question_id, "resolved", summary);
             json_res!({ "ok": true, "result": val })
         }
         Err(e) => bad_gw(e),
@@ -1438,10 +1455,14 @@ pub async fn proxy_kageha(
     if !allowed_kageha_proxy_path(&subpath) {
         return err_json(StatusCode::FORBIDDEN, "Kageha proxy path is not allowlisted");
     }
-    // Owners may read allowance status via Desk proxy, but cannot mutate managed allowance limits!
+    // Owners may read allowance/voice status via Desk proxy, but mutations must go through
+    // Hub administration (allowance) or Yori's gated voice handlers (outbound gate & verified takeover).
     let clean_sub = subpath.trim_start_matches('/');
     if (clean_sub == "allowance" || clean_sub.starts_with("allowance/")) && method != Method::GET {
         return err_json(StatusCode::FORBIDDEN, "Managed allowance mutations are restricted to Hub administration");
+    }
+    if (clean_sub == "voice" || clean_sub.starts_with("voice/")) && method != Method::GET {
+        return err_json(StatusCode::FORBIDDEN, "Voice call mutations must go through Yori's gated /api/desk/voice/* endpoints");
     }
     let req_method = match reqwest_method(&method) {
         Ok(m) => m,
@@ -1739,8 +1760,9 @@ pub async fn start_delegated_voice_call(
     }
 }
 
-/// Bridges an active delegated Twilio call to the verified owner phone and immediately silences Yori
-/// in Kageha; if the carrier transfer fails, preserves pending decisions and schedules a callback.
+/// Initiates an owner takeover bridge on an active delegated Twilio call.
+/// Strips caller-supplied verification flags, requires an active unexpired verified phone link
+/// (matching `peer_id` only), and never claims `owner_leg_verified: true` from a TwiML submission alone.
 pub async fn takeover_voice_call(
     State(st): State<AppState>,
     headers: HeaderMap,
@@ -1749,26 +1771,85 @@ pub async fn takeover_voice_call(
 ) -> Response {
     let tenant = require_tenant!(st, headers);
     let kageha = kageha_for(&tenant);
+    // Callers can never forge carrier-verified owner leg state.
+    if let Some(map) = body.as_object_mut() {
+        map.insert("owner_leg_verified".into(), json!(false));
+    }
     let mut transfer_error: Option<String> = None;
-    if let Some(owner_phone) = trimmed_str(&body, "owner_phone") {
+    let mut transfer_initiated = false;
+    if let Some(owner_phone) = trimmed_str(&body, "owner_phone").map(str::to_string) {
+        let now = db::now_ms();
+        let links = match st.db.lock() {
+            Ok(c) => match db::list_verified_links(&c, &tenant.id) {
+                Ok(l) => l,
+                Err(_) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "Could not verify owner phone links"),
+            },
+            Err(_) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "Database unavailable"),
+        };
+        let norm = |s: &str| s.chars().filter(|c| c.is_ascii_digit()).collect::<String>();
+        let want = norm(&owner_phone);
+        let verified_phone_match = !want.is_empty()
+            && links.iter().any(|l| {
+                l.status == "active"
+                    && l.revoked_at.is_none()
+                    && l.expires_at.is_none_or(|exp| exp > now)
+                    && matches!(l.channel_id.as_str(), "linq" | "twilio_sms" | "twilio_whatsapp" | "mac_imessage" | "whatsapp_qr")
+                    && norm(&l.peer_id) == want
+            });
+        if !verified_phone_match {
+            return err_json(
+                StatusCode::FORBIDDEN,
+                "owner_phone must match an active, unexpired verified phone channel before bridging a live call",
+            );
+        }
         if st.cfg.twilio.voice_configured() {
-            if let Some(sid) = fetch_voice_carrier_sid(&kageha, &call_id).await {
-                let public_url = db::effective_public_url(&tenant, &st.cfg.public_url);
-                let status_url = format!("{public_url}/hooks/twilio/voice/status/{call_id}?tenant={}", tenant.id);
-                let twiml = twilio::voice_twiml_bridge(owner_phone, &status_url);
-                match twilio::update_call_twiml(&st.http, &st.cfg.twilio, &sid, &twiml).await {
-                    Ok(()) => body["owner_leg_verified"] = json!(true),
-                    Err(e) => {
-                        transfer_error = Some(e);
-                        body["owner_leg_verified"] = json!(false);
-                    }
+            let Some(sid) = fetch_voice_carrier_sid(&kageha, &call_id).await else {
+                return (
+                    StatusCode::BAD_GATEWAY,
+                    Json(json!({
+                        "ok": false,
+                        "transfer_initiated": false,
+                        "takeover_completed": false,
+                        "error": "Could not resolve active carrier call leg for transfer; call state is uncertain."
+                    })),
+                )
+                    .into_response();
+            };
+            let public_url = db::effective_public_url(&tenant, &st.cfg.public_url);
+            let status_url = format!("{public_url}/hooks/twilio/voice/status/{call_id}?tenant={}", tenant.id);
+            let twiml = twilio::voice_twiml_bridge(&owner_phone, &status_url);
+            match twilio::update_call_twiml(&st.http, &st.cfg.twilio, &sid, &twiml).await {
+                Ok(()) => {
+                    transfer_initiated = true;
+                }
+                Err(e) => {
+                    transfer_error = Some(e);
                 }
             }
         }
     }
+    // If Twilio transfer was initiated successfully, keep takeover pending until carrier join
+    // confirmation arrives — do NOT post `owner_leg_verified: false` to Kageha (which interprets
+    // that as owner unavailable and schedules an unintended callback).
+    if transfer_initiated && transfer_error.is_none() {
+        st.notify(&tenant.id, "update");
+        return (
+            StatusCode::ACCEPTED,
+            Json(json!({
+                "ok": true,
+                "transfer_initiated": true,
+                "carrier_join_verified": false,
+                "takeover_completed": false,
+                "status": "transfer_initiated"
+            })),
+        )
+            .into_response();
+    }
     match kageha_proxy_json(&kageha, reqwest::Method::POST, &format!("voice/calls/{call_id}/takeover"), &body).await {
         Ok((status, _, bytes)) => {
             let mut val: Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({}));
+            val["transfer_initiated"] = json!(transfer_initiated);
+            val["carrier_join_verified"] = json!(false);
             if let Some(err) = transfer_error {
                 val["transfer_error"] = json!(err);
             }
@@ -1779,13 +1860,29 @@ pub async fn takeover_voice_call(
     }
 }
 
-/// Terminates an active delegated voice call at Twilio (when dialed) and records termination in Kageha.
+/// Terminates an active delegated voice call at Twilio (when configured) and records termination in Kageha.
+/// Never discards missing carrier leg lookups or carrier termination errors silently.
 pub async fn hangup_voice_call(State(st): State<AppState>, headers: HeaderMap, Path(call_id): Path<String>) -> Response {
     let tenant = require_tenant!(st, headers);
     let kageha = kageha_for(&tenant);
     if st.cfg.twilio.voice_configured() {
-        if let Some(sid) = fetch_voice_carrier_sid(&kageha, &call_id).await {
-            let _ = twilio::terminate_call(&st.http, &st.cfg.twilio, &sid).await;
+        let Some(sid) = fetch_voice_carrier_sid(&kageha, &call_id).await else {
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({
+                    "ok": false,
+                    "terminated": false,
+                    "error": "Could not resolve carrier call leg; termination status is uncertain."
+                })),
+            )
+                .into_response();
+        };
+        if let Err(err) = twilio::terminate_call(&st.http, &st.cfg.twilio, &sid).await {
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({ "ok": false, "terminated": false, "carrier_error": err })),
+            )
+                .into_response();
         }
     }
     match post_voice_event(&kageha, &call_id, &json!({ "event_id": format!("hangup:{call_id}:{}", db::now_ms()), "kind": "terminated" })).await {

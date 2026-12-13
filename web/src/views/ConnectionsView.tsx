@@ -122,7 +122,7 @@ export function ConnectionsView({
       })}>{btnLabel}</button>
     </div>
   );
-  const connectedList = (title: string, items: any[], keyFn: (x: any) => string, nameFn: (x: any) => string, subFn: ((x: any) => string) | null, checkPath: (x: any) => string, delPath: (x: any) => string) =>
+  const connectedList = (title: string, items: any[], keyFn: (x: any) => string, nameFn: (x: any) => string, subFn: ((x: any) => string) | null, checkPath: ((x: any) => string) | null, delPath: ((x: any) => string) | null) =>
     items.length > 0 && (
       <div className="subcard">
         <strong style={{ fontSize: 13 }}>{title}</strong>
@@ -131,10 +131,12 @@ export function ConnectionsView({
           return (
             <div className="list-item between" key={k}>
               <div><strong>{nameFn(x)}</strong>{subFn && <div className="subtle">{subFn(x)}</div>}</div>
-              <div className="row">
-                <button type="button" className="btn sm" onClick={() => run(`chk:${k}`, () => kagehaInt(checkPath(x)), `Verified ${k}.`)}>Check</button>
-                <button type="button" className="btn danger sm" onClick={() => run(`del:${k}`, () => kagehaInt(delPath(x), "DELETE", { expected_revision: x.revision || "" }), `Disconnected ${k}.`)}>Disconnect</button>
-              </div>
+              {(checkPath || delPath) && (
+                <div className="row">
+                  {checkPath && <button type="button" className="btn sm" onClick={() => run(`chk:${k}`, () => kagehaInt(checkPath(x)), `Verified ${k}.`)}>Check</button>}
+                  {delPath && <button type="button" className="btn danger sm" onClick={() => run(`del:${k}`, () => kagehaInt(delPath(x), "DELETE", { expected_revision: x.revision || "" }), `Disconnected ${k}.`)}>Disconnect</button>}
+                </div>
+              )}
             </div>
           );
         })}
@@ -416,8 +418,11 @@ export function ConnectionsView({
                     <input style={{ flex: 1, minWidth: 170 }} placeholder="Your phone (+1...) to bridge live (optional)" {...inp("voiceOwner")} />
                     <button type="button" className="btn primary sm" disabled={busy !== null} onClick={() => run("v_take", async () => {
                       const res = await apiSend<any>(`/api/desk/voice/calls/${encodeURIComponent(activeCall.id)}/takeover`, "POST", { owner_phone: val("voiceOwner").trim() || undefined });
-                      setActiveCall(res.call || { ...activeCall, state: "owner_takeover" });
-                    }, "Owner takeover active — Yori is silenced.")}>Take Over</button>
+                      if (res.call) setActiveCall(res.call);
+                      if (res.transfer_error) onError(`Takeover transfer failed: ${res.transfer_error}`);
+                      else if (res.takeover_completed) onNotice("Owner takeover active — Yori is silenced.");
+                      else onNotice("Takeover requested — waiting for verified owner leg confirmation.");
+                    })}>Take Over</button>
                     <button type="button" className="btn danger sm" disabled={busy !== null} onClick={() => run("v_hang", async () => {
                       await apiSend(`/api/desk/voice/calls/${encodeURIComponent(activeCall.id)}/hangup`, "POST");
                       setActiveCall(null);
@@ -429,8 +434,9 @@ export function ConnectionsView({
                 e.preventDefault();
                 if (!val("voiceDest").trim() || !val("voicePurpose").trim()) return;
                 void run("v_start", async () => {
-                  const cap = val("voiceCap").trim() ? Math.round(Number(val("voiceCap")) * 100) : undefined;
-                  const res = await apiSend<any>("/api/desk/voice/calls", "POST", { destination: val("voiceDest").trim(), counterparty: val("voiceParty").trim() || val("voiceDest").trim(), purpose: val("voicePurpose").trim(), ...(cap && !Number.isNaN(cap) ? { max_spend_cents: cap, currency: "USD" } : {}) });
+                  const rawCap = val("voiceCap").trim();
+                  const cap = rawCap !== "" ? Math.round(Number(rawCap) * 100) : undefined;
+                  const res = await apiSend<any>("/api/desk/voice/calls", "POST", { destination: val("voiceDest").trim(), counterparty: val("voiceParty").trim() || val("voiceDest").trim(), purpose: val("voicePurpose").trim(), ...(cap !== undefined && !Number.isNaN(cap) ? { spending_ceiling_cents: cap, currency: "USD" } : {}) });
                   setActiveCall(res.call || res);
                   onNotice(res.dialed ? `Dialing ${val("voiceDest").trim()} via Twilio Voice.` : "Created delegated call session.");
                 });
@@ -743,7 +749,8 @@ export function ConnectionsView({
 
         {drawer === "social" && (
           <div className="stack">
-            {connectedList("Connected Accounts", socialAccounts, (a) => a.key, (a) => a.username || a.name || a.key, (a) => a.provider, (a) => `social/accounts/${encodeURIComponent(a.key)}/check`, (a) => `social/accounts/${encodeURIComponent(a.key)}`)}
+            {connectedList("Connected Accounts", socialAccounts, (a) => a.key, (a) => a.username || a.name || a.key, (a) => a.provider, null, null)}
+            <p className="subtle" style={{ margin: 0 }}>Account health-check and disconnect actions require Kageha native social lifecycle endpoints (currently setup/connect only).</p>
             <div className="row">
               {(["instagram", "meta"] as const).map((p) => (
                 <button key={p} type="button" className={`btn sm ${p === "instagram" ? "primary" : ""}`} onClick={() => run(`c_${p}`, async () => openOAuth(await kagehaInt(`${p}/connect`), `/api/desk/kageha/integrations/${p}/sign-in`, p))}>Connect {p === "instagram" ? "Instagram" : "Meta"}</button>
@@ -765,7 +772,8 @@ export function ConnectionsView({
 
         {drawer === "shopify" && (
           <div className="stack">
-            {connectedList("Connected Stores", Array.isArray(shopify.stores) ? shopify.stores : [], (s) => s.shop, (s) => s.shop, null, (s) => `shopify/stores/${encodeURIComponent(s.shop)}/check`, (s) => `shopify/stores/${encodeURIComponent(s.shop)}`)}
+            {connectedList("Connected Stores", Array.isArray(shopify.stores) ? shopify.stores : [], (s) => s.shop, (s) => s.shop, null, null, null)}
+            <p className="subtle" style={{ margin: 0 }}>Store health-check and disconnect actions require Kageha native Shopify lifecycle endpoints (currently setup/connect only).</p>
             <form className="subcard row" onSubmit={submit(() => { if (!val("shopDomain").trim()) return; void run("sh_c", async () => { const r = await kagehaInt("shopify/connect", "POST", { shop: val("shopDomain").trim() }); if (r.connected) set("shopDomain", ""); openOAuth(r, "/api/desk/kageha/integrations/shopify/sign-in", val("shopDomain").trim()); }); })}>
               <input style={{ flex: 1 }} placeholder="your-store.myshopify.com" {...inp("shopDomain")} />
               <button type="submit" className="btn primary sm" disabled={busy !== null || !val("shopDomain").trim()}>Connect</button>

@@ -131,11 +131,12 @@ pub async fn bridge_inbound(State(st): State<AppState>, headers: HeaderMap, Json
     if peer_id.is_empty() || text.is_empty() {
         return json_err(StatusCode::BAD_REQUEST, "peer_id and text required");
     }
+    let is_group = body["is_group"].as_bool().unwrap_or(false) || peer_id.contains(";+;");
     let msg = InboundMessage {
         tenant_id,
         channel_id: "mac_imessage".into(),
         sender_id: Some(peer_id.clone()),
-        conversation_kind: if peer_id.contains(";+;") { "group" } else { "private" }.into(),
+        conversation_kind: if is_group { "group" } else { "private" }.into(),
         peer_id,
         text,
         external_msg_id: body["external_msg_id"].as_str().map(str::to_string),
@@ -369,12 +370,14 @@ pub async fn suspend_tenant(State(st): State<AppState>, headers: HeaderMap, Path
     if !updated {
         return StatusCode::NOT_FOUND.into_response();
     }
+    crate::api::handoff::revoke_tenant_relays(&tenant_id);
     let worker_stopped = st.workers.stop_worker(&tenant_id).await;
     Json(json!({ "ok": true, "tenant_id": tenant_id, "status": "suspended", "worker_stopped": worker_stopped })).into_response()
 }
 
 pub async fn teardown_tenant(State(st): State<AppState>, headers: HeaderMap, Path(tenant_id): Path<String>) -> Response {
     or_resp!(require_admin(&st, &headers));
+    crate::api::handoff::revoke_tenant_relays(&tenant_id);
     let worker_stopped = st.workers.stop_worker(&tenant_id).await;
     let held_rows = {
         let mut conn = or_resp!(lock_db(&st));

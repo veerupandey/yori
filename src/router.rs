@@ -243,12 +243,14 @@ async fn open_new_thread(
     title: &str,
 ) -> Result<ThreadRow, String> {
     let session_id = kageha.create_session(None).await?;
-    let _ = kageha
-        .set_session_permissions(
-            &session_id,
-            turn_runner::normalized_autonomy(&tenant.autonomy),
-        )
-        .await;
+    let autonomy = turn_runner::normalized_autonomy(&tenant.autonomy);
+    if let Err(err) = kageha.set_session_permissions(&session_id, autonomy).await {
+        if autonomy != "full" {
+            return Err(format!(
+                "Could not enforce your {autonomy} permission mode in Kageha ({err}); refusing to start session with broader permissions."
+            ));
+        }
+    }
     let conn = lock_db(db)?;
     db::create_thread(
         &conn,
@@ -507,30 +509,37 @@ async fn handle_durable_inbound_leased(
         {
             Err(e) => Err(e),
             Ok(_) => {
-                {
+                // Mark the inbound answer message itself finished and wake ONLY the original waiting
+                // request so there is a single authoritative leased worker & outbox dedupe key.
+                let woken_req = {
                     let conn = lock_db(&db)?;
+                    let now = db::now_ms();
                     let _ = db::resolve_pending_decision(
                         &conn, &tenant.id, &thread.kageha_session_id, "question", &qid, "resolved",
                     );
-                    let _ = conn.execute(
+                    conn.execute(
                         "UPDATE inbound_requests
-                         SET admission_state='accepted', turn_id=COALESCE(?1, turn_id),
-                             last_event_seq=MAX(last_event_seq, ?2), updated_at=?3
-                         WHERE id=?4",
-                        rusqlite::params![thread.last_turn_id.as_deref(), thread.last_event_seq, db::now_ms(), req.id],
-                    );
+                         SET tenant_id=?1, admission_state='finished', result_status='verified',
+                             result_summary='Answer forwarded', lease_owner=NULL, lease_expires_at=0, updated_at=?2
+                         WHERE id=?3",
+                        rusqlite::params![tenant.id, now, req.id],
+                    )
+                    .map_err(|e| format!("Failed to mark question answer request finished: {e}"))?;
+                    let woken = db::wake_waiting_inbound_request(&conn, &tenant.id, &thread.id, "question", Some(&qid), now)
+                        .ok()
+                        .flatten();
+                    let _ = db::update_thread_state(&conn, &thread.id, "working", None, thread.last_turn_id.as_deref());
+                    woken
+                };
+                if let Some(orig_rid) = woken_req {
+                    match turn_runner::reconcile_request_by_id_with_queues(&db, &cfg, &queues, &orig_rid).await {
+                        Ok(Some(reply)) => Ok(reply),
+                        Ok(None) => Ok("Got it — continuing now.".into()),
+                        Err(e) => Err(e),
+                    }
+                } else {
+                    Ok("Got it — sent your answer to Kageha.".into())
                 }
-                turn_runner::poll_until_settled(
-                    db.clone(),
-                    cfg.clone(),
-                    tenant.clone(),
-                    kageha,
-                    thread.clone(),
-                    Some(preclaimed_lease),
-                    thread.last_turn_id.clone(),
-                    thread.last_event_seq,
-                )
-                .await
             }
         }
     } else {
@@ -1014,7 +1023,7 @@ async fn handle_approval_control(
     kageha
         .submit_approval(&approval_id, decision, Some(&target_thread.kageha_session_id))
         .await?;
-    {
+    let woken_rid = {
         let conn = lock_db(db)?;
         let _ = db::resolve_pending_decision(
             &conn,
@@ -1033,47 +1042,31 @@ async fn handle_approval_control(
         )
         .map_err(|e| e.to_string())?;
         if let Some(ref rid) = request_id {
-            let _ = conn.execute(
+            let now = db::now_ms();
+            let exact_wf = format!("approval:{approval_id}");
+            let changed = conn.execute(
                 "UPDATE inbound_requests
                  SET admission_state='accepted', waiting_for=NULL, waiting_id=NULL,
-                     lease_owner=NULL, lease_expires_at=0, next_check_at=?1, updated_at=?1
-                 WHERE id=?2",
-                rusqlite::params![db::now_ms(), rid],
-            );
+                     lease_owner=NULL, lease_expires_at=0, lease_generation=lease_generation+1,
+                     next_check_at=?1, updated_at=?1
+                 WHERE id=?2 AND tenant_id=?3 AND admission_state='waiting'
+                   AND (waiting_for=?4 OR (waiting_id=?5 AND (waiting_for LIKE 'approval:%' OR waiting_for='approval')))",
+                rusqlite::params![now, rid, tenant.id, exact_wf, approval_id],
+            ).unwrap_or(0);
+            (changed == 1).then(|| rid.clone())
+        } else {
+            db::wake_waiting_inbound_request(&conn, &tenant.id, &target_thread.id, "approval", Some(&approval_id), db::now_ms())
+                .ok()
+                .flatten()
         }
-    }
-
-    // Kick off immediate polling while durable `inbound_requests` guarantees recovery across restarts.
-    let db_c = db.clone();
-    let cfg_c = cfg.clone();
-    let tenant_c = tenant.clone();
-    let kageha_c = kageha.clone();
-    let thread_c = target_thread.clone();
-    let rid_c = request_id.clone();
-    tokio::spawn(async move {
-        let lease = rid_c.and_then(|rid| {
-            db_c.lock().ok().and_then(|conn| {
-                db::claim_inbound_request_lease(&conn, &rid, "post-approval", 240_000, db::now_ms())
-                    .ok()
-                    .flatten()
-                    .map(|r| turn_runner::RequestLease {
-                        request_id: r.id,
-                        lease_generation: r.lease_generation,
-                    })
-            })
+    };
+    if let Some(rid) = woken_rid {
+        let db_c = db.clone();
+        let cfg_c = cfg.clone();
+        tokio::spawn(async move {
+            let _ = Box::pin(turn_runner::reconcile_request_by_id(&db_c, &cfg_c, &rid)).await;
         });
-        let _ = turn_runner::poll_until_settled(
-            db_c,
-            cfg_c,
-            tenant_c,
-            kageha_c,
-            thread_c.clone(),
-            lease,
-            thread_c.last_turn_id.clone(),
-            thread_c.last_event_seq,
-        )
-        .await;
-    });
+    }
     Ok(Some(if is_approve {
         "Approved — continuing now.".into()
     } else {

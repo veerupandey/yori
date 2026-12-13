@@ -94,15 +94,70 @@ fn mark_request_accepted(db: &Db, lease: &RequestLease, turn_id: Option<&str>, a
     }
 }
 
+#[derive(Default)]
+struct SavedTurnEvidence {
+    budget: Option<Value>,
+    unconfirmed_action: Option<String>,
+    failure: Option<String>,
+}
+
+fn extract_evidence_note(val: &Value) -> Option<String> {
+    match val {
+        Value::Bool(true) => Some("an external action could not be confirmed".into()),
+        Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        Value::Object(map) => {
+            first_str(val, &["summary", "reason", "message", "detail", "action", "error"])
+                .map(str::to_string)
+                .or_else(|| (!map.is_empty()).then(|| "an external action could not be confirmed".into()))
+        }
+        Value::Array(arr) if !arr.is_empty() => arr
+            .first()
+            .and_then(extract_evidence_note)
+            .or_else(|| Some("one or more external actions could not be confirmed".into())),
+        _ => None,
+    }
+}
+
+/// Enforces tenant autonomy on Kageha's session before chat submission. Fails closed whenever
+/// a restrictive profile (`ask` / `auto_review`) cannot be acknowledged by Kageha.
+async fn ensure_session_permissions(
+    ctx: &TurnCtx<'_>,
+    lease: Option<&RequestLease>,
+    autonomy: &str,
+    force_sync: bool,
+) -> Result<(), String> {
+    if autonomy == "full" && !force_sync {
+        return Ok(());
+    }
+    if let Err(err) = ctx.kageha.set_session_permissions(&ctx.thread.kageha_session_id, autonomy).await {
+        if autonomy != "full" {
+            if let Some(l) = lease {
+                update_request_admission(
+                    ctx.db,
+                    l,
+                    Some("rejected"),
+                    Some("blocked"),
+                    Some(&format!("Could not enforce {autonomy} permission profile: {err}")),
+                    None,
+                );
+            }
+            return Err(format!(
+                "Could not enforce your {autonomy} permission mode in Kageha ({err}); refusing to run with broader permissions."
+            ));
+        }
+    }
+    Ok(())
+}
+
 async fn recover_saved_turn(
     kageha: &KagehaClient,
     session_id: &str,
     turn_id: &str,
     text: &mut String,
     attachments: &mut Vec<Value>,
-) -> Option<Value> {
+) -> SavedTurnEvidence {
     let SavedTurnOutcome::Found(saved) = kageha.get_saved_turn(session_id, turn_id).await else {
-        return None;
+        return SavedTurnEvidence::default();
     };
     if text.is_empty() {
         if let Some(txt) = first_str(&saved, &["answer", "summary", "message", "response"]) {
@@ -110,7 +165,11 @@ async fn recover_saved_turn(
         }
     }
     collect_artifacts(attachments, &saved, &["files", "artifacts", "turn_artifacts"]);
-    saved.get("request_budget").filter(|v| v.is_object()).cloned()
+    SavedTurnEvidence {
+        budget: saved.get("request_budget").filter(|v| v.is_object()).cloned(),
+        unconfirmed_action: saved.get("unconfirmed_action").and_then(extract_evidence_note),
+        failure: saved.get("failure").and_then(extract_evidence_note),
+    }
 }
 
 fn persist_turn_usage_on_conn(
@@ -287,10 +346,7 @@ pub async fn run_durable_turn(
 
     let ctx = TurnCtx { db: &db, cfg: &cfg, tenant: &tenant, kageha: &kageha, thread: &thread };
     let autonomy = normalized_autonomy(&tenant.autonomy);
-    // Ensure Kageha's session permission profile matches tenant autonomy on turn 1.
-    if thread.last_turn_id.is_none() {
-        let _ = kageha.set_session_permissions(&thread.kageha_session_id, autonomy).await;
-    }
+    ensure_session_permissions(&ctx, Some(&lease), autonomy, thread.last_turn_id.is_none()).await?;
 
     let mut kageha_attachments: Vec<Value> = Vec::new();
     let mut inbound_warnings: Vec<String> = Vec::new();
@@ -752,9 +808,10 @@ async fn poll_with_budget(
     mut after: i64,
     max_secs: u64,
 ) -> Result<PollOutcome, String> {
-    let TurnCtx { tenant, kageha, thread, .. } = *ctx;
+    let TurnCtx { db, tenant, kageha, thread, .. } = *ctx;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(max_secs);
     let public_url = db::effective_public_url(tenant, &ctx.cfg.public_url);
+    let mut active_turn_id: Option<String> = turn_id.map(str::to_string);
     let mut final_text = String::new();
     let mut narrative_chunks: Vec<String> = Vec::new();
     let mut error_text: Option<String> = None;
@@ -765,9 +822,49 @@ async fn poll_with_budget(
     let mut models: Vec<String> = Vec::new();
 
     while tokio::time::Instant::now() < deadline {
-        let page = kageha.poll_events(&thread.kageha_session_id, turn_id, after, 100).await?;
+        let cur_tid = active_turn_id.as_deref();
+        let page = kageha.poll_events(&thread.kageha_session_id, cur_tid, after, 100).await?;
         if let Some(next_after) = page["next_after"].as_i64() {
             after = after.max(next_after);
+        }
+
+        // Authoritative Kageha `turn.input_wait` projection (`webui/mod.rs:161-183,436-439`):
+        // - `{"state":"continued","turn_id":"..."}` -> follow successor turn under same request.
+        // - `{"state":"waiting"}` -> parked on owner input even if Kageha emitted a `done` event.
+        // - `{"state":"cancelled"}` / `{"state":"blocked","reason":"..."}` -> terminal status override.
+        let mut input_wait_terminal: Option<&'static str> = None;
+        if let Some(wait) = page["turn"].get("input_wait").filter(|v| v.is_object()) {
+            match wait["state"].as_str().unwrap_or("") {
+                "continued" => {
+                    if let Some(next_tid) = first_str(wait, &["turn_id", "continued_turn_id"])
+                        .filter(|s| active_turn_id.as_deref() != Some(*s))
+                    {
+                        active_turn_id = Some(next_tid.to_string());
+                        saw_done_event = false;
+                        if let Ok(conn) = db.lock() {
+                            let now = db::now_ms();
+                            if let Some(l) = lease {
+                                let _ = conn.execute(
+                                    "UPDATE inbound_requests SET turn_id=?1, updated_at=?2 WHERE id=?3 AND lease_generation=?4",
+                                    params![next_tid, now, l.request_id, l.lease_generation],
+                                );
+                            }
+                            let _ = db::update_thread_state(&conn, &thread.id, "working", None, Some(next_tid));
+                        }
+                        continue;
+                    }
+                }
+                "cancelled" => input_wait_terminal = Some("cancelled"),
+                "blocked" => {
+                    input_wait_terminal = Some("blocked");
+                    if error_text.is_none() {
+                        if let Some(reason) = first_str(wait, &["reason", "message"]) {
+                            error_text = Some(reason.to_string());
+                        }
+                    }
+                }
+                _ => {}
+            }
         }
 
         if let Some(events) = page["events"].as_array() {
@@ -803,9 +900,9 @@ async fn poll_with_budget(
                         let q = first_str(payload, &["question", "prompt", "content"])
                             .or_else(|| first_str(ev, &["question"]))
                             .unwrap_or("Quick question before I keep going:");
-                        let body = format_question_body(q, "", payload, &public_url, &thread.kageha_session_id, turn_id);
+                        let body = format_question_body(q, "", payload, &public_url, &thread.kageha_session_id, active_turn_id.as_deref());
                         return emit_waiting(ctx, lease, WaitingSpec {
-                            turn_id, after, kind: "question", id: qid, detail: q, expires_at: None,
+                            turn_id: active_turn_id.as_deref(), after, kind: "question", id: qid, detail: q, expires_at: None,
                             category: MessageCategory::Question, dedupe: &format!("q:{}:{qid}", tenant.id), body: &body,
                         }).map(PollOutcome::Settled);
                     }
@@ -818,6 +915,45 @@ async fn poll_with_budget(
                     _ => {}
                 }
             }
+        }
+
+        // Authoritative parked `input_wait` takes precedence over `done` and `live_turn_running`:
+        // Kageha emits `done` with `task_completion_status="waiting_input"` and projects
+        // `turn.input_wait = {"state":"waiting"}` without repeating question_id/prompt.
+        if let Some(wait) = page["turn"].get("input_wait").filter(|v| v.is_object() && v["state"].as_str() == Some("waiting")) {
+            let live_pending = page["live"].get("pending_approval").filter(|v| v.is_object());
+            let (stored_qid, stored_prompt) = db
+                .lock()
+                .ok()
+                .and_then(|conn| {
+                    let rid_filter = lease.map(|l| l.request_id.as_str()).unwrap_or("");
+                    let tid_filter = active_turn_id.as_deref().unwrap_or("");
+                    conn.query_row::<(String, String), _, _>(
+                        "SELECT decision_id, detail FROM pending_decisions
+                         WHERE tenant_id=?1 AND thread_id=?2 AND kind='question' AND status='pending'
+                           AND ((?3 != '' AND request_id=?3) OR (?4 != '' AND turn_id=?4))
+                         ORDER BY updated_at DESC LIMIT 1",
+                        params![tenant.id, thread.id, rid_filter, tid_filter],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .ok()
+                })
+                .map(|(id, d)| (Some(id), (!d.is_empty()).then_some(d)))
+                .unwrap_or((None, None));
+            let wait_id = first_str(wait, &["question_id", "id"])
+                .or_else(|| live_pending.and_then(|p| first_str(p, &["question_id", "approval_id", "id"])))
+                .or(stored_qid.as_deref())
+                .unwrap_or("pending");
+            let q = first_str(wait, &["question", "prompt"])
+                .or_else(|| live_pending.and_then(|p| first_str(p, &["question", "detail"])))
+                .or(stored_prompt.as_deref())
+                .or_else(|| (!final_text.trim().is_empty()).then_some(final_text.as_str()))
+                .unwrap_or("Quick question before I keep going:");
+            let body = format_question_body(q, "", live_pending.unwrap_or(wait), &public_url, &thread.kageha_session_id, active_turn_id.as_deref());
+            return emit_waiting(ctx, lease, WaitingSpec {
+                turn_id: active_turn_id.as_deref(), after, kind: "question", id: wait_id, detail: q, expires_at: None,
+                category: MessageCategory::Question, dedupe: &format!("wait:{}:{}:{wait_id}", tenant.id, thread.id), body: &body,
+            }).map(PollOutcome::Settled);
         }
 
         // Inspect live decisions ONLY when the turn has not emitted `done` and is still running.
@@ -834,18 +970,18 @@ async fn poll_with_budget(
                         .filter(|v| !v.is_empty())
                         .map(|v| format!("\nOptions: {}", v.join(" · ")))
                         .unwrap_or_default();
-                    let body = format_question_body(q, &opts, pending, &public_url, &thread.kageha_session_id, turn_id);
+                    let body = format_question_body(q, &opts, pending, &public_url, &thread.kageha_session_id, active_turn_id.as_deref());
                     return emit_waiting(ctx, lease, WaitingSpec {
-                        turn_id, after, kind: "question", id: aid, detail: q,
+                        turn_id: active_turn_id.as_deref(), after, kind: "question", id: aid, detail: q,
                         expires_at: pending["expires_at"].as_i64(), category: MessageCategory::Question,
                         dedupe: &format!("q:{}:{aid}", tenant.id), body: &body,
                     }).map(PollOutcome::Settled);
                 }
                 let detail = first_str(pending, &["detail", "action"]).unwrap_or("This step needs your OK before I go ahead");
-                let link = desk_link(&public_url, &thread.kageha_session_id, turn_id, "approval", None);
+                let link = desk_link(&public_url, &thread.kageha_session_id, active_turn_id.as_deref(), "approval", None);
                 let body = format!("Approval needed: {detail}\nReply \"approve\" or \"deny\" (ID: {aid}), or review in Personal Desk: {link}");
                 return emit_waiting(ctx, lease, WaitingSpec {
-                    turn_id, after, kind: "approval", id: aid, detail,
+                    turn_id: active_turn_id.as_deref(), after, kind: "approval", id: aid, detail,
                     expires_at: pending["expires_at"].as_i64(), category: MessageCategory::Approval,
                     dedupe: &format!("approval:{}:{aid}", tenant.id), body: &body,
                 }).map(PollOutcome::Settled);
@@ -857,19 +993,8 @@ async fn poll_with_budget(
                 let link = auth::handoff_url(&public_url, &ctx.cfg.auth_secret, &tenant.id, &thread.kageha_session_id, &thread.id);
                 let body = format!("Quick browser step needed: {reason}\nOpen live browser: {link}");
                 return emit_waiting(ctx, lease, WaitingSpec {
-                    turn_id, after, kind: "browser_handoff", id: handoff_id, detail: reason, expires_at: None,
+                    turn_id: active_turn_id.as_deref(), after, kind: "browser_handoff", id: handoff_id, detail: reason, expires_at: None,
                     category: MessageCategory::Question, dedupe: &format!("handoff:{}:{}:{handoff_id}", tenant.id, thread.id), body: &body,
-                }).map(PollOutcome::Settled);
-            }
-
-            // Only trigger input_wait when Kageha explicitly reports state == "waiting".
-            if let Some(wait) = page["turn"].get("input_wait").filter(|v| v.is_object() && v["state"].as_str() == Some("waiting")) {
-                let wait_id = first_str(wait, &["question_id", "id"]).unwrap_or("pending");
-                let q = first_str(wait, &["question", "prompt"]).unwrap_or("Quick question before I keep going:");
-                let body = format_question_body(q, "", wait, &public_url, &thread.kageha_session_id, turn_id);
-                return emit_waiting(ctx, lease, WaitingSpec {
-                    turn_id, after, kind: "question", id: wait_id, detail: q, expires_at: None,
-                    category: MessageCategory::Question, dedupe: &format!("wait:{}:{}:{wait_id}", tenant.id, thread.id), body: &body,
                 }).map(PollOutcome::Settled);
             }
         }
@@ -891,19 +1016,34 @@ async fn poll_with_budget(
                     final_text = ans.to_string();
                 }
             }
-            if (final_text.is_empty() || attachments.is_empty() || latest_budget.is_none()) && turn_id.is_some() {
-                if let Some(tid) = turn_id {
-                    let saved_b = recover_saved_turn(kageha, &thread.kageha_session_id, tid, &mut final_text, &mut attachments).await;
-                    if latest_budget.is_none() { latest_budget = saved_b; }
-                }
+            let saved_ev = if let Some(tid) = active_turn_id.as_deref() {
+                recover_saved_turn(kageha, &thread.kageha_session_id, tid, &mut final_text, &mut attachments).await
+            } else {
+                SavedTurnEvidence::default()
+            };
+            if latest_budget.is_none() {
+                latest_budget = saved_ev.budget;
+            }
+            if error_text.is_none() {
+                error_text = saved_ev.failure;
             }
 
-            let result_status = classify_terminal_status(
-                native_status,
-                status,
-                error_text.is_some(),
-                !final_text.trim().is_empty() || !attachments.is_empty(),
-            );
+            let mut result_status = input_wait_terminal.unwrap_or_else(|| {
+                classify_terminal_status(
+                    native_status,
+                    status,
+                    error_text.is_some(),
+                    !final_text.trim().is_empty() || !attachments.is_empty(),
+                )
+            });
+            if let Some(unconf) = saved_ev.unconfirmed_action.as_deref() {
+                if result_status == "verified" {
+                    result_status = "unconfirmed";
+                }
+                if !final_text.trim().is_empty() && !final_text.to_ascii_lowercase().contains("unconfirmed") {
+                    final_text.push_str(&format!("\n\nNote (unconfirmed external action): {unconf}"));
+                }
+            }
             if final_text.trim().is_empty() {
                 final_text = error_text.clone().unwrap_or_else(|| honest_empty_result_message(result_status).to_string());
             }
@@ -912,7 +1052,7 @@ async fn poll_with_budget(
                 final_text.push_str(&format!("\n\nOpen live browser: {link}"));
             }
             return finish_turn_with_usage(
-                ctx, lease, after, result_status, &final_text, &attachments, turn_id, latest_budget.as_ref(), &models,
+                ctx, lease, after, result_status, &final_text, &attachments, active_turn_id.as_deref(), latest_budget.as_ref(), &models,
             )
             .await
             .map(PollOutcome::Settled);
@@ -921,7 +1061,7 @@ async fn poll_with_budget(
         tokio::time::sleep(Duration::from_millis(POLL_INTERVAL_MS)).await;
     }
 
-    persist_turn_usage(ctx, lease, turn_id, latest_budget.as_ref(), &models);
+    persist_turn_usage(ctx, lease, active_turn_id.as_deref(), latest_budget.as_ref(), &models);
     Ok(PollOutcome::TimedOut(after))
 }
 
@@ -1040,10 +1180,11 @@ fn ext_for_mime(mime: &str) -> &'static str {
 }
 
 /// Downloads Kageha-generated session artifacts over HTTP, persists them into Yori's tenant-scoped
-/// `media_blobs` Files Shelf, and returns channel-ready media items with signed public URLs.
-async fn stage_turn_artifacts(ctx: &TurnCtx<'_>, raw_media: &[Value]) -> Vec<Value> {
+/// `media_blobs` Files Shelf, and returns `(staged_items, failed_artifact_names)` so missing parts
+/// are reported honestly instead of silently omitted.
+async fn stage_turn_artifacts(ctx: &TurnCtx<'_>, raw_media: &[Value]) -> (Vec<Value>, Vec<String>) {
     if raw_media.is_empty() {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
     let TurnCtx { db, cfg, tenant, kageha, thread } = *ctx;
     let public_url = db::effective_public_url(tenant, &cfg.public_url);
@@ -1061,6 +1202,7 @@ async fn stage_turn_artifacts(ctx: &TurnCtx<'_>, raw_media: &[Value]) -> Vec<Val
     });
 
     let mut staged = Vec::new();
+    let mut missing = Vec::new();
     let mut seen_hashes = std::collections::HashSet::<(String, String)>::new();
     for item in ordered.into_iter().take(MAX_OUTBOUND_ARTIFACTS) {
         if item["url"].as_str().is_some_and(is_http_url) {
@@ -1068,13 +1210,19 @@ async fn stage_turn_artifacts(ctx: &TurnCtx<'_>, raw_media: &[Value]) -> Vec<Val
             continue;
         }
         let Some(kpath) = item["path"].as_str().filter(|s| !s.is_empty()) else { continue };
-        let Ok((bytes, mime)) = kageha.download_session_file(&thread.kageha_session_id, kpath).await else { continue };
-        if bytes.is_empty() { continue; }
         let filename = item["name"]
             .as_str()
             .filter(|s| !s.is_empty())
             .map(sanitize_filename)
             .unwrap_or_else(|| clean_artifact_filename(kpath));
+        let Ok((bytes, mime)) = kageha.download_session_file(&thread.kageha_session_id, kpath).await else {
+            missing.push(filename);
+            continue;
+        };
+        if bytes.is_empty() {
+            missing.push(filename);
+            continue;
+        }
         use sha2::{Digest, Sha256};
         if !seen_hashes.insert((filename.to_ascii_lowercase(), hex::encode(Sha256::digest(&bytes)))) {
             continue;
@@ -1082,7 +1230,10 @@ async fn stage_turn_artifacts(ctx: &TurnCtx<'_>, raw_media: &[Value]) -> Vec<Val
         let mime = infer_mime_for_filename(&filename, &mime);
         let token = format!("fil_{}", auth::random_token(16));
         let disk_path = media_dir.join(&token);
-        if tokio::fs::write(&disk_path, &bytes).await.is_err() { continue; }
+        if tokio::fs::write(&disk_path, &bytes).await.is_err() {
+            missing.push(filename);
+            continue;
+        }
         let size_bytes = bytes.len() as i64;
         if let Ok(conn) = db.lock() {
             let _ = conn.execute(
@@ -1102,7 +1253,7 @@ async fn stage_turn_artifacts(ctx: &TurnCtx<'_>, raw_media: &[Value]) -> Vec<Val
             "size_bytes": size_bytes,
         }));
     }
-    staged
+    (staged, missing)
 }
 
 fn map_terminal_status(raw: &str, has_error: bool, has_evidence: bool) -> Option<&'static str> {
@@ -1310,7 +1461,12 @@ async fn finish_turn_with_usage(
     for linked_path in extract_linked_session_paths(answer) {
         push_unique_artifact(&mut combined_raw, &linked_path, &Value::Null);
     }
-    let staged_media = stage_turn_artifacts(ctx, &combined_raw).await;
+    let (staged_media, missing_artifacts) = stage_turn_artifacts(ctx, &combined_raw).await;
+    let effective_status = if !missing_artifacts.is_empty() && result_status == "verified" {
+        "partial"
+    } else {
+        result_status
+    };
     let mut channel_media = Vec::new();
     let mut skipped_names = Vec::new();
     for m in &staged_media {
@@ -1334,6 +1490,13 @@ async fn finish_turn_with_usage(
         });
 
     let mut reply_text = answer.to_string();
+    if !missing_artifacts.is_empty() {
+        reply_text.push_str(&format!(
+            "\n\nNote: could not attach {} ({} file(s) failed to stage from Kageha — check Personal Desk or ask me to resend).",
+            missing_artifacts.join(", "),
+            missing_artifacts.len()
+        ));
+    }
     let outbound_media: Vec<Value> = if reply_channel_id == "linq"
         && !channel_media.is_empty()
         && !public_url.starts_with("https://")
@@ -1357,7 +1520,7 @@ async fn finish_turn_with_usage(
     let mut conn = lock_db(db)?;
     let tx = conn.transaction().map_err(|e| e.to_string())?;
     let now = db::now_ms();
-    let final_admission_state = match result_status {
+    let final_admission_state = match effective_status {
         "cancelled" => "cancelled",
         "interrupted" => "interrupted",
         _ => "finished",
@@ -1371,7 +1534,7 @@ async fn finish_turn_with_usage(
                      last_event_seq=MAX(last_event_seq, ?4),
                      lease_owner=NULL, lease_expires_at=0, updated_at=?5
                  WHERE id=?6 AND lease_generation=?7",
-                params![final_admission_state, result_status, clean_text, after, now, l.request_id, l.lease_generation],
+                params![final_admission_state, effective_status, clean_text, after, now, l.request_id, l.lease_generation],
             )
             .map_err(|e| e.to_string())?;
         if updated == 0 {
@@ -1468,31 +1631,35 @@ pub fn spawn_recovery_loop(db: Db, cfg: Arc<Config>, queues: Arc<crate::router::
     });
 }
 
-pub async fn reconcile_request_by_id(
-    db: &Db,
-    cfg: &Config,
-    request_id: &str,
-) -> Result<Option<String>, String> {
-    let queues = Arc::new(crate::router::ChannelQueues::default());
-    reconcile_request_by_id_with_queues(db, cfg, &queues, request_id).await
+pub fn reconcile_request_by_id<'a>(
+    db: &'a Db,
+    cfg: &'a Config,
+    request_id: &'a str,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Option<String>, String>> + Send + 'a>> {
+    Box::pin(async move {
+        let queues = Arc::new(crate::router::ChannelQueues::default());
+        reconcile_request_by_id_with_queues(db, cfg, &queues, request_id).await
+    })
 }
 
-pub async fn reconcile_request_by_id_with_queues(
-    db: &Db,
-    cfg: &Config,
-    queues: &Arc<crate::router::ChannelQueues>,
-    request_id: &str,
-) -> Result<Option<String>, String> {
-    let claimed = db::claim_inbound_request_lease(
-        &*lock_db(db)?,
-        request_id,
-        "reconcile-inline",
-        RECOVERY_LEASE_TTL_MS,
-        db::now_ms(),
-    )
-    .map_err(|e| e.to_string())?;
-    let Some(req) = claimed else { return Ok(None) };
-    reconcile_leased_request(db, cfg, queues, req).await
+pub fn reconcile_request_by_id_with_queues<'a>(
+    db: &'a Db,
+    cfg: &'a Config,
+    queues: &'a Arc<crate::router::ChannelQueues>,
+    request_id: &'a str,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Option<String>, String>> + Send + 'a>> {
+    Box::pin(async move {
+        let claimed = db::claim_inbound_request_lease(
+            &*lock_db(db)?,
+            request_id,
+            "reconcile-inline",
+            RECOVERY_LEASE_TTL_MS,
+            db::now_ms(),
+        )
+        .map_err(|e| e.to_string())?;
+        let Some(req) = claimed else { return Ok(None) };
+        reconcile_leased_request(db, cfg, queues, req).await
+    })
 }
 
 async fn reconcile_leased_request(
@@ -1505,6 +1672,10 @@ async fn reconcile_leased_request(
     let Some(tenant) = db::get_tenant(&*lock_db(db)?, &req.tenant_id).map_err(|e| e.to_string())? else {
         return Ok(None);
     };
+    if tenant.status != "active" {
+        release_lease_after(db, &req.id, req.lease_generation, 30_000);
+        return Ok(None);
+    }
     let kageha = KagehaClient::new(&tenant.kageha_url, &tenant.kageha_token);
 
     // Case 1: crashed right after durable intake before thread/session assignment
@@ -1566,26 +1737,40 @@ async fn reconcile_leased_request(
                 let saw_done_event = page["events"]
                     .as_array()
                     .is_some_and(|evs| evs.iter().any(|ev| event_kind(ev) == "done"));
+                // Authoritative `turn.input_wait` in Kageha has `{"state":"waiting"}` without an ID
+                // even after emitting a `done` event, so it keeps a waiting question parked cleanly.
+                let input_wait = page["turn"].get("input_wait").filter(|v| v.is_object());
+                let parked_input_wait = input_wait.is_some_and(|v| {
+                    v["state"].as_str() == Some("waiting")
+                        && (id_matches(v, &["question_id", "id"], Some("pending"))
+                            || (first_str(v, &["question_id", "id"]).is_none()
+                                && req.waiting_for.as_deref().is_some_and(|wf| wf.starts_with("question:"))))
+                });
                 let live = &page["live"];
-                let still_waiting = is_live_running(&page, true)
-                    && !saw_done_event
-                    && (live.get("pending_approval")
-                        .is_some_and(|v| v.is_object() && id_matches(v, &["approval_id", "id"], None))
-                        || live.get("browser_handoffs").and_then(|v| v.as_array())
-                            .is_some_and(|arr| arr.iter().any(|h| id_matches(h, &["id", "handoff_id"], Some("active"))))
-                        || page["turn"].get("input_wait")
-                            .is_some_and(|v| v.is_object() && v["state"].as_str() == Some("waiting") && id_matches(v, &["question_id", "id"], Some("pending"))));
+                let still_waiting = parked_input_wait
+                    || (is_live_running(&page, true)
+                        && !saw_done_event
+                        && (live.get("pending_approval")
+                            .is_some_and(|v| v.is_object() && id_matches(v, &["approval_id", "id"], None))
+                            || live.get("browser_handoffs").and_then(|v| v.as_array())
+                                .is_some_and(|arr| arr.iter().any(|h| id_matches(h, &["id", "handoff_id"], Some("active"))))));
                 if still_waiting {
                     release_lease_after(db, &req.id, req.lease_generation, 10_000);
                     return Ok(None);
                 }
+                let continued_tid = input_wait
+                    .filter(|v| v["state"].as_str() == Some("continued"))
+                    .and_then(|v| first_str(v, &["turn_id", "continued_turn_id"]))
+                    .map(str::to_string);
                 if let Ok(conn) = db.lock() {
                     let now = db::now_ms();
                     let changed = conn
                         .execute(
-                            "UPDATE inbound_requests SET admission_state='accepted', waiting_for=NULL, waiting_id=NULL, updated_at=?1
+                            "UPDATE inbound_requests
+                             SET admission_state='accepted', waiting_for=NULL, waiting_id=NULL,
+                                 turn_id=COALESCE(?4, turn_id), updated_at=?1
                              WHERE id=?2 AND lease_generation=?3",
-                            params![now, req.id, req.lease_generation],
+                            params![now, req.id, req.lease_generation, continued_tid.as_deref()],
                         )
                         .unwrap_or(0);
                     if changed == 0 {
@@ -1598,9 +1783,19 @@ async fn reconcile_leased_request(
                             params![now, tenant.id, thread.id, wid],
                         );
                     }
-                    let _ = db::update_thread_state(&conn, &thread.id, "working", None, req.turn_id.as_deref());
+                    let _ = db::update_thread_state(
+                        &conn,
+                        &thread.id,
+                        "working",
+                        None,
+                        continued_tid.as_deref().or(req.turn_id.as_deref()),
+                    );
                 }
-                return poll_recovery_slice(&ctx, &req, &lease).await;
+                let mut next_req = req.clone();
+                if continued_tid.is_some() {
+                    next_req.turn_id = continued_tid;
+                }
+                return poll_recovery_slice(&ctx, &next_req, &lease).await;
             }
             Err(_) => {
                 release_lease_after(db, &req.id, req.lease_generation, 10_000);
@@ -1639,7 +1834,16 @@ async fn reconcile_leased_request(
                         release_lease_after(db, &req.id, req.lease_generation, 2_000);
                         return Ok(None);
                     }
+                    "rejected" => {
+                        let reason = first_str(receipt, &["message", "error"]).unwrap_or("Request was rejected by Kageha");
+                        update_request_admission(db, &lease, Some("rejected"), Some("rejected"), Some(reason), None);
+                        return Ok(None);
+                    }
                     "accepted" | "finished" if !(state == "finished" && turn_id.is_none() && result_status == "interrupted") => {
+                        if turn_id.is_none() {
+                            release_lease_after(db, &req.id, req.lease_generation, backoff);
+                            return Ok(None);
+                        }
                         mark_request_accepted(db, &lease, turn_id.as_deref(), None);
                     }
                     "interrupted" => {
@@ -1661,7 +1865,11 @@ async fn reconcile_leased_request(
                         update_request_admission(db, &lease, Some("rejected"), Some("rejected"), Some(reason), None);
                         return Ok(None);
                     }
-                    _ => {}
+                    _ => {
+                        // Never poll unfiltered session events on an unknown receipt shape.
+                        release_lease_after(db, &req.id, req.lease_generation, backoff);
+                        return Ok(None);
+                    }
                 }
                 let mut updated_req = req.clone();
                 updated_req.turn_id = turn_id;
@@ -1704,7 +1912,9 @@ async fn submit_or_reconcile_payload(
     lease: &RequestLease,
     payload: &Value,
 ) -> Result<Option<String>, String> {
-    let TurnCtx { db, kageha, .. } = *ctx;
+    let TurnCtx { db, tenant, kageha, .. } = *ctx;
+    let autonomy = normalized_autonomy(&tenant.autonomy);
+    ensure_session_permissions(ctx, Some(lease), autonomy, false).await?;
     {
         let conn = lock_db(db)?;
         let changed = conn
@@ -1753,7 +1963,9 @@ async fn poll_recovery_slice(
     lease: &RequestLease,
 ) -> Result<Option<String>, String> {
     let TurnCtx { db, thread, .. } = *ctx;
-    let start_seq = req.last_event_seq.max(thread.last_event_seq);
+    // Use this request's own event cursor so a concurrent newer request in the same thread
+    // never advances past unconsumed events belonging to this request.
+    let start_seq = req.last_event_seq;
     match poll_with_budget(ctx, Some(lease), req.turn_id.as_deref(), start_seq, RECOVERY_SLICE_SECS).await {
         Ok(PollOutcome::Settled(reply)) => Ok(Some(reply)),
         Ok(PollOutcome::TimedOut(last_seq)) => {
@@ -2233,5 +2445,469 @@ mod tests {
             .query_row("SELECT usage_json FROM inbound_requests WHERE id='req_unsynced'", [], |r| r.get(0))
             .unwrap();
         assert!(usage.as_deref().is_some_and(|u| u.contains("1200")));
+    }
+
+    #[tokio::test]
+    async fn p0_rejected_admission_never_polls_unrelated_session_events() {
+        use axum::{routing::get, Json, Router};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let events_hits = Arc::new(AtomicUsize::new(0));
+        let hits_c = events_hits.clone();
+        let mock = Router::new()
+            .route(
+                "/api/sessions/{sid}/requests/{rid}",
+                get(|| async {
+                    Json(json!({
+                        "receipt": {
+                            "state": "rejected",
+                            "turn_id": "",
+                            "result_status": "error",
+                            "message": "policy rejected"
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/api/sessions/{sid}/events",
+                get(move || {
+                    let h = hits_c.clone();
+                    async move {
+                        h.fetch_add(1, Ordering::SeqCst);
+                        Json(json!({
+                            "events": [{"sequence": 1, "kind": "done", "payload": {"message": "Unrelated older turn"}}],
+                            "next_after": 1,
+                            "has_more": false,
+                            "turn": {"running": false, "native_status": "done"}
+                        }))
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = db::open(&dir.path().join("yori.sqlite")).unwrap();
+        let cfg = Config::from_env();
+        {
+            let conn = db.lock().unwrap();
+            db::ensure_default_tenant(&conn, &format!("http://{addr}"), "tok", "UTC", 22, 8).unwrap();
+            let t = db::create_thread(&conn, "default", "telegram", "peer-r", "sess_r", "Rej").unwrap();
+            let now = db::now_ms();
+            conn.execute(
+                "INSERT INTO inbound_requests(
+                    id, tenant_id, channel_id, provider_account, peer_id, client_request_id,
+                    thread_id, kageha_session_id, raw_text, admission_state, next_check_at,
+                    received_at, created_at, updated_at
+                 ) VALUES ('req_rej', 'default', 'telegram', '', 'peer-r', 'cr-rej', ?1, 'sess_r', 'run', 'uncertain', 0, ?2, ?2, ?2)",
+                params![t.id, now],
+            ).unwrap();
+        }
+        let outcome = reconcile_request_by_id(&db, &cfg, "req_rej").await.unwrap();
+        assert!(outcome.is_none());
+        assert_eq!(events_hits.load(Ordering::SeqCst), 0, "rejected receipt must never poll session events");
+        let conn = db.lock().unwrap();
+        let (adm, res): (String, Option<String>) = conn
+            .query_row("SELECT admission_state, result_status FROM inbound_requests WHERE id='req_rej'", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        assert_eq!(adm, "rejected");
+        assert_eq!(res.as_deref(), Some("rejected"));
+        let outbox_cnt: i64 = conn.query_row("SELECT COUNT(*) FROM outbox", [], |r| r.get(0)).unwrap();
+        assert_eq!(outbox_cnt, 0);
+    }
+
+    #[tokio::test]
+    async fn p0_parked_input_wait_stays_waiting_and_follows_continuation_turn() {
+        use axum::{extract::{Query, State}, routing::get, Json, Router};
+        use std::collections::HashMap;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // Reproduce Kageha's exact `webui/mod.rs:161-183,436-439` projection:
+        // - Parked waiting: `done` event emitted + `native_status: "unverified"` + `input_wait: {"state":"waiting"}` (no id/prompt inside `input_wait`)
+        // - Continued: `native_status: "unverified"` + `input_wait: {"state":"continued","turn_id":"turn_cont_2"}`
+        let answered = Arc::new(AtomicBool::new(false));
+        let mock = Router::new()
+            .route(
+                "/api/sessions/{sid}/events",
+                get(|State(ans): State<Arc<AtomicBool>>, Query(q): Query<HashMap<String, String>>| async move {
+                    let tid = q.get("turn_id").map(String::as_str).unwrap_or("");
+                    if !ans.load(Ordering::SeqCst) {
+                        Json(json!({
+                            "events": [{"sequence": 3, "kind": "done", "payload": {"message": "Which date works?"}}],
+                            "next_after": 3,
+                            "has_more": false,
+                            "turn": {
+                                "running": false,
+                                "native_status": "unverified",
+                                "input_wait": { "state": "waiting" }
+                            },
+                            "live": {}
+                        }))
+                    } else if tid == "turn_cont_2" {
+                        Json(json!({
+                            "events": [{"sequence": 8, "kind": "done", "payload": {"message": "Booked for Friday."}}],
+                            "next_after": 8,
+                            "has_more": false,
+                            "turn": {"running": false, "native_status": "done"},
+                            "live": {}
+                        }))
+                    } else {
+                        Json(json!({
+                            "events": [],
+                            "next_after": 4,
+                            "has_more": false,
+                            "turn": {
+                                "running": false,
+                                "native_status": "unverified",
+                                "input_wait": {
+                                    "state": "continued",
+                                    "turn_id": "turn_cont_2"
+                                }
+                            },
+                            "live": {}
+                        }))
+                    }
+                }),
+            )
+            .with_state(answered.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = db::open(&dir.path().join("yori.sqlite")).unwrap();
+        let cfg = Config::from_env();
+        let thread_id = {
+            let conn = db.lock().unwrap();
+            db::ensure_default_tenant(&conn, &format!("http://{addr}"), "tok", "UTC", 22, 8).unwrap();
+            let t = db::create_thread(&conn, "default", "telegram", "peer-p", "sess_p", "Parked").unwrap();
+            let now = db::now_ms();
+            // Seed existing pending question evidence so ID recovery pulls `q_parked_1` even when `input_wait` omits it.
+            let _ = db::upsert_pending_decision(&conn, "default", Some("req_park"), &t.id, "sess_p", Some("turn_p1"), "question", "q_parked_1", "Which date works?", None);
+            conn.execute(
+                "INSERT INTO inbound_requests(
+                    id, tenant_id, channel_id, provider_account, peer_id, client_request_id,
+                    thread_id, kageha_session_id, turn_id, raw_text, admission_state, last_event_seq,
+                    next_check_at, received_at, created_at, updated_at
+                 ) VALUES ('req_park', 'default', 'telegram', '', 'peer-p', 'cr-p', ?1, 'sess_p', 'turn_p1', 'book it', 'accepted', 0, 0, ?2, ?2, ?2)",
+                params![t.id, now],
+            ).unwrap();
+            t.id
+        };
+
+        // 1. Parked input_wait (even with a `done` event emitted!) transitions to waiting, NOT terminal.
+        let prompt = reconcile_request_by_id(&db, &cfg, "req_park").await.unwrap().unwrap();
+        assert!(prompt.contains("Which date works?"));
+        let (adm, wid): (String, Option<String>) = db
+            .lock()
+            .unwrap()
+            .query_row("SELECT admission_state, waiting_id FROM inbound_requests WHERE id='req_park'", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        assert_eq!(adm, "waiting");
+        assert_eq!(wid.as_deref(), Some("q_parked_1"));
+
+        // 2. While still parked (`input_wait: {"state":"waiting"}` without ID), recovery keeps it waiting.
+        assert!(reconcile_request_by_id(&db, &cfg, "req_park").await.unwrap().is_none());
+
+        // 3. Once answered and Kageha emits `input_wait: {"state":"continued","turn_id":"turn_cont_2"}`, recovery follows turn_cont_2.
+        answered.store(true, Ordering::SeqCst);
+        let woken = db::wake_waiting_inbound_request(&db.lock().unwrap(), "default", &thread_id, "question", Some("q_parked_1"), db::now_ms()).unwrap();
+        assert_eq!(woken.as_deref(), Some("req_park"));
+        let done_msg = reconcile_request_by_id(&db, &cfg, "req_park").await.unwrap().unwrap();
+        assert_eq!(done_msg, "Booked for Friday.");
+        let (final_adm, final_tid): (String, Option<String>) = db
+            .lock()
+            .unwrap()
+            .query_row("SELECT admission_state, turn_id FROM inbound_requests WHERE id='req_park'", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        assert_eq!(final_adm, "finished");
+        assert_eq!(final_tid.as_deref(), Some("turn_cont_2"));
+    }
+
+    #[tokio::test]
+    async fn p0_two_waiting_approvals_stale_duplicate_and_recovery_permission_downgrade() {
+        use axum::{http::StatusCode, routing::{get, post}, Json, Router};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let chat_hits = Arc::new(AtomicUsize::new(0));
+        let hits_c = chat_hits.clone();
+        let mock = Router::new()
+            .route("/api/permissions", post(|| async { (StatusCode::INTERNAL_SERVER_ERROR, "denied") }))
+            .route(
+                "/api/meta",
+                get(|| async { Json(json!({ "capabilities": { "request_lookup": true, "replay_protection": true } })) }),
+            )
+            .route(
+                "/api/sessions/{sid}/requests/{rid}",
+                get(|| async { (StatusCode::NOT_FOUND, Json(json!({ "code": "request_not_found", "session_exists": true, "session_erased": false }))) }),
+            )
+            .route(
+                "/api/chat/stream",
+                post(move || {
+                    let h = hits_c.clone();
+                    async move {
+                        h.fetch_add(1, Ordering::SeqCst);
+                        (StatusCode::OK, "{}")
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = db::open(&dir.path().join("yori.sqlite")).unwrap();
+        let cfg = Config::from_env();
+        let tid = {
+            let conn = db.lock().unwrap();
+            db::ensure_default_tenant(&conn, &format!("http://{addr}"), "tok", "UTC", 22, 8).unwrap();
+            let t = db::create_thread(&conn, "default", "telegram", "peer-2", "sess_2", "Two").unwrap();
+            let now = db::now_ms();
+            conn.execute(
+                "INSERT INTO inbound_requests(
+                    id, tenant_id, channel_id, provider_account, peer_id, client_request_id,
+                    thread_id, kageha_session_id, turn_id, raw_text, admission_state,
+                    waiting_for, waiting_id, lease_generation, next_check_at, received_at, created_at, updated_at
+                 ) VALUES
+                  ('req_ap1', 'default', 'telegram', '', 'peer-2', 'cr-ap1', ?1, 'sess_2', 't1', 'one', 'waiting', 'approval:appr_1', 'appr_1', 3, 0, ?2, ?2, ?2),
+                  ('req_ap2', 'default', 'telegram', '', 'peer-2', 'cr-ap2', ?1, 'sess_2', 't2', 'two', 'waiting', 'approval:appr_2', 'appr_2', 5, 0, ?2, ?2, ?2)",
+                params![t.id, now],
+            ).unwrap();
+            t.id
+        };
+
+        // 1. Stale/unknown decision ID wakes NEITHER waiting approval; ID-less wakeup is also rejected when ambiguous (2 candidates).
+        {
+            let conn = db.lock().unwrap();
+            assert!(db::wake_waiting_inbound_request(&conn, "default", &tid, "approval", Some("appr_stale"), db::now_ms()).unwrap().is_none());
+            assert!(db::wake_waiting_inbound_request(&conn, "default", &tid, "approval", None, db::now_ms()).unwrap().is_none());
+            // Exact ID wakes ONLY req_ap1 and increments its lease_generation (3 -> 4).
+            let woken = db::wake_waiting_inbound_request(&conn, "default", &tid, "approval", Some("appr_1"), db::now_ms()).unwrap();
+            assert_eq!(woken.as_deref(), Some("req_ap1"));
+            let (st1, gen1): (String, i64) = conn.query_row("SELECT admission_state, lease_generation FROM inbound_requests WHERE id='req_ap1'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+            let (st2, gen2): (String, i64) = conn.query_row("SELECT admission_state, lease_generation FROM inbound_requests WHERE id='req_ap2'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+            assert_eq!((st1.as_str(), gen1), ("accepted", 4));
+            assert_eq!((st2.as_str(), gen2), ("waiting", 5));
+        }
+
+        // 2. Recovery resubmission after permission downgrade (`full` -> `ask`) fails closed without calling /api/chat/stream.
+        {
+            let conn = db.lock().unwrap();
+            conn.execute("UPDATE tenants SET autonomy='ask' WHERE id='default'", []).unwrap();
+            let now = db::now_ms();
+            conn.execute(
+                "INSERT INTO inbound_requests(
+                    id, tenant_id, channel_id, provider_account, peer_id, client_request_id,
+                    thread_id, kageha_session_id, raw_text, payload_json, admission_state,
+                    next_check_at, received_at, created_at, updated_at
+                 ) VALUES ('req_rec_perm', 'default', 'telegram', '', 'peer-2', 'cr-rp', ?1, 'sess_2', 'retry', '{\"session_id\":\"sess_2\",\"message\":\"retry\"}', 'uncertain', 0, ?2, ?2, ?2)",
+                params![tid, now],
+            ).unwrap();
+        }
+        let err = reconcile_request_by_id(&db, &cfg, "req_rec_perm").await.unwrap_err();
+        assert!(err.contains("refusing to run with broader permissions"), "err={err}");
+        assert_eq!(chat_hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn p0_wake_waiting_request_is_scoped_and_preserves_per_request_cursor() {
+        use axum::{extract::{Query, State}, routing::get, Json, Router};
+        use std::collections::HashMap;
+        use std::sync::Mutex;
+
+        let seen_after: Arc<Mutex<Vec<i64>>> = Arc::new(Mutex::new(Vec::new()));
+        let mock = Router::new()
+            .route(
+                "/api/sessions/{sid}/events",
+                get(|State(log): State<Arc<Mutex<Vec<i64>>>>, Query(q): Query<HashMap<String, String>>| async move {
+                    let after: i64 = q.get("after").and_then(|s| s.parse().ok()).unwrap_or(-1);
+                    log.lock().unwrap().push(after);
+                    Json(json!({
+                        "events": [{"sequence": 6, "kind": "done", "payload": {"message": "Approval finished."}}],
+                        "next_after": 6,
+                        "has_more": false,
+                        "turn": {"running": false, "native_status": "done"}
+                    }))
+                }),
+            )
+            .with_state(seen_after.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = db::open(&dir.path().join("yori.sqlite")).unwrap();
+        let cfg = Config::from_env();
+        let tid = {
+            let conn = db.lock().unwrap();
+            db::ensure_default_tenant(&conn, &format!("http://{addr}"), "tok", "UTC", 22, 8).unwrap();
+            let t = db::create_thread(&conn, "default", "telegram", "peer-c", "sess_c", "Scoped").unwrap();
+            conn.execute("UPDATE threads SET last_event_seq=25 WHERE id=?1", params![t.id]).unwrap();
+            let now = db::now_ms();
+            conn.execute(
+                "INSERT INTO inbound_requests(
+                    id, tenant_id, channel_id, provider_account, peer_id, client_request_id,
+                    thread_id, kageha_session_id, turn_id, raw_text, admission_state,
+                    waiting_for, waiting_id, last_event_seq, next_check_at, received_at, created_at, updated_at
+                 ) VALUES
+                  ('req_a', 'default', 'telegram', '', 'peer-c', 'cr-a', ?1, 'sess_c', 't_a', 'a', 'waiting', 'approval:appr_1', 'appr_1', 5, 0, ?2, ?2, ?2),
+                  ('req_b', 'default', 'telegram', '', 'peer-c', 'cr-b', ?1, 'sess_c', 't_b', 'b', 'waiting', 'question:q_2', 'q_2', 20, 0, ?2, ?2, ?2)",
+                params![t.id, now],
+            ).unwrap();
+            t.id
+        };
+
+        let woken = db::wake_waiting_inbound_request(&db.lock().unwrap(), "default", &tid, "approval", Some("appr_1"), db::now_ms()).unwrap();
+        assert_eq!(woken.as_deref(), Some("req_a"));
+        // Unrelated req_b MUST remain waiting!
+        let state_b: String = db.lock().unwrap().query_row("SELECT admission_state FROM inbound_requests WHERE id='req_b'", [], |r| r.get(0)).unwrap();
+        assert_eq!(state_b, "waiting");
+
+        let reply = reconcile_request_by_id(&db, &cfg, "req_a").await.unwrap().unwrap();
+        assert_eq!(reply, "Approval finished.");
+        // Must poll from req_a's own cursor (5), NOT thread's higher cursor (25)!
+        assert_eq!(seen_after.lock().unwrap().first().copied(), Some(5));
+    }
+
+    #[tokio::test]
+    async fn p0_fail_closed_permissions_and_suspended_tenant_recovery_guard() {
+        use axum::{http::StatusCode, routing::{get, post}, Router};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let chat_hits = Arc::new(AtomicUsize::new(0));
+        let hits_c = chat_hits.clone();
+        let mock = Router::new()
+            .route("/api/permissions", post(|| async { (StatusCode::INTERNAL_SERVER_ERROR, "boom") }))
+            .route(
+                "/api/chat/stream",
+                post(move || {
+                    let h = hits_c.clone();
+                    async move {
+                        h.fetch_add(1, Ordering::SeqCst);
+                        (StatusCode::OK, "{}")
+                    }
+                }),
+            )
+            .route("/api/sessions/{sid}/events", get(|| async { (StatusCode::OK, "{}") }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = db::open(&dir.path().join("yori.sqlite")).unwrap();
+        let cfg = Arc::new(Config::from_env());
+        let (tenant, thread, req) = {
+            let conn = db.lock().unwrap();
+            db::ensure_default_tenant(&conn, &format!("http://{addr}"), "tok", "UTC", 22, 8).unwrap();
+            conn.execute("UPDATE tenants SET autonomy='ask' WHERE id='default'", []).unwrap();
+            let t = db::get_tenant(&conn, "default").unwrap().unwrap();
+            let thr = db::create_thread(&conn, "default", "desk", "owner", "sess_perm", "Perm").unwrap();
+            let now = db::now_ms();
+            conn.execute(
+                "INSERT INTO inbound_requests(
+                    id, tenant_id, channel_id, provider_account, peer_id, client_request_id,
+                    thread_id, kageha_session_id, raw_text, admission_state, next_check_at,
+                    received_at, created_at, updated_at
+                 ) VALUES ('req_perm', 'default', 'desk', '', 'owner', 'cr-perm', ?1, 'sess_perm', 'send email', 'received', 0, ?2, ?2, ?2)",
+                params![thr.id, now],
+            ).unwrap();
+            let r = db::get_inbound_request(&conn, "req_perm").unwrap().unwrap();
+            (t, thr, r)
+        };
+
+        let err = run_durable_turn(
+            db.clone(), cfg.clone(), tenant, KagehaClient::new(format!("http://{addr}"), "tok"),
+            thread, req, "send email".into(), vec![], None, None,
+        ).await.unwrap_err();
+        assert!(err.contains("refusing to run with broader permissions"), "got {err}");
+        assert_eq!(chat_hits.load(Ordering::SeqCst), 0, "must fail closed without submitting chat");
+
+        // Suspended tenant must never be claimed by due-recovery polling or reconciled.
+        {
+            let conn = db.lock().unwrap();
+            conn.execute("UPDATE tenants SET status='suspended' WHERE id='default'", []).unwrap();
+            conn.execute("UPDATE inbound_requests SET admission_state='accepted', next_check_at=0, lease_owner=NULL, lease_expires_at=0 WHERE id='req_perm'", []).unwrap();
+            let due = db::claim_due_inbound_requests(&conn, "worker", 10_000, 10, db::now_ms()).unwrap();
+            assert!(due.is_empty(), "suspended tenant requests must not be claimed");
+        }
+        assert!(reconcile_request_by_id(&db, &cfg, "req_perm").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn p0_saved_turn_unconfirmed_action_and_missing_artifact_honesty() {
+        use axum::{http::StatusCode, routing::get, Json, Router};
+
+        let mock = Router::new()
+            .route(
+                "/api/sessions/{sid}/events",
+                get(|| async {
+                    Json(json!({
+                        "events": [{
+                            "sequence": 4,
+                            "kind": "done",
+                            "payload": {
+                                "message": "Submitted form.",
+                                "turn_artifacts": [
+                                    {"path": "workspace/ok.png", "name": "ok.png"},
+                                    {"path": "workspace/missing.pdf", "name": "missing.pdf"}
+                                ]
+                            }
+                        }],
+                        "next_after": 4,
+                        "has_more": false,
+                        "turn": {"running": false, "native_status": "done"}
+                    }))
+                }),
+            )
+            .route(
+                "/api/sessions/{sid}/turns/{tid}",
+                get(|| async {
+                    Json(json!({
+                        "answer": "Submitted form.",
+                        "unconfirmed_action": "Employer confirmation page did not load"
+                    }))
+                }),
+            )
+            .route(
+                "/api/sessions/{sid}/files/workspace/ok.png",
+                get(|| async { (StatusCode::OK, [("content-type", "image/png")], b"PNGDATA".to_vec()) }),
+            )
+            .route(
+                "/api/sessions/{sid}/files/workspace/missing.pdf",
+                get(|| async { (StatusCode::NOT_FOUND, "not found") }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = db::open(&dir.path().join("yori.sqlite")).unwrap();
+        let mut cfg = Config::from_env();
+        cfg.data_dir = dir.path().to_path_buf();
+        {
+            let conn = db.lock().unwrap();
+            db::ensure_default_tenant(&conn, &format!("http://{addr}"), "tok", "UTC", 22, 8).unwrap();
+            let t = db::create_thread(&conn, "default", "desk", "owner", "sess_ev", "Ev").unwrap();
+            let now = db::now_ms();
+            conn.execute(
+                "INSERT INTO inbound_requests(
+                    id, tenant_id, channel_id, provider_account, peer_id, client_request_id,
+                    thread_id, kageha_session_id, turn_id, raw_text, admission_state,
+                    next_check_at, received_at, created_at, updated_at
+                 ) VALUES ('req_ev', 'default', 'desk', '', 'owner', 'cr-ev', ?1, 'sess_ev', 'turn_ev', 'apply', 'accepted', 0, ?2, ?2, ?2)",
+                params![t.id, now],
+            ).unwrap();
+        }
+
+        let reply = reconcile_request_by_id(&db, &cfg, "req_ev").await.unwrap().unwrap();
+        assert!(reply.contains("unconfirmed external action"), "reply={reply}");
+        assert!(reply.contains("missing.pdf"), "reply={reply}");
+        let res_status: String = db
+            .lock()
+            .unwrap()
+            .query_row("SELECT result_status FROM inbound_requests WHERE id='req_ev'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(res_status, "unconfirmed");
     }
 }

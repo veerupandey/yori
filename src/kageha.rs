@@ -465,7 +465,27 @@ impl KagehaClient {
         answer: Option<&str>,
         skip: bool,
     ) -> Result<Value, String> {
-        let payload = if skip { json!({ "skip": true }) } else { json!({ "answer": answer.unwrap_or("") }) };
+        self.answer_question_structured(session_id, question_id, answer, None, skip).await
+    }
+
+    pub async fn answer_question_structured(
+        &self,
+        session_id: &str,
+        question_id: &str,
+        answer: Option<&str>,
+        answers: Option<&Value>,
+        skip: bool,
+    ) -> Result<Value, String> {
+        let mut payload = if skip {
+            json!({ "skip": true })
+        } else {
+            json!({ "answer": answer.unwrap_or("") })
+        };
+        if !skip {
+            if let Some(structured) = answers.filter(|v| v.is_object()) {
+                payload["answers"] = structured.clone();
+            }
+        }
         self.send_json(reqwest::Method::POST, &format!("/api/sessions/{session_id}/questions/{question_id}"), Some(&payload), None, "answer_question")
             .await
     }

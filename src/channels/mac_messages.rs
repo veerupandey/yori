@@ -132,13 +132,15 @@ pub async fn run_mac_bridge(
     eprintln!("yori mac-bridge connected to {hub} (starting at Messages ROWID {last_rowid})");
 
     loop {
-        // 1. Poll Messages.app chat.db for new inbound messages
+        // 1. Poll Messages.app chat.db for new inbound messages; advance ROWID cursor ONLY after
+        // Hub acknowledges durable receipt so transient network errors never drop messages.
         for row in read_new_messages(&chat_db_path, last_rowid).unwrap_or_default() {
-            last_rowid = last_rowid.max(row.rowid);
+            let next_rowid = last_rowid.max(row.rowid);
             if allowed_handle.as_deref().is_some_and(|a| row.handle != a) || row.text.trim().is_empty() {
+                last_rowid = next_rowid;
                 continue;
             }
-            let _ = http
+            let sent_ok = match http
                 .post(format!("{hub}/api/hub/bridge/inbound"))
                 .bearer_auth(&bridge_token)
                 .json(&json!({
@@ -146,10 +148,26 @@ pub async fn run_mac_bridge(
                     "text": row.text,
                     "external_msg_id": row.guid,
                     "reply_to_external_id": row.reply_guid,
+                    "is_group": row.is_group,
                     "media": [],
                 }))
                 .send()
-                .await;
+                .await
+            {
+                Ok(resp) if resp.status().is_success() => true,
+                Ok(resp) => {
+                    eprintln!("yori mac-bridge inbound rejected (HTTP {}); holding ROWID cursor at {last_rowid}", resp.status());
+                    false
+                }
+                Err(err) => {
+                    eprintln!("yori mac-bridge inbound failed ({err}); holding ROWID cursor at {last_rowid}");
+                    false
+                }
+            };
+            if !sent_ok {
+                break;
+            }
+            last_rowid = next_rowid;
         }
 
         // 2. Pull due outbound messages from Yori and send via AppleScript
