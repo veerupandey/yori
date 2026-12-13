@@ -221,13 +221,15 @@ fn finish_inbound(
     summary: &str,
     now: i64,
 ) {
-    let _ = conn.execute(
+    if let Err(err) = conn.execute(
         "UPDATE inbound_requests
          SET tenant_id=COALESCE(?1, tenant_id), admission_state=?2, result_status=?3,
              result_summary=?4, lease_owner=NULL, lease_expires_at=0, updated_at=?5
          WHERE id=?6",
         rusqlite::params![tenant_id, admission_state, result_status, summary, now, req_id],
-    );
+    ) {
+        eprintln!("[yori] finish_inbound({req_id}) failed: {err}");
+    }
 }
 
 fn reject_inbound(conn: &rusqlite::Connection, req_id: &str, reply: &str, now: i64) -> String {
@@ -252,7 +254,7 @@ async fn open_new_thread(
         }
     }
     let conn = lock_db(db)?;
-    db::create_thread(
+    let thread = db::create_thread(
         &conn,
         &tenant.id,
         &msg.channel_id,
@@ -260,7 +262,9 @@ async fn open_new_thread(
         &session_id,
         title,
     )
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string())?;
+    let _ = db::touch_thread_owner(&conn, &tenant.id, &thread.id, msg.received_at);
+    Ok(thread)
 }
 
 pub async fn handle_durable_inbound(
@@ -306,7 +310,7 @@ async fn handle_durable_inbound_leased(
 ) -> Result<String, String> {
     // Hold the per-peer lock ONLY during fast control handling and thread routing,
     // then release it before Kageha polling so stop/pause/approve and unrelated tasks stay fast.
-    let (tenant, kageha, thread, prompt_text, answer_question_id) = {
+    let (tenant, kageha, thread, prompt_text, answer_question_id, active_link_id) = {
         let peer_lock = queues.lock_for(&msg.tenant_id, &msg.channel_id, &msg.peer_id);
         let _guard = peer_lock.lock().await;
 
@@ -439,15 +443,18 @@ async fn handle_durable_inbound_leased(
             if let Some(reply) = execute_control(&cctx, cmd).await? {
                 let dedupe = format!("ctrl:{}:{}", tenant.id, req.id);
                 let conn = lock_db(&db)?;
-                finish_inbound(&conn, &req.id, None, "finished", "verified", &reply, db::now_ms());
-                record_desk_exchange(&conn, &tenant, &msg, threads.first(), &reply);
+                let desk_thread = db::list_threads_for_tenant(&conn, &tenant.id, 1)
+                    .ok()
+                    .and_then(|mut v| v.pop());
+                finish_inbound(&conn, &req.id, Some(&tenant.id), "finished", "verified", &reply, db::now_ms());
+                record_desk_exchange(&conn, &tenant, &msg, desk_thread.as_ref().or_else(|| threads.first()), &reply);
                 enqueue_reply_with_conn(&conn, &cfg, &tenant, &msg, None, Some(&dedupe), &reply)?;
                 return Ok(reply);
             }
         }
 
         // 2. Choose thread: quoted reply -> active question -> warm burst or `/api/decide`
-        let (thread, raw_prompt_text) = match choose_thread(&db, &tenant, &kageha, &msg, &threads).await? {
+        let (mut thread, raw_prompt_text) = match choose_thread(&db, &tenant, &kageha, &msg, &threads).await? {
             RouteChoice::Existing(t) => (*t, msg.text.clone()),
             RouteChoice::New { title, message } => {
                 (open_new_thread(&db, &tenant, &kageha, &msg, &title).await?, message)
@@ -495,20 +502,43 @@ async fn handle_durable_inbound_leased(
                 )
                 .map_err(|e| e.to_string())?,
             };
+            let bind_now = db::now_ms();
             let _ = conn.execute(
                 "UPDATE inbound_requests
                  SET local_message_id=?1, thread_id=?2, kageha_session_id=?3,
                      admission_state='routing', updated_at=?4
                  WHERE id=?5",
-                rusqlite::params![local_msg_id, thread.id, thread.kageha_session_id, db::now_ms(), req.id],
+                rusqlite::params![local_msg_id, thread.id, thread.kageha_session_id, bind_now, req.id],
             );
+            // Only owner-originated inbound binding advances routing focus (`last_owner_at`).
+            let _ = db::touch_thread_owner(&conn, &tenant.id, &thread.id, msg.received_at.max(bind_now));
+            // Replace placeholder `"New topic"` title on first substantive non-OTP prompt so
+            // Desk and `/api/decide` distinguish recent threads cleanly.
+            let trimmed_prompt = raw_prompt_text.trim();
+            if thread.title == "New topic"
+                && thread.last_turn_id.is_none()
+                && !trimmed_prompt.is_empty()
+                && !turn_runner::is_otp_like(trimmed_prompt)
+            {
+                let next_title = summarize_title(trimmed_prompt);
+                if conn
+                    .execute(
+                        "UPDATE threads SET title=?1 WHERE tenant_id=?2 AND id=?3 AND title='New topic' AND last_turn_id IS NULL",
+                        rusqlite::params![next_title, tenant.id, thread.id],
+                    )
+                    .unwrap_or(0)
+                    > 0
+                {
+                    thread.title = next_title;
+                }
+            }
             if answer_question_id.is_none() && thread.state != "working" {
                 db::update_thread_state(&conn, &thread.id, "working", None, thread.last_turn_id.as_deref())
                     .map_err(|e| e.to_string())?;
             }
         }
 
-        (tenant, kageha, thread, prompt_text, answer_question_id)
+        (tenant, kageha, thread, prompt_text, answer_question_id, active_link_id)
     };
 
     // 2b. Answer pending `ask_human` question directly and resume polling; else dispatch durable turn.
@@ -561,6 +591,20 @@ async fn handle_durable_inbound_leased(
                     let woken = db::wake_waiting_inbound_request(&conn, &tenant.id, &thread.id, "question", Some(qid), now)
                         .ok()
                         .flatten();
+                    if let Some(ref orig_rid) = woken {
+                        // Deliver the resumed turn's final answer to the verified channel where the
+                        // owner just answered the question without mutating the intake dedupe key.
+                        let _ = db::set_inbound_reply_target(
+                            &conn,
+                            &tenant.id,
+                            orig_rid,
+                            &msg.channel_id,
+                            &msg.provider_account,
+                            &msg.peer_id,
+                            active_link_id.as_deref(),
+                            now,
+                        );
+                    }
                     let _ = db::update_thread_state(&conn, &thread.id, "working", None, thread.last_turn_id.as_deref());
                     woken
                 };
@@ -669,6 +713,7 @@ async fn execute_control(ctx: &ControlCtx<'_>, cmd: ControlCommand) -> Result<Op
                 let conn = lock_db(db)?;
                 db::update_thread_state(&conn, &t.id, "active", None, None)
                     .map_err(|e| e.to_string())?;
+                let _ = db::touch_thread_owner(&conn, &tenant.id, &t.id, msg.received_at.max(db::now_ms()));
             }
             Ok(Some(format!("Resumed \"{}\". Send your next instruction or ask me to pick up where we left off.", display_title(t))))
         }
@@ -1072,7 +1117,8 @@ async fn handle_approval_control(
             target_thread.last_turn_id.as_deref(),
         )
         .map_err(|e| e.to_string())?;
-        if let Some(ref rid) = request_id {
+        let _ = db::touch_thread_owner(&conn, &tenant.id, &target_thread.id, msg.received_at.max(db::now_ms()));
+        let woken = if let Some(ref rid) = request_id {
             let now = db::now_ms();
             let exact_wf = format!("approval:{approval_id}");
             let changed = conn.execute(
@@ -1089,7 +1135,20 @@ async fn handle_approval_control(
             db::wake_waiting_inbound_request(&conn, &tenant.id, &target_thread.id, "approval", Some(&approval_id), db::now_ms())
                 .ok()
                 .flatten()
+        };
+        if let Some(ref rid) = woken {
+            let _ = db::set_inbound_reply_target(
+                &conn,
+                &tenant.id,
+                rid,
+                &msg.channel_id,
+                &msg.provider_account,
+                &msg.peer_id,
+                ctx.active_link_id,
+                db::now_ms(),
+            );
         }
+        woken
     };
     if let Some(rid) = woken_rid {
         let db_c = db.clone();
@@ -1156,23 +1215,33 @@ async fn choose_thread(
     }
 
     // Warm-cache burst window: stay in the active or currently-working same-conversation thread
-    // with 0 `/api/decide` calls for recent replies (like 1:1 Telegram/iMessage chats) unless
-    // context is very large (>120K). Also bind immediately into a freshly opened empty "New topic"
-    // thread across channels so `new topic` on Desk followed by a Telegram message starts cleanly.
+    // with 0 `/api/decide` calls for recent replies ONLY when no competing recent in-flight/waiting
+    // thread exists across channels, and using owner-focus timestamp (`last_owner_at`) so background
+    // completions on an older thread never hijack focus. Freshly opened empty "New topic" binds immediately.
     const ACTIVE_BURST_MS: i64 = 10 * 60 * 1000;
     const WARM_CONTEXT_LIMIT: i64 = 120_000;
-    let fresh_new_topic = candidates[0].state == "active"
-        && candidates[0].last_turn_id.is_none()
-        && candidates[0].title == "New topic"
-        && msg.received_at.saturating_sub(candidates[0].updated_at) <= ACTIVE_BURST_MS;
+    let head = candidates[0];
+    let recent = |t: &ThreadRow| msg.received_at - t.last_owner_at <= ACTIVE_BURST_MS;
+    let since_ms = msg.received_at.saturating_sub(ACTIVE_BURST_MS);
+    let competing = threads.iter().any(|t| {
+        t.id != head.id && matches!(t.state.as_str(), "working" | "waiting") && recent(t)
+    }) || lock_db(db)
+        .ok()
+        .and_then(|conn| db::has_competing_recent_thread(&conn, &tenant.id, &head.id, since_ms).ok())
+        .unwrap_or(false);
+    let fresh_new_topic = head.state == "active"
+        && head.last_turn_id.is_none()
+        && head.title == "New topic"
+        && recent(head);
     if fresh_new_topic
-        || (matches!(candidates[0].state.as_str(), "active" | "working")
-            && candidates[0].channel_id == msg.channel_id
-            && candidates[0].peer_id == msg.peer_id
-            && msg.received_at.saturating_sub(candidates[0].updated_at) <= ACTIVE_BURST_MS
-            && candidates[0].last_context_tokens.unwrap_or(0) < WARM_CONTEXT_LIMIT)
+        || (!competing
+            && matches!(head.state.as_str(), "active" | "working")
+            && head.channel_id == msg.channel_id
+            && head.peer_id == msg.peer_id
+            && recent(head)
+            && head.last_context_tokens.unwrap_or(0) < WARM_CONTEXT_LIMIT)
     {
-        return Ok(RouteChoice::Existing(Box::new(candidates[0].clone())));
+        return Ok(RouteChoice::Existing(Box::new(head.clone())));
     }
 
     // 5. Model-assisted `/api/decide` topic routing with head+tail last-message context
@@ -1182,25 +1251,49 @@ async fn choose_thread(
         candidates
             .iter()
             .take(4)
-            .map(|t| {
+            .enumerate()
+            .map(|(idx, t)| {
+                let sanitize_preview = |s: String, h: usize, tail: usize| {
+                    if turn_runner::is_otp_like(&s) {
+                        "[verification code redacted]".into()
+                    } else {
+                        excerpt_head_tail(&s, h, tail)
+                    }
+                };
                 let last_msg: Option<String> = conn
                     .query_row(
-                        "SELECT body FROM messages WHERE thread_id=?1 ORDER BY created_at DESC LIMIT 1",
-                        rusqlite::params![t.id],
+                        "SELECT body FROM messages WHERE tenant_id=?1 AND thread_id=?2 ORDER BY created_at DESC LIMIT 1",
+                        rusqlite::params![tenant.id, t.id],
                         |r| r.get(0),
                     )
                     .ok()
-                    .map(|s: String| excerpt_head_tail(&s, 80, 240));
-                let idle_mins = msg.received_at.saturating_sub(t.updated_at) / 60_000;
-                json!({
+                    .map(|s: String| sanitize_preview(s, 80, 240));
+                let last_user_msg: Option<String> = conn
+                    .query_row(
+                        "SELECT body FROM messages WHERE tenant_id=?1 AND thread_id=?2 AND direction='in' ORDER BY created_at DESC LIMIT 1",
+                        rusqlite::params![tenant.id, t.id],
+                        |r| r.get(0),
+                    )
+                    .ok()
+                    .map(|s: String| sanitize_preview(s, 60, 140))
+                    .filter(|u| last_msg.as_deref() != Some(u.as_str()));
+                let idle_secs = (msg.received_at - t.last_owner_at).max(0) / 1000;
+                let idle_mins = idle_secs / 60;
+                let mut row = json!({
                     "id": t.id,
+                    "is_current_focus": idx == 0,
                     "title": display_title(t),
                     "state": t.state,
                     "waiting_for": t.waiting_for,
+                    "idle_secs": idle_secs,
                     "idle_mins": idle_mins,
                     "context_tokens": t.last_context_tokens,
                     "last_message": last_msg,
-                })
+                });
+                if let Some(u) = last_user_msg {
+                    row["last_user_message"] = json!(u);
+                }
+                row
             })
             .collect()
     };
@@ -1215,7 +1308,7 @@ async fn choose_thread(
         "required": ["action"],
         "additionalProperties": false
     });
-    let instructions = "1:1 personal assistant chat — continuity is the default. Return 'continue' (with thread_id) for replies, choices, confirmations, follow-ups, or anything referencing a topic's last_message. Return 'new' (with title) only for a clearly unrelated new task (or an unrelated ask while a topic is paused or waiting on approval/browser handoff).";
+    let instructions = "Continue topic 0 (is_current_focus=true) by default for short follow-ups, clarifications, choices, confirmations, and answers — especially when it has a pending question. Choose another topic only when the message clearly references it or answers its pending question, and choose 'new' only for a clearly unrelated task (or an unrelated ask while a topic is paused or waiting on approval/browser handoff).";
     let message_preview: String = msg.text.chars().take(300).collect();
     let input = json!({
         "message": message_preview,
@@ -1476,8 +1569,9 @@ mod tests {
             for i in 0..6 {
                 let mut t = db::create_thread(&conn, &tenant.id, "linq", "peer-1", &format!("sess_{i}"), &format!("Topic {i}")).unwrap();
                 db::record_message(&conn, &tenant.id, &t.id, "linq", None, "out", &long_body, &[], None).unwrap();
-                conn.execute("UPDATE threads SET updated_at=?1 WHERE id=?2", rusqlite::params![old_ts, t.id]).unwrap();
+                conn.execute("UPDATE threads SET updated_at=?1, last_owner_at=?1 WHERE id=?2", rusqlite::params![old_ts, t.id]).unwrap();
                 t.updated_at = old_ts;
+                t.last_owner_at = old_ts;
                 t.last_context_tokens = Some((i as i64 + 1) * 10_000);
                 list.push(t);
             }
@@ -1504,6 +1598,8 @@ mod tests {
             assert!(preview.chars().count() <= 325);
             assert!(preview.contains("reply 'go with recommended'") || preview.contains("Reply 'go with recommended'"));
             assert_eq!(t["context_tokens"], ((idx as i64) + 1) * 10_000);
+            assert_eq!(t["is_current_focus"], idx == 0);
+            assert!(t["idle_secs"].as_i64().unwrap() >= 1190);
         }
     }
 
@@ -1550,6 +1646,7 @@ mod tests {
             pending_rest: None,
             updated_at: now - 60_000,
             last_context_tokens: ctx,
+            last_owner_at: now - 60_000,
         };
 
         // 1. Warm-cache burst hits for active, same-channel, recent, even with 45K context (0 /api/decide calls).
@@ -1594,5 +1691,169 @@ mod tests {
             RouteChoice::New { .. } => panic!("expected fallback to continue waiting question thread"),
         }
         assert_eq!(decide_calls.load(Ordering::SeqCst), 5);
+
+        // 7. Older idle `active` sibling does NOT break same-channel warm burst (0 /api/decide calls),
+        //    whereas a recent `working` or `waiting` sibling DOES trigger `/api/decide`.
+        let t_b = base_thread("t_b", "telegram", "active", None, Some(10_000));
+        let t_old_idle = base_thread("t_idle", "desk", "active", None, Some(10_000));
+        match choose_thread(&db, &tenant, &kageha, &msg, &[t_b.clone(), t_old_idle]).await.unwrap() {
+            RouteChoice::Existing(t) => assert_eq!(t.id, "t_b"),
+            RouteChoice::New { .. } => panic!("older idle active sibling must not break warm burst"),
+        }
+        assert_eq!(decide_calls.load(Ordering::SeqCst), 5);
+
+        let t_a = base_thread("t_a", "desk", "working", None, Some(10_000));
+        let _ = choose_thread(&db, &tenant, &kageha, &msg, &[t_b, t_a.clone()]).await.unwrap();
+        assert_eq!(decide_calls.load(Ordering::SeqCst), 6);
+
+        let mut fresh = base_thread("t_fresh", "desk", "active", None, None);
+        fresh.title = "New topic".into();
+        match choose_thread(&db, &tenant, &kageha, &msg, &[fresh, t_a]).await.unwrap() {
+            RouteChoice::Existing(t) => assert_eq!(t.id, "t_fresh"),
+            RouteChoice::New { .. } => panic!("expected fresh New topic to bind directly across channels"),
+        }
+        assert_eq!(decide_calls.load(Ordering::SeqCst), 6);
+    }
+
+    #[test]
+    fn background_turn_completion_never_steals_owner_focus() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = db::open(&dir.path().join("yori.sqlite")).unwrap();
+        let conn = db.lock().unwrap();
+        let tenant = db::ensure_default_tenant(&conn, "http://127.0.0.1:8787", "tok", "UTC", 22, 8).unwrap();
+        let t_a = db::create_thread(&conn, &tenant.id, "desk", "owner", "sess_a", "Order bug").unwrap();
+        db::touch_thread_owner(&conn, &tenant.id, &t_a.id, 1_000).unwrap();
+        let t_b = db::create_thread(&conn, &tenant.id, "desk", "owner", "sess_b", "Month-end report").unwrap();
+        db::touch_thread_owner(&conn, &tenant.id, &t_b.id, 2_000).unwrap();
+        // Force Thread A's last_owner_at earlier than B's (create_thread used now_ms()).
+        conn.execute("UPDATE threads SET last_owner_at=1000 WHERE id=?1", rusqlite::params![t_a.id]).unwrap();
+        conn.execute("UPDATE threads SET last_owner_at=2000 WHERE id=?1", rusqlite::params![t_b.id]).unwrap();
+
+        // Thread A finishes a slow background/deferred turn -> bumps updated_at to now_ms() >> 2000!
+        db::update_thread_state(&conn, &t_a.id, "active", None, Some("turn_a2")).unwrap();
+
+        let listed = db::list_threads_for_tenant(&conn, &tenant.id, 10).unwrap();
+        assert_eq!(listed[0].id, t_b.id, "Background completion on A must NEVER steal focus from owner's newer thread B");
+        assert_eq!(listed[1].id, t_a.id);
+    }
+
+    #[tokio::test]
+    async fn new_topic_finishes_inbound_request_and_cross_channel_question_replies_on_answering_channel() {
+        use axum::{routing::{get, post}, Json, Router};
+        let mock = Router::new()
+            .route("/api/sessions", post(|| async { Json(json!({"session_id": "sess_new_1"})) }))
+            .route("/api/sessions/{id}/permissions", post(|| async { Json(json!({"ok": true})) }))
+            .route("/api/sessions/{id}/questions/{qid}", post(|| async { Json(json!({"ok": true})) }))
+            .route("/api/sessions/{id}/events", get(|| async {
+                Json(json!({
+                    "events": [{
+                        "sequence": 2,
+                        "kind": "done",
+                        "payload": {"message": "Vendor C is $302.84 CAD all-in."}
+                    }],
+                    "next_after": 2,
+                    "has_more": false,
+                    "running": false
+                }))
+            }))
+            .route("/api/sessions/{id}/turns/{tid}", get(|| async {
+                Json(json!({"turn_id": "turn_q1", "status": "verified", "assistant_text": "Vendor C is $302.84 CAD all-in.", "final_text": "Vendor C is $302.84 CAD all-in."}))
+            }))
+            .route("/api/sessions/{id}/status", get(|| async { Json(json!({"running": false})) }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = db::open(&dir.path().join("yori.sqlite")).unwrap();
+        let mut cfg = Config::from_env();
+        cfg.data_dir = dir.path().to_path_buf();
+        cfg.public_url = "http://127.0.0.1:4190".into();
+        let cfg = Arc::new(cfg);
+        let queues = Arc::new(ChannelQueues::default());
+        let now = db::now_ms();
+
+        {
+            let conn = db.lock().unwrap();
+            let tenant = db::ensure_default_tenant(&conn, &format!("http://{addr}"), "tok", "UTC", 22, 8).unwrap();
+            // Seed an older thread A and an active verified Telegram link
+            db::create_thread(&conn, &tenant.id, "desk", "owner", "sess_old", "Old topic").unwrap();
+            conn.execute(
+                "INSERT INTO verified_channel_links(id, tenant_id, owner_id, channel_id, provider_account, peer_id, display_label, status, verified_at, updated_at, sender_id)
+                 VALUES ('lnk_tg_test', ?1, 'owner', 'telegram', '', '991001', 'tg', 'active', ?2, ?2, '991001')",
+                rusqlite::params![tenant.id, now],
+            ).unwrap();
+        }
+
+        // 1. Bare `new topic` on Desk must mark its inbound_request finished (NOT received!) and log on new thread B
+        let new_msg = InboundMessage {
+            tenant_id: "default".into(),
+            channel_id: "desk".into(),
+            peer_id: "owner".into(),
+            external_msg_id: None,
+            reply_to_external_id: None,
+            text: "new topic".into(),
+            media: vec![],
+            received_at: now + 1000,
+            provider_account: String::new(),
+            sender_id: Some("owner".into()),
+            conversation_kind: "private".into(),
+        };
+        let reply = handle_inbound(db.clone(), cfg.clone(), queues.clone(), new_msg).await.unwrap();
+        assert!(reply.contains("Fresh thread ready"));
+        let new_tid = {
+            let conn = db.lock().unwrap();
+            let pending_received: i64 = conn
+                .query_row("SELECT COUNT(*) FROM inbound_requests WHERE admission_state='received'", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(pending_received, 0, "new topic inbound_request must be finished, not stuck in received");
+            let threads = db::list_threads_for_tenant(&conn, "default", 5).unwrap();
+            assert_eq!(threads[0].title, "New topic");
+            threads[0].id.clone()
+        };
+
+        // 2. Seed a waiting Desk question on that thread, then answer it from verified Telegram -> reply MUST route to Telegram!
+        {
+            let conn = db.lock().unwrap();
+            db::update_thread_state(&conn, &new_tid, "waiting", Some("question:q_t48"), Some("turn_q1")).unwrap();
+            let orig = db::record_inbound_request_with_meta(
+                &conn, "default", "desk", "", "owner", "owner", "private",
+                Some("desk_q1"), "need them by friday", &[], None, now + 2000,
+            ).unwrap();
+            let orig_id = match orig { db::IntakeOutcome::Created(r) => r.id, db::IntakeOutcome::Duplicate(r) => r.id };
+            conn.execute(
+                "UPDATE inbound_requests SET thread_id=?1, kageha_session_id='sess_new_1', turn_id='turn_q1',
+                 admission_state='waiting', waiting_for='question:q_t48', waiting_id='q_t48' WHERE id=?2",
+                rusqlite::params![new_tid, orig_id],
+            ).unwrap();
+        }
+        let tg_ans = InboundMessage {
+            tenant_id: "default".into(),
+            channel_id: "telegram".into(),
+            peer_id: "991001".into(),
+            external_msg_id: Some("tg_ans_1".into()),
+            reply_to_external_id: None,
+            text: "ok what will we actually pay all in".into(),
+            media: vec![],
+            received_at: now + 3000,
+            provider_account: String::new(),
+            sender_id: Some("991001".into()),
+            conversation_kind: "private".into(),
+        };
+        let resumed = handle_inbound(db.clone(), cfg.clone(), queues.clone(), tg_ans).await.unwrap();
+        assert!(resumed.contains("302.84"), "got: {resumed}");
+        let conn = db.lock().unwrap();
+        let tg_out: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM outbox WHERE channel_id='telegram' AND peer_id='991001' AND body LIKE '%302.84%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(tg_out, 1, "Cross-channel question answer from Telegram must deliver resumed reply to Telegram outbox");
+        let orig_ch: String = conn
+            .query_row("SELECT channel_id FROM inbound_requests WHERE provider_event_id='desk_q1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(orig_ch, "desk", "Redirecting reply target must NEVER mutate original intake dedupe key");
     }
 }

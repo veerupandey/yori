@@ -266,6 +266,7 @@ fn resume_thread_after_decision(
         if req_id.is_some() || !has_durable {
             let _ = db::update_thread_state(&conn, tid, "working", None, t.last_turn_id.as_deref());
         }
+        let _ = db::touch_thread_owner(&conn, &tenant.id, tid, now);
         if let Some(ans) = record_answer.filter(|s| !s.is_empty()) {
             let _ = db::record_message(&conn, &tenant.id, tid, "desk", None, "in", ans, &[], None);
         }
@@ -516,6 +517,9 @@ pub async fn thread_control(
     };
     if let Ok(conn) = st.db.lock() {
         let _ = db::update_thread_state(&conn, &thread.id, next_state, None, None);
+        if action == "resume" {
+            let _ = db::touch_thread_owner(&conn, &tenant.id, &thread.id, db::now_ms());
+        }
     }
     st.notify(&tenant.id, "update");
     json_res!({ "ok": true, "state": next_state })

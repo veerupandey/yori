@@ -604,9 +604,9 @@ fn build_personal_context(
     };
 
     let autonomy_guide = if autonomy == "full" {
-        "Full autonomy: complete tasks end-to-end (native tools, mcp_manage, skill_author). Use desk.links for setup; involve owner only for OAuth or secrets."
+        "Full autonomy: complete tasks end-to-end (native tools, mcp_manage, skill_author). Use desk.links for setup; involve owner only for OAuth or secrets. Yori handles scheduled_jobs notifications via the owner's preferred eligible verified channel or Desk; Kageha's internal channel flags do not indicate Yori pairing (trust verified_channels and require a receipt before claiming delivery)."
     } else {
-        "Verify with tools; ask before external sends/mutations or mcp_manage changes. Use desk.links for setup."
+        "Verify with tools; ask before external sends/mutations or mcp_manage changes. Use desk.links for setup. Yori handles scheduled_jobs notifications via the owner's preferred eligible verified channel or Desk; Kageha's internal channel flags do not indicate Yori pairing (trust verified_channels and require a receipt before claiming delivery)."
     };
 
     let public_url = db::effective_public_url(tenant, &cfg.public_url);
@@ -668,8 +668,8 @@ fn load_recent_sibling_topics(db: &Db, tenant_id: &str, current_thread_id: &str)
         "SELECT t.title, t.state,
                 (SELECT substr(m.body, 1, 140) FROM messages m WHERE m.thread_id=t.id ORDER BY m.created_at DESC LIMIT 1)
          FROM threads t
-         WHERE t.tenant_id=?1 AND t.id!=?2 AND t.state!='archived'
-         ORDER BY t.updated_at DESC LIMIT 3",
+         WHERE t.tenant_id=?1 AND t.id!=?2 AND t.peer_id != 'system' AND t.state!='archived'
+         ORDER BY t.last_owner_at DESC, t.id DESC LIMIT 3",
     ) else {
         return Vec::new();
     };
@@ -759,10 +759,11 @@ fn update_request_admission(
 fn load_verified_channels_summary(db: &Db, tenant: &Tenant) -> Vec<Value> {
     let Ok(conn) = db.lock() else { return Vec::new() };
     let pref = db::get_preferred_link_id(&conn, &tenant.id).ok().flatten();
+    let now = db::now_ms();
     db::list_verified_links(&conn, &tenant.id)
         .unwrap_or_default()
         .into_iter()
-        .filter(|l| l.status == "active")
+        .filter(|l| l.status == "active" && l.expires_at.is_none_or(|exp| exp > now))
         .map(|l| json!({ "channel": l.channel_id, "label": l.display_label, "preferred": pref.as_deref() == Some(l.id.as_str()) }))
         .collect()
 }
@@ -1438,7 +1439,20 @@ fn resolve_reply_origin(
 ) -> (String, String, String, Option<String>) {
     lease
         .and_then(|l| db::get_inbound_request(conn, &l.request_id).ok().flatten())
-        .map(|r| (r.channel_id, r.provider_account, r.peer_id, r.origin_link_id))
+        .map(|r| {
+            if let Some(target) = r
+                .reply_target_json
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<Value>(s).ok())
+            {
+                if let (Some(ch), Some(peer)) = (target["channel_id"].as_str(), target["peer_id"].as_str()) {
+                    let acct = target["provider_account"].as_str().unwrap_or("").to_string();
+                    let link_id = target["origin_link_id"].as_str().map(str::to_string);
+                    return (ch.to_string(), acct, peer.to_string(), link_id);
+                }
+            }
+            (r.channel_id, r.provider_account, r.peer_id, r.origin_link_id)
+        })
         .unwrap_or_else(|| (thread.channel_id.clone(), String::new(), thread.peer_id.clone(), None))
 }
 
@@ -2440,6 +2454,7 @@ mod tests {
             pending_rest: None,
             updated_at: 0,
             last_context_tokens: None,
+            last_owner_at: 0,
         };
         let ctx = build_personal_context(&db, &cfg, &tenant, &thread, &thread.channel_id, &thread.peer_id, "full");
         assert_eq!(ctx["desk"]["url"], "https://yori.example.com/desk/");

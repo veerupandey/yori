@@ -176,7 +176,8 @@ fn init(conn: &Connection) -> rusqlite::Result<()> {
              last_turn_id TEXT,
              last_event_seq INTEGER NOT NULL DEFAULT 0,
              pending_rest TEXT,
-             updated_at INTEGER NOT NULL
+             updated_at INTEGER NOT NULL,
+             last_owner_at INTEGER NOT NULL DEFAULT 0
          );
          CREATE INDEX IF NOT EXISTS idx_threads_lookup
              ON threads(tenant_id, channel_id, peer_id, updated_at DESC);
@@ -507,6 +508,7 @@ fn init(conn: &Connection) -> rusqlite::Result<()> {
             ("conversation_kind", "TEXT NOT NULL DEFAULT 'private'"),
             ("origin_link_id", "TEXT"),
             ("usage_json", "TEXT"),
+            ("reply_target_json", "TEXT"),
         ],
     )?;
     ensure_columns(
@@ -522,7 +524,29 @@ fn init(conn: &Connection) -> rusqlite::Result<()> {
             ("delivery_state", "TEXT NOT NULL DEFAULT 'ingested'"),
         ],
     )?;
-    ensure_columns(conn, "threads", &[("last_context_tokens", "INTEGER")])?;
+    let thread_cols = ensure_columns(
+        conn,
+        "threads",
+        &[
+            ("last_context_tokens", "INTEGER"),
+            ("last_owner_at", "INTEGER NOT NULL DEFAULT 0"),
+        ],
+    )?;
+    if !thread_cols.iter().any(|c| c == "last_owner_at") {
+        conn.execute_batch(
+            "UPDATE threads
+             SET last_owner_at = COALESCE(
+                 (SELECT MAX(m.created_at) FROM messages m
+                  WHERE m.thread_id = threads.id AND m.tenant_id = threads.tenant_id AND m.direction = 'in'),
+                 updated_at
+             )
+             WHERE last_owner_at = 0;",
+        )?;
+    }
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_threads_owner_focus
+         ON threads(tenant_id, last_owner_at DESC, id DESC);",
+    )?;
     Ok(())
 }
 
@@ -614,6 +638,8 @@ pub struct ThreadRow {
     pub updated_at: i64,
     #[serde(default)]
     pub last_context_tokens: Option<i64>,
+    #[serde(default)]
+    pub last_owner_at: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -698,6 +724,8 @@ pub struct InboundRequestRow {
     pub conversation_kind: String,
     #[serde(default)]
     pub origin_link_id: Option<String>,
+    #[serde(default)]
+    pub reply_target_json: Option<String>,
 }
 
 fn default_conversation_kind() -> String {
@@ -1132,7 +1160,7 @@ pub fn resolve_pending_linq_sender(
     Ok(allowed)
 }
 
-const THREAD_COLS: &str = "id, tenant_id, channel_id, peer_id, kageha_session_id, title, state, waiting_for, last_turn_id, last_event_seq, pending_rest, updated_at, last_context_tokens";
+const THREAD_COLS: &str = "id, tenant_id, channel_id, peer_id, kageha_session_id, title, state, waiting_for, last_turn_id, last_event_seq, pending_rest, updated_at, last_context_tokens, last_owner_at";
 
 pub fn list_threads_for_tenant(
     conn: &Connection,
@@ -1140,7 +1168,7 @@ pub fn list_threads_for_tenant(
     limit: usize,
 ) -> rusqlite::Result<Vec<ThreadRow>> {
     let mut stmt = conn.prepare(&format!(
-        "SELECT {THREAD_COLS} FROM threads WHERE tenant_id=?1 AND peer_id != 'system' ORDER BY updated_at DESC LIMIT ?2"
+        "SELECT {THREAD_COLS} FROM threads WHERE tenant_id=?1 AND peer_id != 'system' ORDER BY last_owner_at DESC, id DESC LIMIT ?2"
     ))?;
     let rows = stmt.query_map(params![tenant_id, limit as i64], map_thread)?.collect();
     rows
@@ -1253,11 +1281,41 @@ pub fn create_thread(
     let id = format!("thr_{}", uuid::Uuid::new_v4().simple());
     let now = now_ms();
     conn.execute(
-        "INSERT INTO threads(id, tenant_id, channel_id, peer_id, kageha_session_id, title, state, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'active', ?7)",
+        "INSERT INTO threads(id, tenant_id, channel_id, peer_id, kageha_session_id, title, state, updated_at, last_owner_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'active', ?7, ?7)",
         params![id, tenant_id, channel_id, peer_id, kageha_session_id, title, now],
     )?;
     get_thread(conn, &id).map(|t| t.expect("inserted thread"))
+}
+
+pub fn touch_thread_owner(
+    conn: &Connection,
+    tenant_id: &str,
+    thread_id: &str,
+    ts_ms: i64,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE threads SET last_owner_at = MAX(last_owner_at, ?3) WHERE tenant_id=?1 AND id=?2",
+        params![tenant_id, thread_id, ts_ms],
+    )?;
+    Ok(())
+}
+
+pub fn has_competing_recent_thread(
+    conn: &Connection,
+    tenant_id: &str,
+    exclude_thread_id: &str,
+    since_ms: i64,
+) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM threads
+             WHERE tenant_id=?1 AND id != ?2 AND peer_id != 'system'
+               AND state IN ('working', 'waiting') AND last_owner_at >= ?3
+         )",
+        params![tenant_id, exclude_thread_id, since_ms],
+        |r| r.get(0),
+    )
 }
 
 pub fn update_thread_state(
@@ -1318,6 +1376,7 @@ fn map_thread(r: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadRow> {
         pending_rest: r.get(10)?,
         updated_at: r.get(11)?,
         last_context_tokens: r.get(12).ok().flatten(),
+        last_owner_at: r.get(13).unwrap_or_else(|_| r.get(11).unwrap_or(0)),
     })
 }
 
@@ -1353,7 +1412,7 @@ pub fn map_outbox(r: &rusqlite::Row<'_>) -> rusqlite::Result<OutboxRow> {
     })
 }
 
-const INBOUND_REQUEST_COLS: &str = "id, tenant_id, channel_id, provider_account, peer_id, provider_event_id, local_message_id, client_request_id, thread_id, kageha_session_id, turn_id, raw_text, media_json, reply_to_external_id, payload_json, admission_state, waiting_for, waiting_id, last_event_seq, lease_owner, lease_generation, lease_expires_at, next_check_at, attempts, result_status, result_summary, error_detail, received_at, created_at, updated_at, sender_id, conversation_kind, origin_link_id";
+const INBOUND_REQUEST_COLS: &str = "id, tenant_id, channel_id, provider_account, peer_id, provider_event_id, local_message_id, client_request_id, thread_id, kageha_session_id, turn_id, raw_text, media_json, reply_to_external_id, payload_json, admission_state, waiting_for, waiting_id, last_event_seq, lease_owner, lease_generation, lease_expires_at, next_check_at, attempts, result_status, result_summary, error_detail, received_at, created_at, updated_at, sender_id, conversation_kind, origin_link_id, reply_target_json";
 
 fn map_inbound_request(r: &rusqlite::Row<'_>) -> rusqlite::Result<InboundRequestRow> {
     Ok(InboundRequestRow {
@@ -1390,7 +1449,35 @@ fn map_inbound_request(r: &rusqlite::Row<'_>) -> rusqlite::Result<InboundRequest
         sender_id: row_str_or(r, 30, ""),
         conversation_kind: row_str_or(r, 31, "private"),
         origin_link_id: r.get(32).ok().flatten(),
+        reply_target_json: r.get(33).ok().flatten(),
     })
+}
+
+/// Records an explicit cross-channel reply target on a woken waiting request without mutating
+/// its immutable intake deduplication key `(channel_id, provider_account, peer_id, provider_event_id)`.
+#[allow(clippy::too_many_arguments)]
+pub fn set_inbound_reply_target(
+    conn: &Connection,
+    tenant_id: &str,
+    request_id: &str,
+    channel_id: &str,
+    provider_account: &str,
+    peer_id: &str,
+    origin_link_id: Option<&str>,
+    now: i64,
+) -> rusqlite::Result<()> {
+    let payload = json!({
+        "channel_id": channel_id,
+        "provider_account": provider_account,
+        "peer_id": peer_id,
+        "origin_link_id": origin_link_id,
+    })
+    .to_string();
+    conn.execute(
+        "UPDATE inbound_requests SET reply_target_json=?1, updated_at=?2 WHERE id=?3 AND tenant_id=?4",
+        params![payload, now, request_id, tenant_id],
+    )?;
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
