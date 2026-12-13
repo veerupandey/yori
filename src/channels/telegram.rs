@@ -1,6 +1,6 @@
 use crate::channels::{
-    get_cursor, persist_poller_inbound, save_cursor, send_json_checked, spawn_poller_inbound,
-    ChannelSendError, InboundMessage,
+    get_cursor, persist_poller_inbound, save_cursor, send_json_checked, ChannelSendError,
+    InboundMessage,
 };
 use crate::config::{Config, TelegramConfig};
 use crate::db::{now_ms, Db, IntakeOutcome, DEFAULT_TENANT};
@@ -9,8 +9,16 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::Duration;
 
+fn tg_api_base() -> String {
+    std::env::var("YORI_TELEGRAM_API_BASE")
+        .ok()
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "https://api.telegram.org".into())
+}
+
 fn tg_url(token: &str, method: &str) -> String {
-    format!("https://api.telegram.org/bot{token}/{method}")
+    format!("{}/bot{token}/{method}", tg_api_base())
 }
 
 pub fn parse_update(update: &Value, tenant_id: &str, allowed: &[String]) -> Option<InboundMessage> {
@@ -171,7 +179,7 @@ pub async fn send(
         .bot_token
         .as_deref()
         .ok_or_else(|| ChannelSendError::Permanent("TELEGRAM_BOT_TOKEN is not configured".into()))?;
-    send_to_base(http, &format!("https://api.telegram.org/bot{token}"), chat_id, body, media).await
+    send_to_base(http, &format!("{}/bot{token}", tg_api_base()), chat_id, body, media).await
 }
 
 async fn send_to_base(
@@ -272,6 +280,7 @@ pub fn spawn_poller(db: Db, cfg: Arc<Config>, queues: Arc<ChannelQueues>) {
                     }
                     continue;
                 };
+                let orig_msg_id = msg.external_msg_id.clone();
                 if let Some(u) = uid {
                     msg.external_msg_id = Some(format!("upd:{u}"));
                 }
@@ -283,6 +292,9 @@ pub fn spawn_poller(db: Db, cfg: Arc<Config>, queues: Arc<ChannelQueues>) {
                     eprintln!("Telegram durable intake failed; halting cursor advance");
                     break;
                 };
+                if let Some(mid) = orig_msg_id {
+                    msg.external_msg_id = Some(mid);
+                }
                 if let Some(u) = uid {
                     let next_offset = offset.max(u + 1);
                     if !save_cursor(&db, "telegram", &account_key, next_offset) {
@@ -292,8 +304,19 @@ pub fn spawn_poller(db: Db, cfg: Arc<Config>, queues: Arc<ChannelQueues>) {
                 }
                 if let IntakeOutcome::Created(req_row) = outcome {
                     let (http_c, tok_c, peer_c) = (http.clone(), token.clone(), msg.peer_id.clone());
-                    tokio::spawn(async move { send_typing(&http_c, &tok_c, &peer_c).await; });
-                    spawn_poller_inbound(&db, &cfg, &queues, req_row, msg, "Telegram");
+                    let stop_typing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    let stop_c = stop_typing.clone();
+                    tokio::spawn(async move {
+                        while !stop_c.load(std::sync::atomic::Ordering::Relaxed) {
+                            send_typing(&http_c, &tok_c, &peer_c).await;
+                            tokio::time::sleep(Duration::from_secs(4)).await;
+                        }
+                    });
+                    let (db_c, cfg_c, q_c) = (db.clone(), cfg.clone(), queues.clone());
+                    tokio::spawn(async move {
+                        let _ = crate::router::handle_durable_inbound(db_c, cfg_c, q_c, req_row, msg).await;
+                        stop_typing.store(true, std::sync::atomic::Ordering::Relaxed);
+                    });
                 }
             }
         }

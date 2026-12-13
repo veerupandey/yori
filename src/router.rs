@@ -447,7 +447,7 @@ async fn handle_durable_inbound_leased(
         }
 
         // 2. Choose thread: quoted reply -> active question -> warm burst or `/api/decide`
-        let (thread, prompt_text) = match choose_thread(&db, &tenant, &kageha, &msg, &threads).await? {
+        let (thread, raw_prompt_text) = match choose_thread(&db, &tenant, &kageha, &msg, &threads).await? {
             RouteChoice::Existing(t) => (*t, msg.text.clone()),
             RouteChoice::New { title, message } => {
                 (open_new_thread(&db, &tenant, &kageha, &msg, &title).await?, message)
@@ -461,6 +461,23 @@ async fn handle_durable_inbound_leased(
             .filter(|id| !id.is_empty() && *id != "pending")
             .map(str::to_string);
 
+        // Never wrap OTP / numeric verification replies with quoted-snippet headers so OTP
+        // redaction and Kageha's first-line verification-code parser keep working cleanly.
+        let quoted_snippet = (!turn_runner::is_otp_like(&raw_prompt_text))
+            .then_some(msg.reply_to_external_id.as_deref())
+            .flatten()
+            .and_then(|rid| {
+                lock_db(&db).ok().and_then(|conn| {
+                    db::find_quoted_message_snippet(
+                        &conn, &tenant.id, &thread.id, &msg.channel_id, &msg.peer_id, rid,
+                    )
+                })
+            });
+        let prompt_text = match quoted_snippet {
+            Some(snip) => format!("[Replying to: \"{snip}\"]\n{raw_prompt_text}"),
+            None => raw_prompt_text.clone(),
+        };
+
         {
             let conn = lock_db(&db)?;
             let local_msg_id = match req.local_message_id.as_deref().filter(|s| !s.is_empty()) {
@@ -472,7 +489,7 @@ async fn handle_durable_inbound_leased(
                     &msg.channel_id,
                     msg.external_msg_id.as_deref(),
                     "in",
-                    &prompt_text,
+                    &raw_prompt_text,
                     &msg.media,
                     msg.reply_to_external_id.as_deref(),
                 )
@@ -485,24 +502,40 @@ async fn handle_durable_inbound_leased(
                  WHERE id=?5",
                 rusqlite::params![local_msg_id, thread.id, thread.kageha_session_id, db::now_ms(), req.id],
             );
-            db::update_thread_state(&conn, &thread.id, "working", None, None).map_err(|e| e.to_string())?;
+            if answer_question_id.is_none() && thread.state != "working" {
+                db::update_thread_state(&conn, &thread.id, "working", None, thread.last_turn_id.as_deref())
+                    .map_err(|e| e.to_string())?;
+            }
         }
 
         (tenant, kageha, thread, prompt_text, answer_question_id)
     };
 
     // 2b. Answer pending `ask_human` question directly and resume polling; else dispatch durable turn.
+    //     Per-session lock is held ONLY during fast admission inside `run_durable_turn` (never across polling!).
     let preclaimed_lease = turn_runner::RequestLease {
         request_id: req.id.clone(),
         lease_generation: initial_gen,
     };
-    let res = if let Some(qid) = answer_question_id {
+    let res = if let Some(ref qid) = answer_question_id {
         let skip = matches!(prompt_text.trim().to_ascii_lowercase().as_str(), "skip" | "/skip");
+        let mut answer_text = prompt_text.clone();
+        if !skip && !msg.media.is_empty() {
+            let tctx = turn_runner::TurnCtx { db: &db, cfg: &cfg, tenant: &tenant, kageha: &kageha, thread: &thread };
+            let (uploaded, warnings) = turn_runner::ingest_inbound_media_for_thread(&tctx, &msg.media).await;
+            let paths: Vec<&str> = uploaded.iter().filter_map(|v| v.as_str()).collect();
+            if !paths.is_empty() {
+                answer_text.push_str(&format!("\n[Attached files uploaded to workspace: {}]", paths.join(", ")));
+            }
+            if !warnings.is_empty() {
+                answer_text.push_str(&format!("\n[Attachment notice: {}]", warnings.join("; ")));
+            }
+        }
         match kageha
             .answer_question(
                 &thread.kageha_session_id,
-                &qid,
-                (!skip).then_some(prompt_text.as_str()),
+                qid,
+                (!skip).then_some(answer_text.as_str()),
                 skip,
             )
             .await
@@ -515,7 +548,7 @@ async fn handle_durable_inbound_leased(
                     let conn = lock_db(&db)?;
                     let now = db::now_ms();
                     let _ = db::resolve_pending_decision(
-                        &conn, &tenant.id, &thread.kageha_session_id, "question", &qid, "resolved",
+                        &conn, &tenant.id, &thread.kageha_session_id, "question", qid, "resolved",
                     );
                     conn.execute(
                         "UPDATE inbound_requests
@@ -525,7 +558,7 @@ async fn handle_durable_inbound_leased(
                         rusqlite::params![tenant.id, now, req.id],
                     )
                     .map_err(|e| format!("Failed to mark question answer request finished: {e}"))?;
-                    let woken = db::wake_waiting_inbound_request(&conn, &tenant.id, &thread.id, "question", Some(&qid), now)
+                    let woken = db::wake_waiting_inbound_request(&conn, &tenant.id, &thread.id, "question", Some(qid), now)
                         .ok()
                         .flatten();
                     let _ = db::update_thread_state(&conn, &thread.id, "working", None, thread.last_turn_id.as_deref());
@@ -543,8 +576,6 @@ async fn handle_durable_inbound_leased(
             }
         }
     } else {
-        let _sess_lock = queues.session_lock(&tenant.id, &thread.kageha_session_id);
-        let _sess_guard = _sess_lock.lock().await;
         turn_runner::run_durable_turn(
             db.clone(),
             cfg.clone(),
@@ -559,9 +590,9 @@ async fn handle_durable_inbound_leased(
         )
         .await
     };
-    if res.is_err() {
+    if res.is_err() && answer_question_id.is_none() {
         if let Ok(conn) = db.lock() {
-            let _ = db::update_thread_state(&conn, &thread.id, "active", None, None);
+            let _ = db::update_thread_state(&conn, &thread.id, "active", None, thread.last_turn_id.as_deref());
         }
     }
     res
@@ -1124,15 +1155,22 @@ async fn choose_thread(
         return Ok(new_topic(&msg.text));
     }
 
-    // Warm-cache burst window: stay in the active same-channel thread with 0 `/api/decide` calls
-    // for recent replies (like 1:1 Telegram/iMessage chats) unless context is very large (>120K),
-    // where `/api/decide` can split genuinely unrelated topics while still preserving follow-ups.
+    // Warm-cache burst window: stay in the active or currently-working same-conversation thread
+    // with 0 `/api/decide` calls for recent replies (like 1:1 Telegram/iMessage chats) unless
+    // context is very large (>120K). Also bind immediately into a freshly opened empty "New topic"
+    // thread across channels so `new topic` on Desk followed by a Telegram message starts cleanly.
     const ACTIVE_BURST_MS: i64 = 10 * 60 * 1000;
     const WARM_CONTEXT_LIMIT: i64 = 120_000;
-    if candidates[0].state == "active"
-        && candidates[0].channel_id == msg.channel_id
-        && msg.received_at.saturating_sub(candidates[0].updated_at) <= ACTIVE_BURST_MS
-        && candidates[0].last_context_tokens.unwrap_or(0) < WARM_CONTEXT_LIMIT
+    let fresh_new_topic = candidates[0].state == "active"
+        && candidates[0].last_turn_id.is_none()
+        && candidates[0].title == "New topic"
+        && msg.received_at.saturating_sub(candidates[0].updated_at) <= ACTIVE_BURST_MS;
+    if fresh_new_topic
+        || (matches!(candidates[0].state.as_str(), "active" | "working")
+            && candidates[0].channel_id == msg.channel_id
+            && candidates[0].peer_id == msg.peer_id
+            && msg.received_at.saturating_sub(candidates[0].updated_at) <= ACTIVE_BURST_MS
+            && candidates[0].last_context_tokens.unwrap_or(0) < WARM_CONTEXT_LIMIT)
     {
         return Ok(RouteChoice::Existing(Box::new(candidates[0].clone())));
     }

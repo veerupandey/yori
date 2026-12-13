@@ -1186,7 +1186,18 @@ pub fn find_thread_by_external_msg(
             "SELECT m.thread_id
              FROM messages m
              JOIN threads t ON t.id = m.thread_id
-             WHERE m.tenant_id=?1 AND m.channel_id=?2 AND t.peer_id=?3 AND m.external_msg_id=?4
+             WHERE m.tenant_id=?1 AND m.channel_id=?2 AND m.external_msg_id=?4
+               AND (t.peer_id=?3
+                    OR (m.direction='out' AND EXISTS (
+                        SELECT 1 FROM outbox o
+                        WHERE o.tenant_id=?1 AND o.thread_id=t.id AND o.channel_id=?2
+                          AND o.peer_id=?3 AND o.provider_receipt=?4
+                    ))
+                    OR (m.direction='in' AND EXISTS (
+                        SELECT 1 FROM inbound_requests ir
+                        WHERE ir.tenant_id=?1 AND ir.local_message_id=m.id AND ir.channel_id=?2
+                          AND ir.peer_id=?3
+                    )))
              ORDER BY m.created_at DESC LIMIT 1",
             params![tenant_id, channel_id, peer_id, external_msg_id],
             |r| r.get(0),
@@ -1196,6 +1207,39 @@ pub fn find_thread_by_external_msg(
         Some(id) => get_thread(conn, &id),
         None => Ok(None),
     }
+}
+
+pub fn find_quoted_message_snippet(
+    conn: &Connection,
+    tenant_id: &str,
+    thread_id: &str,
+    channel_id: &str,
+    peer_id: &str,
+    external_msg_id: &str,
+) -> Option<String> {
+    conn.query_row::<String, _, _>(
+        "SELECT substr(m.body, 1, 240)
+         FROM messages m
+         JOIN threads t ON t.id = m.thread_id
+         WHERE m.tenant_id=?1 AND m.thread_id=?2 AND m.channel_id=?3 AND m.external_msg_id=?5
+           AND (t.peer_id=?4
+                OR (m.direction='out' AND EXISTS (
+                    SELECT 1 FROM outbox o
+                    WHERE o.tenant_id=?1 AND o.thread_id=t.id AND o.channel_id=?3
+                      AND o.peer_id=?4 AND o.provider_receipt=?5
+                ))
+                OR (m.direction='in' AND EXISTS (
+                    SELECT 1 FROM inbound_requests ir
+                    WHERE ir.tenant_id=?1 AND ir.local_message_id=m.id AND ir.channel_id=?3
+                      AND ir.peer_id=?4
+                )))
+         ORDER BY m.created_at DESC LIMIT 1",
+        params![tenant_id, thread_id, channel_id, peer_id, external_msg_id],
+        |r| r.get(0),
+    )
+    .ok()
+    .map(|s| s.trim().to_string())
+    .filter(|s| !s.is_empty())
 }
 
 pub fn create_thread(

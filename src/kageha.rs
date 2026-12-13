@@ -378,6 +378,33 @@ impl KagehaClient {
         SendChatOutcome::HttpError { status: code_u16, message }
     }
 
+    pub async fn steer_chat(
+        &self,
+        session_id: &str,
+        turn_id: Option<&str>,
+        message: &str,
+        message_id: &str,
+    ) -> Result<Option<String>, String> {
+        let mut payload = json!({
+            "session_id": session_id,
+            "message": message,
+            "message_id": message_id.chars().take(128).collect::<String>(),
+        });
+        if let Some(tid) = turn_id.filter(|s| !s.is_empty()) {
+            payload["turn_id"] = json!(tid);
+        }
+        let (status, text, v) = self
+            .exec_json(self.req(reqwest::Method::POST, "/api/chat/steer", Some(10)).json(&payload), "steer_chat")
+            .await?;
+        if status.is_success() && v["queued"].as_bool() == Some(true) {
+            return Ok(Some(v["turn_id"].as_str().unwrap_or(turn_id.unwrap_or("")).to_string()));
+        }
+        if matches!(status.as_u16(), 404 | 409) {
+            return Ok(None);
+        }
+        Err(format!("steer_chat HTTP {}: {}", status.as_u16(), error_snippet(&v, &text, "failed")))
+    }
+
     pub async fn get_request_receipt(&self, session_id: &str, request_id: &str) -> RequestLookupOutcome {
         let path = format!("/api/sessions/{session_id}/requests/{request_id}");
         let (status, text, v) = match self
@@ -490,13 +517,15 @@ impl KagehaClient {
     ) -> Result<Value, String> {
         let mut payload = if skip {
             json!({ "skip": true })
+        } else if let Some(structured) = answers.filter(|v| v.is_object()) {
+            json!({ "answer": answer.unwrap_or(""), "answers": structured })
         } else {
-            json!({ "answer": answer.unwrap_or("") })
+            // Free-text chat replies (Telegram/iMessage/Desk composer) must pass `custom: true`
+            // so Kageha accepts them even when the `ask_human` prompt declared structured `fields`.
+            json!({ "answer": answer.unwrap_or(""), "custom": true })
         };
-        if !skip {
-            if let Some(structured) = answers.filter(|v| v.is_object()) {
-                payload["answers"] = structured.clone();
-            }
+        if skip {
+            let _ = &mut payload;
         }
         self.send_json(reqwest::Method::POST, &format!("/api/sessions/{session_id}/questions/{question_id}"), Some(&payload), None, "answer_question")
             .await

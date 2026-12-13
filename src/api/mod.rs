@@ -413,10 +413,11 @@ pub(crate) fn spawn_durable_inbound(
     });
 }
 
-fn persist_webhook_inbound(
+fn persist_webhook_inbound_with_msg_id(
     st: &AppState,
     mut msg: crate::channels::InboundMessage,
     provider_account: &str,
+    message_ext_id: Option<String>,
 ) -> Result<(), StatusCode> {
     if msg.provider_account.is_empty() {
         msg.provider_account = provider_account.to_string();
@@ -436,10 +437,21 @@ fn persist_webhook_inbound(
         }
         record_inbound(&conn, &msg)?
     };
+    if let Some(mid) = message_ext_id {
+        msg.external_msg_id = Some(mid);
+    }
     if let db::IntakeOutcome::Created(req_row) = intake {
         spawn_durable_inbound(st, req_row, msg, true);
     }
     Ok(())
+}
+
+fn persist_webhook_inbound(
+    st: &AppState,
+    msg: crate::channels::InboundMessage,
+    provider_account: &str,
+) -> Result<(), StatusCode> {
+    persist_webhook_inbound_with_msg_id(st, msg, provider_account, None)
 }
 
 fn query_tenant(q: &HashMap<String, String>) -> &str {
@@ -480,6 +492,7 @@ async fn hook_telegram(
         return code;
     }
     if let Some(mut msg) = telegram::parse_update(&payload, tenant_id, &tg_cfg.allowed_chat_ids) {
+        let orig_msg_id = msg.external_msg_id.clone();
         if let Some(uid) = payload["update_id"].as_i64() {
             msg.external_msg_id = Some(format!("upd:{uid}"));
         }
@@ -489,7 +502,7 @@ async fn hook_telegram(
             }
         }
         let account = tg_cfg.bot_token.as_deref().and_then(|t| t.split(':').next()).unwrap_or("bot");
-        if let Err(code) = persist_webhook_inbound(&st, msg, account) {
+        if let Err(code) = persist_webhook_inbound_with_msg_id(&st, msg, account, orig_msg_id) {
             return code;
         }
     }
