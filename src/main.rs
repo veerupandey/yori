@@ -164,13 +164,38 @@ async fn run_serve(open_browser: bool) -> Result<(), String> {
     std::fs::create_dir_all(&cfg.data_dir).map_err(|e| e.to_string())?;
     std::fs::create_dir_all(cfg.media_dir()).map_err(|e| e.to_string())?;
 
-    // Resolve Kageha URL/token: use configured KAGEHA_URL, or auto-spawn local kageha-loop if discovered.
+    let db = db::open(&cfg.db_path()).map_err(|e| e.to_string())?;
+
+    // Resolve Kageha URL/token: use configured KAGEHA_URL, or reattach to a surviving local
+    // kageha-loop after an abrupt crash (SIGKILL/OOM), or auto-spawn a fresh local kageha-loop.
     // Never crash on startup if Kageha isn't installed yet — boot Owner Desk cleanly with guidance.
     let mut supervisor: Option<KagehaSupervisor> = None;
     let mut kageha_missing_hint = false;
     let mut kageha_spawn_failed = false;
+    let saved_local_kageha: Option<(String, String)> = if cfg.kageha_url.is_none() && cfg.mode == Mode::Local {
+        db.lock()
+            .ok()
+            .and_then(|conn| db::get_tenant(&conn, db::DEFAULT_TENANT).ok().flatten())
+            .filter(|t| {
+                !t.kageha_token.trim().is_empty()
+                    && (t.kageha_url.starts_with("http://127.0.0.1:")
+                        || t.kageha_url.starts_with("http://localhost:"))
+            })
+            .map(|t| (t.kageha_url, t.kageha_token))
+    } else {
+        None
+    };
+    let reattached_kageha = match saved_local_kageha {
+        Some((url, tok)) if KagehaClient::new(&url, &tok).health_check().await.is_ok() => {
+            eprintln!("Reattached to surviving local kageha-loop at {url}");
+            Some((url, tok))
+        }
+        _ => None,
+    };
     let (kageha_url, kageha_token) = if let Some(url) = cfg.kageha_url.clone() {
         (url, cfg.kageha_token.clone().unwrap_or_default())
+    } else if let Some(pair) = reattached_kageha {
+        pair
     } else if cfg.mode == Mode::Local {
         if let Some(bin) = cfg.kageha_bin.clone() {
             eprintln!("Spawning local kageha-loop from {}...", bin.display());
@@ -210,7 +235,6 @@ async fn run_serve(open_browser: bool) -> Result<(), String> {
         )
     };
 
-    let db = db::open(&cfg.db_path()).map_err(|e| e.to_string())?;
     {
         let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
         let tenant = db::ensure_default_tenant(

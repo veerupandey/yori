@@ -8,7 +8,7 @@ use crate::router::format_local_time;
 use jiff::civil::DateTime;
 use jiff::tz::TimeZone;
 use jiff::Timestamp;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -582,19 +582,27 @@ pub fn ingest_kageha_notifications(
         let due_at = norm("due_at").or_else(|| norm("scheduled_for")).or(notif_created_at).unwrap_or(now);
 
         let tx = conn.transaction()?;
-        let already: bool = tx
+        let existing_state: Option<String> = tx
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM schedule_deliveries WHERE tenant_id=?1 AND schedule_id=?2 AND due_at=?3)",
+                "SELECT delivery_state FROM schedule_deliveries WHERE tenant_id=?1 AND schedule_id=?2 AND due_at=?3",
                 params![tenant.id, nid, due_at],
                 |r| r.get(0),
             )
-            .unwrap_or(true);
-        if already {
-            tx.commit()?;
-            if !matches!(dest, ProactiveDest::Held { .. }) {
-                to_mark_read.push(nid.to_string());
+            .optional()?;
+        if let Some(prev_state) = existing_state.as_deref() {
+            if prev_state != "held" {
+                tx.commit()?;
+                if !matches!(dest, ProactiveDest::Held { .. }) {
+                    to_mark_read.push(nid.to_string());
+                }
+                continue;
             }
-            continue;
+            // Previously held because no verified destination was active: if still held, keep
+            // waiting unread on Kageha; once a verified destination exists, fall through to release!
+            if matches!(dest, ProactiveDest::Held { .. }) {
+                tx.commit()?;
+                continue;
+            }
         }
         let title = item["title"].as_str().or_else(|| item["job_name"].as_str()).unwrap_or("Scheduled check");
         let kind = item["kind"].as_str().unwrap_or("schedule_run");
@@ -610,7 +618,11 @@ pub fn ingest_kageha_notifications(
         } else {
             format!("{title}:\n{summary}")
         };
-        let dedupe = format!("notif:{}:{nid}:{due_at}:{channel_id}:{peer_id}:part:0", tenant.id);
+        let dedupe = if existing_state.is_some() {
+            format!("notif:{}:{nid}:{due_at}:{channel_id}:{peer_id}:released:part:0", tenant.id)
+        } else {
+            format!("notif:{}:{nid}:{due_at}:{channel_id}:{peer_id}:part:0", tenant.id)
+        };
         let enqueued = enqueue_for_dest(&tx, cfg, tenant, &dest, now, ProactiveItem {
             thread_id_override: None,
             category,
@@ -624,11 +636,19 @@ pub fn ingest_kageha_notifications(
             Some(row) => (Some(row.id), row.delivery_state),
             None => (None, "deduped".into()),
         };
-        tx.execute(
-            "INSERT OR IGNORE INTO schedule_deliveries(tenant_id, schedule_id, due_at, delivered_at, outbox_id, delivery_state)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![tenant.id, nid, due_at, now, outbox_id, delivery_state],
-        )?;
+        if existing_state.is_some() {
+            tx.execute(
+                "UPDATE schedule_deliveries SET outbox_id=?1, delivery_state=?2, delivered_at=?3
+                 WHERE tenant_id=?4 AND schedule_id=?5 AND due_at=?6",
+                params![outbox_id, delivery_state, now, tenant.id, nid, due_at],
+            )?;
+        } else {
+            tx.execute(
+                "INSERT OR IGNORE INTO schedule_deliveries(tenant_id, schedule_id, due_at, delivered_at, outbox_id, delivery_state)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![tenant.id, nid, due_at, now, outbox_id, delivery_state],
+            )?;
+        }
         tx.commit()?;
         if !matches!(dest, ProactiveDest::Held { .. }) && delivery_state != "held" {
             to_mark_read.push(nid.to_string());
@@ -1010,6 +1030,50 @@ END:VCALENDAR";
         )
         .unwrap();
         assert!(ack_held.is_empty());
+
+        // Once the owner re-verifies a channel, re-polling the held notification MUST release it
+        // to the newly verified destination instead of marking it read while silently held!
+        let new_link_id = "lnk_recovered_1";
+        conn.execute(
+            "INSERT INTO verified_channel_links(id, tenant_id, channel_id, provider_account, peer_id, display_label, status, verified_at, updated_at)
+             VALUES (?1, 'default', 'telegram', 'bot', '999', 'Recovered TG', 'active', ?2, ?2)",
+            params![new_link_id, base_sec * 1000],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE owner_preferences SET preferred_link_id=?1, updated_at=?2 WHERE tenant_id='default'",
+            params![new_link_id, base_sec * 1000],
+        )
+        .unwrap();
+        let held_retry = serde_json::json!({
+            "id": "sched_held_1",
+            "kind": "schedule_run",
+            "title": "Hold check",
+            "body": "Should stay unread",
+            "created_at": base_sec,
+            "due_at": base_sec
+        });
+        let ack_released = ingest_kageha_notifications(
+            &mut conn,
+            &cfg,
+            &tenant,
+            &[held_retry],
+            Some("seconds"),
+            base_sec * 1000 + 60_000,
+        )
+        .unwrap();
+        assert_eq!(ack_released, vec!["sched_held_1".to_string()]);
+        let (sd_state, ob_state): (String, String) = conn
+            .query_row(
+                "SELECT sd.delivery_state, o.delivery_state
+                 FROM schedule_deliveries sd JOIN outbox o ON o.id = sd.outbox_id
+                 WHERE sd.schedule_id='sched_held_1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(sd_state, "queued");
+        assert_eq!(ob_state, "queued");
     }
 
     #[test]

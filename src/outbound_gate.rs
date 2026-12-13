@@ -420,8 +420,6 @@ pub fn claim_due_outbox_with_cap(
         .collect::<rusqlite::Result<Vec<_>>>()?;
 
     let mut claimed = Vec::new();
-    let mut batch_proactive: std::collections::HashMap<(String, String), usize> =
-        std::collections::HashMap::new();
     for mut row in rows {
         // Fail-closed revalidation of verified destination link before claiming for external dispatch.
         match is_destination_authorized(conn, &row, now) {
@@ -442,13 +440,21 @@ pub fn claim_due_outbox_with_cap(
                 continue;
             }
             if let Ok(Some(tenant)) = crate::db::get_tenant(conn, &row.tenant_id) {
-                let key = (tenant.id.clone(), row.channel_id.clone());
                 let defer_reason = if in_quiet_hours(now, &tenant.timezone, tenant.quiet_start, tenant.quiet_end) {
                     Some("quiet_hours")
                 } else {
                     let sent_recent = count_recent_proactive(conn, &tenant.id, &row.channel_id, now).unwrap_or(0);
-                    let inflight = *batch_proactive.get(&key).unwrap_or(&0);
-                    (sent_recent + inflight >= proactive_cap_per_hour).then_some("proactive_hourly_cap")
+                    let inflight_db: usize = conn
+                        .query_row::<i64, _, _>(
+                            "SELECT COUNT(*) FROM outbox
+                             WHERE tenant_id=?1 AND channel_id=?2 AND delivery_state='sending'
+                               AND category IN ('reminder','event','digest','voice_call')",
+                            params![tenant.id, row.channel_id],
+                            |r| r.get(0),
+                        )
+                        .unwrap_or(0)
+                        .max(0) as usize;
+                    (sent_recent + inflight_db >= proactive_cap_per_hour).then_some("proactive_hourly_cap")
                 };
                 if let Some(reason) = defer_reason {
                     let _ = conn.execute(
@@ -457,7 +463,18 @@ pub fn claim_due_outbox_with_cap(
                     );
                     continue;
                 }
-                *batch_proactive.entry(key).or_insert(0) += 1;
+                // If a reminder was deferred (e.g. across quiet hours) and is now >2h past its
+                // original due time, rewrite its wording honestly before dispatch.
+                if row.category == "reminder" && !row.body.starts_with("Missed reminder") {
+                    if let Some(due_at) = row.source_due_at.filter(|d| now - *d > STALE_REMINDER_MS) {
+                        let stripped = row.body.strip_prefix("Reminder: ").unwrap_or(&row.body);
+                        row.body = format!(
+                            "Missed reminder (was due {}): {stripped}",
+                            crate::router::format_local_time(due_at, &tenant.timezone)
+                        );
+                        let _ = conn.execute("UPDATE outbox SET body=?1 WHERE id=?2", params![row.body, row.id]);
+                    }
+                }
             }
         }
         let next_attempt = row.attempts + 1;
@@ -950,5 +967,69 @@ mod tests {
             .unwrap();
         assert_eq!(st2, "queued");
         assert_eq!(reason2, None);
+    }
+
+    #[test]
+    fn dispatch_rewrites_stale_reminder_and_counts_inflight_across_claim_batches() {
+        let db = db::open_memory().unwrap();
+        let conn = db.lock().unwrap();
+        // Disable quiet hours (2..2) so claim_due_outbox_with_cap runs at any wall clock time.
+        let tenant = db::ensure_default_tenant(&conn, "http://127.0.0.1:8787", "", "UTC", 2, 2).unwrap();
+        let now = now_ms();
+        conn.execute(
+            "INSERT INTO verified_channel_links(id, tenant_id, channel_id, provider_account, peer_id, display_label, status, verified_at, updated_at)
+             VALUES ('lnk_stale', 'default', 'telegram', 'bot', '99', 'TG', 'active', ?1, ?1)",
+            [now],
+        )
+        .unwrap();
+
+        // 1. Enqueue a reminder whose original due time is 3h ago (>2h STALE_REMINDER_MS, <24h).
+        let three_hours_ago = now - STALE_REMINDER_MS - 3_600_000;
+        let stale_req = OutboundRequest {
+            tenant: &tenant,
+            channel_id: "telegram",
+            peer_id: "99",
+            thread_id: None,
+            category: MessageCategory::Reminder,
+            dedupe_key: Some("stale-rem-1"),
+            body: "Reminder: Take vitamins",
+            media: &[],
+            source_due_at: Some(three_hours_ago),
+            proactive_cap_per_hour: 3,
+        };
+        let meta = DeliveryMeta {
+            destination_link_id: Some("lnk_stale"),
+            provider_account: "bot",
+            ..Default::default()
+        };
+        enqueue_gated_with_meta(&conn, &stale_req, &meta, now).unwrap().unwrap();
+        let first_batch = claim_due_outbox_with_cap(&conn, Some("telegram"), Some("default"), 1, 2).unwrap();
+        assert_eq!(first_batch.len(), 1);
+        assert!(
+            first_batch[0].body.starts_with("Missed reminder (was due "),
+            "expected missed-reminder rewrite, got: {}",
+            first_batch[0].body
+        );
+        assert!(first_batch[0].body.contains("Take vitamins"));
+
+        // 2. While first_batch[0] is still in `delivery_state='sending'` (1 in-flight),
+        //    enqueue 2 more proactive reminders and claim with cap=2 -> only 1 more may claim!
+        for i in 2..=3 {
+            let r = OutboundRequest {
+                tenant: &tenant,
+                channel_id: "telegram",
+                peer_id: "99",
+                thread_id: None,
+                category: MessageCategory::Reminder,
+                dedupe_key: Some(&format!("cap-rem-{i}")),
+                body: "Reminder: Check status",
+                media: &[],
+                source_due_at: Some(now),
+                proactive_cap_per_hour: 2,
+            };
+            enqueue_gated_with_meta(&conn, &r, &meta, now).unwrap().unwrap();
+        }
+        let second_batch = claim_due_outbox_with_cap(&conn, Some("telegram"), Some("default"), 5, 2).unwrap();
+        assert_eq!(second_batch.len(), 1, "in-flight sending row must count toward hourly cap");
     }
 }

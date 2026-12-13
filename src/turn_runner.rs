@@ -407,7 +407,7 @@ pub async fn run_durable_turn(
         format!("[Attachment ingestion notice: {}]\n\n{}", inbound_warnings.join("; "), base_prompt)
     };
 
-    let personal_context = build_personal_context(&db, &cfg, &tenant, &thread, autonomy);
+    let personal_context = build_personal_context(&db, &cfg, &tenant, &thread, &req.channel_id, &req.peer_id, autonomy);
     let payload = KagehaClient::build_chat_payload(
         &thread.kageha_session_id,
         &req.client_request_id,
@@ -593,9 +593,11 @@ fn build_personal_context(
     cfg: &Config,
     tenant: &Tenant,
     thread: &ThreadRow,
+    active_channel: &str,
+    active_peer: &str,
     autonomy: &str,
 ) -> Value {
-    let style_guide = if thread.channel_id != "desk" {
+    let style_guide = if active_channel != "desk" {
         "Be warm, concise plain text (no markdown/hashes). Lead with the outcome; files attach automatically."
     } else {
         "Be warm, clear, concise. Lead with the outcome; files render inline."
@@ -628,8 +630,8 @@ fn build_personal_context(
     });
 
     let mut ctx = json!({
-        "channel": thread.channel_id,
-        "peer_id": thread.peer_id,
+        "channel": active_channel,
+        "peer_id": active_peer,
         "thread_id": thread.id,
         "timezone": tenant.timezone,
         "autonomy": autonomy,
@@ -1879,6 +1881,34 @@ async fn reconcile_leased_request(
         ) {
             let thread = db::get_thread(&*lock_db(db)?, tid).map_err(|e| e.to_string())?;
             if let Some(thread) = thread {
+                // Fail closed if the originating external channel link was revoked while this
+                // request was queued/deferred — never execute on Kageha for a revoked link!
+                if req.channel_id != "desk" {
+                    let revoked = {
+                        let conn = lock_db(db)?;
+                        resolve_in_flight_dest_link(
+                            &conn,
+                            &tenant.id,
+                            &req.channel_id,
+                            &req.provider_account,
+                            &req.peer_id,
+                            req.origin_link_id.as_deref(),
+                            db::now_ms(),
+                        )
+                        .1
+                    };
+                    if revoked {
+                        update_request_admission(
+                            db,
+                            &lease,
+                            Some("rejected"),
+                            Some("blocked"),
+                            Some("origin_link_revoked_before_replay"),
+                            None,
+                        );
+                        return Ok(None);
+                    }
+                }
                 // Never replay a deferred queued prompt while the thread is waiting on an
                 // `ask_human` question/approval (Kageha `/api/chat/stream` would consume it as
                 // the answer to that unrelated question!).
@@ -2411,7 +2441,7 @@ mod tests {
             updated_at: 0,
             last_context_tokens: None,
         };
-        let ctx = build_personal_context(&db, &cfg, &tenant, &thread, "full");
+        let ctx = build_personal_context(&db, &cfg, &tenant, &thread, &thread.channel_id, &thread.peer_id, "full");
         assert_eq!(ctx["desk"]["url"], "https://yori.example.com/desk/");
         assert_eq!(
             ctx["desk"]["links"]["apps"],
@@ -2456,8 +2486,8 @@ mod tests {
             (tenant, main_thr, followup)
         };
 
-        let ctx1 = build_personal_context(&db, &cfg, &tenant, &thread_t1, "full");
-        let ctx2 = build_personal_context(&db, &cfg, &tenant, &thread_followup, "full");
+        let ctx1 = build_personal_context(&db, &cfg, &tenant, &thread_t1, &thread_t1.channel_id, &thread_t1.peer_id, "full");
+        let ctx2 = build_personal_context(&db, &cfg, &tenant, &thread_followup, &thread_followup.channel_id, &thread_followup.peer_id, "full");
 
         assert!(ctx1["desk"]["links"].is_object());
         assert!(ctx1["recent_topics"].as_array().is_some_and(|a| !a.is_empty()));
