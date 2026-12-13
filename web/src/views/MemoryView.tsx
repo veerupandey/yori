@@ -1,6 +1,6 @@
 import React, { useState } from "react";
 import { AlertTriangle, BookOpen, History, Lock, RotateCcw, Shield, Sparkles, User } from "lucide-react";
-import { api, ApiError, OwnerProfile } from "../api";
+import { api, ApiError, apiSend, OwnerProfile, useRun } from "../api";
 
 interface Props {
   profile: OwnerProfile;
@@ -21,12 +21,7 @@ export function MemoryView({
 }: Props) {
   const [conflict, setConflict] = useState<{ current_revision: number; current_profile: OwnerProfile } | null>(null);
   const [skillVersions, setSkillVersions] = useState<Record<string, any[]>>({});
-  const [busy, setBusy] = useState<string | null>(null);
-
-  async function run(key: string, fn: () => Promise<void>, okMsg?: string) {
-    setBusy(key);
-    try { await fn(); if (okMsg) onNotice(okMsg); } catch (err: any) { onError(err.message || "Request failed"); } finally { setBusy(null); }
-  }
+  const { busy, setBusy, run } = useRun(onNotice, onError);
 
   const updateField = <K extends keyof OwnerProfile>(k: K, v: OwnerProfile[K]) => {
     dirtyProfile.current = true;
@@ -38,7 +33,7 @@ export function MemoryView({
     setBusy("profile");
     setConflict(null);
     try {
-      const res = await api<any>("/api/desk/profile", { method: "PUT", body: JSON.stringify({ ...profile, expected_revision: profile.revision ?? 0 }) });
+      const res = await apiSend<any>("/api/desk/profile", "PUT", { ...profile, expected_revision: profile.revision ?? 0 });
       dirtyProfile.current = false;
       if (res?.profile) setProfile(res.profile);
       onNotice("Remembered facts saved.");
@@ -55,16 +50,13 @@ export function MemoryView({
 
   const loadVersions = (name: string) =>
     run(`v:${name}`, async () => {
-      const res = await api<{ versions: any[] }>("/api/desk/kageha/extensions/skills", { method: "POST", body: JSON.stringify({ action: "versions", name }) });
+      const res = await apiSend<{ versions: any[] }>("/api/desk/kageha/extensions/skills", "POST", { action: "versions", name });
       setSkillVersions((p) => ({ ...p, [name]: res.versions || [] }));
     });
 
   const mutateSkill = (name: string, action: "disable" | "enable" | "restore_version", expected_revision: number, target_revision?: number) =>
     run(`sk:${name}:${action}`, async () => {
-      await api("/api/desk/kageha/extensions/skills", {
-        method: "POST",
-        body: JSON.stringify({ action, name, expected_revision, ...(target_revision !== undefined ? { target_revision } : {}) }),
-      });
+      await apiSend("/api/desk/kageha/extensions/skills", "POST", { action, name, expected_revision, ...(target_revision !== undefined ? { target_revision } : {}) });
       await onUpdated();
       await loadVersions(name);
     }, action === "restore_version" ? `Restored "${name}" to Rev ${target_revision}.` : `Skill "${name}" ${action}d.`);
@@ -83,7 +75,7 @@ export function MemoryView({
         </div>
 
         <div className="grid-2" style={{ alignItems: "start" }}>
-          <div className="card" style={{ marginBottom: 0 }}>
+          <div className="card">
             <div className="card-header">
               <h2 className="card-title"><User size={16} style={{ color: "var(--accent)" }} /> About You</h2>
               <span className="pill accent"><Lock size={11} /> Disclosure-protected</span>
@@ -105,13 +97,13 @@ export function MemoryView({
               </div>
               <div className="row">
                 <button className="btn primary" type="submit" disabled={busy !== null}>{busy === "profile" ? "Saving…" : "Save Facts"}</button>
-                <button type="button" className="btn ghost" disabled={busy !== null} onClick={() => { if (window.confirm("Clear all remembered owner facts?")) void run("clr", async () => { await api("/api/desk/profile", { method: "DELETE" }); dirtyProfile.current = false; setProfile({}); setConflict(null); }, "Owner memory cleared."); }}>Clear All</button>
+                <button type="button" className="btn ghost" disabled={busy !== null} onClick={() => { if (window.confirm("Clear all remembered owner facts?")) void run("clr", async () => { await apiSend("/api/desk/profile", "DELETE"); dirtyProfile.current = false; setProfile({}); setConflict(null); }, "Owner memory cleared."); }}>Clear All</button>
               </div>
             </form>
           </div>
 
           <div className="stack" style={{ gap: 16 }}>
-            <div className="card" style={{ marginBottom: 0 }}>
+            <div className="card">
               <div className="card-header"><h2 className="card-title"><Shield size={16} style={{ color: "var(--accent)" }} /> Standing Rules</h2><span className="pill tabular">{activeGrants.length}</span></div>
               <p className="card-desc">Scoped permissions for recurring external actions within your limits. Revoking takes effect immediately.</p>
               {!kagehaReachable ? <p className="muted" style={{ margin: 0 }}>Connect Kageha runtime to inspect rules.</p> : !activeGrants.length ? <p className="muted" style={{ margin: 0 }}>No active standing rules yet.</p> : activeGrants.map((g) => {
@@ -123,7 +115,7 @@ export function MemoryView({
                         <div className="row" style={{ gap: 6 }}><strong>{g.action}</strong><span className="subtle">→</span><code>{g.recipient}</code></div>
                         <div className="subtle tabular" style={{ marginTop: 2 }}>{g.account}{g.max_per_action_cents ? ` · Max ${(g.max_per_action_cents / 100).toFixed(2)} ${g.currency || ""}` : ""}{g.expires_at ? ` · Exp ${new Date(g.expires_at * 1000).toLocaleDateString()}` : ""}</div>
                       </div>
-                      <button type="button" className="btn danger sm" disabled={busy !== null} onClick={() => run(`rg:${g.id}`, async () => { await api(`/api/desk/kageha/grants/${encodeURIComponent(g.id)}/revoke`, { method: "POST", body: "{}" }); await onUpdated(); }, "Standing rule revoked.")}>Revoke</button>
+                      <button type="button" className="btn danger sm" disabled={busy !== null} onClick={() => run(`rg:${g.id}`, async () => { await apiSend(`/api/desk/kageha/grants/${encodeURIComponent(g.id)}/revoke`, "POST"); await onUpdated(); }, "Standing rule revoked.")}>Revoke</button>
                     </div>
                     {pct !== null && (
                       <div>
@@ -142,7 +134,7 @@ export function MemoryView({
               )}
             </div>
 
-            <div className="card" style={{ marginBottom: 0 }}>
+            <div className="card">
               <div className="card-header"><h2 className="card-title"><BookOpen size={16} style={{ color: "var(--accent)" }} /> Learned Skills</h2><span className="pill tabular">{skills.length}</span></div>
               <p className="card-desc">Private reusable procedures authored or learned in verified sessions. Disable or roll back anytime.</p>
               {!kagehaReachable ? <p className="muted" style={{ margin: 0 }}>Connect Kageha runtime to inspect skills.</p> : !skills.length ? <p className="muted" style={{ margin: 0 }}>No learned skills saved yet.</p> : skills.map((sk: any) => {

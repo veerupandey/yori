@@ -3,8 +3,8 @@ import {
   Activity, ArrowUp, Check, CheckCircle2, Clock, ExternalLink, FileText,
   PanelRight, Paperclip, Pause, Play, Sparkles, Square, X,
 } from "lucide-react";
-import { channelLabel, DeskMessage, FileItem, formatRelativeTime, friendlyDeliveryStatus, Overview, OwnerProfile } from "../api";
-import { Drawer } from "../components/Drawer";
+import { channelLabel, DeskMessage, FileItem, formatRelativeTime, formatTokens, formatUsd, friendlyDeliveryStatus, Overview, OwnerProfile, toMs } from "../api";
+import { Drawer, Lightbox } from "../components/Drawer";
 import { MarkdownText } from "../components/MarkdownText";
 import { YoriMark } from "../components/YoriMark";
 
@@ -26,6 +26,7 @@ interface Props {
   onAnswerQuestion: (questionId: string, sessionId: string, threadId: string, answer: string, skip?: boolean) => Promise<void>;
   onControlThread: (threadId: string, action: "pause" | "resume" | "stop") => Promise<void>;
   onOpenModels: () => void;
+  onOpenUsage: () => void;
   onGoConnections: () => void;
   checklistDismissed: boolean;
   onDismissChecklist: () => void;
@@ -45,7 +46,7 @@ function greetingForNow(name?: string): string {
 }
 
 function dayBucket(ts: number): string {
-  const d = new Date(ts > 1e11 ? ts : ts * 1000);
+  const d = new Date(toMs(ts));
   const now = new Date();
   const yest = new Date();
   yest.setDate(now.getDate() - 1);
@@ -57,7 +58,7 @@ function dayBucket(ts: number): string {
 export function DeskView({
   overview, profile, responsibilities, activeModel, readyModelCount, draft, setDraft, attachedFiles,
   onRemoveAttachment, onUploadAndAttach, uploading, sending, onSend,
-  onDecideApproval, onAnswerQuestion, onControlThread, onOpenModels, onGoConnections,
+  onDecideApproval, onAnswerQuestion, onControlThread, onOpenModels, onOpenUsage, onGoConnections,
   checklistDismissed, onDismissChecklist,
 }: Props) {
   const [qDrafts, setQDrafts] = useState<Record<string, string>>({});
@@ -89,7 +90,7 @@ export function DeskView({
         <section className="inspector-section" aria-label="Needs your input">
           <div className="inspector-title"><span>Needs Your Input</span><span className="pill warn tabular">{pendingDecisions.length}</span></div>
           {pendingDecisions.map((d) => {
-            const exp = d.expires_at ? new Date(d.expires_at > 1e11 ? d.expires_at : d.expires_at * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }) : null;
+            const exp = d.expires_at ? new Date(toMs(d.expires_at)).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }) : null;
             return (
               <div className="inspector-card attention" key={d.id}>
                 <div className="between" style={{ marginBottom: 6 }}>
@@ -104,7 +105,7 @@ export function DeskView({
                   </div>
                 )}
                 {d.kind === "browser_handoff" && overview && (
-                  <a className="btn primary sm" href={`${overview.tenant.kageha_url}/?session=${d.kageha_session_id}&focus=browser&surface=browser`} target="_blank" rel="noreferrer">Open Handoff <ExternalLink size={13} /></a>
+                  <a className="btn primary sm" href={d.handoff_url || `${overview.tenant.kageha_url}/?session=${d.kageha_session_id}&focus=browser&surface=browser`} target="_blank" rel="noreferrer">Open Handoff <ExternalLink size={13} /></a>
                 )}
                 {d.kind === "question" && (
                   <div className="stack" style={{ gap: 6 }}>
@@ -135,7 +136,7 @@ export function DeskView({
                     <span className={`pill ${t.state === "working" ? "accent" : t.state === "waiting" ? "warn" : ""}`}>{t.state}</span>
                   </div>
                   <div className="between">
-                    <span className="subtle">{channelLabel(t.channel_id)}</span>
+                    <span className="subtle tabular">{channelLabel(t.channel_id)}{t.last_context_tokens ? ` · ${formatTokens(t.last_context_tokens)} ctx` : ""}</span>
                     <div className="row" style={{ gap: 4 }}>
                       <button type="button" className="btn ghost icon-only" title={t.state === "paused" ? "Resume thread" : "Pause thread"} onClick={() => onControlThread(t.id, t.state === "paused" ? "resume" : "pause")}>
                         {t.state === "paused" ? <Play size={13} /> : <Pause size={13} />}
@@ -181,8 +182,19 @@ export function DeskView({
           )}
         </div>
       </section>
+
+      {overview && overview.usage_today?.task_count > 0 && (
+        <section className="inspector-section" aria-label="24h usage">
+          <div className="inspector-title"><span>Usage (24h)</span><button type="button" className="btn ghost sm" onClick={onOpenUsage}>Details</button></div>
+          <div className="inspector-card subtle tabular" style={{ fontSize: 12.5 }}>
+            {overview.usage_today.task_count} tasks · {formatTokens(overview.usage_today.total_input_tokens)} in · {overview.usage_today.cache_hit_rate_pct != null ? `${overview.usage_today.cache_hit_rate_pct.toFixed(0)}% cached` : "cache n/a"} · {formatUsd(overview.usage_today.total_cost_usd)}{overview.usage_today.total_cost_usd != null && overview.usage_today.unpriced_task_count > 0 ? ` (+${overview.usage_today.unpriced_task_count} unpriced)` : ""}
+          </div>
+        </section>
+      )}
     </div>
   );
+
+  const modelOk = Boolean(readyModelCount && readyModelCount > 0);
 
   return (
     <div className="desk-layout">
@@ -211,8 +223,8 @@ export function DeskView({
                 </div>
                 <div className="stack" style={{ gap: 8 }}>
                   <div className="between">
-                    <span className="row" style={{ fontSize: 13 }}><CheckCircle2 size={15} style={{ color: readyModelCount && readyModelCount > 0 ? "var(--success)" : "var(--ink-tertiary)" }} /> Connect an AI model</span>
-                    {readyModelCount && readyModelCount > 0 ? <span className="pill ok">Done</span> : <button type="button" className="btn primary sm" onClick={onOpenModels}>Set Up Model</button>}
+                    <span className="row" style={{ fontSize: 13 }}><CheckCircle2 size={15} style={{ color: modelOk ? "var(--success)" : "var(--ink-tertiary)" }} /> Connect an AI model</span>
+                    {modelOk ? <span className="pill ok">Done</span> : <button type="button" className="btn primary sm" onClick={onOpenModels}>Set Up Model</button>}
                   </div>
                   <div className="between">
                     <span className="row" style={{ fontSize: 13 }}><CheckCircle2 size={15} style={{ color: messages.length ? "var(--success)" : "var(--ink-tertiary)" }} /> Send your first message below</span>
@@ -283,10 +295,8 @@ export function DeskView({
 
         <div className="composer-dock">
           <form
-            className={`composer-box ${dragOver ? "drag-over" : ""}`}
-            onSubmit={onSend}
-            onDragOver={(e) => { e.preventDefault(); setDragOver(true); }}
-            onDragLeave={() => setDragOver(false)}
+            className={`composer-box ${dragOver ? "drag-over" : ""}`} onSubmit={onSend}
+            onDragOver={(e) => { e.preventDefault(); setDragOver(true); }} onDragLeave={() => setDragOver(false)}
             onDrop={(e) => { e.preventDefault(); setDragOver(false); const f = e.dataTransfer.files?.[0]; if (f) void onUploadAndAttach(f); }}
           >
             {attachedFiles.length > 0 && (
@@ -322,18 +332,7 @@ export function DeskView({
 
       <aside className="inspector" aria-label="Activity and context">{inspectorContent}</aside>
       <Drawer open={inspectorOpen} title="Activity & Receipts" subtitle="Decisions, running work, and confirmed deliveries" onClose={() => setInspectorOpen(false)}>{inspectorContent}</Drawer>
-
-      {lightbox && (
-        <div className="modal-backdrop" style={{ alignItems: "center" }} onClick={() => setLightbox(null)}>
-          <div className="lightbox-content" onClick={(e) => e.stopPropagation()}>
-            <img src={lightbox.src} alt={lightbox.name} />
-            <div className="row">
-              <a className="btn primary sm" href={lightbox.src} download={lightbox.name}>Download {lightbox.name}</a>
-              <button type="button" className="btn sm" onClick={() => setLightbox(null)}>Close</button>
-            </div>
-          </div>
-        </div>
-      )}
+      <Lightbox item={lightbox} downloadLabel={lightbox ? `Download ${lightbox.name}` : undefined} onClose={() => setLightbox(null)} />
     </div>
   );
 }

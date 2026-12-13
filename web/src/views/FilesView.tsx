@@ -1,6 +1,7 @@
-import React, { useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import { Download, FileText, Film, Image, Paperclip, Search, Trash2, Upload } from "lucide-react";
 import { FileItem } from "../api";
+import { Lightbox } from "../components/Drawer";
 
 interface Props {
   files: FileItem[];
@@ -10,13 +11,9 @@ interface Props {
   onAttachToDesk: (file: FileItem) => void;
 }
 
-const isMediaFile = (f: FileItem) => {
-  const m = String(f.mime_type || "").toLowerCase();
-  return m.startsWith("image/") || m.startsWith("video/");
-};
-
-const formatSize = (bytes: number) =>
-  bytes < 1024 ? `${bytes} B` : bytes < 1024 * 1024 ? `${(bytes / 1024).toFixed(1)} KB` : `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+const isMedia = (f: FileItem) => /^(image|video)\//i.test(String(f.mime_type || ""));
+const formatSize = (b: number) => b < 1024 ? `${b} B` : b < 1048576 ? `${(b / 1024).toFixed(1)} KB` : `${(b / 1048576).toFixed(1)} MB`;
+const fileSrc = (f: FileItem) => f.url || `/api/desk/files/${f.token}`;
 
 export function FilesView({ files, uploading, onUpload, onDelete, onAttachToDesk }: Props) {
   const [filter, setFilter] = useState<"all" | "media" | "docs">("all");
@@ -29,10 +26,10 @@ export function FilesView({ files, uploading, onUpload, onDelete, onAttachToDesk
     const media: FileItem[] = [];
     const docs: FileItem[] = [];
     for (const f of files) {
-      const mediaItem = isMediaFile(f);
-      if ((filter === "media" && !mediaItem) || (filter === "docs" && mediaItem)) continue;
-      if (q && !f.filename.toLowerCase().includes(q) && !String(f.mime_type || "").toLowerCase().includes(q)) continue;
-      (mediaItem ? media : docs).push(f);
+      const m = isMedia(f);
+      if ((filter === "media" && !m) || (filter === "docs" && m)) continue;
+      if (q && !`${f.filename} ${f.mime_type || ""}`.toLowerCase().includes(q)) continue;
+      (m ? media : docs).push(f);
     }
     return { mediaFiles: media, docFiles: docs };
   }, [files, filter, query]);
@@ -83,8 +80,8 @@ export function FilesView({ files, uploading, onUpload, onDelete, onAttachToDesk
             {mediaFiles.length > 0 && (
               <div className="files-grid">
                 {mediaFiles.map((f) => {
-                  const src = f.url || `/api/desk/files/${f.token}`;
-                  const isVid = String(f.mime_type || "").toLowerCase().startsWith("video/");
+                  const src = fileSrc(f);
+                  const isVid = /^video\//i.test(String(f.mime_type || ""));
                   return (
                     <div className="file-card" key={f.token}>
                       <div className="file-preview" onClick={() => setPreview({ src, name: f.filename, isVid })}>
@@ -113,7 +110,7 @@ export function FilesView({ files, uploading, onUpload, onDelete, onAttachToDesk
               <div className="card">
                 <div className="card-header"><h2 className="card-title"><FileText size={16} style={{ color: "var(--accent)" }} /> Documents</h2></div>
                 {docFiles.map((f) => {
-                  const src = f.url || `/api/desk/files/${f.token}`;
+                  const src = fileSrc(f);
                   return (
                     <div className="list-item between" key={f.token}>
                       <div style={{ minWidth: 0, flex: 1 }}>
@@ -133,18 +130,7 @@ export function FilesView({ files, uploading, onUpload, onDelete, onAttachToDesk
           </>
         )}
       </div>
-
-      {preview && (
-        <div className="modal-backdrop" style={{ alignItems: "center" }} onClick={() => setPreview(null)}>
-          <div className="lightbox-content" onClick={(e) => e.stopPropagation()}>
-            {preview.isVid ? <video src={preview.src} controls autoPlay playsInline /> : <img src={preview.src} alt={preview.name} />}
-            <div className="row">
-              <a className="btn primary sm" href={preview.src} download={preview.name}><Download size={14} /> Download</a>
-              <button type="button" className="btn sm" onClick={() => setPreview(null)}>Close</button>
-            </div>
-          </div>
-        </div>
-      )}
+      <Lightbox item={preview} onClose={() => setPreview(null)} />
     </div>
   );
 }

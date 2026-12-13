@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
@@ -12,6 +12,7 @@ pub struct KagehaClient {
     base_url: String,
     token: String,
     http: reqwest::Client,
+    no_redirect_http: reqwest::Client,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -55,72 +56,27 @@ impl KagehaCapabilities {
     pub fn evaluate_compatibility(&self) -> CompatibilityReport {
         let mut missing_required = Vec::new();
         let mut upgrade_guidance = Vec::new();
-        for (ok, name, hint) in [
-            (
-                self.request_lookup,
-                "request_lookup",
-                "Upgrade Kageha for crash-safe request lookup before replay.",
-            ),
-            (
-                self.replay_protection,
-                "replay_protection",
-                "Upgrade Kageha for salted idempotent chat replay protection.",
-            ),
-            (
-                self.saved_turns,
-                "saved_turns",
-                "Upgrade Kageha for saved-turn recovery after disconnects.",
-            ),
-            (
-                self.structured_conflicts,
-                "structured_conflicts",
-                "Upgrade Kageha for structured conflict codes on concurrent turns.",
-            ),
+        for (required, ok, name, hint) in [
+            (true, self.request_lookup, "request_lookup", "Upgrade Kageha for crash-safe request lookup before replay."),
+            (true, self.replay_protection, "replay_protection", "Upgrade Kageha for salted idempotent chat replay protection."),
+            (true, self.saved_turns, "saved_turns", "Upgrade Kageha for saved-turn recovery after disconnects."),
+            (true, self.structured_conflicts, "structured_conflicts", "Upgrade Kageha for structured conflict codes on concurrent turns."),
+            (false, self.responsibilities, "responsibilities", "Upgrade Kageha to enable event-driven follow-up wakeups and silent checks."),
+            (false, self.monitoring, "monitoring", "Upgrade Kageha to enable separate email and calendar monitoring opt-in."),
+            (false, self.standing_grants, "standing_grants", "Upgrade Kageha to enable scoped standing permissions and spending limits."),
+            (false, self.disclosure_scoping, "disclosure_scoping", "Upgrade Kageha to enable private-fact disclosure scoping on external sends."),
+            (false, self.skill_learning, "skill_learning", "Upgrade Kageha to enable private versioned learned skills with fixtures."),
+            (false, self.managed_allowance, "managed_allowance", "Upgrade Kageha to enable managed allowance reserve/settle metering."),
+            (false, self.voice_delegation, "voice_delegation", "Upgrade Kageha to enable delegated voice calls and verified owner takeover."),
         ] {
             if !ok {
-                missing_required.push(name.to_string());
-                upgrade_guidance.push(format!("[required:{name}] {hint}"));
-            }
-        }
-        for (ok, name, hint) in [
-            (
-                self.responsibilities,
-                "responsibilities",
-                "Upgrade Kageha to enable event-driven follow-up wakeups and silent checks.",
-            ),
-            (
-                self.monitoring,
-                "monitoring",
-                "Upgrade Kageha to enable separate email and calendar monitoring opt-in.",
-            ),
-            (
-                self.standing_grants,
-                "standing_grants",
-                "Upgrade Kageha to enable scoped standing permissions and spending limits.",
-            ),
-            (
-                self.disclosure_scoping,
-                "disclosure_scoping",
-                "Upgrade Kageha to enable private-fact disclosure scoping on external sends.",
-            ),
-            (
-                self.skill_learning,
-                "skill_learning",
-                "Upgrade Kageha to enable private versioned learned skills with fixtures.",
-            ),
-            (
-                self.managed_allowance,
-                "managed_allowance",
-                "Upgrade Kageha to enable managed allowance reserve/settle metering.",
-            ),
-            (
-                self.voice_delegation,
-                "voice_delegation",
-                "Upgrade Kageha to enable delegated voice calls and verified owner takeover.",
-            ),
-        ] {
-            if !ok {
-                upgrade_guidance.push(format!("[optional:{name}] {hint}"));
+                let tag = if required {
+                    missing_required.push(name.to_string());
+                    "required"
+                } else {
+                    "optional"
+                };
+                upgrade_guidance.push(format!("[{tag}:{name}] {hint}"));
             }
         }
         CompatibilityReport {
@@ -131,15 +87,12 @@ impl KagehaCapabilities {
     }
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub enum SendChatOutcome {
     Accepted {
         turn_id: Option<String>,
         after_sequence: Option<i64>,
         answer: Option<String>,
-        replayed: bool,
-        raw: Value,
     },
     Conflict {
         code: String,
@@ -189,25 +142,63 @@ impl DecideResponse {
     }
 }
 
+static SHARED_HTTP: OnceLock<reqwest::Client> = OnceLock::new();
+static SHARED_NO_REDIRECT_HTTP: OnceLock<reqwest::Client> = OnceLock::new();
+
+fn build_http_client(timeout_secs: u64, redirect: bool) -> reqwest::Client {
+    let mut b = reqwest::Client::builder().timeout(Duration::from_secs(timeout_secs));
+    if !redirect {
+        b = b.redirect(reqwest::redirect::Policy::none());
+    }
+    b.build().expect("reqwest client")
+}
+
 impl KagehaClient {
     pub fn new(base_url: impl Into<String>, token: impl Into<String>) -> Self {
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(45))
-            .build()
-            .expect("reqwest client");
         Self {
             base_url: base_url.into().trim_end_matches('/').to_string(),
             token: token.into(),
-            http,
+            http: SHARED_HTTP.get_or_init(|| build_http_client(45, true)).clone(),
+            no_redirect_http: SHARED_NO_REDIRECT_HTTP.get_or_init(|| build_http_client(50, false)).clone(),
         }
     }
 
+    pub fn ws_url(&self, subpath: &str) -> String {
+        let ws_base = self
+            .base_url
+            .strip_prefix("https://")
+            .map(|r| format!("wss://{r}"))
+            .or_else(|| self.base_url.strip_prefix("http://").map(|r| format!("ws://{r}")))
+            .unwrap_or_else(|| self.base_url.clone());
+        format!("{ws_base}/api/{}", subpath.trim_start_matches('/'))
+    }
+
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+
     fn auth(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-        if self.token.is_empty() {
-            req
-        } else {
-            req.bearer_auth(&self.token)
+        if self.token.is_empty() { req } else { req.bearer_auth(&self.token) }
+    }
+
+    fn req(&self, method: reqwest::Method, path: &str, timeout_secs: Option<u64>) -> reqwest::RequestBuilder {
+        let r = self.auth(self.http.request(method, format!("{}{path}", self.base_url)));
+        match timeout_secs {
+            Some(secs) => r.timeout(Duration::from_secs(secs)),
+            None => r,
         }
+    }
+
+    async fn exec_json(
+        &self,
+        req: reqwest::RequestBuilder,
+        label: &str,
+    ) -> Result<(reqwest::StatusCode, String, Value), String> {
+        let res = req.send().await.map_err(|e| format!("{label} failed: {e}"))?;
+        let status = res.status();
+        let text = res.text().await.unwrap_or_default();
+        let val = serde_json::from_str(&text).unwrap_or_else(|_| json!({}));
+        Ok((status, text, val))
     }
 
     async fn send_json(
@@ -218,52 +209,35 @@ impl KagehaClient {
         timeout_secs: Option<u64>,
         label: &str,
     ) -> Result<Value, String> {
-        let mut req = self.auth(self.http.request(method, format!("{}{path}", self.base_url)));
-        if let Some(secs) = timeout_secs {
-            req = req.timeout(Duration::from_secs(secs));
-        }
+        let mut req = self.req(method, path, timeout_secs);
         if let Some(b) = body {
             req = req.json(b);
         }
-        let res = req.send().await.map_err(|e| format!("{label} failed: {e}"))?;
-        let status = res.status();
-        let text = res.text().await.unwrap_or_default();
-        let parsed: Value = serde_json::from_str(&text).unwrap_or_else(|_| json!({}));
+        let (status, text, parsed) = self.exec_json(req, label).await?;
         if !status.is_success() {
-            return Err(parsed["error"]
-                .as_str()
-                .map(str::to_string)
-                .unwrap_or_else(|| {
-                    if text.trim().is_empty() {
-                        format!("{label} HTTP {status}")
-                    } else {
-                        format!("{label} HTTP {status}: {}", text.trim())
-                    }
-                }));
+            return Err(http_error_message(label, status, &parsed, &text));
         }
         Ok(parsed)
     }
 
+    async fn post_ok(&self, path: &str, body: &Value, label: &str) -> Result<(), String> {
+        self.send_json(reqwest::Method::POST, path, Some(body), None, label).await.map(|_| ())
+    }
+
     pub async fn health_check(&self) -> Result<Value, String> {
-        self.send_json(reqwest::Method::GET, "/api/meta", None, Some(5), "Kageha")
-            .await
+        self.get_json("/api/meta", 5).await
     }
 
     pub async fn capabilities(&self) -> Result<KagehaCapabilities, String> {
         let meta = self.health_check().await?;
-        let caps = meta.get("capabilities").cloned().unwrap_or(Value::Null);
-        Ok(serde_json::from_value(caps).unwrap_or_default())
+        Ok(serde_json::from_value(meta.get("capabilities").cloned().unwrap_or(Value::Null)).unwrap_or_default())
     }
 
     pub async fn create_session(&self, persona_id: Option<&str>) -> Result<String, String> {
-        let body = json!({ "persona_id": persona_id.unwrap_or("main") });
         let v = self
-            .send_json(reqwest::Method::POST, "/api/sessions", Some(&body), None, "create_session")
+            .send_json(reqwest::Method::POST, "/api/sessions", Some(&json!({ "persona_id": persona_id.unwrap_or("main") })), None, "create_session")
             .await?;
-        v["session_id"]
-            .as_str()
-            .map(str::to_string)
-            .ok_or_else(|| "Missing session_id in Kageha response".into())
+        v["session_id"].as_str().map(str::to_string).ok_or_else(|| "Missing session_id in Kageha response".into())
     }
 
     pub async fn set_session_permissions(&self, session_id: &str, profile: &str) -> Result<(), String> {
@@ -271,20 +245,12 @@ impl KagehaClient {
         if profile == "full" {
             body["confirm_full"] = json!(true);
         }
-        self.send_json(reqwest::Method::POST, "/api/permissions", Some(&body), None, "set_session_permissions")
-            .await
-            .map(|_| ())
+        self.post_ok("/api/permissions", &body, "set_session_permissions").await
     }
 
     pub async fn connect_gemini_images(&self, api_key: &str) -> Result<Value, String> {
-        self.send_json(
-            reqwest::Method::POST,
-            "/api/provider-setup/gemini-images",
-            Some(&json!({ "api_key": api_key.trim() })),
-            None,
-            "connect_gemini_images",
-        )
-        .await
+        self.send_json(reqwest::Method::POST, "/api/provider-setup/gemini-images", Some(&json!({ "api_key": api_key.trim() })), None, "connect_gemini_images")
+            .await
     }
 
     pub async fn media_providers(&self) -> Result<Value, String> {
@@ -297,10 +263,8 @@ impl KagehaClient {
         artifact_path: &str,
     ) -> Result<(Vec<u8>, String), String> {
         let clean = artifact_path.trim_start_matches('/');
-        let url = format!("{}/api/sessions/{session_id}/files/{clean}", self.base_url);
         let res = self
-            .auth(self.http.get(url))
-            .timeout(Duration::from_secs(60))
+            .req(reqwest::Method::GET, &format!("/api/sessions/{session_id}/files/{clean}"), Some(60))
             .send()
             .await
             .map_err(|e| format!("download_session_file failed: {e}"))?;
@@ -314,8 +278,7 @@ impl KagehaClient {
             .map(|s| s.split(';').next().unwrap_or(s).trim().to_string())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "application/octet-stream".into());
-        let bytes = res.bytes().await.map_err(|e| e.to_string())?.to_vec();
-        Ok((bytes, mime))
+        Ok((res.bytes().await.map_err(|e| e.to_string())?.to_vec(), mime))
     }
 
     pub fn build_chat_payload(
@@ -333,8 +296,9 @@ impl KagehaClient {
             "message": message,
             "event_stream": "session",
         });
+        let needs_media_model = attachments.iter().any(is_media_model_attachment);
         if let Some(first) = media_model
-            .filter(|_| !attachments.is_empty())
+            .filter(|_| needs_media_model)
             .or_else(|| channel_models.first().map(String::as_str))
         {
             payload["model"] = json!(first);
@@ -342,14 +306,12 @@ impl KagehaClient {
         if let Some(mm) = media_model {
             payload["media_model"] = json!(mm);
         }
-        if !attachments.is_empty() {
-            let paths: Vec<Value> = attachments
-                .iter()
-                .filter_map(|a| a.as_str().or_else(|| a["path"].as_str()).map(|s| json!(s)))
-                .collect();
-            if !paths.is_empty() {
-                payload["attachments"] = Value::Array(paths);
-            }
+        let paths: Vec<Value> = attachments
+            .iter()
+            .filter_map(|a| a.as_str().or_else(|| a["path"].as_str()).map(|s| json!(s)))
+            .collect();
+        if !paths.is_empty() {
+            payload["attachments"] = Value::Array(paths);
         }
         if let Some(ctx) = personal_context {
             payload["personal_context"] = ctx;
@@ -358,140 +320,106 @@ impl KagehaClient {
     }
 
     pub async fn send_chat_payload(&self, payload: &Value) -> SendChatOutcome {
-        let res = match self
-            .auth(self.http.post(format!("{}/api/chat/stream", self.base_url)))
-            .json(payload)
-            .send()
+        let (status, text, v) = match self
+            .exec_json(self.req(reqwest::Method::POST, "/api/chat/stream", None).json(payload), "send_chat")
             .await
         {
-            Ok(r) => r,
-            Err(e) => return SendChatOutcome::TransportError(format!("send_chat failed: {e}")),
+            Ok(res) => res,
+            Err(e) => return SendChatOutcome::TransportError(e),
         };
-        let status = res.status().as_u16();
-        let v: Value = res.json().await.unwrap_or_else(|_| json!({}));
-        if (200..300).contains(&status) {
-            let turn_id = v["turn_id"]
-                .as_str()
-                .or_else(|| v["id"].as_str())
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
-            let after_sequence = v["after_sequence"].as_i64();
-            let answer = v["answer"]
-                .as_str()
-                .or_else(|| v["reply"].as_str())
-                .filter(|s| !s.trim().is_empty())
-                .map(str::to_string);
-            let replayed = v["replayed"].as_bool().unwrap_or(false);
+        if status.is_success() {
+            let pick = |keys: &[&str], non_blank: bool| {
+                keys.iter()
+                    .find_map(|k| v[k].as_str())
+                    .filter(|s| if non_blank { !s.trim().is_empty() } else { !s.is_empty() })
+                    .map(str::to_string)
+            };
             return SendChatOutcome::Accepted {
-                turn_id,
-                after_sequence,
-                answer,
-                replayed,
-                raw: v,
+                turn_id: pick(&["turn_id", "id"], false),
+                after_sequence: v["after_sequence"].as_i64(),
+                answer: pick(&["answer", "reply"], true),
             };
         }
-        let message = v["error"]
-            .as_str()
-            .unwrap_or("Kageha chat request failed")
-            .to_string();
-        if status == 409 {
-            let code = v["code"]
-                .as_str()
-                .map(str::to_string)
-                .unwrap_or_else(|| {
-                    let lower = message.to_ascii_lowercase();
-                    if lower.contains("already running") {
-                        "session_busy".into()
-                    } else if lower.contains("in progress") {
-                        "admission_in_progress".into()
-                    } else if lower.contains("interrupted") {
-                        "admission_interrupted".into()
-                    } else if lower.contains("already used") {
-                        "payload_conflict".into()
-                    } else if lower.contains("closed") {
-                        "session_closed".into()
-                    } else {
-                        "conflict".into()
-                    }
-                });
-            let pre_effect = v["pre_effect"].as_str().map(str::to_string);
+        let code_u16 = status.as_u16();
+        let message = error_snippet(&v, &text, "Kageha chat request failed");
+        if code_u16 == 409 {
+            let lower = message.to_ascii_lowercase();
+            let code = v["code"].as_str().map(str::to_string).unwrap_or_else(|| {
+                [
+                    ("already running", "session_busy"),
+                    ("in progress", "admission_in_progress"),
+                    ("interrupted", "admission_interrupted"),
+                    ("already used", "payload_conflict"),
+                    ("closed", "session_closed"),
+                ]
+                .into_iter()
+                .find(|(needle, _)| lower.contains(needle))
+                .map_or("conflict", |(_, c)| c)
+                .into()
+            });
             return SendChatOutcome::Conflict {
                 code,
                 message,
-                pre_effect,
+                pre_effect: v["pre_effect"].as_str().map(str::to_string),
             };
         }
-        SendChatOutcome::HttpError { status, message }
+        SendChatOutcome::HttpError { status: code_u16, message }
     }
 
-    pub async fn get_request_receipt(
-        &self,
-        session_id: &str,
-        request_id: &str,
-    ) -> RequestLookupOutcome {
-        let url = format!(
-            "{}/api/sessions/{session_id}/requests/{request_id}",
-            self.base_url
-        );
-        let res = match self
-            .auth(self.http.get(url))
-            .timeout(Duration::from_secs(10))
-            .send()
+    pub async fn get_request_receipt(&self, session_id: &str, request_id: &str) -> RequestLookupOutcome {
+        let path = format!("/api/sessions/{session_id}/requests/{request_id}");
+        let (status, text, v) = match self
+            .exec_json(self.req(reqwest::Method::GET, &path, Some(10)), "request lookup")
             .await
         {
-            Ok(r) => r,
-            Err(e) => return RequestLookupOutcome::Unavailable(format!("request lookup failed: {e}")),
+            Ok(res) => res,
+            Err(e) => return RequestLookupOutcome::Unavailable(e),
         };
-        let status = res.status().as_u16();
-        let v: Value = res.json().await.unwrap_or_else(|_| json!({}));
-        if (200..300).contains(&status) {
+        if status.is_success() {
             return RequestLookupOutcome::Found(v);
         }
-        if status == 404 {
+        if status.as_u16() == 404 {
             let code = v["code"].as_str().unwrap_or("");
-            let err = v["error"].as_str().unwrap_or("");
             if code == "session_not_found" {
                 return RequestLookupOutcome::SessionNotFound;
             }
-            if code == "request_not_found" || err == "Request not found" {
-                let session_exists = v["session_exists"].as_bool().unwrap_or(false);
-                let session_erased = v["session_erased"].as_bool().unwrap_or(false);
+            if code == "request_not_found" || v["error"].as_str() == Some("Request not found") {
                 return RequestLookupOutcome::RequestNotFound {
-                    session_exists,
-                    session_erased,
+                    session_exists: v["session_exists"].as_bool().unwrap_or(false),
+                    session_erased: v["session_erased"].as_bool().unwrap_or(false),
                 };
             }
             return RequestLookupOutcome::EndpointMissing;
         }
         RequestLookupOutcome::Unavailable(format!(
-            "request lookup HTTP {status}: {}",
-            v["error"].as_str().unwrap_or("unavailable")
+            "request lookup HTTP {}: {}",
+            status.as_u16(),
+            error_snippet(&v, &text, "unavailable")
         ))
     }
 
     pub async fn get_saved_turn(&self, session_id: &str, turn_id: &str) -> SavedTurnOutcome {
-        let url = format!(
-            "{}/api/sessions/{session_id}/turns/{turn_id}",
-            self.base_url
-        );
-        let res = match self
-            .auth(self.http.get(url))
-            .timeout(Duration::from_secs(15))
-            .send()
+        let path = format!("/api/sessions/{session_id}/turns/{turn_id}");
+        let (status, text, v) = match self
+            .exec_json(self.req(reqwest::Method::GET, &path, Some(15)), "saved turn lookup")
             .await
         {
-            Ok(r) => r,
-            Err(e) => return SavedTurnOutcome::Unavailable(format!("saved turn lookup failed: {e}")),
+            Ok(res) => res,
+            Err(e) => return SavedTurnOutcome::Unavailable(e),
         };
-        let status = res.status().as_u16();
-        let v: Value = res.json().await.unwrap_or_else(|_| json!({}));
-        if (200..300).contains(&status) {
+        if status.is_success() {
             return SavedTurnOutcome::Found(v);
         }
-        if status == 404 {
+        if status.as_u16() == 404 {
             return SavedTurnOutcome::NotFound;
         }
-        SavedTurnOutcome::Unavailable(format!("saved turn HTTP {status}"))
+        let snippet = error_snippet(&v, &text, "");
+        let code = status.as_u16();
+        SavedTurnOutcome::Unavailable(if snippet.is_empty() {
+            format!("saved turn HTTP {code}")
+        } else {
+            format!("saved turn HTTP {code}: {snippet}")
+        })
     }
 
     pub async fn poll_events(
@@ -510,9 +438,7 @@ impl KagehaClient {
     }
 
     pub async fn cancel_chat(&self, session_id: &str) -> Result<(), String> {
-        self.send_json(reqwest::Method::POST, "/api/chat/cancel", Some(&json!({ "session_id": session_id })), None, "cancel_chat")
-            .await
-            .map(|_| ())
+        self.post_ok("/api/chat/cancel", &json!({ "session_id": session_id }), "cancel_chat").await
     }
 
     pub async fn submit_approval(
@@ -529,8 +455,7 @@ impl KagehaClient {
         if let Some(sid) = session_id {
             payload["session_id"] = json!(sid);
         }
-        self.send_json(reqwest::Method::POST, "/api/approvals", Some(&payload), None, "submit_approval")
-            .await
+        self.send_json(reqwest::Method::POST, "/api/approvals", Some(&payload), None, "submit_approval").await
     }
 
     pub async fn answer_question(
@@ -541,14 +466,8 @@ impl KagehaClient {
         skip: bool,
     ) -> Result<Value, String> {
         let payload = if skip { json!({ "skip": true }) } else { json!({ "answer": answer.unwrap_or("") }) };
-        self.send_json(
-            reqwest::Method::POST,
-            &format!("/api/sessions/{session_id}/questions/{question_id}"),
-            Some(&payload),
-            None,
-            "answer_question",
-        )
-        .await
+        self.send_json(reqwest::Method::POST, &format!("/api/sessions/{session_id}/questions/{question_id}"), Some(&payload), None, "answer_question")
+            .await
     }
 
     pub async fn upload_session_file(
@@ -561,26 +480,14 @@ impl KagehaClient {
         let part = reqwest::multipart::Part::bytes(bytes)
             .file_name(filename.to_string())
             .mime_str(mime)
-            .unwrap_or_else(|_| {
-                reqwest::multipart::Part::bytes(Vec::new()).file_name(filename.to_string())
-            });
+            .unwrap_or_else(|_| reqwest::multipart::Part::bytes(Vec::new()).file_name(filename.to_string()));
         let form = reqwest::multipart::Form::new().part("file", part);
-        let res = self
-            .auth(self.http.post(format!(
-                "{}/api/sessions/{session_id}/upload",
-                self.base_url
-            )))
-            .multipart(form)
-            .send()
-            .await
-            .map_err(|e| format!("upload_session_file failed: {e}"))?;
-        let status = res.status();
-        let body: Value = res.json().await.unwrap_or_else(|_| json!({}));
+        let req = self
+            .req(reqwest::Method::POST, &format!("/api/sessions/{session_id}/upload"), None)
+            .multipart(form);
+        let (status, text, body) = self.exec_json(req, "upload_session_file").await?;
         if !status.is_success() {
-            return Err(body["error"]
-                .as_str()
-                .map(str::to_string)
-                .unwrap_or_else(|| format!("upload_session_file HTTP {status}")));
+            return Err(http_error_message("upload_session_file", status, &body, &text));
         }
         body["path"]
             .as_str()
@@ -598,19 +505,20 @@ impl KagehaClient {
         models: &[String],
         timeout_ms: u64,
     ) -> Result<DecideResponse, String> {
+        let clamped = timeout_ms.clamp(200, 15_000);
         let mut payload = json!({
             "purpose": purpose,
             "instructions": instructions,
             "input": input,
             "schema": schema,
-            "timeout_ms": timeout_ms.clamp(200, 15_000),
+            "timeout_ms": clamped,
         });
         if !models.is_empty() {
             payload["models"] = json!(models);
         }
         let res = self
-            .auth(self.http.post(format!("{}/api/decide", self.base_url)))
-            .timeout(Duration::from_millis(timeout_ms.clamp(200, 15_000) + 2000))
+            .req(reqwest::Method::POST, "/api/decide", None)
+            .timeout(Duration::from_millis(clamped + 2000))
             .json(&payload)
             .send()
             .await
@@ -618,14 +526,11 @@ impl KagehaClient {
         if !res.status().is_success() {
             return Err(format!("decide HTTP {}", res.status()));
         }
-        res.json::<DecideResponse>()
-            .await
-            .map_err(|e| e.to_string())
+        res.json::<DecideResponse>().await.map_err(|e| e.to_string())
     }
 
     pub async fn get_json(&self, path: &str, timeout_secs: u64) -> Result<Value, String> {
-        self.send_json(reqwest::Method::GET, path, None, Some(timeout_secs), path)
-            .await
+        self.send_json(reqwest::Method::GET, path, None, Some(timeout_secs), path).await
     }
 
     pub async fn get_owner_profile(&self) -> Result<Value, String> {
@@ -633,8 +538,7 @@ impl KagehaClient {
     }
 
     pub async fn put_owner_profile(&self, profile: &Value) -> Result<Value, String> {
-        self.send_json(reqwest::Method::PUT, "/api/owner-profile", Some(profile), None, "put_owner_profile")
-            .await
+        self.send_json(reqwest::Method::PUT, "/api/owner-profile", Some(profile), None, "put_owner_profile").await
     }
 
     pub async fn delete_owner_profile(&self) -> Result<(), String> {
@@ -649,14 +553,11 @@ impl KagehaClient {
 
     pub async fn create_schedule(&self, spec: &Value) -> Result<Value, String> {
         let payload = if spec.get("op").is_some() { spec.clone() } else { json!({ "op": "create", "job": spec }) };
-        self.send_json(reqwest::Method::POST, "/api/schedules", Some(&payload), None, "create_schedule")
-            .await
+        self.send_json(reqwest::Method::POST, "/api/schedules", Some(&payload), None, "create_schedule").await
     }
 
     pub async fn delete_schedule(&self, id: &str) -> Result<(), String> {
-        self.send_json(reqwest::Method::POST, "/api/schedules", Some(&json!({ "op": "delete", "id": id })), None, "delete_schedule")
-            .await
-            .map(|_| ())
+        self.post_ok("/api/schedules", &json!({ "op": "delete", "id": id }), "delete_schedule").await
     }
 
     pub async fn list_notifications(&self) -> Result<Value, String> {
@@ -664,9 +565,7 @@ impl KagehaClient {
     }
 
     pub async fn mark_notification_read(&self, id: &str) -> Result<(), String> {
-        self.send_json(reqwest::Method::POST, &format!("/api/notifications/{id}/read"), Some(&json!({})), None, "mark_notification_read")
-            .await
-            .map(|_| ())
+        self.post_ok(&format!("/api/notifications/{id}/read"), &json!({}), "mark_notification_read").await
     }
 
     pub async fn list_models(&self) -> Result<Value, String> {
@@ -678,8 +577,7 @@ impl KagehaClient {
     }
 
     pub async fn integration_status(&self, provider: &str) -> Result<Value, String> {
-        self.get_json(&format!("/api/integrations/{provider}"), 8)
-            .await
+        self.get_json(&format!("/api/integrations/{provider}"), 8).await
     }
 
     pub async fn proxy_raw(
@@ -690,8 +588,7 @@ impl KagehaClient {
         body: Vec<u8>,
         content_type: Option<&str>,
     ) -> Result<(u16, Option<String>, Option<String>, Vec<u8>), String> {
-        self.proxy_raw_with_headers(method, subpath, query, body, content_type, &[])
-            .await
+        self.proxy_raw_with_headers(method, subpath, query, body, content_type, &[]).await
     }
 
     pub async fn proxy_raw_with_headers(
@@ -703,20 +600,12 @@ impl KagehaClient {
         content_type: Option<&str>,
         extra_headers: &[(String, String)],
     ) -> Result<(u16, Option<String>, Option<String>, Vec<u8>), String> {
-        let no_redirect = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(50))
-            .build()
-            .map_err(|e| e.to_string())?;
         let mut url = format!("{}/api/{}", self.base_url, subpath.trim_start_matches('/'));
         if let Some(q) = query.filter(|s| !s.is_empty()) {
             url.push('?');
             url.push_str(q);
         }
-        let mut req = no_redirect.request(method, url);
-        if !self.token.is_empty() {
-            req = req.bearer_auth(&self.token);
-        }
+        let mut req = self.auth(self.no_redirect_http.request(method, url));
         if let Some(ct) = content_type {
             req = req.header(reqwest::header::CONTENT_TYPE, ct);
         }
@@ -726,21 +615,11 @@ impl KagehaClient {
         if !body.is_empty() {
             req = req.body(body);
         }
-        let res = req
-            .send()
-            .await
-            .map_err(|e| format!("Kageha proxy failed: {e}"))?;
+        let res = req.send().await.map_err(|e| format!("Kageha proxy failed: {e}"))?;
         let status = res.status().as_u16();
-        let ct = res
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string);
-        let location = res
-            .headers()
-            .get(reqwest::header::LOCATION)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string);
+        let hdr = |name| res.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_string);
+        let ct = hdr(reqwest::header::CONTENT_TYPE);
+        let location = hdr(reqwest::header::LOCATION);
         let bytes = res.bytes().await.map_err(|e| e.to_string())?.to_vec();
         Ok((status, ct, location, bytes))
     }
@@ -755,40 +634,39 @@ pub struct KagehaSupervisor {
     pub token: String,
 }
 
-fn discover_sibling_browser_bin(loop_bin: &std::path::Path) -> Option<PathBuf> {
-    if let Ok(explicit) = std::env::var("KAGEHA_BROWSER_BIN") {
-        let p = PathBuf::from(explicit.trim());
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    let canon = std::fs::canonicalize(loop_bin).ok();
-    let found = [loop_bin.parent(), canon.as_deref().and_then(|p| p.parent())]
-        .into_iter()
-        .flatten()
-        .map(|dir| dir.join("kageha-browser"))
-        .find(|p| p.is_file());
-    found
-}
-
-fn discover_chromium_bin() -> Option<PathBuf> {
-    std::env::var("KAGEHA_CHROMIUM_BIN")
+fn env_file(var: &str) -> Option<PathBuf> {
+    std::env::var(var)
         .ok()
         .map(|s| PathBuf::from(s.trim()))
         .filter(|p| p.is_file())
-        .or_else(|| {
-            [
-                "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-                "/Applications/Chromium.app/Contents/MacOS/Chromium",
-                "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
-                "/usr/bin/google-chrome",
-                "/usr/bin/chromium",
-                "/usr/bin/chromium-browser",
-            ]
+}
+
+fn discover_sibling_browser_bin(loop_bin: &std::path::Path) -> Option<PathBuf> {
+    env_file("KAGEHA_BROWSER_BIN").or_else(|| {
+        let canon = std::fs::canonicalize(loop_bin).ok();
+        let found = [loop_bin.parent(), canon.as_deref().and_then(|p| p.parent())]
             .into_iter()
-            .map(PathBuf::from)
-            .find(|p| p.is_file())
-        })
+            .flatten()
+            .map(|dir| dir.join("kageha-browser"))
+            .find(|p| p.is_file());
+        found
+    })
+}
+
+fn discover_chromium_bin() -> Option<PathBuf> {
+    env_file("KAGEHA_CHROMIUM_BIN").or_else(|| {
+        [
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            "/Applications/Chromium.app/Contents/MacOS/Chromium",
+            "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+            "/usr/bin/google-chrome",
+            "/usr/bin/chromium",
+            "/usr/bin/chromium-browser",
+        ]
+        .into_iter()
+        .map(PathBuf::from)
+        .find(|p| p.is_file())
+    })
 }
 
 async fn maybe_spawn_browser(
@@ -816,19 +694,14 @@ async fn maybe_spawn_browser(
     let mut bcmd = Command::new(&browser_bin);
     bcmd.arg("--state-dir")
         .arg(&state_dir)
-        .arg("--instance-id")
-        .arg("yori")
-        .arg("--application-id")
-        .arg("yori")
-        .arg("--standalone")
-        .arg("on")
-        .stdout(std::process::Stdio::null())
+        .args(["--instance-id", "yori", "--application-id", "yori", "--standalone", "on"])
+        .stdout(Stdio::null())
         .kill_on_drop(true);
     if let Some(chrome) = discover_chromium_bin() {
         bcmd.arg("--chromium").arg(chrome);
     }
     if std::path::Path::new("/usr/bin/curl").is_file() {
-        bcmd.arg("--curl").arg("/usr/bin/curl");
+        bcmd.args(["--curl", "/usr/bin/curl"]);
     }
 
     let Ok(mut child) = bcmd.spawn() else {
@@ -867,8 +740,7 @@ fn resolve_or_create_vault_key(
     if key_path.exists() {
         return Ok(Some(key_path));
     }
-    let legacy_vault = state_dir.join("credentials").join("vault.sqlite");
-    if legacy_vault.exists() {
+    if state_dir.join("credentials").join("vault.sqlite").exists() {
         return Ok(None);
     }
     let mut raw = [0u8; 32];
@@ -889,9 +761,16 @@ fn resolve_or_create_vault_key(
     Ok(Some(key_path))
 }
 
+fn ensure_http_scheme(addr: &str) -> String {
+    if addr.starts_with("http://") || addr.starts_with("https://") {
+        addr.to_string()
+    } else {
+        format!("http://{addr}")
+    }
+}
+
 pub(crate) fn parse_listening_addr(line: &str) -> Option<String> {
-    let lower = line.to_ascii_lowercase();
-    let idx = lower.find("listening on ")?;
+    let idx = line.to_ascii_lowercase().find("listening on ")?;
     let token = line[idx + "listening on ".len()..]
         .split_whitespace()
         .next()?
@@ -904,11 +783,7 @@ pub(crate) fn parse_listening_addr(line: &str) -> Option<String> {
     if host.is_empty() || port.parse::<u16>().is_err() {
         return None;
     }
-    Some(if token.starts_with("http://") || token.starts_with("https://") {
-        token.to_string()
-    } else {
-        format!("http://{token}")
-    })
+    Some(ensure_http_scheme(token))
 }
 
 fn spawn_output_watcher<R>(
@@ -941,6 +816,12 @@ fn spawn_output_watcher<R>(
     });
 }
 
+async fn kill_opt_child(child: &mut Option<Child>) {
+    if let Some(mut c) = child.take() {
+        let _ = c.kill().await;
+    }
+}
+
 impl KagehaSupervisor {
     pub async fn spawn(
         bin: PathBuf,
@@ -948,16 +829,15 @@ impl KagehaSupervisor {
         data_dir: PathBuf,
         resource_dir: Option<PathBuf>,
     ) -> Result<Self, String> {
-        std::fs::create_dir_all(&workspace).map_err(|e| e.to_string())?;
-        std::fs::create_dir_all(&data_dir).map_err(|e| e.to_string())?;
+        let state_dir = data_dir.join("kageha-state");
+        for dir in [&workspace, &data_dir, &state_dir] {
+            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        }
         let token = crate::auth::random_token(24);
         let ready_file = data_dir.join(format!("kageha-ready-{}.txt", std::process::id()));
         let _ = std::fs::remove_file(&ready_file);
 
-        let (browser_child, browser_state_dir) = maybe_spawn_browser(&bin, &data_dir).await;
-
-        let state_dir = data_dir.join("kageha-state");
-        std::fs::create_dir_all(&state_dir).map_err(|e| e.to_string())?;
+        let (mut browser_child, browser_state_dir) = maybe_spawn_browser(&bin, &data_dir).await;
         let vault_key = resolve_or_create_vault_key(&data_dir, &state_dir)?;
         let mut cmd = Command::new(&bin);
         cmd.arg("serve")
@@ -976,18 +856,12 @@ impl KagehaSupervisor {
             cmd.env("KAGEHA_BROWSER_STATE_DIR", bdir);
         }
         if let Some(res_dir) = resource_dir {
-            cmd.env("KAGEHA_RESOURCE_DIR", &res_dir)
-                .env("KAGEHA_RESOURCE_ROOT", &res_dir);
+            cmd.env("KAGEHA_RESOURCE_DIR", &res_dir).env("KAGEHA_RESOURCE_ROOT", &res_dir);
         }
-        if std::env::var("GEMINI_API_KEY")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .is_none()
-        {
-            if let Ok(google_key) = std::env::var("GOOGLE_API_KEY") {
-                if !google_key.trim().is_empty() {
-                    cmd.env("GEMINI_API_KEY", google_key.trim());
-                }
+        let non_empty = |k| std::env::var(k).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+        if non_empty("GEMINI_API_KEY").is_none() {
+            if let Some(gk) = non_empty("GOOGLE_API_KEY") {
+                cmd.env("GEMINI_API_KEY", gk);
             }
         }
         let mut child = cmd
@@ -1011,25 +885,14 @@ impl KagehaSupervisor {
                 .filter(|s| !s.is_empty())
                 .map(|addr| {
                     let _ = std::fs::remove_file(&ready_file);
-                    if addr.starts_with("http://") || addr.starts_with("https://") {
-                        addr
-                    } else {
-                        format!("http://{addr}")
-                    }
+                    ensure_http_scheme(&addr)
                 })
                 .or_else(|| discovered.lock().ok().and_then(|g| g.clone()));
             if let Some(url) = ready_url {
-                return Ok(Self {
-                    child,
-                    browser_child,
-                    url,
-                    token,
-                });
+                return Ok(Self { child, browser_child, url, token });
             }
             if let Ok(Some(status)) = child.try_wait() {
-                if let Some(mut b) = browser_child {
-                    let _ = b.kill().await;
-                }
+                kill_opt_child(&mut browser_child).await;
                 let detail = last_err
                     .lock()
                     .ok()
@@ -1040,17 +903,17 @@ impl KagehaSupervisor {
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        if let Some(mut b) = browser_child {
-            let _ = b.kill().await;
-        }
+        kill_opt_child(&mut browser_child).await;
         Err("Timed out waiting for local kageha-loop to become ready".into())
+    }
+
+    fn is_running(&mut self) -> bool {
+        self.child.try_wait().ok().flatten().is_none()
     }
 
     pub async fn shutdown(mut self) {
         let _ = self.child.kill().await;
-        if let Some(mut b) = self.browser_child.take() {
-            let _ = b.kill().await;
-        }
+        kill_opt_child(&mut self.browser_child).await;
     }
 }
 
@@ -1073,65 +936,61 @@ impl WorkerPool {
         worker_data_dir: &std::path::Path,
         cfg: &crate::config::Config,
     ) -> Result<(String, String), String> {
-        {
+        let dead = {
             let mut guard = self.inner.lock().await;
             if let Some(sup) = guard.get_mut(tenant_id) {
-                if sup.child.try_wait().ok().flatten().is_none() {
+                if sup.is_running() {
                     return Ok((sup.url.clone(), sup.token.clone()));
                 }
-                if let Some(dead) = guard.remove(tenant_id) {
-                    dead.shutdown().await;
-                }
+                guard.remove(tenant_id)
+            } else {
+                None
             }
+        };
+        if let Some(sup) = dead {
+            sup.shutdown().await;
         }
         let bin = cfg
             .kageha_bin
             .clone()
             .ok_or_else(|| "KAGEHA_BIN is not configured for managed worker spawning".to_string())?;
-        let workspace = worker_data_dir.join("workspace");
         let sup = KagehaSupervisor::spawn(
             bin,
-            workspace,
+            worker_data_dir.join("workspace"),
             worker_data_dir.to_path_buf(),
             cfg.kageha_resource_dir.clone(),
         )
         .await?;
         let pair = (sup.url.clone(), sup.token.clone());
-        let mut guard = self.inner.lock().await;
-        if let Some(prev) = guard.insert(tenant_id.to_string(), sup) {
+        if let Some(prev) = self.inner.lock().await.insert(tenant_id.to_string(), sup) {
             prev.shutdown().await;
         }
         Ok(pair)
     }
 
     pub async fn stop_worker(&self, tenant_id: &str) -> bool {
-        let removed = self.inner.lock().await.remove(tenant_id);
-        match removed {
-            Some(sup) => {
-                sup.shutdown().await;
-                true
-            }
-            None => false,
+        if let Some(sup) = self.inner.lock().await.remove(tenant_id) {
+            sup.shutdown().await;
+            true
+        } else {
+            false
         }
     }
 
     pub async fn list_workers(&self) -> Vec<Value> {
-        let mut guard = self.inner.lock().await;
-        let mut out = Vec::with_capacity(guard.len());
-        for (tenant_id, sup) in guard.iter_mut() {
-            let running = sup.child.try_wait().ok().flatten().is_none();
-            out.push(json!({
-                "tenant_id": tenant_id,
-                "url": sup.url,
-                "running": running,
-            }));
-        }
-        out
+        self.inner
+            .lock()
+            .await
+            .iter_mut()
+            .map(|(tenant_id, sup)| {
+                let running = sup.is_running();
+                json!({ "tenant_id": tenant_id, "url": sup.url, "running": running })
+            })
+            .collect()
     }
 
     pub async fn shutdown_all(&self) {
-        let drained: Vec<KagehaSupervisor> =
-            self.inner.lock().await.drain().map(|(_, v)| v).collect();
+        let drained: Vec<_> = self.inner.lock().await.drain().map(|(_, v)| v).collect();
         for sup in drained {
             sup.shutdown().await;
         }
@@ -1184,5 +1043,124 @@ mod vault_key_tests {
         std::fs::create_dir_all(&creds).unwrap();
         std::fs::write(creds.join("vault.sqlite"), b"placeholder").unwrap();
         assert!(resolve_or_create_vault_key(legacy_dir.path(), &legacy_state).unwrap().is_none());
+    }
+}
+
+fn is_media_model_attachment(attachment: &Value) -> bool {
+    let Some(path) = attachment
+        .as_str()
+        .or_else(|| attachment["path"].as_str())
+        .or_else(|| attachment["name"].as_str())
+    else {
+        return false;
+    };
+    let clean = path.split(['?', '#']).next().unwrap_or(path);
+    let lower = clean.trim().to_ascii_lowercase();
+    [
+        ".png", ".jpg", ".jpeg", ".webp", ".gif", ".heic", ".bmp",
+        ".mp3", ".wav", ".m4a", ".ogg",
+        ".mp4", ".mov", ".webm",
+        ".pdf",
+    ]
+    .iter()
+    .any(|ext| lower.ends_with(ext))
+}
+
+fn http_error_message(label: &str, status: reqwest::StatusCode, parsed: &Value, text: &str) -> String {
+    let snippet = error_snippet(parsed, text, "");
+    if snippet.is_empty() {
+        format!("{label} HTTP {status}")
+    } else if parsed["error"].as_str().filter(|s| !s.trim().is_empty()).is_some() {
+        snippet
+    } else {
+        format!("{label} HTTP {status}: {snippet}")
+    }
+}
+
+fn error_snippet(v: &Value, raw_text: &str, fallback: &str) -> String {
+    if let Some(err) = v["error"].as_str().filter(|s| !s.trim().is_empty()) {
+        return err.to_string();
+    }
+    let trimmed = raw_text.trim();
+    if trimmed.is_empty() {
+        fallback.to_string()
+    } else {
+        trimmed.chars().take(200).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_chat_payload_uses_media_model_only_for_media_attachments() {
+        let models = vec!["claude-sonnet".to_string()];
+        let media_model = Some("gpt-4o-vision");
+
+        let png_payload = KagehaClient::build_chat_payload(
+            "sess_1",
+            "cr_1",
+            "look at this",
+            &models,
+            media_model,
+            &[json!({"path": "uploads/chart.png"})],
+            None,
+        );
+        assert_eq!(png_payload["model"], "gpt-4o-vision");
+
+        for text_file in [
+            "uploads/budget.csv",
+            "uploads/notes.txt",
+            "uploads/data.json",
+            "uploads/event.ics",
+            "uploads/main.rs",
+            "uploads/readme.md",
+        ] {
+            let p = KagehaClient::build_chat_payload(
+                "sess_1",
+                "cr_2",
+                "summarize",
+                &models,
+                media_model,
+                &[json!({"path": text_file})],
+                None,
+            );
+            assert_eq!(
+                p["model"], "claude-sonnet",
+                "{text_file} should keep primary channel model"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn send_chat_payload_preserves_non_json_502_error_body() {
+        use axum::{http::StatusCode, routing::post, Router};
+
+        let app = Router::new().route(
+            "/api/chat/stream",
+            post(|| async {
+                (
+                    StatusCode::BAD_GATEWAY,
+                    "<html>502 Bad Gateway from upstream proxy</html>",
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let client = KagehaClient::new(format!("http://{addr}"), "tok");
+        let outcome = client.send_chat_payload(&json!({"session_id": "s1"})).await;
+        match outcome {
+            SendChatOutcome::HttpError { status, message } => {
+                assert_eq!(status, 502);
+                assert!(
+                    message.contains("502 Bad Gateway from upstream proxy"),
+                    "expected snippet in error message, got: {message}"
+                );
+            }
+            other => panic!("expected HttpError, got: {other:?}"),
+        }
     }
 }

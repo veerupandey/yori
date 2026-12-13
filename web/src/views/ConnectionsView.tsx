@@ -4,7 +4,7 @@ import {
   KeyRound, Link2, Mail, MessageCircle, MessageSquare, Phone, PhoneCall, PhoneOff,
   Plus, Send, Server, ShieldCheck, ShoppingBag, Smartphone, Star, Trash2, Unlink,
 } from "lucide-react";
-import { api, channelLabel, copyText, VerifiedChannelLink } from "../api";
+import { api, apiSend, channelLabel, copyText, useFields, useRun, VerifiedChannelLink } from "../api";
 import { Drawer } from "../components/Drawer";
 
 export type ConnectionsSubTab = "messaging" | "apps" | "monitoring";
@@ -65,14 +65,18 @@ const DRAWER_META: Record<string, [string, string]> = {
   twitter: ["X (Twitter)", "OAuth 2.0 setup and connection"],
 };
 
+const kagehaInt = <T = any>(path: string, method: "POST" | "PUT" | "DELETE" = "POST", body?: unknown) =>
+  apiSend<T>(`/api/desk/kageha/integrations/${path}`, method, body);
+const submit = (fn: () => void) => (e: React.FormEvent) => { e.preventDefault(); fn(); };
+
 export function ConnectionsView({
   mode, subTab, onSubTabChange, externalDrawer, onClearExternalDrawer, links,
   preferredLinkId, monitors, channels, integrations, publicUrl, kagehaReachable,
   onUpdated, onNotice, onError,
 }: Props) {
   const [drawer, setDrawer] = useState<string | null>(null);
-  const [busy, setBusy] = useState<string | null>(null);
-  const [f, setF] = useState<Record<string, any>>({
+  const { busy, run } = useRun(onNotice, onError, onUpdated);
+  const { f, setF, val, set, inp } = useFields({
     vChannel: "linq", monEmail: "primary", monCal: "primary",
     gmailSend: true, igVer: "v25.0", igFeats: ["read", "publish", "comments", "messages"],
     shopVer: "2026-07", shopMode: "oauth", shopScopes: ["read_products", "read_inventory", "read_orders"],
@@ -84,9 +88,6 @@ export function ConnectionsView({
   const [bridgeToken, setBridgeToken] = useState<string | null>(null);
   const [activeCall, setActiveCall] = useState<any | null>(null);
 
-  const val = (k: string, def = "") => (f[k] ?? def);
-  const set = (k: string, v: any) => setF((p) => ({ ...p, [k]: v }));
-  const inp = (k: string, def = "") => ({ value: val(k, def), onChange: (e: any) => set(k, e.target.value) });
   const toggleIn = (k: string, item: string) => {
     const cur: string[] = f[k] || [];
     set(k, cur.includes(item) ? (cur.length > 1 ? cur.filter((x) => x !== item) : cur) : [...cur, item]);
@@ -95,11 +96,50 @@ export function ConnectionsView({
   const copyRow = (text: string, label: string, strong = false) => (
     <div className="copybox">
       {strong ? <strong style={{ fontSize: 14 }}>{text}</strong> : <span>{text}</span>}
-      <button type="button" className="btn sm" onClick={() => copyText(text, label, onNotice)}>
-        <Copy size={13} /> Copy
-      </button>
+      <button type="button" className="btn sm" onClick={() => copyText(text, label, onNotice)}><Copy size={13} /> Copy</button>
     </div>
   );
+  const field = (label: React.ReactNode, child: React.ReactNode, id?: string) => (
+    <div className="field"><label htmlFor={id}>{label}</label>{child}</div>
+  );
+  const secretField = (label: string, key: string, saved: boolean, placeholder: string) =>
+    field(<>{label} {saved && <span className="pill ok">Saved</span>}</>, <input type="password" placeholder={saved ? "Leave blank to keep saved" : placeholder} {...inp(key)} />);
+  const checkRow = (key: string, label: string, def = true, fontSize = 13) => (
+    <label className="row" style={{ fontSize, cursor: "pointer" }}>
+      <input type="checkbox" checked={Boolean(f[key] ?? def)} onChange={(e) => set(key, e.target.checked)} style={{ width: "auto" }} />
+      {label}
+    </label>
+  );
+  const statusBox = (title: React.ReactNode, sub: React.ReactNode, pill: string, tone = "") => (
+    <div className="subcard between"><div><strong>{title}</strong><div className="subtle">{sub}</div></div><span className={`pill ${tone}`}>{pill}</span></div>
+  );
+  const testPing = (channel: string, placeholder: string, defaultMsg: string, btnLabel = "Test Ping") => (
+    <div className="subcard row">
+      <input style={{ flex: 1 }} placeholder={placeholder} {...inp(`ping_${channel}`)} />
+      <button type="button" className="btn sm" disabled={busy !== null} onClick={() => run(`p_${channel}`, async () => {
+        const r = await apiSend<any>("/api/desk/channels/test", "POST", { channel, to: val(`ping_${channel}`) });
+        onNotice(r.message || defaultMsg);
+      })}>{btnLabel}</button>
+    </div>
+  );
+  const connectedList = (title: string, items: any[], keyFn: (x: any) => string, nameFn: (x: any) => string, subFn: ((x: any) => string) | null, checkPath: (x: any) => string, delPath: (x: any) => string) =>
+    items.length > 0 && (
+      <div className="subcard">
+        <strong style={{ fontSize: 13 }}>{title}</strong>
+        {items.map((x) => {
+          const k = keyFn(x);
+          return (
+            <div className="list-item between" key={k}>
+              <div><strong>{nameFn(x)}</strong>{subFn && <div className="subtle">{subFn(x)}</div>}</div>
+              <div className="row">
+                <button type="button" className="btn sm" onClick={() => run(`chk:${k}`, () => kagehaInt(checkPath(x)), `Verified ${k}.`)}>Check</button>
+                <button type="button" className="btn danger sm" onClick={() => run(`del:${k}`, () => kagehaInt(delPath(x), "DELETE", { expected_revision: x.revision || "" }), `Disconnected ${k}.`)}>Disconnect</button>
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    );
 
   const linq = channels.linq || {};
   const tg = channels.telegram || {};
@@ -116,16 +156,12 @@ export function ConnectionsView({
   const integrationBase: string = integrations.integration_callback_base || `${publicUrl}/api/integrations`;
 
   useEffect(() => {
-    if (externalDrawer) {
-      setDrawer(externalDrawer);
-      onClearExternalDrawer?.();
-    }
+    if (externalDrawer) { setDrawer(externalDrawer); onClearExternalDrawer?.(); }
   }, [externalDrawer, onClearExternalDrawer]);
 
   useEffect(() => {
     setF((p) => ({
-      ...p,
-      publicUrl: publicUrl,
+      ...p, publicUrl,
       linqFrom: linq.from_number || p.linqFrom || "",
       linqAllowed: Array.isArray(linq.allowed_senders) ? linq.allowed_senders.join(", ") : p.linqAllowed || "",
       tgAllowed: Array.isArray(tg.allowed_chat_ids) ? tg.allowed_chat_ids.join(", ") : p.tgAllowed || "",
@@ -157,27 +193,11 @@ export function ConnectionsView({
     if (mode === "local") api<TunnelInfo>("/api/desk/tunnel").then(setTunnel).catch(() => {});
   }, [mode, publicUrl]);
 
-  async function run(tag: string, fn: () => Promise<void>, okMsg?: string) {
-    setBusy(tag);
-    try {
-      await fn();
-      if (okMsg) onNotice(okMsg);
-      await onUpdated();
-    } catch (err: any) {
-      onError(err.message || "Operation failed");
-    } finally {
-      setBusy(null);
-    }
-  }
-
   function openOAuth(res: any, signInPath: string, label: string) {
     if (res.connected) return onNotice(`Connected ${label}.`);
-    if (res.sign_in_attempt) {
-      window.open(`${signInPath}?attempt=${res.sign_in_attempt}`, "_blank", "noopener,noreferrer");
-      onNotice(`Opened ${label} sign-in in a new tab.`);
-    } else if (res.authorization_url) {
-      window.open(res.authorization_url, "_blank", "noopener,noreferrer");
-    }
+    const url = res.sign_in_attempt ? `${signInPath}?attempt=${res.sign_in_attempt}` : res.authorization_url;
+    if (url) window.open(url, "_blank", "noopener,noreferrer");
+    if (res.sign_in_attempt) onNotice(`Opened ${label} sign-in in a new tab.`);
   }
 
   const activeLinks = links.filter((l) => l.status === "active");
@@ -192,26 +212,44 @@ export function ConnectionsView({
   const emailMon = monitors.find((m) => m.source_kind === "email" && m.enabled);
   const calMon = monitors.find((m) => m.source_kind === "calendar" && m.enabled);
   const activeOther = OTHER_PROVIDERS.find((p) => p.id === drawer);
+  const prov = (id: string) => integrations.providers?.[id] || {};
 
   const channelTiles = [
-    { id: "linq", name: "iMessage (Linq)", desc: linq.from_number ? `From ${linq.from_number}` : "Native iMessage webhook & allowlist", ready: Boolean(linq.configured), alert: pendingSenders.length, icon: <MessageCircle size={18} /> },
-    { id: "telegram", name: "Telegram", desc: tg.bot_username ? `@${tg.bot_username} · ${tg.polling ? "live polling" : "webhook"}` : "Private bot chat & instant commands", ready: Boolean(tg.configured || tg.connected), alert: 0, icon: <Send size={18} /> },
-    { id: "twilio_sms", name: "SMS & Voice (Twilio)", desc: "Programmable SMS & delegated voice", ready: Boolean(channels.twilio_sms?.configured || channels.twilio_sms?.connected), alert: 0, icon: <Phone size={18} /> },
-    { id: "whatsapp_qr", name: "WhatsApp", desc: wa.connected ? `Connected${wa.me ? ` (${wa.me.split(":")[0]})` : ""}` : "Linked-device QR bridge (no tunnel needed)", ready: Boolean(wa.connected || wa.configured), alert: 0, icon: <MessageSquare size={18} /> },
-    { id: "email", name: "Agent Email", desc: emailCh.agent_email ? emailCh.agent_email : "Email Yori to execute tasks & schedules", ready: Boolean(emailCh.configured), alert: 0, icon: <Mail size={18} /> },
-    { id: "mac_bridge", name: "Mac Messages Bridge", desc: "Relay Messages.app from macOS", ready: Boolean(channels.mac_imessage?.local_enabled || channels.mac_imessage?.configured), alert: 0, icon: <Smartphone size={18} /> },
-  ];
+    { id: "linq", name: "iMessage (Linq)", desc: linq.from_number ? `From ${linq.from_number}` : "Native iMessage webhook & allowlist", ready: Boolean(linq.configured), foot: pendingSenders.length > 0 ? <span className="pill warn">{pendingSenders.length} pending sender</span> : undefined, icon: <MessageCircle size={18} /> },
+    { id: "telegram", name: "Telegram", desc: tg.bot_username ? `@${tg.bot_username} · ${tg.polling ? "live polling" : "webhook"}` : "Private bot chat & instant commands", ready: Boolean(tg.configured || tg.connected), icon: <Send size={18} /> },
+    { id: "twilio_sms", name: "SMS & Voice (Twilio)", desc: "Programmable SMS & delegated voice", ready: Boolean(channels.twilio_sms?.configured || channels.twilio_sms?.connected), icon: <Phone size={18} /> },
+    { id: "whatsapp_qr", name: "WhatsApp", desc: wa.connected ? `Connected${wa.me ? ` (${wa.me.split(":")[0]})` : ""}` : "Linked-device QR bridge (no tunnel needed)", ready: Boolean(wa.connected || wa.configured), icon: <MessageSquare size={18} /> },
+    { id: "email", name: "Agent Email", desc: emailCh.agent_email || "Email Yori to execute tasks & schedules", ready: Boolean(emailCh.configured), icon: <Mail size={18} /> },
+    { id: "mac_bridge", name: "Mac Messages Bridge", desc: "Relay Messages.app from macOS", ready: Boolean(channels.mac_imessage?.local_enabled || channels.mac_imessage?.configured), icon: <Smartphone size={18} /> },
+  ].map((t) => ({ ...t, badge: t.ready ? "Configured" : "Not set up", foot: t.foot || <span className="subtle">{t.ready ? "Ready" : "Optional"}</span>, btn: "Configure" }));
 
   const appTiles = [
-    { id: "gmail", name: "Gmail", connected: connectedGmail.length > 0, meta: connectedGmail.length ? connectedGmail.map((a) => a.email).join(", ") : "Read, draft & send email via OAuth", icon: <Mail size={18} /> },
-    { id: "google-calendar", name: "Google Calendar", connected: Boolean(integrations.providers?.["google-calendar"]?.connected), meta: integrations.providers?.["google-calendar"]?.email || "Availability & event sync", icon: <Calendar size={18} /> },
-    { id: "google-drive", name: "Google Drive", connected: Boolean(integrations.providers?.["google-drive"]?.connected), meta: integrations.providers?.["google-drive"]?.email || "Search & reference cloud docs", icon: <HardDrive size={18} /> },
-    { id: "social", name: "Instagram & Meta", connected: socialAccounts.length > 0, meta: socialAccounts.length ? `${socialAccounts.length} account(s) linked` : "Comments, DMs, publishing & insights", icon: <Instagram size={18} /> },
-    { id: "shopify", name: "Shopify", connected: Boolean(shopify.stores?.length), meta: shopify.stores?.length ? shopify.stores.map((s: any) => s.shop).join(", ") : "Products, inventory & orders", icon: <ShoppingBag size={18} /> },
-    { id: "github", name: "GitHub", connected: Boolean(integrations.providers?.github?.connected), meta: integrations.providers?.github?.email || integrations.providers?.github?.handle || "Repos, issues & PRs (OAuth or PAT)", icon: <Link2 size={18} /> },
-    { id: "linkedin", name: "LinkedIn", connected: Boolean(integrations.providers?.linkedin?.connected), meta: integrations.providers?.linkedin?.email || "Profile & publishing via OAuth", icon: <Globe size={18} /> },
-    { id: "twitter", name: "X (Twitter)", connected: Boolean(integrations.providers?.twitter?.connected), meta: integrations.providers?.twitter?.handle || "Timeline & posting via OAuth 2.0", icon: <Globe size={18} /> },
-  ];
+    { id: "gmail", name: "Gmail", ready: connectedGmail.length > 0, desc: connectedGmail.length ? connectedGmail.map((a) => a.email).join(", ") : "Read, draft & send email via OAuth", icon: <Mail size={18} /> },
+    { id: "google-calendar", name: "Google Calendar", ready: Boolean(prov("google-calendar").connected), desc: prov("google-calendar").email || "Availability & event sync", icon: <Calendar size={18} /> },
+    { id: "google-drive", name: "Google Drive", ready: Boolean(prov("google-drive").connected), desc: prov("google-drive").email || "Search & reference cloud docs", icon: <HardDrive size={18} /> },
+    { id: "social", name: "Instagram & Meta", ready: socialAccounts.length > 0, desc: socialAccounts.length ? `${socialAccounts.length} account(s) linked` : "Comments, DMs, publishing & insights", icon: <Instagram size={18} /> },
+    { id: "shopify", name: "Shopify", ready: Boolean(shopify.stores?.length), desc: shopify.stores?.length ? shopify.stores.map((s: any) => s.shop).join(", ") : "Products, inventory & orders", icon: <ShoppingBag size={18} /> },
+    { id: "github", name: "GitHub", ready: Boolean(prov("github").connected), desc: prov("github").email || prov("github").handle || "Repos, issues & PRs (OAuth or PAT)", icon: <Link2 size={18} /> },
+    { id: "linkedin", name: "LinkedIn", ready: Boolean(prov("linkedin").connected), desc: prov("linkedin").email || "Profile & publishing via OAuth", icon: <Globe size={18} /> },
+    { id: "twitter", name: "X (Twitter)", ready: Boolean(prov("twitter").connected), desc: prov("twitter").handle || "Timeline & posting via OAuth 2.0", icon: <Globe size={18} /> },
+  ].map((t) => ({ ...t, badge: t.ready ? "Connected" : "Available", foot: <span className="subtle">Kageha vault</span>, btn: t.ready ? "Manage" : "Connect" }));
+
+  const renderTiles = (tiles: typeof channelTiles) => (
+    <div className="grid-2">
+      {tiles.map((t) => (
+        <div className="service-tile" key={t.id}>
+          <div className="service-tile-top">
+            <div className="row" style={{ gap: 12, alignItems: "flex-start", minWidth: 0 }}>
+              <div className={`service-icon ${t.ready ? "connected" : ""}`}>{t.icon}</div>
+              <div style={{ minWidth: 0 }}><div className="service-name">{t.name}</div><div className="service-meta">{t.desc}</div></div>
+            </div>
+            <span className={`pill ${t.ready ? "ok" : ""}`}>{t.badge}</span>
+          </div>
+          <div className="between">{t.foot}<button type="button" className="btn sm" onClick={() => setDrawer(t.id)}>{t.btn}</button></div>
+        </div>
+      ))}
+    </div>
+  );
 
   const drawerTitle = drawer?.startsWith("mcp_keys:") ? `MCP Keys · ${drawer.slice(9)}` : drawer ? DRAWER_META[drawer]?.[0] || drawer : "";
   const drawerSub = drawer?.startsWith("mcp_keys:")
@@ -227,12 +265,8 @@ export function ConnectionsView({
             <p className="view-subtitle">Private messaging channels, connected accounts, background monitoring, and live voice delegation.</p>
           </div>
           <div className="row">
-            <button type="button" className="btn sm" onClick={() => setDrawer("tunnel")}>
-              <Globe size={14} /> {isHttps ? "HTTPS Ready" : "Localhost Only"}
-            </button>
-            <button type="button" className="btn primary sm" onClick={() => setDrawer("verify_link")}>
-              <Plus size={14} /> Link Channel
-            </button>
+            <button type="button" className="btn sm" onClick={() => setDrawer("tunnel")}><Globe size={14} /> {isHttps ? "HTTPS Ready" : "Localhost Only"}</button>
+            <button type="button" className="btn primary sm" onClick={() => setDrawer("verify_link")}><Plus size={14} /> Link Channel</button>
           </div>
         </div>
 
@@ -250,7 +284,7 @@ export function ConnectionsView({
 
         {subTab === "messaging" && (
           <div className="stack" style={{ gap: 18 }}>
-            <div className="card" style={{ marginBottom: 0 }}>
+            <div className="card">
               <div className="card-header">
                 <h2 className="card-title"><ShieldCheck size={17} style={{ color: "var(--accent)" }} /> Verified Private Channels</h2>
                 <button type="button" className="btn primary sm" onClick={() => setDrawer("verify_link")}><Plus size={14} /> Verify New</button>
@@ -283,13 +317,9 @@ export function ConnectionsView({
                       )}
                     </div>
                     <div className="row">
-                      {!isPref && (
-                        <button type="button" className="btn sm" disabled={busy !== null} onClick={() => run(`pref:${l.id}`, () => api("/api/desk/preferences", { method: "PUT", body: JSON.stringify({ preferred_link_id: l.id }) }), "Updated preferred channel.")}>
-                          Set Preferred
-                        </button>
-                      )}
+                      {!isPref && <button type="button" className="btn sm" disabled={busy !== null} onClick={() => run(`pref:${l.id}`, () => apiSend("/api/desk/preferences", "PUT", { preferred_link_id: l.id }), "Updated preferred channel.")}>Set Preferred</button>}
                       <button type="button" className="btn sm" disabled={busy !== null} onClick={() => run(`ping:${l.id}`, async () => {
-                        const res = await api<any>(`/api/desk/links/${encodeURIComponent(l.id)}/test-ping`, { method: "POST", body: "{}" });
+                        const res = await apiSend<any>(`/api/desk/links/${encodeURIComponent(l.id)}/test-ping`, "POST");
                         setPingResult((p) => ({ ...p, [l.id]: res }));
                         res.ok ? onNotice(`Test ping ${res.delivery_state}${res.provider_receipt ? ` (${res.provider_receipt})` : ""}.`) : onError(`Test ping ${res.delivery_state}${res.suppression_reason ? ` (${res.suppression_reason})` : ""}.`);
                       })}>
@@ -297,34 +327,15 @@ export function ConnectionsView({
                       </button>
                       <button type="button" className="btn danger sm" disabled={busy !== null} onClick={() => {
                         if (window.confirm("Unlink this channel now? Queued sends for it will be held immediately.")) {
-                          void run(`rev:${l.id}`, () => api(`/api/desk/links/${encodeURIComponent(l.id)}/revoke`, { method: "POST", body: "{}" }), "Channel unlinked and queued sends held.");
+                          void run(`rev:${l.id}`, () => apiSend(`/api/desk/links/${encodeURIComponent(l.id)}/revoke`, "POST"), "Channel unlinked and queued sends held.");
                         }
-                      }}>
-                        <Unlink size={13} /> Unlink
-                      </button>
+                      }}><Unlink size={13} /> Unlink</button>
                     </div>
                   </div>
                 );
               })}
             </div>
-
-            <div className="grid-2">
-              {channelTiles.map((t) => (
-                <div className="service-tile" key={t.id}>
-                  <div className="service-tile-top">
-                    <div className="row" style={{ gap: 12, alignItems: "flex-start" }}>
-                      <div className={`service-icon ${t.ready ? "connected" : ""}`}>{t.icon}</div>
-                      <div><div className="service-name">{t.name}</div><div className="service-meta">{t.desc}</div></div>
-                    </div>
-                    <span className={`pill ${t.ready ? "ok" : ""}`}>{t.ready ? "Configured" : "Not set up"}</span>
-                  </div>
-                  <div className="between">
-                    {t.alert > 0 ? <span className="pill warn">{t.alert} pending sender</span> : <span className="subtle">{t.ready ? "Ready" : "Optional"}</span>}
-                    <button type="button" className="btn sm" onClick={() => setDrawer(t.id)}>Configure</button>
-                  </div>
-                </div>
-              ))}
-            </div>
+            {renderTiles(channelTiles)}
           </div>
         )}
 
@@ -334,25 +345,8 @@ export function ConnectionsView({
               <div className="card"><p className="muted" style={{ margin: 0 }}>Connect Kageha runtime in Settings → Runtime to manage OAuth accounts and MCP servers.</p></div>
             ) : (
               <>
-                <div className="grid-2">
-                  {appTiles.map((t) => (
-                    <div className="service-tile" key={t.id}>
-                      <div className="service-tile-top">
-                        <div className="row" style={{ gap: 12, alignItems: "flex-start", minWidth: 0 }}>
-                          <div className={`service-icon ${t.connected ? "connected" : ""}`}>{t.icon}</div>
-                          <div style={{ minWidth: 0 }}><div className="service-name">{t.name}</div><div className="service-meta">{t.meta}</div></div>
-                        </div>
-                        <span className={`pill ${t.connected ? "ok" : ""}`}>{t.connected ? "Connected" : "Available"}</span>
-                      </div>
-                      <div className="between">
-                        <span className="subtle">Kageha vault</span>
-                        <button type="button" className="btn sm" onClick={() => setDrawer(t.id)}>{t.connected ? "Manage" : "Connect"}</button>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-
-                <div className="card" style={{ marginBottom: 0 }}>
+                {renderTiles(appTiles)}
+                <div className="card">
                   <div className="card-header">
                     <h2 className="card-title"><Server size={16} style={{ color: "var(--accent)" }} /> MCP Tool Servers</h2>
                     <button type="button" className="btn primary sm" onClick={() => setDrawer("mcp")}><Plus size={14} /> Add MCP Server</button>
@@ -363,19 +357,14 @@ export function ConnectionsView({
                     <div className="list-item between" key={s.name}>
                       <div>
                         <div className="row" style={{ gap: 6 }}>
-                          <strong>{s.name}</strong>
-                          <span className="pill">{s.transport || "http"}</span>
+                          <strong>{s.name}</strong><span className="pill">{s.transport || "http"}</span>
                           {s.enabled !== false && <span className="pill ok">Enabled</span>}
                         </div>
                         <div className="subtle mono" style={{ marginTop: 2 }}>{s.url || [s.command, ...(s.args || [])].join(" ")}</div>
                       </div>
                       <div className="row" style={{ gap: 6 }}>
-                        <button type="button" className="btn sm" onClick={() => { set("mcpKeyName", ""); set("mcpKeyVal", ""); setDrawer(`mcp_keys:${s.name}`); }}>
-                          <KeyRound size={13} /> Keys
-                        </button>
-                        <button type="button" className="btn ghost icon-only" title="Remove MCP server" disabled={busy !== null} onClick={() => run(`mcp_del:${s.name}`, () => api(`/api/desk/kageha/mcp/${encodeURIComponent(s.name)}`, { method: "DELETE" }), `Removed MCP server ${s.name}.`)}>
-                          <Trash2 size={14} />
-                        </button>
+                        <button type="button" className="btn sm" onClick={() => { set("mcpKeyName", ""); set("mcpKeyVal", ""); setDrawer(`mcp_keys:${s.name}`); }}><KeyRound size={13} /> Keys</button>
+                        <button type="button" className="btn ghost icon-only" title="Remove MCP server" disabled={busy !== null} onClick={() => run(`mcp_del:${s.name}`, () => apiSend(`/api/desk/kageha/mcp/${encodeURIComponent(s.name)}`, "DELETE"), `Removed MCP server ${s.name}.`)}><Trash2 size={14} /></button>
                       </div>
                     </div>
                   ))}
@@ -387,38 +376,31 @@ export function ConnectionsView({
 
         {subTab === "monitoring" && (
           <div className="stack" style={{ gap: 16 }}>
-            <div className="card" style={{ marginBottom: 0 }}>
+            <div className="card">
               <div className="card-header"><h2 className="card-title"><Eye size={16} style={{ color: "var(--accent)" }} /> Background Monitoring (Explicit Opt-In)</h2></div>
               <p className="card-desc">Toggle Email or Calendar monitoring explicitly below; disabling immediately cancels queued checks.</p>
-              {!kagehaReachable ? (
-                <p className="muted" style={{ margin: 0 }}>Connect Kageha runtime in Settings → Runtime.</p>
-              ) : [
+              {!kagehaReachable ? <p className="muted" style={{ margin: 0 }}>Connect Kageha runtime in Settings → Runtime.</p> : [
                 { kind: "email" as const, title: "Email Watch", desc: "Watch replies for open follow-ups; silent when nothing needs you.", key: "monEmail", active: emailMon },
                 { kind: "calendar" as const, title: "Calendar Watch", desc: "Watch schedule changes for commitments and availability.", key: "monCal", active: calMon },
               ].map((m) => (
                 <div className="list-item between" key={m.kind}>
                   <div style={{ flex: 1, minWidth: 220 }}>
-                    <div className="row" style={{ gap: 8 }}>
-                      <strong>{m.title}</strong>
-                      <span className={`pill ${m.active ? "ok" : ""}`}>{m.active ? `Active (${m.active.account_id})` : "Off"}</span>
-                    </div>
+                    <div className="row" style={{ gap: 8 }}><strong>{m.title}</strong><span className={`pill ${m.active ? "ok" : ""}`}>{m.active ? `Active (${m.active.account_id})` : "Off"}</span></div>
                     <div className="subtle" style={{ marginTop: 2 }}>{m.desc}</div>
                   </div>
                   <div className="row">
                     {!m.active && <input style={{ width: 130 }} aria-label={`${m.title} account`} placeholder="primary" {...inp(m.key, "primary")} />}
                     <button type="button" role="switch" aria-checked={Boolean(m.active)} aria-label={`Toggle ${m.title}`} className={`switch ${m.active ? "on" : ""}`} disabled={busy !== null} onClick={() => run(`mon:${m.kind}`, async () => {
                       const acct = (m.active ? m.active.account_id : val(m.key, "primary")).trim() || "primary";
-                      const res = await api<any>("/api/desk/kageha/monitoring", { method: "POST", body: JSON.stringify({ source_kind: m.kind, account_id: acct, enabled: !m.active, cadence_secs: 300 }) });
+                      const res = await apiSend<any>("/api/desk/kageha/monitoring", "POST", { source_kind: m.kind, account_id: acct, enabled: !m.active, cadence_secs: 300 });
                       onNotice(!m.active ? `Enabled ${m.kind} watch (${acct}).` : `Disabled ${m.kind} watch (${res.cancelled_wakeups || 0} wakeup(s) cancelled).`);
-                    })}>
-                      <span className="switch-knob" />
-                    </button>
+                    })}><span className="switch-knob" /></button>
                   </div>
                 </div>
               ))}
             </div>
 
-            <div className="card" style={{ marginBottom: 0 }}>
+            <div className="card">
               <div className="card-header">
                 <h2 className="card-title"><PhoneCall size={16} style={{ color: "var(--accent)" }} /> Delegated Voice Calls</h2>
                 <span className={`pill ${channels.twilio_sms?.configured ? "ok" : ""}`}>{channels.twilio_sms?.configured ? "Twilio Ready" : "Configure Twilio"}</span>
@@ -433,11 +415,11 @@ export function ConnectionsView({
                   <div className="row">
                     <input style={{ flex: 1, minWidth: 170 }} placeholder="Your phone (+1...) to bridge live (optional)" {...inp("voiceOwner")} />
                     <button type="button" className="btn primary sm" disabled={busy !== null} onClick={() => run("v_take", async () => {
-                      const res = await api<any>(`/api/desk/voice/calls/${encodeURIComponent(activeCall.id)}/takeover`, { method: "POST", body: JSON.stringify({ owner_phone: val("voiceOwner").trim() || undefined }) });
+                      const res = await apiSend<any>(`/api/desk/voice/calls/${encodeURIComponent(activeCall.id)}/takeover`, "POST", { owner_phone: val("voiceOwner").trim() || undefined });
                       setActiveCall(res.call || { ...activeCall, state: "owner_takeover" });
                     }, "Owner takeover active — Yori is silenced.")}>Take Over</button>
                     <button type="button" className="btn danger sm" disabled={busy !== null} onClick={() => run("v_hang", async () => {
-                      await api(`/api/desk/voice/calls/${encodeURIComponent(activeCall.id)}/hangup`, { method: "POST", body: "{}" });
+                      await apiSend(`/api/desk/voice/calls/${encodeURIComponent(activeCall.id)}/hangup`, "POST");
                       setActiveCall(null);
                     }, "Call ended.")}><PhoneOff size={14} /> Hang Up</button>
                   </div>
@@ -448,24 +430,24 @@ export function ConnectionsView({
                 if (!val("voiceDest").trim() || !val("voicePurpose").trim()) return;
                 void run("v_start", async () => {
                   const cap = val("voiceCap").trim() ? Math.round(Number(val("voiceCap")) * 100) : undefined;
-                  const res = await api<any>("/api/desk/voice/calls", { method: "POST", body: JSON.stringify({ destination: val("voiceDest").trim(), counterparty: val("voiceParty").trim() || val("voiceDest").trim(), purpose: val("voicePurpose").trim(), ...(cap && !Number.isNaN(cap) ? { max_spend_cents: cap, currency: "USD" } : {}) }) });
+                  const res = await apiSend<any>("/api/desk/voice/calls", "POST", { destination: val("voiceDest").trim(), counterparty: val("voiceParty").trim() || val("voiceDest").trim(), purpose: val("voicePurpose").trim(), ...(cap && !Number.isNaN(cap) ? { max_spend_cents: cap, currency: "USD" } : {}) });
                   setActiveCall(res.call || res);
                   onNotice(res.dialed ? `Dialing ${val("voiceDest").trim()} via Twilio Voice.` : "Created delegated call session.");
                 });
               }}>
                 <div className="grid-2">
-                  <div className="field" style={{ marginBottom: 0 }}><label>Destination Phone</label><input placeholder="+15551234567" {...inp("voiceDest")} /></div>
-                  <div className="field" style={{ marginBottom: 0 }}><label>Counterparty Name</label><input placeholder="Harbor Dental / Front Desk" {...inp("voiceParty")} /></div>
+                  {field("Destination Phone", <input placeholder="+15551234567" {...inp("voiceDest")} />)}
+                  {field("Counterparty Name", <input placeholder="Harbor Dental / Front Desk" {...inp("voiceParty")} />)}
                 </div>
                 <div className="grid-2">
-                  <div className="field" style={{ marginBottom: 0 }}><label>Call Objective</label><input placeholder="Confirm Thursday 2 PM appointment" {...inp("voicePurpose")} /></div>
-                  <div className="field" style={{ marginBottom: 0 }}><label>Spending Cap (USD, optional)</label><input type="number" min={0} placeholder="e.g. 30" {...inp("voiceCap")} /></div>
+                  {field("Call Objective", <input placeholder="Confirm Thursday 2 PM appointment" {...inp("voicePurpose")} />)}
+                  {field("Spending Cap (USD, optional)", <input type="number" min={0} placeholder="e.g. 30" {...inp("voiceCap")} />)}
                 </div>
                 <div><button type="submit" className="btn primary" disabled={busy !== null || !val("voiceDest").trim() || !val("voicePurpose").trim()}><PhoneCall size={14} /> Start Delegated Call</button></div>
               </form>
             </div>
 
-            <div className="card between" style={{ marginBottom: 0 }}>
+            <div className="card between">
               <div>
                 <div className="card-title"><Globe size={16} style={{ color: "var(--accent)" }} /> Public HTTPS Ingress</div>
                 <div className="subtle mono" style={{ marginTop: 4 }}>{publicUrl}</div>
@@ -486,30 +468,25 @@ export function ConnectionsView({
               e.preventDefault();
               if (!val("vPeer").trim()) return onError("Enter your phone number or chat ID.");
               void run("challenge", async () => {
-                const res = await api<any>("/api/desk/links/challenge", { method: "POST", body: JSON.stringify({ channel_id: val("vChannel", "linq"), provider_account: val("vAcct").trim(), peer_id: val("vPeer").trim(), conversation_kind: "private" }) });
+                const res = await apiSend<any>("/api/desk/links/challenge", "POST", { channel_id: val("vChannel", "linq"), provider_account: val("vAcct").trim(), peer_id: val("vPeer").trim(), conversation_kind: "private" });
                 setChallenge(res);
                 onNotice(res.instruction);
               });
             }}>
-              <div className="field" style={{ marginBottom: 0 }}>
-                <label>Channel</label>
+              {field("Channel", (
                 <select {...inp("vChannel", "linq")}>
                   <option value="linq">iMessage (Linq)</option><option value="telegram">Telegram</option>
                   <option value="whatsapp_qr">WhatsApp</option><option value="email">Email (Dedicated Agent Address)</option>
                   <option value="twilio_sms">SMS (Twilio)</option><option value="mac_imessage">Mac Messages Bridge</option>
                 </select>
-              </div>
-              <div className="field" style={{ marginBottom: 0 }}><label>Phone Number or Chat ID</label><input placeholder="+15551234567" {...inp("vPeer")} /></div>
-              <div className="field" style={{ marginBottom: 0 }}><label>Bot / Number Account (optional)</label><input placeholder="Leave blank to match automatically" {...inp("vAcct")} /></div>
+              ))}
+              {field("Phone Number or Chat ID", <input placeholder="+15551234567" {...inp("vPeer")} />)}
+              {field("Bot / Number Account (optional)", <input placeholder="Leave blank to match automatically" {...inp("vAcct")} />)}
               <button type="submit" className="btn primary" disabled={busy !== null}>Generate Verification Code</button>
             </form>
             {challenge && (
               <div className="subcard stack" style={{ borderColor: "var(--accent)", gap: 8 }}>
-                {challenge.deep_link && (
-                  <a className="btn primary" href={challenge.deep_link} target="_blank" rel="noreferrer" style={{ justifyContent: "center" }}>
-                    <Send size={14} /> Open in Telegram (1-Tap Verify)
-                  </a>
-                )}
+                {challenge.deep_link && <a className="btn primary" href={challenge.deep_link} target="_blank" rel="noreferrer" style={{ justifyContent: "center" }}><Send size={14} /> Open in Telegram (1-Tap Verify)</a>}
                 <div className="subtle">Or reply from your private chat:</div>
                 {copyRow(`verify ${challenge.code}`, "verification command", true)}
                 <div className="subtle">Single-use · expires {new Date(challenge.expires_at).toLocaleTimeString()}</div>
@@ -524,11 +501,11 @@ export function ConnectionsView({
               <div className="subcard stack">
                 <div className="row">
                   {tunnel?.active ? (
-                    <button type="button" className="btn danger" disabled={busy !== null} onClick={() => run("t_stop", async () => { setTunnel((await api<any>("/api/desk/tunnel/stop", { method: "POST", body: "{}" })).tunnel); }, "Stopped HTTPS tunnel.")}>Stop Tunnel</button>
+                    <button type="button" className="btn danger" disabled={busy !== null} onClick={() => run("t_stop", async () => { setTunnel((await apiSend<any>("/api/desk/tunnel/stop", "POST")).tunnel); }, "Stopped HTTPS tunnel.")}>Stop Tunnel</button>
                   ) : (
                     <>
-                      {tunnel?.available?.tailscale && <button type="button" className="btn primary" disabled={busy !== null} onClick={() => run("t_ts", async () => { const r = await api<any>("/api/desk/tunnel/start", { method: "POST", body: JSON.stringify({ provider: "tailscale_funnel" }) }); setTunnel(r.tunnel); onNotice(`Tunnel active: ${r.url}`); })}>Tailscale Funnel</button>}
-                      {tunnel?.available?.cloudflared && <button type="button" className="btn" disabled={busy !== null} onClick={() => run("t_cf", async () => { const r = await api<any>("/api/desk/tunnel/start", { method: "POST", body: JSON.stringify({ provider: "cloudflared_quick" }) }); setTunnel(r.tunnel); onNotice(`Tunnel active: ${r.url}`); })}>Cloudflare Quick</button>}
+                      {tunnel?.available?.tailscale && <button type="button" className="btn primary" disabled={busy !== null} onClick={() => run("t_ts", async () => { const r = await apiSend<any>("/api/desk/tunnel/start", "POST", { provider: "tailscale_funnel" }); setTunnel(r.tunnel); onNotice(`Tunnel active: ${r.url}`); })}>Tailscale Funnel</button>}
+                      {tunnel?.available?.cloudflared && <button type="button" className="btn" disabled={busy !== null} onClick={() => run("t_cf", async () => { const r = await apiSend<any>("/api/desk/tunnel/start", "POST", { provider: "cloudflared_quick" }); setTunnel(r.tunnel); onNotice(`Tunnel active: ${r.url}`); })}>Cloudflare Quick</button>}
                     </>
                   )}
                 </div>
@@ -536,13 +513,13 @@ export function ConnectionsView({
                   <div className="stack" style={{ paddingTop: 8, borderTop: "1px solid var(--border)" }}>
                     <input type="password" placeholder="Named Cloudflare Tunnel Token" {...inp("cfToken")} />
                     <input placeholder="Assigned HTTPS URL (https://yori.yourdomain.com)" {...inp("cfDomain")} />
-                    <button type="button" className="btn sm" disabled={busy !== null || !val("cfToken").trim() || !val("cfDomain").trim()} onClick={() => run("t_cfn", async () => { const r = await api<any>("/api/desk/tunnel/start", { method: "POST", body: JSON.stringify({ provider: "cloudflared_token", token: val("cfToken"), public_url: val("cfDomain") }) }); setTunnel(r.tunnel); onNotice(`Named tunnel active: ${r.url}`); })}>Start Named Tunnel</button>
+                    <button type="button" className="btn sm" disabled={busy !== null || !val("cfToken").trim() || !val("cfDomain").trim()} onClick={() => run("t_cfn", async () => { const r = await apiSend<any>("/api/desk/tunnel/start", "POST", { provider: "cloudflared_token", token: val("cfToken"), public_url: val("cfDomain") }); setTunnel(r.tunnel); onNotice(`Named tunnel active: ${r.url}`); })}>Start Named Tunnel</button>
                   </div>
                 )}
               </div>
             )}
-            <form className="stack" onSubmit={(e) => { e.preventDefault(); void run("pub", () => api("/api/desk/settings", { method: "PUT", body: JSON.stringify({ public_url: val("publicUrl").trim() }) }), "Saved Public URL."); }}>
-              <div className="field" style={{ marginBottom: 0 }}><label>Public Base URL</label><input placeholder="https://yori.yourdomain.com" {...inp("publicUrl")} /></div>
+            <form className="stack" onSubmit={(e) => { e.preventDefault(); void run("pub", () => apiSend("/api/desk/settings", "PUT", { public_url: val("publicUrl").trim() }), "Saved Public URL."); }}>
+              {field("Public Base URL", <input placeholder="https://yori.yourdomain.com" {...inp("publicUrl")} />)}
               <button type="submit" className="btn primary" disabled={busy !== null}>Save Public URL</button>
             </form>
           </div>
@@ -558,8 +535,8 @@ export function ConnectionsView({
                   <div className="list-item between" key={p.sender}>
                     <div><strong>{p.sender}</strong><div className="subtle">“{p.preview}”</div></div>
                     <div className="row">
-                      <button type="button" className="btn primary sm" onClick={() => run(`pa:${p.sender}`, () => api("/api/desk/channels/linq/pending", { method: "POST", body: JSON.stringify({ sender: p.sender, action: "approve" }) }), `Approved ${p.sender}.`)}>Approve</button>
-                      <button type="button" className="btn ghost sm" onClick={() => run(`pd:${p.sender}`, () => api("/api/desk/channels/linq/pending", { method: "POST", body: JSON.stringify({ sender: p.sender, action: "dismiss" }) }), `Dismissed ${p.sender}.`)}>Dismiss</button>
+                      <button type="button" className="btn primary sm" onClick={() => run(`pa:${p.sender}`, () => apiSend("/api/desk/channels/linq/pending", "POST", { sender: p.sender, action: "approve" }), `Approved ${p.sender}.`)}>Approve</button>
+                      <button type="button" className="btn ghost sm" onClick={() => run(`pd:${p.sender}`, () => apiSend("/api/desk/channels/linq/pending", "POST", { sender: p.sender, action: "dismiss" }), `Dismissed ${p.sender}.`)}>Dismiss</button>
                     </div>
                   </div>
                 ))}
@@ -568,92 +545,54 @@ export function ConnectionsView({
             <form className="stack" onSubmit={(e) => {
               e.preventDefault();
               void run("linq_save", async () => {
-                await api("/api/desk/channels/linq", { method: "PUT", body: JSON.stringify({ api_token: val("linqTok").trim() || undefined, webhook_secret: val("linqSec").trim() || undefined, from_number: val("linqFrom").trim(), allowed_senders: val("linqAllowed") }) });
+                await apiSend("/api/desk/channels/linq", "PUT", { api_token: val("linqTok").trim() || undefined, webhook_secret: val("linqSec").trim() || undefined, from_number: val("linqFrom").trim(), allowed_senders: val("linqAllowed") });
                 set("linqTok", ""); set("linqSec", "");
               }, "Saved Linq settings live.");
             }}>
-              <div className="field" style={{ marginBottom: 0 }}><label>Linq API Token {linq.has_api_token && <span className="pill ok">Saved</span>}</label><input type="password" placeholder={linq.has_api_token ? "Leave blank to keep saved" : "LINQ_API_TOKEN"} {...inp("linqTok")} /></div>
-              <div className="field" style={{ marginBottom: 0 }}><label>Webhook Secret {linq.has_webhook_secret && <span className="pill ok">Saved</span>}</label><input type="password" placeholder={linq.has_webhook_secret ? "Leave blank to keep saved" : "LINQ_WEBHOOK_SECRET"} {...inp("linqSec")} /></div>
-              <div className="field" style={{ marginBottom: 0 }}><label>From Number</label><input placeholder="+15551234567" {...inp("linqFrom")} /></div>
-              <div className="field" style={{ marginBottom: 0 }}><label>Allowed Senders</label><input placeholder="+15559876543" {...inp("linqAllowed")} /></div>
+              {secretField("Linq API Token", "linqTok", Boolean(linq.has_api_token), "LINQ_API_TOKEN")}
+              {secretField("Webhook Secret", "linqSec", Boolean(linq.has_webhook_secret), "LINQ_WEBHOOK_SECRET")}
+              {field("From Number", <input placeholder="+15551234567" {...inp("linqFrom")} />)}
+              {field("Allowed Senders", <input placeholder="+15559876543" {...inp("linqAllowed")} />)}
               <button type="submit" className="btn primary" disabled={busy !== null}>Save Linq Settings</button>
             </form>
-            <div className="subcard row">
-              <input style={{ flex: 1 }} placeholder="Phone or chat ID" {...inp("ping_linq")} />
-              <button type="button" className="btn sm" disabled={busy !== null} onClick={() => run("p_linq", async () => { const r = await api<any>("/api/desk/channels/test", { method: "POST", body: JSON.stringify({ channel: "linq", to: val("ping_linq") }) }); onNotice(r.message || "Test ping sent."); })}>Test Ping</button>
-            </div>
+            {testPing("linq", "Phone or chat ID", "Test ping sent.")}
           </div>
         )}
 
         {drawer === "telegram" && (
           <div className="stack">
-            <div className="subcard between">
-              <div>
-                <strong>{tg.bot_username ? `@${tg.bot_username}` : "Telegram Bot"}</strong>
-                <div className="subtle">{tg.polling ? "Long-polling active (no tunnel needed)" : "Polling paused"}</div>
-              </div>
-              <span className={`pill ${tg.configured ? "ok" : ""}`}>{tg.configured ? "Connected" : "Not set up"}</span>
-            </div>
+            {statusBox(tg.bot_username ? `@${tg.bot_username}` : "Telegram Bot", tg.polling ? "Long-polling active (no tunnel needed)" : "Polling paused", tg.configured ? "Connected" : "Not set up", tg.configured ? "ok" : "")}
             <form className="stack" onSubmit={(e) => {
               e.preventDefault();
               void run("tg_save", async () => {
-                const r = await api<any>("/api/desk/channels/telegram", {
-                  method: "PUT",
-                  body: JSON.stringify({
-                    bot_token: val("tgTok").trim() || undefined,
-                    allowed_chat_ids: val("tgAllowed"),
-                    poll: Boolean(f.tgPoll ?? true),
-                  }),
-                });
+                const r = await apiSend<any>("/api/desk/channels/telegram", "PUT", { bot_token: val("tgTok").trim() || undefined, allowed_chat_ids: val("tgAllowed"), poll: Boolean(f.tgPoll ?? true) });
                 set("tgTok", "");
                 onNotice(r.bot_username ? `Connected @${r.bot_username} live (no restart needed).` : "Saved Telegram settings live.");
               });
             }}>
-              <div className="field" style={{ marginBottom: 0 }}>
-                <label>BotFather Token {tg.has_bot_token && <span className="pill ok">Saved</span>}</label>
-                <input type="password" placeholder={tg.has_bot_token ? "Leave blank to keep saved token" : "123456:ABC-DEF... from @BotFather"} {...inp("tgTok")} />
-              </div>
-              <div className="field" style={{ marginBottom: 0 }}>
-                <label>Allowed Chat IDs (optional, comma-separated)</label>
-                <input placeholder="e.g. 6747089457 (blank allows verification from any private chat)" {...inp("tgAllowed")} />
-              </div>
-              <label className="row" style={{ fontSize: 13, cursor: "pointer" }}>
-                <input type="checkbox" checked={Boolean(f.tgPoll ?? true)} onChange={(e) => set("tgPoll", e.target.checked)} style={{ width: "auto" }} />
-                Enable instant long-polling (recommended — works on localhost with zero tunnel)
-              </label>
+              {secretField("BotFather Token", "tgTok", Boolean(tg.has_bot_token), "123456:ABC-DEF... from @BotFather")}
+              {field("Allowed Chat IDs (optional, comma-separated)", <input placeholder="e.g. 6747089457 (blank allows verification from any private chat)" {...inp("tgAllowed")} />)}
+              {checkRow("tgPoll", "Enable instant long-polling (recommended — works on localhost with zero tunnel)")}
               <button type="submit" className="btn primary" disabled={busy !== null}>Save &amp; Activate Telegram</button>
             </form>
-            {tg.configured && (
-              <div className="subcard row">
-                <input style={{ flex: 1 }} placeholder="Telegram Chat ID (optional if set above)" {...inp("ping_telegram")} />
-                <button type="button" className="btn sm" disabled={busy !== null} onClick={() => run("p_telegram", async () => { const r = await api<any>("/api/desk/channels/test", { method: "POST", body: JSON.stringify({ channel: "telegram", to: val("ping_telegram") }) }); onNotice(r.message || "Test ping sent via Telegram."); })}>Test Ping</button>
-              </div>
-            )}
+            {tg.configured && testPing("telegram", "Telegram Chat ID (optional if set above)", "Test ping sent via Telegram.")}
           </div>
         )}
 
         {drawer === "whatsapp_qr" && (
           <div className="stack">
-            <div className="subcard between">
-              <div>
-                <strong>{wa.connected ? `Connected${wa.me ? ` · ${wa.me.split(":")[0]}` : ""}` : wa.managed_running ? "Waiting for QR scan…" : "Sidecar stopped"}</strong>
-                <div className="subtle">{wa.lastError ? wa.lastError : "WhatsApp → Settings → Linked Devices → Link a Device"}</div>
-              </div>
-              <span className={`pill ${wa.connected ? "ok" : wa.managed_running ? "warn" : ""}`}>
-                {wa.connected ? "Connected" : wa.managed_running ? "QR Ready" : "Off"}
-              </span>
-            </div>
-            <label className="row" style={{ fontSize: 13, cursor: "pointer" }}>
-              <input type="checkbox" checked={Boolean(f.waAllowSelf ?? true)} onChange={(e) => set("waAllowSelf", e.target.checked)} style={{ width: "auto" }} />
-              Allow messaging yourself ("Message Yourself" self-chat, with echo-loop guard)
-            </label>
+            {statusBox(
+              wa.connected ? `Connected${wa.me ? ` · ${wa.me.split(":")[0]}` : ""}` : wa.managed_running ? "Waiting for QR scan…" : "Sidecar stopped",
+              wa.lastError || "WhatsApp → Settings → Linked Devices → Link a Device",
+              wa.connected ? "Connected" : wa.managed_running ? "QR Ready" : "Off",
+              wa.connected ? "ok" : wa.managed_running ? "warn" : ""
+            )}
+            {checkRow("waAllowSelf", 'Allow messaging yourself ("Message Yourself" self-chat, with echo-loop guard)')}
             <div className="row">
-              <button type="button" className="btn primary" disabled={busy !== null} onClick={() => run("wa_start", () => api("/api/desk/channels/whatsapp/start", { method: "POST", body: JSON.stringify({ allow_self: Boolean(f.waAllowSelf ?? true), restart: Boolean(wa.managed_running && !wa.connected) }) }), "WhatsApp sidecar started — scan QR below.")}>
+              <button type="button" className="btn primary" disabled={busy !== null} onClick={() => run("wa_start", () => apiSend("/api/desk/channels/whatsapp/start", "POST", { allow_self: Boolean(f.waAllowSelf ?? true), restart: Boolean(wa.managed_running && !wa.connected) }), "WhatsApp sidecar started — scan QR below.")}>
                 {wa.managed_running ? "Refresh QR / Restart" : "Start & Show QR"}
               </button>
-              {(wa.managed_running || wa.enabled) && (
-                <button type="button" className="btn danger sm" disabled={busy !== null} onClick={() => run("wa_stop", () => api("/api/desk/channels/whatsapp/stop", { method: "POST", body: "{}" }), "Stopped WhatsApp sidecar.")}>Stop</button>
-              )}
+              {(wa.managed_running || wa.enabled) && <button type="button" className="btn danger sm" disabled={busy !== null} onClick={() => run("wa_stop", () => apiSend("/api/desk/channels/whatsapp/stop", "POST"), "Stopped WhatsApp sidecar.")}>Stop</button>}
             </div>
             {wa.qrDataUrl && !wa.connected && (
               <div className="subcard" style={{ textAlign: "center" }}>
@@ -663,10 +602,7 @@ export function ConnectionsView({
             )}
             {wa.connected && (
               <div className="subcard stack">
-                <div className="row">
-                  <input style={{ flex: 1 }} placeholder="Phone (+15551234567) or JID" {...inp("ping_whatsapp_qr")} />
-                  <button type="button" className="btn sm" disabled={busy !== null} onClick={() => run("p_whatsapp_qr", async () => { const r = await api<any>("/api/desk/channels/test", { method: "POST", body: JSON.stringify({ channel: "whatsapp_qr", to: val("ping_whatsapp_qr") }) }); onNotice(r.message || "Test ping sent via WhatsApp."); })}>Test Ping</button>
-                </div>
+                {testPing("whatsapp_qr", "Phone (+15551234567) or JID", "Test ping sent via WhatsApp.")}
                 <button type="button" className="btn sm primary" onClick={() => { set("vChannel", "whatsapp_qr"); setDrawer("verify_link"); }}>Link Verified WhatsApp Chat →</button>
               </div>
             )}
@@ -675,66 +611,43 @@ export function ConnectionsView({
 
         {drawer === "email" && (
           <div className="stack">
-            <div className="subcard between">
-              <div>
-                <strong>{emailCh.agent_email || "Dedicated Agent Email"}</strong>
-                <div className="subtle">{emailCh.configured ? `${emailCh.provider} · ${emailCh.polling ? "live polling" : "webhook"}` : "Email Yori tasks, schedules, or questions and get threaded replies"}</div>
-              </div>
-              <span className={`pill ${emailCh.configured ? "ok" : ""}`}>{emailCh.configured ? "Active" : "Not set up"}</span>
-            </div>
+            {statusBox(emailCh.agent_email || "Dedicated Agent Email", emailCh.configured ? `${emailCh.provider} · ${emailCh.polling ? "live polling" : "webhook"}` : "Email Yori tasks, schedules, or questions and get threaded replies", emailCh.configured ? "Active" : "Not set up", emailCh.configured ? "ok" : "")}
             {emailCh.agent_email && copyRow(emailCh.agent_email, "agent email address", true)}
             <form className="stack" onSubmit={(e) => {
               e.preventDefault();
               void run("em_save", async () => {
-                await api("/api/desk/channels/email", {
-                  method: "PUT",
-                  body: JSON.stringify({
-                    enabled: true,
-                    provider: val("emProvider", "agentmail"),
-                    agent_email: val("emAddr").trim(),
-                    inbox_id: val("emInbox").trim(),
-                    api_key: val("emKey").trim() || undefined,
-                    webhook_secret: val("emSec").trim() || undefined,
-                    poll: val("emProvider", "agentmail") === "agentmail" ? Boolean(f.emPoll ?? true) : false,
-                  }),
+                await apiSend("/api/desk/channels/email", "PUT", {
+                  enabled: true, provider: val("emProvider", "agentmail"), agent_email: val("emAddr").trim(),
+                  inbox_id: val("emInbox").trim(), api_key: val("emKey").trim() || undefined,
+                  webhook_secret: val("emSec").trim() || undefined, poll: val("emProvider", "agentmail") === "agentmail" ? Boolean(f.emPoll ?? true) : false,
                 });
                 set("emKey", ""); set("emSec", "");
               }, "Saved dedicated agent email live.");
             }}>
-              <div className="field" style={{ marginBottom: 0 }}>
-                <label>Email Provider</label>
+              {field("Email Provider", (
                 <select {...inp("emProvider", "agentmail")}>
                   <option value="agentmail">AgentMail (instant inbox + localhost polling, zero DNS)</option>
                   <option value="resend">Resend + Inbound Webhook (custom domain e.g. yori@yourdomain.com)</option>
                 </select>
-              </div>
-              <div className="field" style={{ marginBottom: 0 }}>
-                <label>Agent Email Address</label>
-                <input placeholder={val("emProvider", "agentmail") === "agentmail" ? "yori@agentmail.to" : "yori@yourdomain.com"} {...inp("emAddr")} />
-              </div>
-              <div className="field" style={{ marginBottom: 0 }}>
-                <label>Provider API Key {emailCh.has_api_key && <span className="pill ok">Saved</span>}</label>
-                <input type="password" placeholder={emailCh.has_api_key ? "Leave blank to keep saved key" : "Paste AgentMail or Resend API key"} {...inp("emKey")} />
-              </div>
+              ))}
+              {field("Agent Email Address", <input placeholder={val("emProvider", "agentmail") === "agentmail" ? "yori@agentmail.to" : "yori@yourdomain.com"} {...inp("emAddr")} />)}
+              {secretField("Provider API Key", "emKey", Boolean(emailCh.has_api_key), "Paste AgentMail or Resend API key")}
               {val("emProvider", "agentmail") === "agentmail" ? (
                 <>
-                  <div className="field" style={{ marginBottom: 0 }}><label>Inbox ID (optional — defaults to email address)</label><input placeholder="Leave blank if same as email" {...inp("emInbox")} /></div>
-                  <label className="row" style={{ fontSize: 13, cursor: "pointer" }}><input type="checkbox" checked={Boolean(f.emPoll ?? true)} onChange={(e) => set("emPoll", e.target.checked)} style={{ width: "auto" }} /> Poll inbox automatically every 6s (works on localhost)</label>
+                  {field("Inbox ID (optional — defaults to email address)", <input placeholder="Leave blank if same as email" {...inp("emInbox")} />)}
+                  {checkRow("emPoll", "Poll inbox automatically every 6s (works on localhost)")}
                 </>
               ) : (
                 <>
                   {copyRow(emailCh.webhook_url || `${publicUrl}/hooks/email`, "email webhook URL")}
-                  <div className="field" style={{ marginBottom: 0 }}><label>Webhook Secret {emailCh.has_webhook_secret && <span className="pill ok">Saved</span>}</label><input type="password" placeholder="Header: x-yori-email-secret" {...inp("emSec")} /></div>
+                  {secretField("Webhook Secret", "emSec", Boolean(emailCh.has_webhook_secret), "Header: x-yori-email-secret")}
                 </>
               )}
               <button type="submit" className="btn primary" disabled={busy !== null || !val("emAddr").trim()}>Save &amp; Activate Email</button>
             </form>
             {emailCh.configured && (
               <div className="subcard stack">
-                <div className="row">
-                  <input style={{ flex: 1 }} placeholder="Your personal email for test ping" {...inp("ping_email")} />
-                  <button type="button" className="btn sm" disabled={busy !== null} onClick={() => run("p_email", async () => { const r = await api<any>("/api/desk/channels/test", { method: "POST", body: JSON.stringify({ channel: "email", to: val("ping_email") }) }); onNotice(r.message || "Test email sent."); })}>Test Email</button>
-                </div>
+                {testPing("email", "Your personal email for test ping", "Test email sent.", "Test Email")}
                 <button type="button" className="btn sm primary" onClick={() => { set("vChannel", "email"); set("vAcct", emailCh.agent_email || ""); setDrawer("verify_link"); }}>Verify Your Sender Email →</button>
               </div>
             )}
@@ -747,15 +660,14 @@ export function ConnectionsView({
               <span>Status</span>
               <span className={`pill ${channels.twilio_sms?.configured ? "ok" : ""}`}>{channels.twilio_sms?.configured ? "Configured" : "Not configured"}</span>
             </div>
-            <input placeholder="+15551234567" {...inp("ping_twilio_sms")} />
-            <button type="button" className="btn primary" disabled={busy !== null} onClick={() => run("p_twilio_sms", async () => { const r = await api<any>("/api/desk/channels/test", { method: "POST", body: JSON.stringify({ channel: "twilio_sms", to: val("ping_twilio_sms") }) }); onNotice(r.message || "Test ping sent via SMS."); })}>Send Test Ping</button>
+            {testPing("twilio_sms", "+15551234567", "Test ping sent via SMS.", "Send Test Ping")}
           </div>
         )}
 
         {drawer === "mac_bridge" && (
           <div className="stack">
             <p className="muted" style={{ marginTop: 0 }}>Relay macOS Messages.app to a remote Yori Hub (for local Mac, set <code>YORI_MAC_MESSAGES=1</code>).</p>
-            <button type="button" className="btn primary" disabled={busy !== null} onClick={() => run("bridge", async () => { const r = await api<any>("/api/hub/bridge/token", { method: "POST" }); setBridgeToken(`YORI_HUB_URL=${r.hub_url} YORI_BRIDGE_TOKEN=${r.bridge_token} yori mac-bridge`); })}>Generate Bridge Command</button>
+            <button type="button" className="btn primary" disabled={busy !== null} onClick={() => run("bridge", async () => { const r = await apiSend<any>("/api/hub/bridge/token", "POST"); setBridgeToken(`YORI_HUB_URL=${r.hub_url} YORI_BRIDGE_TOKEN=${r.bridge_token} yori mac-bridge`); })}>Generate Bridge Command</button>
             {bridgeToken && copyRow(bridgeToken, "bridge command")}
           </div>
         )}
@@ -765,41 +677,40 @@ export function ConnectionsView({
             {allGmail.length > 0 && (
               <div className="subcard">
                 <strong style={{ fontSize: 13 }}>Gmail Accounts</strong>
-                {allGmail.map((a) => (
-                  <div className="list-item stack" key={a.id} style={{ gap: 8 }}>
-                    <div className="between">
-                      <div><strong>{a.email || a.id}</strong> <span className={`pill ${a.connected ? "ok" : ""}`}>{a.connected ? "Connected" : "Not signed in"}</span></div>
-                      <div className="row">
-                        <button type="button" className="btn sm primary" disabled={busy !== null} onClick={() => run(`gm:${a.id}`, async () => {
-                          const base = a.isPrimary ? "/api/desk/kageha/integrations/gmail" : `/api/desk/kageha/integrations/gmail/accounts/${a.id}`;
-                          openOAuth(await api(`${base}/connect`, { method: "POST", body: JSON.stringify({ enable_send: Boolean(f.gmailSend) }) }), `${base}/sign-in`, "Gmail");
-                        })}>{a.connected ? "Reconnect" : "Sign In"}</button>
-                        {a.connected && <button type="button" className="btn danger sm" onClick={() => run(`gmd:${a.id}`, () => api(a.isPrimary ? "/api/desk/kageha/integrations/gmail" : `/api/desk/kageha/integrations/gmail/accounts/${a.id}`, { method: "DELETE", body: JSON.stringify({ expected_revision: a.revision || 0 }) }), `Disconnected ${a.email || a.id}.`)}>Disconnect</button>}
+                {allGmail.map((a) => {
+                  const base = a.isPrimary ? "gmail" : `gmail/accounts/${a.id}`;
+                  return (
+                    <div className="list-item stack" key={a.id} style={{ gap: 8 }}>
+                      <div className="between">
+                        <div><strong>{a.email || a.id}</strong> <span className={`pill ${a.connected ? "ok" : ""}`}>{a.connected ? "Connected" : "Not signed in"}</span></div>
+                        <div className="row">
+                          <button type="button" className="btn sm primary" disabled={busy !== null} onClick={() => run(`gm:${a.id}`, async () => openOAuth(await kagehaInt(`${base}/connect`, "POST", { enable_send: Boolean(f.gmailSend) }), `/api/desk/kageha/integrations/${base}/sign-in`, "Gmail"))}>{a.connected ? "Reconnect" : "Sign In"}</button>
+                          {a.connected && <button type="button" className="btn danger sm" onClick={() => run(`gmd:${a.id}`, () => kagehaInt(base, "DELETE", { expected_revision: a.revision || 0 }), `Disconnected ${a.email || a.id}.`)}>Disconnect</button>}
+                        </div>
                       </div>
+                      {a.connected && (
+                        <div className="row">
+                          <input style={{ flex: 1 }} placeholder="Label (e.g. personal)" value={f[`lbl_${a.id}`] ?? a.label ?? ""} onChange={(e) => set(`lbl_${a.id}`, e.target.value)} />
+                          <button type="button" className="btn sm" onClick={() => run(`gml:${a.id}`, () => kagehaInt(`${base}/label`, "PUT", { label: (f[`lbl_${a.id}`] ?? "").trim() }), "Updated Gmail label.")}>Save Label</button>
+                        </div>
+                      )}
                     </div>
-                    {a.connected && (
-                      <div className="row">
-                        <input style={{ flex: 1 }} placeholder="Label (e.g. personal)" value={f[`lbl_${a.id}`] ?? a.label ?? ""} onChange={(e) => set(`lbl_${a.id}`, e.target.value)} />
-                        <button type="button" className="btn sm" onClick={() => run(`gml:${a.id}`, () => api(a.isPrimary ? "/api/desk/kageha/integrations/gmail/label" : `/api/desk/kageha/integrations/gmail/accounts/${a.id}/label`, { method: "PUT", body: JSON.stringify({ label: (f[`lbl_${a.id}`] ?? "").trim() }) }), "Updated Gmail label.")}>Save Label</button>
-                      </div>
-                    )}
-                  </div>
-                ))}
+                  );
+                })}
                 <div className="between" style={{ marginTop: 10 }}>
-                  <label className="row" style={{ fontSize: 12.5, cursor: "pointer" }}><input type="checkbox" checked={Boolean(f.gmailSend)} onChange={(e) => set("gmailSend", e.target.checked)} style={{ width: "auto" }} /> Include send scope</label>
-                  <button type="button" className="btn sm" onClick={() => run("gm2", async () => { const r = await api<any>("/api/desk/kageha/integrations/gmail/accounts", { method: "POST", body: "{}" }); openOAuth(r, `/api/desk/kageha/integrations/gmail/accounts/${r.account}/sign-in`, "Gmail"); })}>+ Add Account</button>
+                  {checkRow("gmailSend", "Include send scope", true, 12.5)}
+                  <button type="button" className="btn sm" onClick={() => run("gm2", async () => { const r = await kagehaInt("gmail/accounts", "POST"); openOAuth(r, `/api/desk/kageha/integrations/gmail/accounts/${r.account}/sign-in`, "Gmail"); })}>+ Add Account</button>
                 </div>
               </div>
             )}
             <div className="subcard stack">
               <div className="between">
                 <strong style={{ fontSize: 13 }}>Google OAuth Client</strong>
-                {defaultsAvail.gmail && <button type="button" className="btn sm" onClick={() => run("def_gm", () => api("/api/desk/integrations/gmail/apply-defaults", { method: "POST", body: "{}" }), "Applied Google OAuth defaults.")}>Use Defaults</button>}
+                {defaultsAvail.gmail && <button type="button" className="btn sm" onClick={() => run("def_gm", () => apiSend("/api/desk/integrations/gmail/apply-defaults", "POST"), "Applied Google OAuth defaults.")}>Use Defaults</button>}
               </div>
               {copyRow(`${integrationBase}/gmail/callback`, "Redirect URI")}
-              <form className="stack" onSubmit={(e) => { e.preventDefault(); void run("gm_s", async () => { await api("/api/desk/kageha/integrations/gmail/setup", { method: "PUT", body: JSON.stringify({ client_id: val("gmCid").trim(), client_secret: val("gmSec").trim(), redirect_uri: `${integrationBase}/gmail/callback` }) }); set("gmSec", ""); }, "Saved Google OAuth setup."); }}>
-                <input placeholder="Google Client ID" {...inp("gmCid")} />
-                <input type="password" placeholder="Google Client Secret" {...inp("gmSec")} />
+              <form className="stack" onSubmit={submit(() => void run("gm_s", async () => { await kagehaInt("gmail/setup", "PUT", { client_id: val("gmCid").trim(), client_secret: val("gmSec").trim(), redirect_uri: `${integrationBase}/gmail/callback` }); set("gmSec", ""); }, "Saved Google OAuth setup."))}>
+                <input placeholder="Google Client ID" {...inp("gmCid")} /><input type="password" placeholder="Google Client Secret" {...inp("gmSec")} />
                 <button type="submit" className="btn primary sm" disabled={busy !== null || !val("gmCid").trim()}>Save Google OAuth</button>
               </form>
             </div>
@@ -808,41 +719,22 @@ export function ConnectionsView({
                 <strong style={{ fontSize: 13 }}>Gmail Email-to-Assistant Pairing</strong>
                 <span className={`pill ${emailCmd.state === "enabled" ? "ok" : emailCmd.state === "reconnect" ? "warn" : ""}`}>{emailCmd.state || "unconfigured"}</span>
               </div>
-              {emailCmd.mailbox_email && emailCmd.owner_email && (
-                <div className="subtle">Paired: <strong>{emailCmd.owner_email}</strong> → <strong>{emailCmd.mailbox_email}</strong>{emailCmd.held ? ` · ${emailCmd.held} held` : ""}</div>
-              )}
+              {emailCmd.mailbox_email && emailCmd.owner_email && <div className="subtle">Paired: <strong>{emailCmd.owner_email}</strong> → <strong>{emailCmd.mailbox_email}</strong>{emailCmd.held ? ` · ${emailCmd.held} held` : ""}</div>}
               {emailCmd.error && <div className="subtle" style={{ color: "var(--warn)" }}>{emailCmd.error}</div>}
               {Array.isArray(emailCmd.accounts) && emailCmd.accounts.length >= 2 ? (
                 <>
-                  <div className="field" style={{ marginBottom: 0 }}>
-                    <label>Dedicated Agent Gmail (with send scope)</label>
-                    <select {...inp("pairMailbox", emailCmd.mailbox || "")}>
-                      <option value="">Choose agent mailbox…</option>
-                      {emailCmd.accounts.map((a: any) => <option key={a.id} value={a.id}>{a.email}{a.send_enabled ? "" : " (needs send scope)"}</option>)}
-                    </select>
-                  </div>
-                  <div className="field" style={{ marginBottom: 0 }}>
-                    <label>Your Owner Gmail</label>
-                    <select {...inp("pairOwner", emailCmd.owner || "")}>
-                      <option value="">Choose owner Gmail…</option>
-                      {emailCmd.accounts.map((a: any) => <option key={a.id} value={a.id}>{a.email}</option>)}
-                    </select>
-                  </div>
+                  {field("Dedicated Agent Gmail (with send scope)", <select {...inp("pairMailbox", emailCmd.mailbox || "")}><option value="">Choose agent mailbox…</option>{emailCmd.accounts.map((a: any) => <option key={a.id} value={a.id}>{a.email}{a.send_enabled ? "" : " (needs send scope)"}</option>)}</select>)}
+                  {field("Your Owner Gmail", <select {...inp("pairOwner", emailCmd.owner || "")}><option value="">Choose owner Gmail…</option>{emailCmd.accounts.map((a: any) => <option key={a.id} value={a.id}>{a.email}</option>)}</select>)}
                 </>
-              ) : (
-                <p className="subtle" style={{ margin: 0 }}>Sign in to two Gmail accounts above (your personal Gmail + a dedicated agent Gmail with send scope) to enable native Gmail email commands.</p>
-              )}
+              ) : <p className="subtle" style={{ margin: 0 }}>Sign in to two Gmail accounts above (your personal Gmail + a dedicated agent Gmail with send scope) to enable native Gmail email commands.</p>}
               <div className="row">
-                {emailCmd.state !== "enabled" && (
+                {emailCmd.state !== "enabled" ? (
                   <button type="button" className="btn sm primary" disabled={busy !== null} onClick={() => run("em_on", async () => {
-                    if (val("pairMailbox").trim() && val("pairOwner").trim()) {
-                      await api("/api/desk/kageha/email-commands", { method: "POST", body: JSON.stringify({ op: "configure", mailbox: val("pairMailbox").trim(), owner: val("pairOwner").trim() }) });
-                    }
-                    await api("/api/desk/kageha/email-commands", { method: "POST", body: JSON.stringify({ op: "enable" }) });
+                    if (val("pairMailbox").trim() && val("pairOwner").trim()) await apiSend("/api/desk/kageha/email-commands", "POST", { op: "configure", mailbox: val("pairMailbox").trim(), owner: val("pairOwner").trim() });
+                    await apiSend("/api/desk/kageha/email-commands", "POST", { op: "enable" });
                   }, "Enabled Gmail email-to-assistant commands.")}>Enable Email Commands</button>
-                )}
-                {emailCmd.state === "enabled" && (
-                  <button type="button" className="btn sm" disabled={busy !== null} onClick={() => run("em_off", () => api("/api/desk/kageha/email-commands", { method: "POST", body: JSON.stringify({ op: "pause" }) }), "Paused Gmail email commands.")}>Pause</button>
+                ) : (
+                  <button type="button" className="btn sm" disabled={busy !== null} onClick={() => run("em_off", () => apiSend("/api/desk/kageha/email-commands", "POST", { op: "pause" }), "Paused Gmail email commands.")}>Pause</button>
                 )}
               </div>
             </div>
@@ -851,32 +743,19 @@ export function ConnectionsView({
 
         {drawer === "social" && (
           <div className="stack">
-            {socialAccounts.length > 0 && (
-              <div className="subcard">
-                <strong style={{ fontSize: 13 }}>Connected Accounts</strong>
-                {socialAccounts.map((a: any) => (
-                  <div className="list-item between" key={a.key}>
-                    <div><strong>{a.username || a.name || a.key}</strong><div className="subtle">{a.provider}</div></div>
-                    <div className="row">
-                      <button type="button" className="btn sm" onClick={() => run(`sc:${a.key}`, () => api(`/api/desk/kageha/integrations/social/accounts/${encodeURIComponent(a.key)}/check`, { method: "POST", body: "{}" }), `Verified ${a.key}.`)}>Check</button>
-                      <button type="button" className="btn danger sm" onClick={() => run(`sd:${a.key}`, () => api(`/api/desk/kageha/integrations/social/accounts/${encodeURIComponent(a.key)}`, { method: "DELETE", body: JSON.stringify({ expected_revision: a.revision || "" }) }), `Disconnected ${a.key}.`)}>Disconnect</button>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
+            {connectedList("Connected Accounts", socialAccounts, (a) => a.key, (a) => a.username || a.name || a.key, (a) => a.provider, (a) => `social/accounts/${encodeURIComponent(a.key)}/check`, (a) => `social/accounts/${encodeURIComponent(a.key)}`)}
             <div className="row">
               {(["instagram", "meta"] as const).map((p) => (
-                <button key={p} type="button" className={`btn sm ${p === "instagram" ? "primary" : ""}`} onClick={() => run(`c_${p}`, async () => openOAuth(await api(`/api/desk/kageha/integrations/${p}/connect`, { method: "POST", body: "{}" }), `/api/desk/kageha/integrations/${p}/sign-in`, p))}>Connect {p === "instagram" ? "Instagram" : "Meta"}</button>
+                <button key={p} type="button" className={`btn sm ${p === "instagram" ? "primary" : ""}`} onClick={() => run(`c_${p}`, async () => openOAuth(await kagehaInt(`${p}/connect`), `/api/desk/kageha/integrations/${p}/sign-in`, p))}>Connect {p === "instagram" ? "Instagram" : "Meta"}</button>
               ))}
             </div>
-            <form className="subcard stack" onSubmit={(e) => { e.preventDefault(); void run("ig_s", async () => { await api("/api/desk/kageha/integrations/instagram/setup", { method: "PUT", body: JSON.stringify({ client_id: val("igClientId").trim(), client_secret: val("igSec").trim(), webhook_verify_token: val("igVerify").trim() || undefined, api_version: val("igVer", "v25.0"), redirect_uri: `${integrationBase}/instagram/callback`, features: f.igFeats }) }); set("igSec", ""); }, "Saved Instagram setup."); }}>
+            <form className="subcard stack" onSubmit={submit(() => void run("ig_s", async () => { await kagehaInt("instagram/setup", "PUT", { client_id: val("igClientId").trim(), client_secret: val("igSec").trim(), webhook_verify_token: val("igVerify").trim() || undefined, api_version: val("igVer", "v25.0"), redirect_uri: `${integrationBase}/instagram/callback`, features: f.igFeats }); set("igSec", ""); }, "Saved Instagram setup."))}>
               <strong style={{ fontSize: 13 }}>Instagram App</strong>
               <input placeholder="Instagram App ID" {...inp("igClientId")} /><input type="password" placeholder="App Secret" {...inp("igSec")} /><input placeholder="Webhook Verify Token (optional)" {...inp("igVerify")} />
               <div className="check-grid">{IG_FEATURES.map((ft) => <label key={ft}><input type="checkbox" checked={(f.igFeats || []).includes(ft)} onChange={() => toggleIn("igFeats", ft)} />{ft}</label>)}</div>
               <button type="submit" className="btn sm primary" disabled={busy !== null || !val("igClientId").trim()}>Save Instagram Setup</button>
             </form>
-            <form className="subcard stack" onSubmit={(e) => { e.preventDefault(); void run("meta_s", async () => { await api("/api/desk/kageha/integrations/meta/setup", { method: "PUT", body: JSON.stringify({ client_id: val("metaClientId").trim(), client_secret: val("metaSec").trim(), config_id: val("metaConfigId").trim(), webhook_verify_token: val("metaVerify").trim() || undefined, api_version: "v25.0", redirect_uri: `${integrationBase}/meta/callback` }) }); set("metaSec", ""); }, "Saved Meta setup."); }}>
+            <form className="subcard stack" onSubmit={submit(() => void run("meta_s", async () => { await kagehaInt("meta/setup", "PUT", { client_id: val("metaClientId").trim(), client_secret: val("metaSec").trim(), config_id: val("metaConfigId").trim(), webhook_verify_token: val("metaVerify").trim() || undefined, api_version: "v25.0", redirect_uri: `${integrationBase}/meta/callback` }); set("metaSec", ""); }, "Saved Meta setup."))}>
               <strong style={{ fontSize: 13 }}>Meta / Facebook App</strong>
               <input placeholder="Meta App ID" {...inp("metaClientId")} /><input type="password" placeholder="App Secret" {...inp("metaSec")} /><input placeholder="Login Config ID" {...inp("metaConfigId")} /><input placeholder="Webhook Verify Token (optional)" {...inp("metaVerify")} />
               <button type="submit" className="btn sm" disabled={busy !== null || !val("metaClientId").trim()}>Save Meta Setup</button>
@@ -886,25 +765,12 @@ export function ConnectionsView({
 
         {drawer === "shopify" && (
           <div className="stack">
-            {Array.isArray(shopify.stores) && shopify.stores.length > 0 && (
-              <div className="subcard">
-                <strong style={{ fontSize: 13 }}>Connected Stores</strong>
-                {shopify.stores.map((st: any) => (
-                  <div className="list-item between" key={st.shop}>
-                    <strong>{st.shop}</strong>
-                    <div className="row">
-                      <button type="button" className="btn sm" onClick={() => run(`shc:${st.shop}`, () => api(`/api/desk/kageha/integrations/shopify/stores/${encodeURIComponent(st.shop)}/check`, { method: "POST", body: "{}" }), `Verified ${st.shop}.`)}>Check</button>
-                      <button type="button" className="btn danger sm" onClick={() => run(`shd:${st.shop}`, () => api(`/api/desk/kageha/integrations/shopify/stores/${encodeURIComponent(st.shop)}`, { method: "DELETE", body: JSON.stringify({ expected_revision: st.revision || "" }) }), `Disconnected ${st.shop}.`)}>Disconnect</button>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
-            <form className="subcard row" onSubmit={(e) => { e.preventDefault(); if (!val("shopDomain").trim()) return; void run("sh_c", async () => { const r = await api<any>("/api/desk/kageha/integrations/shopify/connect", { method: "POST", body: JSON.stringify({ shop: val("shopDomain").trim() }) }); if (r.connected) set("shopDomain", ""); openOAuth(r, "/api/desk/kageha/integrations/shopify/sign-in", val("shopDomain").trim()); }); }}>
+            {connectedList("Connected Stores", Array.isArray(shopify.stores) ? shopify.stores : [], (s) => s.shop, (s) => s.shop, null, (s) => `shopify/stores/${encodeURIComponent(s.shop)}/check`, (s) => `shopify/stores/${encodeURIComponent(s.shop)}`)}
+            <form className="subcard row" onSubmit={submit(() => { if (!val("shopDomain").trim()) return; void run("sh_c", async () => { const r = await kagehaInt("shopify/connect", "POST", { shop: val("shopDomain").trim() }); if (r.connected) set("shopDomain", ""); openOAuth(r, "/api/desk/kageha/integrations/shopify/sign-in", val("shopDomain").trim()); }); })}>
               <input style={{ flex: 1 }} placeholder="your-store.myshopify.com" {...inp("shopDomain")} />
               <button type="submit" className="btn primary sm" disabled={busy !== null || !val("shopDomain").trim()}>Connect</button>
             </form>
-            <form className="subcard stack" onSubmit={(e) => { e.preventDefault(); void run("sh_s", async () => { await api("/api/desk/kageha/integrations/shopify/setup", { method: "PUT", body: JSON.stringify({ client_id: val("shopClientId").trim(), client_secret: val("shopSec").trim(), api_version: val("shopVer", "2026-07"), mode: val("shopMode", "oauth"), scopes: f.shopScopes, redirect_uri: `${integrationBase}/shopify/callback` }) }); set("shopSec", ""); }, "Saved Shopify setup."); }}>
+            <form className="subcard stack" onSubmit={submit(() => void run("sh_s", async () => { await kagehaInt("shopify/setup", "PUT", { client_id: val("shopClientId").trim(), client_secret: val("shopSec").trim(), api_version: val("shopVer", "2026-07"), mode: val("shopMode", "oauth"), scopes: f.shopScopes, redirect_uri: `${integrationBase}/shopify/callback` }); set("shopSec", ""); }, "Saved Shopify setup."))}>
               <strong style={{ fontSize: 13 }}>Shopify App</strong>
               <input placeholder="Client ID" {...inp("shopClientId")} /><input type="password" placeholder="Client Secret" {...inp("shopSec")} />
               <div className="row"><select style={{ flex: 1 }} {...inp("shopMode", "oauth")}><option value="oauth">OAuth App</option><option value="client_credentials">Client Credentials</option></select><input style={{ width: 110 }} {...inp("shopVer", "2026-07")} /></div>
@@ -922,7 +788,7 @@ export function ConnectionsView({
             <div className="row">
               <button type="button" className="btn primary" disabled={busy !== null} onClick={() => run(`conn:${activeOther.id}`, async () => {
                 const tok = val(`tok_${activeOther.id}`).trim();
-                openOAuth(await api(`/api/desk/kageha/integrations/${activeOther.id}/connect`, { method: "POST", body: JSON.stringify(tok ? { token: tok } : {}) }), `/api/desk/kageha/integrations/${activeOther.id}/sign-in`, activeOther.label);
+                openOAuth(await kagehaInt(`${activeOther.id}/connect`, "POST", tok ? { token: tok } : {}), `/api/desk/kageha/integrations/${activeOther.id}/sign-in`, activeOther.label);
               })}><Check size={14} /> Connect {activeOther.label}</button>
               <a className="btn sm" href={activeOther.consoleUrl} target="_blank" rel="noreferrer">Developer Console</a>
             </div>
@@ -933,7 +799,7 @@ export function ConnectionsView({
               <button type="button" className="btn sm" disabled={busy !== null} onClick={() => run(`set:${activeOther.id}`, async () => {
                 const body: Record<string, unknown> = { client_id: val(`cid_${activeOther.id}`).trim(), client_secret: val(`csec_${activeOther.id}`).trim(), redirect_uri: `${integrationBase}/${activeOther.id}/callback` };
                 if (activeOther.id === "twitter") body.expected_revision = (await api<any>("/api/desk/kageha/integrations/twitter/setup").catch(() => ({ revision: 0 }))).revision || 0;
-                await api(`/api/desk/kageha/integrations/${activeOther.id}/setup`, { method: "PUT", body: JSON.stringify(body) });
+                await kagehaInt(`${activeOther.id}/setup`, "PUT", body);
                 set(`csec_${activeOther.id}`, "");
               }, `Saved ${activeOther.label} credentials.`)}>Save OAuth Credentials</button>
             </div>
@@ -945,13 +811,13 @@ export function ConnectionsView({
             e.preventDefault();
             void run("mcp_add", async () => {
               if (val("mcpJson").trim()) {
-                await api("/api/desk/kageha/mcp", { method: "POST", body: JSON.stringify({ json: val("mcpJson").trim() }) });
+                await apiSend("/api/desk/kageha/mcp", "POST", { json: val("mcpJson").trim() });
                 set("mcpJson", "");
               } else {
                 const payload: Record<string, unknown> = { name: val("mcpName").trim(), transport: val("mcpTransport", "http"), enabled: true };
                 if (payload.transport === "http") payload.url = val("mcpUrl").trim();
                 else { payload.command = val("mcpCmd").trim(); payload.args = val("mcpArgs").split(" ").map((s: string) => s.trim()).filter(Boolean); }
-                await api("/api/desk/kageha/mcp", { method: "POST", body: JSON.stringify(payload) });
+                await apiSend("/api/desk/kageha/mcp", "POST", payload);
                 set("mcpName", ""); set("mcpUrl", ""); set("mcpCmd", ""); set("mcpArgs", "");
               }
               setDrawer(null);
@@ -974,13 +840,13 @@ export function ConnectionsView({
               e.preventDefault();
               if (!val("mcpKeyName").trim() || !val("mcpKeyVal").trim()) return;
               void run("mcp_k", async () => {
-                await api("/api/desk/kageha/mcp", { method: "POST", body: JSON.stringify({ name: target, env: { [val("mcpKeyName").trim()]: val("mcpKeyVal").trim() }, enabled: true }) });
+                await apiSend("/api/desk/kageha/mcp", "POST", { name: target, env: { [val("mcpKeyName").trim()]: val("mcpKeyVal").trim() }, enabled: true });
                 set("mcpKeyName", ""); set("mcpKeyVal", ""); setDrawer(null);
               }, `Saved encrypted secret for ${target} and activated MCP server.`);
             }}>
               <p className="muted" style={{ marginTop: 0 }}>Enter an API key or env variable for <code>{target}</code>. Encrypted into Kageha's <code>vault.key</code> store and never echoed in chat.</p>
-              <div className="field" style={{ marginBottom: 0 }}><label htmlFor="mcp-env-key">Environment Variable Name</label><input id="mcp-env-key" placeholder="e.g. LINEAR_API_KEY or NOTION_TOKEN" autoComplete="off" {...inp("mcpKeyName")} /></div>
-              <div className="field" style={{ marginBottom: 0 }}><label htmlFor="mcp-env-val">Secret Value</label><input id="mcp-env-val" type="password" placeholder="Paste secret key…" autoComplete="off" {...inp("mcpKeyVal")} /></div>
+              {field("Environment Variable Name", <input id="mcp-env-key" placeholder="e.g. LINEAR_API_KEY or NOTION_TOKEN" autoComplete="off" {...inp("mcpKeyName")} />, "mcp-env-key")}
+              {field("Secret Value", <input id="mcp-env-val" type="password" placeholder="Paste secret key…" autoComplete="off" {...inp("mcpKeyVal")} />, "mcp-env-val")}
               <button type="submit" className="btn primary" disabled={busy !== null || !val("mcpKeyName").trim() || !val("mcpKeyVal").trim()}>
                 <KeyRound size={14} /> {busy === "mcp_k" ? "Saving & Connecting…" : "Save Secret & Activate"}
               </button>

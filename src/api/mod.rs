@@ -1,4 +1,5 @@
 pub mod desk;
+pub mod handoff;
 pub mod hub;
 
 use crate::auth;
@@ -57,22 +58,27 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/auth/invite", post(auth_invite_redeem))
         .route("/api/auth/local", post(auth_local_login))
         .route("/api/auth/me", get(auth_me))
+        // One-time live browser handoff (signed token; works on phone & desktop without cookie)
+        .route("/handoff/{token}", get(handoff::page))
+        .route("/handoff/{token}/state", get(handoff::state))
+        .route("/handoff/{token}/frame", get(handoff::frame))
+        .route("/handoff/{token}/op/{op}", post(handoff::op))
+        .route("/handoff/{token}/done", post(handoff::done))
+        .route("/handoff/{token}/live-ws", get(handoff::live_ws))
+        .route("/handoff/{token}/ws", get(handoff::input_ws))
         // Owner Desk API
         .route("/api/desk/overview", get(desk::overview))
+        .route("/api/desk/usage", get(desk::usage_report))
         .route("/api/desk/stream", get(desk::event_stream))
         .route("/api/desk/send", post(desk::send_message))
         .route("/api/desk/approvals", post(desk::decide_approval))
         .route("/api/desk/questions", post(desk::answer_question))
         .route("/api/desk/threads/{id}/control", post(desk::thread_control))
-        .route("/api/desk/profile", get(desk::get_profile))
-        .route("/api/desk/profile", put(desk::put_profile))
-        .route("/api/desk/profile", delete(desk::delete_profile))
-        .route("/api/desk/reminders", get(desk::list_reminders))
-        .route("/api/desk/reminders", post(desk::create_reminder))
+        .route("/api/desk/profile", get(desk::get_profile).put(desk::put_profile).delete(desk::delete_profile))
+        .route("/api/desk/reminders", get(desk::list_reminders).post(desk::create_reminder))
         .route("/api/desk/reminders/{id}", delete(desk::cancel_reminder))
         .route("/api/desk/events/ics", post(desk::import_ics))
-        .route("/api/desk/schedules", get(desk::list_schedules))
-        .route("/api/desk/schedules", post(desk::create_schedule))
+        .route("/api/desk/schedules", get(desk::list_schedules).post(desk::create_schedule))
         .route("/api/desk/schedules/{id}", delete(desk::delete_schedule))
         .route("/api/desk/channels", get(desk::channels_status))
         .route("/api/desk/channels/linq", put(desk::update_linq_channel))
@@ -81,10 +87,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/desk/channels/whatsapp/start", post(desk::start_whatsapp_sidecar))
         .route("/api/desk/channels/whatsapp/stop", post(desk::stop_whatsapp_sidecar))
         .route("/api/desk/channels/email", put(desk::update_email_channel))
-        .route(
-            "/api/desk/channels/linq/pending",
-            post(desk::resolve_linq_pending),
-        )
+        .route("/api/desk/channels/linq/pending", post(desk::resolve_linq_pending))
         .route("/api/desk/channels/test", post(desk::test_channel))
         .route("/api/desk/links", get(desk::list_channel_links))
         .route("/api/desk/links/challenge", post(desk::issue_channel_link_challenge))
@@ -100,35 +103,18 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/desk/settings", put(desk::update_tenant_settings))
         .route("/api/desk/kageha", put(desk::update_kageha_connection))
         .route("/api/desk/integrations", get(desk::list_integrations))
-        .route(
-            "/api/desk/integrations/{provider}/apply-defaults",
-            post(desk::apply_oauth_defaults),
-        )
+        .route("/api/desk/integrations/{provider}/apply-defaults", post(desk::apply_oauth_defaults))
         .route("/api/desk/kageha/{*path}", any(desk::proxy_kageha))
         // Public OAuth callbacks & signed provider webhooks proxied strictly to Kageha
-        .route(
-            "/api/integrations/{*path}",
-            any(desk::public_integration_proxy),
-        )
-        .route(
-            "/t/{tenant}/api/integrations/{*path}",
-            any(desk::public_tenant_integration_proxy),
-        )
+        .route("/api/integrations/{*path}", any(desk::public_integration_proxy))
+        .route("/t/{tenant}/api/integrations/{*path}", any(desk::public_tenant_integration_proxy))
         .route("/api/desk/files", get(desk::list_files))
-        .route(
-            "/api/desk/files",
-            post(desk::upload_file).layer(axum::extract::DefaultBodyLimit::max(18 * 1024 * 1024)),
-        )
-        .route("/api/desk/files/{token}", get(desk::download_file))
-        .route("/api/desk/files/{token}", delete(desk::delete_file))
+        .route("/api/desk/files", post(desk::upload_file).layer(axum::extract::DefaultBodyLimit::max(18 * 1024 * 1024)))
+        .route("/api/desk/files/{token}", get(desk::download_file).delete(desk::delete_file))
         // Signed public media URLs for channel attachments (Linq iMessage, Twilio, Telegram)
-        .route(
-            "/api/media/{token}/{sig}/{filename}",
-            get(serve_signed_media),
-        )
+        .route("/api/media/{token}/{sig}/{filename}", get(serve_signed_media))
         // Hub & Mac Bridge API
-        .route("/api/hub/tenants", get(hub::list_tenants))
-        .route("/api/hub/tenants", post(hub::create_tenant))
+        .route("/api/hub/tenants", get(hub::list_tenants).post(hub::create_tenant))
         .route("/api/hub/tenants/{id}/suspend", post(hub::suspend_tenant))
         .route("/api/hub/tenants/{id}/teardown", post(hub::teardown_tenant))
         .route("/api/hub/workers", get(hub::list_workers))
@@ -148,14 +134,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/hooks/twilio/sms", post(hook_twilio_sms))
         .route("/hooks/twilio/whatsapp", post(hook_twilio_whatsapp))
         .route("/hooks/twilio/voice", post(hook_twilio_voice))
-        .route(
-            "/hooks/twilio/voice/delegated/{call_id}",
-            post(hook_twilio_delegated_voice),
-        )
-        .route(
-            "/hooks/twilio/voice/status/{call_id}",
-            post(hook_twilio_voice_status),
-        )
+        .route("/hooks/twilio/voice/delegated/{call_id}", post(hook_twilio_delegated_voice))
+        .route("/hooks/twilio/voice/status/{call_id}", post(hook_twilio_voice_status))
         .route("/hooks/whatsapp-qr", post(hook_whatsapp_qr))
         .route("/hooks/email", post(hook_email))
         // Embedded Owner Desk PWA
@@ -168,22 +148,10 @@ pub fn build_router(state: AppState) -> Router {
 }
 
 async fn health(State(st): State<AppState>) -> Json<Value> {
-    let (kageha_ok, tenant_count) = {
-        let conn = st.db.lock().ok();
-        let tenants = conn
-            .as_ref()
-            .and_then(|c| db::list_tenants(c).ok())
-            .unwrap_or_default();
-        let default = tenants.iter().find(|t| t.id == db::DEFAULT_TENANT).cloned();
-        (default, tenants.len())
-    };
-    let kageha_status = if let Some(t) = kageha_ok {
-        KagehaClient::new(&t.kageha_url, &t.kageha_token)
-            .health_check()
-            .await
-            .is_ok()
-    } else {
-        false
+    let tenants = st.db.lock().ok().and_then(|c| db::list_tenants(&c).ok()).unwrap_or_default();
+    let kageha_reachable = match tenants.iter().find(|t| t.id == db::DEFAULT_TENANT) {
+        Some(t) => KagehaClient::new(&t.kageha_url, &t.kageha_token).health_check().await.is_ok(),
+        None => false,
     };
     Json(json!({
         "ok": true,
@@ -191,48 +159,38 @@ async fn health(State(st): State<AppState>) -> Json<Value> {
         "version": env!("CARGO_PKG_VERSION"),
         "git_sha": env!("YORI_GIT_SHA"),
         "mode": st.cfg.mode,
-        "tenants": tenant_count,
-        "kageha_reachable": kageha_status,
+        "tenants": tenants.len(),
+        "kageha_reachable": kageha_reachable,
     }))
 }
 
+fn hdr(headers: &HeaderMap, name: impl header::AsHeaderName) -> Option<&str> {
+    headers.get(name).and_then(|v| v.to_str().ok())
+}
+
 pub(crate) fn bearer_token(headers: &HeaderMap) -> Option<&str> {
-    headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
+    hdr(headers, header::AUTHORIZATION)
         .and_then(|s| s.strip_prefix("Bearer "))
         .map(str::trim)
 }
 
-pub fn extract_session(
-    st: &AppState,
-    headers: &HeaderMap,
-) -> Result<auth::SessionAuth, StatusCode> {
-    if let Some(cookie) = headers.get(header::COOKIE).and_then(|v| v.to_str().ok()) {
-        if let Some(raw) = auth::parse_cookie(cookie, auth::SESSION_COOKIE_NAME) {
-            let conn = st
-                .db
-                .lock()
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-            if let Ok(Some(sess)) = auth::verify_and_slide_session(&conn, raw) {
-                return Ok(sess);
-            }
+pub fn extract_session(st: &AppState, headers: &HeaderMap) -> Result<auth::SessionAuth, StatusCode> {
+    let verify = |tok: &str| -> Result<Option<auth::SessionAuth>, StatusCode> {
+        let conn = st.db.lock().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        Ok(auth::verify_and_slide_session(&conn, tok).ok().flatten())
+    };
+    if let Some(raw) = hdr(headers, header::COOKIE).and_then(|c| auth::parse_cookie(c, auth::SESSION_COOKIE_NAME)) {
+        if let Some(sess) = verify(raw)? {
+            return Ok(sess);
         }
     }
     if let Some(token) = bearer_token(headers) {
         if st.cfg.mode == crate::config::Mode::Local
             && auth::ct_eq(token.as_bytes(), st.local_bootstrap_token.as_bytes())
         {
-            return Ok(auth::SessionAuth {
-                tenant_id: db::DEFAULT_TENANT.into(),
-                role: "owner".into(),
-            });
+            return Ok(auth::SessionAuth { tenant_id: db::DEFAULT_TENANT.into(), role: "owner".into() });
         }
-        let conn = st
-            .db
-            .lock()
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        if let Ok(Some(sess)) = auth::verify_and_slide_session(&conn, token) {
+        if let Some(sess) = verify(token)? {
             return Ok(sess);
         }
     }
@@ -243,23 +201,14 @@ fn session_cookie_header(raw_token: &str, secure: bool) -> String {
     let sec = if secure { "; Secure" } else { "" };
     format!(
         "{}={}; Path=/; HttpOnly; SameSite=Lax; Max-Age=1209600{}",
-        auth::SESSION_COOKIE_NAME,
-        raw_token,
-        sec
+        auth::SESSION_COOKIE_NAME, raw_token, sec
     )
 }
 
 fn has_proxy_headers(headers: &HeaderMap) -> bool {
     [
-        "x-forwarded-for",
-        "x-forwarded-host",
-        "x-forwarded-proto",
-        "forwarded",
-        "cf-connecting-ip",
-        "cf-ray",
-        "x-real-ip",
-        "true-client-ip",
-        "via",
+        "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "forwarded",
+        "cf-connecting-ip", "cf-ray", "x-real-ip", "true-client-ip", "via",
     ]
     .iter()
     .any(|h| headers.contains_key(*h))
@@ -273,50 +222,37 @@ fn authority_host(authority: &str) -> &str {
     }
 }
 
+fn is_loopback_host_str(host: &str) -> bool {
+    matches!(authority_host(host), "127.0.0.1" | "localhost" | "::1")
+}
+
 fn is_loopback_origin_url(val: &str) -> bool {
-    let trimmed = val.trim();
-    let Some(rest) = trimmed.strip_prefix("http://").or_else(|| trimmed.strip_prefix("https://")) else {
-        return false;
-    };
-    matches!(authority_host(rest.split('/').next().unwrap_or("")), "127.0.0.1" | "localhost" | "::1")
+    let t = val.trim();
+    t.strip_prefix("http://")
+        .or_else(|| t.strip_prefix("https://"))
+        .is_some_and(|rest| is_loopback_host_str(rest.split('/').next().unwrap_or("")))
 }
 
 fn is_loopback_host(headers: &HeaderMap) -> bool {
-    if has_proxy_headers(headers) {
-        return false;
-    }
-    let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
-        return false;
-    };
-    if !matches!(authority_host(host), "127.0.0.1" | "localhost" | "::1") {
-        return false;
-    }
-    for h in [header::ORIGIN, header::REFERER] {
-        if let Some(v) = headers.get(h).and_then(|v| v.to_str().ok()) {
-            if !is_loopback_origin_url(v) {
-                return false;
-            }
-        }
-    }
-    true
+    !has_proxy_headers(headers)
+        && hdr(headers, header::HOST).is_some_and(is_loopback_host_str)
+        && [header::ORIGIN, header::REFERER]
+            .into_iter()
+            .all(|h| hdr(headers, h).is_none_or(is_loopback_origin_url))
 }
 
 fn is_https_request(st: &AppState, headers: &HeaderMap) -> bool {
-    if headers
-        .get("x-forwarded-proto")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|p| p.eq_ignore_ascii_case("https"))
-    {
-        return true;
-    }
-    !is_loopback_host(headers) && st.cfg.public_url.starts_with("https://")
+    hdr(headers, "x-forwarded-proto").is_some_and(|p| p.eq_ignore_ascii_case("https"))
+        || (!is_loopback_host(headers) && st.cfg.public_url.starts_with("https://"))
+}
+
+fn is_tenant_active(conn: &rusqlite::Connection, tenant_id: &str) -> bool {
+    db::get_tenant(conn, tenant_id).ok().flatten().is_some_and(|t| t.status == "active")
 }
 
 fn enqueue_inbound_error(db: &Db, cfg: &Config, msg: &crate::channels::InboundMessage, err: &str) {
     let short: String = err.chars().take(180).collect();
-    let body = format!(
-        "Sorry, I hit a snag handling that ({short}). You can see the full details in Owner Desk."
-    );
+    let body = format!("Sorry, I hit a snag handling that ({short}). You can see the full details in Owner Desk.");
     if let Ok(conn) = db.lock() {
         if let Ok(Some(tenant)) = db::get_tenant(&conn, &msg.tenant_id) {
             let _ = crate::outbound_gate::enqueue_gated(
@@ -339,12 +275,7 @@ fn enqueue_inbound_error(db: &Db, cfg: &Config, msg: &crate::channels::InboundMe
     }
 }
 
-fn issue_session_response(
-    st: &AppState,
-    headers: &HeaderMap,
-    tenant_id: &str,
-    include_token: bool,
-) -> Response {
+fn issue_session_response(st: &AppState, headers: &HeaderMap, tenant_id: &str, include_token: bool) -> Response {
     let raw = match st.db.lock() {
         Ok(conn) => match auth::create_session(&conn, tenant_id, "owner") {
             Ok(r) => r,
@@ -357,8 +288,7 @@ fn issue_session_response(
     if include_token {
         payload["token"] = json!(raw);
     }
-    (StatusCode::OK, [(header::SET_COOKIE, session_cookie_header(&raw, secure))], Json(payload))
-        .into_response()
+    (StatusCode::OK, [(header::SET_COOKIE, session_cookie_header(&raw, secure))], Json(payload)).into_response()
 }
 
 async fn auth_local_login(
@@ -385,23 +315,22 @@ async fn auth_local_login(
     issue_session_response(&st, &headers, db::DEFAULT_TENANT, true)
 }
 
-async fn auth_magic_exchange(
-    State(st): State<AppState>,
-    headers: HeaderMap,
-    Json(body): Json<Value>,
-) -> Response {
+async fn auth_magic_exchange(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
     let token = body["token"].as_str().unwrap_or("");
     let Some(tenant_id) = auth::verify_magic_token(&st.cfg.auth_secret, token, db::now_ms()) else {
         return err_json(StatusCode::UNAUTHORIZED, "Invalid or expired sign-in link");
     };
+    let Ok(conn) = st.db.lock() else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    if !is_tenant_active(&conn, &tenant_id) {
+        return err_json(StatusCode::FORBIDDEN, "Tenant is suspended or inactive");
+    }
+    drop(conn);
     issue_session_response(&st, &headers, &tenant_id, false)
 }
 
-async fn auth_invite_redeem(
-    State(st): State<AppState>,
-    headers: HeaderMap,
-    Json(body): Json<Value>,
-) -> Response {
+async fn auth_invite_redeem(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
     let code = body["code"].as_str().unwrap_or("");
     let tenant_id = match st.db.lock() {
         Ok(conn) => match auth::redeem_invite(&conn, code) {
@@ -417,21 +346,52 @@ async fn auth_invite_redeem(
 async fn auth_me(State(st): State<AppState>, headers: HeaderMap) -> Response {
     match extract_session(&st, &headers) {
         Ok(sess) => Json(json!({
-            "authenticated": true,
-            "tenant_id": sess.tenant_id,
-            "role": sess.role,
-            "mode": st.cfg.mode,
-        }))
-        .into_response(),
-        Err(_) => (
-            StatusCode::OK,
-            Json(json!({
-                "authenticated": false,
-                "mode": st.cfg.mode,
-            })),
-        )
-            .into_response(),
+            "authenticated": true, "tenant_id": sess.tenant_id, "role": sess.role, "mode": st.cfg.mode,
+        })).into_response(),
+        Err(_) => Json(json!({ "authenticated": false, "mode": st.cfg.mode })).into_response(),
     }
+}
+
+pub(crate) fn record_inbound(
+    conn: &rusqlite::Connection,
+    msg: &crate::channels::InboundMessage,
+) -> Result<db::IntakeOutcome, StatusCode> {
+    db::record_inbound_request_with_meta(
+        conn,
+        &msg.tenant_id,
+        &msg.channel_id,
+        &msg.provider_account,
+        &msg.peer_id,
+        msg.sender_id.as_deref().unwrap_or(""),
+        &msg.conversation_kind,
+        msg.external_msg_id.as_deref(),
+        &msg.text,
+        &msg.media,
+        msg.reply_to_external_id.as_deref(),
+        msg.received_at,
+    )
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+}
+
+pub(crate) fn spawn_durable_inbound(
+    st: &AppState,
+    req_row: db::InboundRequestRow,
+    msg: crate::channels::InboundMessage,
+    reply_on_err: bool,
+) {
+    let (db, cfg, queues, events, tid) = (
+        st.db.clone(), st.cfg.clone(), st.queues.clone(), st.events.clone(), msg.tenant_id.clone(),
+    );
+    tokio::spawn(async move {
+        let _ = events.send(DeskEvent { tenant_id: tid.clone(), kind: "inbound" });
+        if let Err(e) = router::handle_durable_inbound(db.clone(), cfg.clone(), queues, req_row, msg.clone()).await {
+            eprintln!("{} hook error: {e}", msg.channel_id);
+            if reply_on_err {
+                enqueue_inbound_error(&db, &cfg, &msg, &e);
+            }
+        }
+        let _ = events.send(DeskEvent { tenant_id: tid, kind: "update" });
+    });
 }
 
 fn persist_webhook_inbound(
@@ -439,70 +399,48 @@ fn persist_webhook_inbound(
     mut msg: crate::channels::InboundMessage,
     provider_account: &str,
 ) -> Result<(), StatusCode> {
-    let eff_account = if msg.provider_account.is_empty() {
-        provider_account.to_string()
-    } else {
-        msg.provider_account.clone()
-    };
-    msg.provider_account = eff_account.clone();
+    if msg.provider_account.is_empty() {
+        msg.provider_account = provider_account.to_string();
+    }
     let intake = {
-        let Ok(conn) = st.db.lock() else {
-            return Err(StatusCode::SERVICE_UNAVAILABLE);
-        };
+        let conn = st.db.lock().map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         // Resolve authoritative tenant BEFORE durable intake so crash recovery always loads the right owner.
         if msg.channel_id != "desk" {
-            let now = db::now_ms();
             if let Ok(Some(link)) = db::find_active_verified_link(
-                &conn,
-                &msg.channel_id,
-                &eff_account,
-                &msg.peer_id,
-                now,
+                &conn, &msg.channel_id, &msg.provider_account, &msg.peer_id, db::now_ms(),
             ) {
                 msg.tenant_id = link.tenant_id;
             }
         }
-        db::record_inbound_request_with_meta(
-            &conn,
-            &msg.tenant_id,
-            &msg.channel_id,
-            &eff_account,
-            &msg.peer_id,
-            msg.sender_id.as_deref().unwrap_or(""),
-            &msg.conversation_kind,
-            msg.external_msg_id.as_deref(),
-            &msg.text,
-            &msg.media,
-            msg.reply_to_external_id.as_deref(),
-            msg.received_at,
-        )
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+        if !is_tenant_active(&conn, &msg.tenant_id) {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        record_inbound(&conn, &msg)?
     };
     if let db::IntakeOutcome::Created(req_row) = intake {
-        let db = st.db.clone();
-        let cfg = st.cfg.clone();
-        let queues = st.queues.clone();
-        let events = st.events.clone();
-        let tid = msg.tenant_id.clone();
-        tokio::spawn(async move {
-            let _ = events.send(DeskEvent {
-                tenant_id: tid.clone(),
-                kind: "inbound",
-            });
-            if let Err(e) =
-                router::handle_durable_inbound(db.clone(), cfg.clone(), queues, req_row, msg.clone())
-                    .await
-            {
-                eprintln!("{} hook error: {e}", msg.channel_id);
-                enqueue_inbound_error(&db, &cfg, &msg, &e);
-            }
-            let _ = events.send(DeskEvent {
-                tenant_id: tid,
-                kind: "update",
-            });
-        });
+        spawn_durable_inbound(st, req_row, msg, true);
     }
     Ok(())
+}
+
+fn query_tenant(q: &HashMap<String, String>) -> &str {
+    q.get("tenant").map(String::as_str).unwrap_or(db::DEFAULT_TENANT)
+}
+
+fn check_webhook_secret(
+    st: &AppState,
+    tenant_id: &str,
+    configured: Option<&str>,
+    provided: Option<&str>,
+) -> Result<(), StatusCode> {
+    match configured.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(secret) if !auth::verify_telegram_secret(secret, provided) => Err(StatusCode::UNAUTHORIZED),
+        Some(_) => Ok(()),
+        None if st.cfg.mode == crate::config::Mode::Hub || tenant_id != db::DEFAULT_TENANT => {
+            Err(StatusCode::UNAUTHORIZED)
+        }
+        None => Ok(()),
+    }
 }
 
 async fn hook_telegram(
@@ -511,19 +449,16 @@ async fn hook_telegram(
     Query(q): Query<HashMap<String, String>>,
     Json(payload): Json<Value>,
 ) -> StatusCode {
-    let tenant_id = q.get("tenant").map(String::as_str).unwrap_or(db::DEFAULT_TENANT);
+    let tenant_id = query_tenant(&q);
     let tg_cfg = st
         .db
         .lock()
-        .map(|conn| db::resolve_telegram_config(&conn, tenant_id, &st.cfg.telegram).0)
+        .map(|c| db::resolve_telegram_config(&c, tenant_id, &st.cfg.telegram).0)
         .unwrap_or_else(|_| st.cfg.telegram.clone());
-    if let Some(secret) = tg_cfg.webhook_secret.as_deref() {
-        let provided = headers
-            .get("x-telegram-bot-api-secret-token")
-            .and_then(|v| v.to_str().ok());
-        if !auth::verify_telegram_secret(secret, provided) {
-            return StatusCode::UNAUTHORIZED;
-        }
+    if let Err(code) = check_webhook_secret(
+        &st, tenant_id, tg_cfg.webhook_secret.as_deref(), hdr(&headers, "x-telegram-bot-api-secret-token"),
+    ) {
+        return code;
     }
     if let Some(mut msg) = telegram::parse_update(&payload, tenant_id, &tg_cfg.allowed_chat_ids) {
         if let Some(uid) = payload["update_id"].as_i64() {
@@ -534,11 +469,7 @@ async fn hook_telegram(
                 telegram::resolve_media_urls(&st.http, tok, &mut msg.media).await;
             }
         }
-        let account = tg_cfg
-            .bot_token
-            .as_deref()
-            .and_then(|t| t.split(':').next())
-            .unwrap_or("bot");
+        let account = tg_cfg.bot_token.as_deref().and_then(|t| t.split(':').next()).unwrap_or("bot");
         if let Err(code) = persist_webhook_inbound(&st, msg, account) {
             return code;
         }
@@ -552,32 +483,17 @@ async fn hook_linq(
     Query(q): Query<HashMap<String, String>>,
     body: Bytes,
 ) -> StatusCode {
-    let tenant_id = q
-        .get("tenant")
-        .map(String::as_str)
-        .unwrap_or(db::DEFAULT_TENANT);
+    let tenant_id = query_tenant(&q);
     let linq_cfg = st
         .db
         .lock()
-        .map(|conn| db::resolve_linq_config(&conn, tenant_id, &st.cfg.linq).0)
+        .map(|c| db::resolve_linq_config(&c, tenant_id, &st.cfg.linq).0)
         .unwrap_or_else(|_| st.cfg.linq.clone());
-
-    let Some(secret) = linq_cfg
-        .webhook_secret
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
+    let Some(secret) = linq_cfg.webhook_secret.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
         return StatusCode::UNAUTHORIZED;
     };
-    let sig = headers
-        .get("x-webhook-signature")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    let ts = headers
-        .get("x-webhook-timestamp")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
+    let sig = hdr(&headers, "x-webhook-signature").unwrap_or("");
+    let ts = hdr(&headers, "x-webhook-timestamp").unwrap_or("");
     if !auth::verify_linq_signature(secret, ts, &body, sig) {
         return StatusCode::UNAUTHORIZED;
     }
@@ -586,33 +502,20 @@ async fn hook_linq(
     };
     match linq::parse_webhook(&payload, tenant_id, &linq_cfg.allowed_senders) {
         linq::LinqWebhookOutcome::Ignored => {}
-        linq::LinqWebhookOutcome::PendingSender {
-            sender,
-            chat_id,
-            preview,
-        } => {
+        linq::LinqWebhookOutcome::PendingSender { sender, chat_id, preview } => {
             if let Ok(conn) = st.db.lock() {
-                let _ = db::record_pending_linq_sender(
-                    &conn,
-                    tenant_id,
-                    &sender,
-                    chat_id.as_deref(),
-                    &preview,
-                );
+                let _ = db::record_pending_linq_sender(&conn, tenant_id, &sender, chat_id.as_deref(), &preview);
             }
             st.notify(tenant_id, "update");
         }
         linq::LinqWebhookOutcome::Accepted(msg) => {
-            let account = linq_cfg.from_number.as_deref().unwrap_or("");
             let ext_for_tapback = msg.external_msg_id.clone();
-            if let Err(code) = persist_webhook_inbound(&st, msg, account) {
+            if let Err(code) = persist_webhook_inbound(&st, msg, linq_cfg.from_number.as_deref().unwrap_or("")) {
                 return code;
             }
-            // Best-effort subtle tapback ack on receipt when Linq API token is configured
             if linq_cfg.api_token.is_some() {
                 if let Some(ext_id) = ext_for_tapback {
-                    let http = st.http.clone();
-                    let cfg_clone = linq_cfg.clone();
+                    let (http, cfg_clone) = (st.http.clone(), linq_cfg.clone());
                     tokio::spawn(async move {
                         let _ = linq::send_tapback(&http, &cfg_clone, &ext_id, "like").await;
                     });
@@ -623,12 +526,56 @@ async fn hook_linq(
     StatusCode::OK
 }
 
+fn decode_form_component(bytes: &[u8]) -> String {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                if let (Some(hi), Some(lo)) = (
+                    (bytes[i + 1] as char).to_digit(16),
+                    (bytes[i + 2] as char).to_digit(16),
+                ) {
+                    out.push(((hi << 4) | lo) as u8);
+                    i += 3;
+                } else {
+                    out.push(b'%');
+                    i += 1;
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 fn parse_form_urlencoded(bytes: &[u8]) -> HashMap<String, String> {
-    let mut url = reqwest::Url::parse("http://localhost/").unwrap();
-    url.set_query(std::str::from_utf8(bytes).ok());
-    url.query_pairs()
-        .map(|(k, v)| (k.into_owned(), v.into_owned()))
-        .collect()
+    let mut map = HashMap::new();
+    for part in bytes.split(|&b| b == b'&') {
+        if part.is_empty() {
+            continue;
+        }
+        if let Some(eq) = part.iter().position(|&b| b == b'=') {
+            map.insert(
+                decode_form_component(&part[..eq]),
+                decode_form_component(&part[eq + 1..]),
+            );
+        } else {
+            map.insert(decode_form_component(part), String::new());
+        }
+    }
+    map
+}
+
+fn req_path_and_query(uri: &Uri) -> &str {
+    uri.path_and_query().map(|pq| pq.as_str()).unwrap_or(uri.path())
 }
 
 fn verify_twilio_req(
@@ -641,17 +588,9 @@ fn verify_twilio_req(
     let Some(token) = st.cfg.twilio.auth_token.as_deref() else {
         return false;
     };
-    let sig = headers
-        .get("x-twilio-signature")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    let mut pairs: Vec<(String, String)> =
-        form.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+    let sig = hdr(headers, "x-twilio-signature").unwrap_or("");
+    let mut pairs: Vec<(String, String)> = form.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
     pairs.sort_by(|a, b| a.0.cmp(&b.0));
-    let path_and_query = uri
-        .path_and_query()
-        .map(|pq| pq.as_str())
-        .unwrap_or(uri.path());
     let public_url = st
         .db
         .lock()
@@ -659,8 +598,7 @@ fn verify_twilio_req(
         .and_then(|conn| db::get_tenant(&conn, tenant_id).ok().flatten())
         .map(|t| db::effective_public_url(&t, &st.cfg.public_url))
         .unwrap_or_else(|| st.cfg.public_url.clone());
-    let full_url = format!("{public_url}{path_and_query}");
-    auth::verify_twilio_signature(token, &full_url, &pairs, sig)
+    auth::verify_twilio_signature(token, &format!("{public_url}{}", req_path_and_query(uri)), &pairs, sig)
 }
 
 pub(crate) fn err_json(code: StatusCode, msg: impl Into<String>) -> Response {
@@ -668,12 +606,7 @@ pub(crate) fn err_json(code: StatusCode, msg: impl Into<String>) -> Response {
 }
 
 fn xml_ok(body: impl Into<String>) -> Response {
-    (
-        StatusCode::OK,
-        [(header::CONTENT_TYPE, "application/xml")],
-        body.into(),
-    )
-        .into_response()
+    (StatusCode::OK, [(header::CONTENT_TYPE, "application/xml")], body.into()).into_response()
 }
 
 fn verified_twilio_form<'a>(
@@ -684,7 +617,7 @@ fn verified_twilio_form<'a>(
     body: &[u8],
 ) -> Result<(HashMap<String, String>, &'a str), Response> {
     let form = parse_form_urlencoded(body);
-    let tenant_id = q.get("tenant").map(String::as_str).unwrap_or(db::DEFAULT_TENANT);
+    let tenant_id = query_tenant(q);
     if !verify_twilio_req(st, tenant_id, headers, uri, &form) {
         return Err(StatusCode::UNAUTHORIZED.into_response());
     }
@@ -697,6 +630,13 @@ fn load_tenant_or_404(st: &AppState, tenant_id: &str) -> Result<db::Tenant, Resp
         .ok()
         .and_then(|conn| db::get_tenant(&conn, tenant_id).ok().flatten())
         .ok_or_else(|| StatusCode::NOT_FOUND.into_response())
+}
+
+fn twilio_seq(form: &HashMap<String, String>) -> &str {
+    form.get("SequenceNumber")
+        .or_else(|| form.get("CallDuration"))
+        .map(String::as_str)
+        .unwrap_or("0")
 }
 
 fn hook_twilio_messaging(
@@ -721,21 +661,13 @@ fn hook_twilio_messaging(
 }
 
 async fn hook_twilio_sms(
-    State(st): State<AppState>,
-    headers: HeaderMap,
-    uri: Uri,
-    Query(q): Query<HashMap<String, String>>,
-    body: Bytes,
+    State(st): State<AppState>, headers: HeaderMap, uri: Uri, Query(q): Query<HashMap<String, String>>, body: Bytes,
 ) -> Response {
     hook_twilio_messaging(&st, &headers, &uri, &q, &body, false)
 }
 
 async fn hook_twilio_whatsapp(
-    State(st): State<AppState>,
-    headers: HeaderMap,
-    uri: Uri,
-    Query(q): Query<HashMap<String, String>>,
-    body: Bytes,
+    State(st): State<AppState>, headers: HeaderMap, uri: Uri, Query(q): Query<HashMap<String, String>>, body: Bytes,
 ) -> Response {
     hook_twilio_messaging(&st, &headers, &uri, &q, &body, true)
 }
@@ -751,26 +683,12 @@ async fn hook_twilio_voice(
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    let gather_action = uri
-        .path_and_query()
-        .map(|pq| pq.as_str())
-        .unwrap_or("/hooks/twilio/voice");
+    let gather_action = uri.path_and_query().map(|pq| pq.as_str()).unwrap_or("/hooks/twilio/voice");
     let twiml = if let Some(mut msg) = twilio::parse_inbound_form(&form, tenant_id, false) {
         msg.channel_id = "twilio_voice".into();
-        // Voice calls share one CallSid across multiple turns; build a stable per-turn event ID
-        // so webhook retries deduplicate while distinct turns within the same call remain distinct.
         let call_sid = form.get("CallSid").map(String::as_str).unwrap_or("call");
-        let seq = form
-            .get("SequenceNumber")
-            .or_else(|| form.get("CallDuration"))
-            .map(String::as_str)
-            .unwrap_or("0");
         let turn_digest = auth::sha256_hex(&format!(
-            "{}:{}:{}:{}",
-            call_sid,
-            seq,
-            form.get("Digits").map(String::as_str).unwrap_or(""),
-            msg.text
+            "{}:{}:{}:{}", call_sid, twilio_seq(&form), form.get("Digits").map(String::as_str).unwrap_or(""), msg.text
         ));
         msg.external_msg_id = Some(format!("voice:{call_sid}:{}", &turn_digest[..16]));
         match router::handle_inbound(st.db.clone(), st.cfg.clone(), st.queues.clone(), msg).await {
@@ -783,11 +701,6 @@ async fn hook_twilio_voice(
     xml_ok(twiml)
 }
 
-/// Signed Twilio webhook driving live delegated calls from Kageha's authoritative voice state machine:
-/// - Enforces immediate silence when `yori_silenced` or owner takeover is active
-/// - Places third party on live hold loop (`<Pause>` + `<Redirect>`) while waiting for owner approval
-/// - Validates every spoken assistant utterance through Kageha `/api/voice/calls/{id}/speak` (scoped disclosure)
-/// - Supports barge-in (`bargeIn="true"`) and deduplicated multi-turn events per `CallSid`
 async fn hook_twilio_delegated_voice(
     State(st): State<AppState>,
     Path(call_id): Path<String>,
@@ -806,137 +719,68 @@ async fn hook_twilio_delegated_voice(
     };
     let kageha = KagehaClient::new(&tenant.kageha_url, &tenant.kageha_token);
     let call = match kageha
-        .proxy_raw(
-            reqwest::Method::GET,
-            &format!("voice/calls/{call_id}"),
-            None,
-            Vec::new(),
-            None,
-        )
+        .proxy_raw(reqwest::Method::GET, &format!("voice/calls/{call_id}"), None, Vec::new(), None)
         .await
     {
-        Ok((200..=299, _, _, bytes)) => serde_json::from_slice::<Value>(&bytes)
-            .ok()
-            .and_then(|v| v.get("call").cloned()),
+        Ok((200..=299, _, _, bytes)) => serde_json::from_slice::<Value>(&bytes).ok().and_then(|v| v.get("call").cloned()),
         _ => None,
     };
     let Some(call) = call else {
-        return xml_ok(twilio::voice_twiml_hangup(Some(
-            "This call session is no longer active. Goodbye.",
-        )));
+        return xml_ok(twilio::voice_twiml_hangup(Some("This call session is no longer active. Goodbye.")));
     };
-
     let call_sid = form.get("CallSid").map(String::as_str).unwrap_or("call");
-    let gather_action = uri
-        .path_and_query()
-        .map(|pq| pq.as_str())
-        .unwrap_or("/hooks/twilio/voice");
-
-    // 1. Owner takeover / silence MUST be respected fail-closed — Yori NEVER speaks while silenced!
-    if call["yori_silenced"].as_bool() == Some(true)
-        || call["speaking_authority"].as_str() != Some("assistant")
-    {
+    let gather_action = uri.path_and_query().map(|pq| pq.as_str()).unwrap_or("/hooks/twilio/voice");
+    // Owner takeover / silence MUST be respected fail-closed.
+    if call["yori_silenced"].as_bool() == Some(true) || call["speaking_authority"].as_str() != Some("assistant") {
         return xml_ok(twilio::voice_twiml_silent());
     }
-
     let call_status = call["call_status"].as_str().unwrap_or("dialing");
     if matches!(call_status, "disconnected" | "terminated") {
         return xml_ok(twilio::voice_twiml_hangup(Some("Thank you, goodbye.")));
     }
     if call_status == "on_hold_for_owner" {
-        return xml_ok(twilio::voice_twiml_hold(
-            "One moment please, I am checking with the owner.",
-            gather_action,
-        ));
+        return xml_ok(twilio::voice_twiml_hold("One moment please, I am checking with the owner.", gather_action));
     }
-
-    // Record deduplicated connected event on first answer.
     if call["call_connected_at"].is_null() {
         let _ = desk::post_voice_event(
-            &kageha,
-            &call_id,
-            &json!({
-                "event_id": format!("tw-conn:{call_sid}"),
-                "kind": "connected",
-                "carrier_leg_id": call_sid,
-            }),
-        )
-        .await;
+            &kageha, &call_id, &json!({ "event_id": format!("tw-conn:{call_sid}"), "kind": "connected", "carrier_leg_id": call_sid }),
+        ).await;
     }
-
-    let speech = form
-        .get("SpeechResult")
-        .or_else(|| form.get("Digits"))
-        .map(|s| s.trim())
-        .unwrap_or("");
-
+    let speech = form.get("SpeechResult").or_else(|| form.get("Digits")).map(|s| s.trim()).unwrap_or("");
     let candidate_utterance = if speech.is_empty() {
         let disclosure = call["assistant_disclosure"]
             .as_str()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or("Hi, I am Yori, an AI assistant calling on behalf of my owner.");
         let purpose = call["purpose"].as_str().unwrap_or("");
-        if purpose.is_empty() {
-            disclosure.to_string()
-        } else {
-            format!("{disclosure} I am calling regarding {purpose}.")
-        }
+        if purpose.is_empty() { disclosure.to_string() } else { format!("{disclosure} I am calling regarding {purpose}.") }
     } else {
-        let seq = form
-            .get("SequenceNumber")
-            .or_else(|| form.get("CallDuration"))
-            .map(String::as_str)
-            .unwrap_or("0");
-        let digest = auth::sha256_hex(&format!("{call_sid}:{seq}:{speech}"));
+        let digest = auth::sha256_hex(&format!("{call_sid}:{}:{speech}", twilio_seq(&form)));
         let _ = desk::post_voice_event(
             &kageha,
             &call_id,
-            &json!({
-                "event_id": format!("tw-turn:{call_sid}:{}", &digest[..16]),
-                "kind": "turn",
-                "transcript": speech,
-            }),
-        )
-        .await;
+            &json!({ "event_id": format!("tw-turn:{call_sid}:{}", &digest[..16]), "kind": "turn", "transcript": speech }),
+        ).await;
         match call["agreement_status"].as_str() {
-            Some("approved") => {
-                "Thank you. The owner has approved those terms. Please share the confirmation number when ready."
-                    .to_string()
-            }
-            Some("declined") => {
-                "Thank you for checking. The owner declined those terms, so we will not proceed today."
-                    .to_string()
-            }
-            _ => "Thank you for the update. Please go ahead with any details or confirmation."
-                .to_string(),
-        }
+            Some("approved") => "Thank you. The owner has approved those terms. Please share the confirmation number when ready.",
+            Some("declined") => "Thank you for checking. The owner declined those terms, so we will not proceed today.",
+            _ => "Thank you for the update. Please go ahead with any details or confirmation.",
+        }.to_string()
     };
-
-    // Every assistant utterance MUST clear Kageha's scoped disclosure & speaking-authority gate!
+    // Every assistant utterance MUST clear Kageha's scoped disclosure & speaking-authority gate.
     let speak_payload = serde_json::to_vec(&json!({ "text": candidate_utterance })).unwrap_or_default();
     let twiml = match kageha
-        .proxy_raw(
-            reqwest::Method::POST,
-            &format!("voice/calls/{call_id}/speak"),
-            None,
-            speak_payload,
-            Some("application/json"),
-        )
+        .proxy_raw(reqwest::Method::POST, &format!("voice/calls/{call_id}/speak"), None, speak_payload, Some("application/json"))
         .await
     {
         Ok((200..=299, _, _, _)) => twilio::voice_twiml(&candidate_utterance, Some(gather_action)),
         Ok((409, _, _, _)) => twilio::voice_twiml_silent(),
-        _ => twilio::voice_twiml_hold(
-            "One moment please while I confirm the details with the owner.",
-            gather_action,
-        ),
+        _ => twilio::voice_twiml_hold("One moment please while I confirm the details with the owner.", gather_action),
     };
     st.notify(tenant_id, "update");
     xml_ok(twiml)
 }
 
-/// Signed Twilio status callback webhook translating carrier lifecycle transitions (`in-progress`,
-/// `failed`, `busy`, `no-answer`, `completed`, `canceled`) into deduplicated Kageha voice events.
 async fn hook_twilio_voice_status(
     State(st): State<AppState>,
     Path(call_id): Path<String>,
@@ -954,11 +798,7 @@ async fn hook_twilio_voice_status(
         Err(resp) => return resp,
     };
     let call_sid = form.get("CallSid").map(String::as_str).unwrap_or("call");
-    let raw_status = form
-        .get("CallStatus")
-        .or_else(|| form.get("DialCallStatus"))
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_default();
+    let raw_status = form.get("CallStatus").or_else(|| form.get("DialCallStatus")).map(|s| s.to_ascii_lowercase()).unwrap_or_default();
     let seq = form.get("SequenceNumber").map(String::as_str).unwrap_or("0");
     let mapped_kind = match raw_status.as_str() {
         "in-progress" | "answered" => Some("connected"),
@@ -977,8 +817,7 @@ async fn hook_twilio_voice_status(
                 "carrier_leg_id": call_sid,
                 "twilio_status": raw_status,
             }),
-        )
-        .await;
+        ).await;
         st.notify(tenant_id, "update");
     }
     xml_ok("<Response></Response>")
@@ -990,28 +829,17 @@ async fn hook_whatsapp_qr(
     Query(q): Query<HashMap<String, String>>,
     Json(payload): Json<Value>,
 ) -> StatusCode {
-    let tenant_id = q.get("tenant").map(String::as_str).unwrap_or(db::DEFAULT_TENANT);
+    let tenant_id = query_tenant(&q);
     let wa_cfg = st
         .db
         .lock()
-        .map(|conn| db::resolve_whatsapp_qr_config(&conn, tenant_id, &st.cfg.whatsapp_qr).0)
+        .map(|c| db::resolve_whatsapp_qr_config(&c, tenant_id, &st.cfg.whatsapp_qr).0)
         .unwrap_or_else(|_| st.cfg.whatsapp_qr.clone());
-    if let Some(secret) = wa_cfg.shared_secret.as_deref() {
-        let provided = headers
-            .get("x-yori-sidecar-secret")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        if !auth::ct_eq(secret.as_bytes(), provided.as_bytes()) {
-            return StatusCode::UNAUTHORIZED;
-        }
+    if let Err(code) = check_webhook_secret(&st, tenant_id, wa_cfg.shared_secret.as_deref(), hdr(&headers, "x-yori-sidecar-secret")) {
+        return code;
     }
     if let Some(msg) = whatsapp_qr::parse_webhook(&payload, tenant_id) {
-        let account = if msg.provider_account.is_empty() {
-            "sidecar".to_string()
-        } else {
-            msg.provider_account.clone()
-        };
-        if let Err(code) = persist_webhook_inbound(&st, msg, &account) {
+        if let Err(code) = persist_webhook_inbound(&st, msg, "sidecar") {
             return code;
         }
     }
@@ -1024,32 +852,17 @@ async fn hook_email(
     Query(q): Query<HashMap<String, String>>,
     Json(payload): Json<Value>,
 ) -> StatusCode {
-    let tenant_id = q.get("tenant").map(String::as_str).unwrap_or(db::DEFAULT_TENANT);
-    let email_cfg = st
-        .db
-        .lock()
-        .map(|conn| db::resolve_email_config(&conn, tenant_id))
-        .unwrap_or_default();
-    if let Some(secret) = email_cfg.webhook_secret.as_deref() {
-        let provided = headers
-            .get("x-yori-email-secret")
-            .and_then(|v| v.to_str().ok())
-            .or_else(|| bearer_token(&headers))
-            .unwrap_or("");
-        if !auth::ct_eq(secret.as_bytes(), provided.as_bytes()) {
-            return StatusCode::UNAUTHORIZED;
-        }
+    let tenant_id = query_tenant(&q);
+    let email_cfg = st.db.lock().map(|c| db::resolve_email_config(&c, tenant_id)).unwrap_or_default();
+    let provided = hdr(&headers, "x-yori-email-secret").or_else(|| bearer_token(&headers));
+    if let Err(code) = check_webhook_secret(&st, tenant_id, email_cfg.webhook_secret.as_deref(), provided) {
+        return code;
     }
     if let Some(msg) = email::parse_webhook(&payload, tenant_id, &email_cfg.agent_email) {
         if !email_cfg.agent_email.is_empty() && msg.peer_id == email_cfg.agent_email {
             return StatusCode::OK;
         }
-        let account = if msg.provider_account.is_empty() {
-            email_cfg.agent_email.clone()
-        } else {
-            msg.provider_account.clone()
-        };
-        if let Err(code) = persist_webhook_inbound(&st, msg, &account) {
+        if let Err(code) = persist_webhook_inbound(&st, msg, &email_cfg.agent_email) {
             return code;
         }
     }
@@ -1094,20 +907,26 @@ async fn serve_signed_media(
     if !auth::verify_media_token(&st.cfg.auth_secret, &token, &sig) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let row: Option<(String, String, String, i64)> = {
+    let row: Option<(String, String, String, i64, String)> = {
         let Ok(conn) = st.db.lock() else {
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         };
         conn.query_row(
-            "SELECT filename, mime_type, path, expires_at FROM media_blobs WHERE token=?1",
+            "SELECT m.filename, m.mime_type, m.path, m.expires_at, t.status
+             FROM media_blobs m
+             JOIN tenants t ON t.id = m.tenant_id
+             WHERE m.token=?1",
             [&token],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .ok()
     };
-    let Some((filename, mime_type, path, expires_at)) = row else {
+    let Some((filename, mime_type, path, expires_at, tenant_status)) = row else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    if tenant_status != "active" {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     if expires_at > 0 && db::now_ms() > expires_at {
         return StatusCode::GONE.into_response();
     }
@@ -1143,4 +962,192 @@ async fn serve_root_asset(Path(path): Path<String>) -> Response {
         return (StatusCode::OK, [(header::CONTENT_TYPE, mime)], bytes).into_response();
     }
     StatusCode::NOT_FOUND.into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Mode;
+
+    fn test_state(mode: Mode) -> AppState {
+        let db = db::open_memory().unwrap();
+        {
+            let conn = db.lock().unwrap();
+            db::ensure_default_tenant(&conn, "http://127.0.0.1:8787", "", "UTC", 22, 8).unwrap();
+        }
+        let mut cfg = Config::from_env();
+        cfg.mode = mode;
+        cfg.telegram.webhook_secret = None;
+        cfg.telegram.bot_token = None;
+        cfg.telegram.allowed_chat_ids.clear();
+        cfg.whatsapp_qr.shared_secret = None;
+        cfg.linq.webhook_secret = None;
+        cfg.linq.allowed_senders.clear();
+        let (events, _) = broadcast::channel(16);
+        AppState {
+            db,
+            cfg: Arc::new(cfg),
+            queues: Arc::new(ChannelQueues::default()),
+            http: reqwest::Client::new(),
+            local_bootstrap_token: "test-bootstrap".into(),
+            events,
+            tunnel: Arc::new(crate::tunnel::TunnelManager::new()),
+            workers: Arc::new(crate::kageha::WorkerPool::new()),
+            whatsapp: Arc::new(whatsapp_qr::WhatsappSidecarManager::new()),
+        }
+    }
+
+    async fn spawn_test_server(state: AppState) -> SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, build_router(state)).await.unwrap();
+        });
+        addr
+    }
+
+    #[test]
+    fn parse_form_urlencoded_preserves_hashes_plus_percent_and_unicode() {
+        let raw = b"From=%2B15551234567&Body=Meet+at+%235+with+caf%C3%A9+#tag&Extra=a%3Db%26c";
+        let form = parse_form_urlencoded(raw);
+        assert_eq!(form.get("From").map(String::as_str), Some("+15551234567"));
+        assert_eq!(
+            form.get("Body").map(String::as_str),
+            Some("Meet at #5 with café #tag")
+        );
+        assert_eq!(form.get("Extra").map(String::as_str), Some("a=b&c"));
+    }
+
+    #[tokio::test]
+    async fn hub_webhooks_reject_missing_secret_while_local_default_allows() {
+        let hub_addr = spawn_test_server(test_state(Mode::Hub)).await;
+        let client = reqwest::Client::new();
+
+        for path in ["/hooks/telegram", "/hooks/whatsapp-qr", "/hooks/email"] {
+            let res = client
+                .post(format!("http://{hub_addr}{path}"))
+                .json(&json!({}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::UNAUTHORIZED, "{path} in hub mode");
+        }
+
+        let local_addr = spawn_test_server(test_state(Mode::Local)).await;
+        for path in ["/hooks/telegram", "/hooks/whatsapp-qr", "/hooks/email"] {
+            let res = client
+                .post(format!("http://{local_addr}{path}"))
+                .json(&json!({}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK, "{path} in local mode");
+        }
+    }
+
+    #[tokio::test]
+    async fn webhooks_and_tokens_reject_missing_or_inactive_tenant() {
+        let state = test_state(Mode::Hub);
+        {
+            let conn = state.db.lock().unwrap();
+            conn.execute(
+                "INSERT INTO tenants(id, slug, kageha_url, kageha_token, timezone, quiet_start, quiet_end, created_at, status)
+                 VALUES ('ten_susp', 'susp', 'http://127.0.0.1:8787', '', 'UTC', 22, 8, 1, 'suspended')",
+                [],
+            )
+            .unwrap();
+            db::upsert_channel_config(
+                &conn,
+                "ten_susp",
+                "telegram",
+                &json!({ "webhook_secret": "tg-sec" }),
+            )
+            .unwrap();
+            db::upsert_channel_config(
+                &conn,
+                "ten_susp",
+                "whatsapp_qr",
+                &json!({ "shared_secret": "wa-sec" }),
+            )
+            .unwrap();
+            db::upsert_channel_config(
+                &conn,
+                "ten_susp",
+                "email",
+                &json!({ "webhook_secret": "em-sec", "agent_email": "yori@susp.test" }),
+            )
+            .unwrap();
+        }
+        let secret = state.cfg.auth_secret.clone();
+        let tmp = tempfile::tempdir().unwrap();
+        let blob_path = tmp.path().join("hello.txt");
+        std::fs::write(&blob_path, b"secret-blob").unwrap();
+        {
+            let conn = state.db.lock().unwrap();
+            conn.execute(
+                "INSERT INTO media_blobs(token, tenant_id, filename, mime_type, path, size_bytes, expires_at)
+                 VALUES ('tok_susp', 'ten_susp', 'hello.txt', 'text/plain', ?1, 11, ?2)",
+                rusqlite::params![blob_path.to_string_lossy().to_string(), db::now_ms() + 60_000],
+            )
+            .unwrap();
+        }
+        let addr = spawn_test_server(state).await;
+        let client = reqwest::Client::new();
+
+        // Missing ?tenant= without secret -> 401
+        let missing_res = client
+            .post(format!("http://{addr}/hooks/telegram?tenant=no_such_tenant"))
+            .json(&json!({ "message": { "message_id": 1, "chat": { "id": 42 }, "text": "hi" } }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(missing_res.status(), StatusCode::UNAUTHORIZED);
+
+        // Suspended tenant with valid secret -> 403 from persist_webhook_inbound
+        let tg_susp = client
+            .post(format!("http://{addr}/hooks/telegram?tenant=ten_susp"))
+            .header("x-telegram-bot-api-secret-token", "tg-sec")
+            .json(&json!({ "message": { "message_id": 1, "chat": { "id": 42 }, "text": "hi" } }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(tg_susp.status(), StatusCode::FORBIDDEN);
+
+        let wa_susp = client
+            .post(format!("http://{addr}/hooks/whatsapp-qr?tenant=ten_susp"))
+            .header("x-yori-sidecar-secret", "wa-sec")
+            .json(&json!({ "id": "w1", "from": "15551234567@s.whatsapp.net", "text": "hi" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(wa_susp.status(), StatusCode::FORBIDDEN);
+
+        let em_susp = client
+            .post(format!("http://{addr}/hooks/email?tenant=ten_susp"))
+            .header("x-yori-email-secret", "em-sec")
+            .json(&json!({ "from": "alice@example.com", "to": "yori@susp.test", "text": "hi" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(em_susp.status(), StatusCode::FORBIDDEN);
+
+        // auth_magic_exchange rejects suspended tenant
+        let magic = auth::sign_magic_token(&secret, "ten_susp", db::now_ms());
+        let magic_res = client
+            .post(format!("http://{addr}/api/auth/magic"))
+            .json(&json!({ "token": magic }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(magic_res.status(), StatusCode::FORBIDDEN);
+
+        // serve_signed_media rejects suspended tenant
+        let sig = auth::sign_media_token(&secret, "tok_susp");
+        let media_res = client
+            .get(format!("http://{addr}/api/media/tok_susp/{sig}/hello.txt"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(media_res.status(), StatusCode::FORBIDDEN);
+    }
 }

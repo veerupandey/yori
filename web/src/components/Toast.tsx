@@ -1,4 +1,3 @@
-import React from "react";
 import { AlertCircle, CheckCircle2, X } from "lucide-react";
 
 export interface ToastItem {
@@ -7,12 +6,7 @@ export interface ToastItem {
   text: string;
 }
 
-interface Props {
-  items: ToastItem[];
-  onDismiss: (id: number) => void;
-}
-
-export function ToastStack({ items, onDismiss }: Props) {
+export function ToastStack({ items, onDismiss }: { items: ToastItem[]; onDismiss: (id: number) => void }) {
   if (!items.length) return null;
   return (
     <div className="toast-stack" aria-live="polite">
@@ -20,13 +14,7 @@ export function ToastStack({ items, onDismiss }: Props) {
         <div key={t.id} className={`toast ${t.kind}`} role={t.kind === "error" ? "alert" : "status"}>
           {t.kind === "error" ? <AlertCircle size={16} style={{ flexShrink: 0, marginTop: 2 }} /> : <CheckCircle2 size={16} style={{ flexShrink: 0, marginTop: 2 }} />}
           <div style={{ flex: 1, lineHeight: 1.4 }}>{t.text}</div>
-          <button
-            type="button"
-            className="btn ghost icon-only"
-            style={{ width: 22, height: 22, padding: 0 }}
-            aria-label="Dismiss notification"
-            onClick={() => onDismiss(t.id)}
-          >
+          <button type="button" className="btn ghost icon-only" style={{ width: 22, height: 22, padding: 0 }} aria-label="Dismiss notification" onClick={() => onDismiss(t.id)}>
             <X size={14} />
           </button>
         </div>

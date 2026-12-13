@@ -11,34 +11,17 @@ pub fn open_in_browser(url: &str) {
     let _ = Command::new("open").arg(url).spawn();
     #[cfg(target_os = "linux")]
     {
-        let has_gui = std::env::var_os("DISPLAY").is_some()
-            || std::env::var_os("WAYLAND_DISPLAY").is_some();
+        let has_gui = std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some();
         if has_gui && Command::new("xdg-open").arg(url).spawn().is_ok() {
             return;
         }
         let port = url
-            .split("://")
-            .nth(1)
-            .and_then(|s| s.split('/').next())
-            .and_then(|hp| hp.rsplit_once(':'))
-            .map(|(_, p)| p)
-            .unwrap_or("4141");
-        eprintln!(
-            "Headless Linux detected — open Personal Desk from your laptop via SSH port forwarding:"
-        );
-        eprintln!("  ssh -L {port}:127.0.0.1:{port} <user>@<host>");
+            .split("://").nth(1).and_then(|s| s.split('/').next())
+            .and_then(|hp| hp.rsplit_once(':')).map(|(_, p)| p).unwrap_or("4141");
+        eprintln!("Headless Linux detected — open Personal Desk from your laptop via SSH port forwarding:\n  ssh -L {port}:127.0.0.1:{port} <user>@<host>");
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     let _ = url;
-}
-
-fn detect_init_timezone() -> String {
-    jiff::tz::TimeZone::try_system()
-        .ok()
-        .and_then(|tz| tz.iana_name().map(str::to_string))
-        .map(|n| if n == "Etc/UTC" || n == "Etc/GMT" { "UTC".to_string() } else { n })
-        .filter(|n| n == "UTC" || (n.contains('/') && !n.starts_with("Etc/")))
-        .unwrap_or_else(|| "UTC".to_string())
 }
 
 pub fn run_init(advanced: bool) -> Result<(), String> {
@@ -48,21 +31,23 @@ pub fn run_init(advanced: bool) -> Result<(), String> {
         .unwrap_or_else(|_| config::default_data_dir());
     std::fs::create_dir_all(&data_dir).map_err(|e| e.to_string())?;
 
-    println!();
-    println!("  Yori Setup (powered by Kageha)");
-    println!("  ──────────────────────────────");
-    println!("  Press Enter to accept any default shown in [brackets].\n");
+    println!("\n  Yori Setup (powered by Kageha)\n  ──────────────────────────────\n  Press Enter to accept any default shown in [brackets].\n");
 
-    let detected_tz = detect_init_timezone();
+    let detected_tz = jiff::tz::TimeZone::try_system()
+        .ok()
+        .and_then(|tz| tz.iana_name().map(str::to_string))
+        .filter(|n| n.contains('/') && !n.starts_with("Etc/"))
+        .unwrap_or_else(|| "UTC".to_string());
     let detected_bin = config::discover_kageha_bin();
 
     let (mode, timezone, quiet_start, quiet_end) = if advanced {
-        let m = prompt("Deployment mode (local / hub)", "local")?.to_lowercase();
-        let m = if m == "hub" { "hub" } else { "local" };
-        let tz = prompt("Your IANA timezone", &detected_tz)?;
-        let qs = prompt("Quiet hours start (0-23)", "22")?;
-        let qe = prompt("Quiet hours end (0-23)", "8")?;
-        (m, tz, qs, qe)
+        let m = if prompt("Deployment mode (local / hub)", "local")?.eq_ignore_ascii_case("hub") { "hub" } else { "local" };
+        (
+            m,
+            prompt("Your IANA timezone", &detected_tz)?,
+            prompt("Quiet hours start (0-23)", "22")?,
+            prompt("Quiet hours end (0-23)", "8")?,
+        )
     } else {
         println!("  Timezone: {detected_tz}  |  Quiet hours: 22:00–08:00  (run `yori init --advanced` to customize)");
         ("local", detected_tz, "22".to_string(), "8".to_string())
@@ -87,8 +72,7 @@ pub fn run_init(advanced: bool) -> Result<(), String> {
     if let Some(ref bin) = detected_bin {
         let use_local = if advanced {
             println!("\n  Detected local kageha-loop: {}", bin.display());
-            let ans = prompt("Auto-spawn this local kageha-loop? (y/n)", "y")?;
-            ans.eq_ignore_ascii_case("y") || ans.eq_ignore_ascii_case("yes")
+            prompt_yes("Auto-spawn this local kageha-loop? (y/n)", "y")?
         } else {
             println!("  Engine:   local kageha-loop ({})", bin.display());
             true
@@ -110,12 +94,9 @@ pub fn run_init(advanced: bool) -> Result<(), String> {
         }
     }
 
-    if cfg!(target_os = "macos") && mode == "local" {
-        let enable_mac = prompt("\nEnable built-in macOS Messages.app bridge? (y/n)", "n")?;
-        if enable_mac.eq_ignore_ascii_case("y") || enable_mac.eq_ignore_ascii_case("yes") {
-            push_env("YORI_MAC_MESSAGES", "1");
-            push_env("YORI_MAC_ALLOWED_HANDLE", &prompt("Allowed iMessage phone/email handle (optional)", "")?);
-        }
+    if cfg!(target_os = "macos") && mode == "local" && prompt_yes("\nEnable built-in macOS Messages.app bridge? (y/n)", "n")? {
+        push_env("YORI_MAC_MESSAGES", "1");
+        push_env("YORI_MAC_ALLOWED_HANDLE", &prompt("Allowed iMessage phone/email handle (optional)", "")?);
     }
 
     if advanced {
@@ -131,8 +112,7 @@ pub fn run_init(advanced: bool) -> Result<(), String> {
             push_env("LINQ_WEBHOOK_SECRET", &prompt_secret("Linq webhook signing secret (required for webhooks)")?);
             push_env("LINQ_FROM_NUMBER", &prompt("Linq from phone number, e.g. +15551234567 (optional)", "")?);
             push_env("LINQ_ALLOWED_SENDERS", &prompt("Allowed iMessage sender phone/email (optional)", "")?);
-            let pub_url = prompt("Public HTTPS URL for Linq webhook (optional; or use 1-click tunnel in Desk)", "")?;
-            push_env("YORI_PUBLIC_URL", pub_url.trim_end_matches('/'));
+            push_env("YORI_PUBLIC_URL", prompt("Public HTTPS URL for Linq webhook (optional; or use 1-click tunnel in Desk)", "")?.trim_end_matches('/'));
         }
     }
 
@@ -141,10 +121,8 @@ pub fn run_init(advanced: bool) -> Result<(), String> {
     if !detected_keys.is_empty() {
         println!("    Detected in environment: {}", detected_keys.join(", "));
     }
-    println!("    1. OpenAI          2. Anthropic        3. Google Gemini");
-    println!("    4. OpenRouter      5. Local Ollama     6. ChatGPT Codex / Set up in Personal Desk");
-    let llm_choice = prompt("Choose provider [1-6]", "6")?;
-    let llm_env_pair = match llm_choice.trim() {
+    println!("    1. OpenAI          2. Anthropic        3. Google Gemini\n    4. OpenRouter      5. Local Ollama     6. ChatGPT Codex / Set up in Personal Desk");
+    let llm_env_pair = match prompt("Choose provider [1-6]", "6")?.trim() {
         "1" => prompt_opt_secret("OpenAI API key (sk-...)", "OPENAI_API_KEY")?,
         "2" => prompt_opt_secret("Anthropic API key (sk-ant-...)", "ANTHROPIC_API_KEY")?,
         "3" => prompt_opt_secret("Google Gemini API key", "GEMINI_API_KEY")?,
@@ -152,23 +130,14 @@ pub fn run_init(advanced: bool) -> Result<(), String> {
             println!("    Tip: Open Settings -> AI Models after starting Yori to pick OpenRouter models.");
             prompt_opt_secret("OpenRouter API key", "OPENROUTER_API_KEY")?
         }
-        "5" => {
-            println!("    Tip: Open Settings -> AI Models -> Local / Custom Endpoint and click Discover.");
-            None
-        }
-        _ => {
-            println!("    Tip: Connect OpenAI, Anthropic, Gemini, ChatGPT Codex, or Ollama in Settings -> AI Models.");
-            None
-        }
+        "5" => { println!("    Tip: Open Settings -> AI Models -> Local / Custom Endpoint and click Discover."); None }
+        _ => { println!("    Tip: Connect OpenAI, Anthropic, Gemini, ChatGPT Codex, or Ollama in Settings -> AI Models."); None }
     };
     if let Some((env_name, val)) = llm_env_pair {
         push_env(env_name, &val);
     }
     if advanced {
-        push_env(
-            "YORI_CHANNEL_MODELS",
-            &prompt("Channel model override (optional, leave blank to manage in Personal Desk)", "")?,
-        );
+        push_env("YORI_CHANNEL_MODELS", &prompt("Channel model override (optional, leave blank to manage in Personal Desk)", "")?);
     }
 
     let env_path = data_dir.join(".env");
@@ -182,32 +151,18 @@ pub fn run_init(advanced: bool) -> Result<(), String> {
         let _ = std::fs::set_permissions(&env_path, std::fs::Permissions::from_mode(0o600));
     }
 
-    println!("\n  Saved configuration to {}", env_path.display());
-    println!("\n  Next steps:");
-    println!("    1. Start Yori and open Personal Desk:  yori serve --open");
-    println!("    2. Configure/test AI models:           yori models   (or Settings -> AI Models)");
-    println!("    3. Run automatically on login:         yori service install");
-    println!("    4. Check diagnostics anytime:          yori doctor\n");
+    println!("\n  Saved configuration to {}\n\n  Next steps:\n    1. Start Yori and open Personal Desk:  yori serve --open\n    2. Configure/test AI models:           yori models   (or Settings -> AI Models)\n    3. Run automatically on login:         yori service install\n    4. Check diagnostics anytime:          yori doctor\n", env_path.display());
     Ok(())
 }
 
 pub fn detected_llm_env_keys() -> Vec<&'static str> {
-    [
-        "OPENAI_API_KEY",
-        "ANTHROPIC_API_KEY",
-        "GEMINI_API_KEY",
-        "GOOGLE_API_KEY",
-        "OPENROUTER_API_KEY",
-    ]
-    .into_iter()
-    .filter(|k| std::env::var(k).is_ok_and(|v| !v.trim().is_empty()))
-    .collect()
+    ["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "OPENROUTER_API_KEY"]
+        .into_iter()
+        .filter(|k| std::env::var(k).is_ok_and(|v| !v.trim().is_empty()))
+        .collect()
 }
 
-fn prompt_opt_secret(
-    label: &str,
-    key: &'static str,
-) -> Result<Option<(&'static str, String)>, String> {
+fn prompt_opt_secret(label: &str, key: &'static str) -> Result<Option<(&'static str, String)>, String> {
     let val = prompt_secret(&format!("{label} (Enter to skip)"))?;
     Ok((!val.is_empty()).then_some((key, val)))
 }
@@ -218,20 +173,15 @@ pub fn resolve_kageha_connection(cfg: &config::Config) -> (String, String) {
         return (url.clone(), cfg.kageha_token.clone().unwrap_or_default());
     }
     if cfg.db_path().exists() {
-        if let Ok(conn) = db::open(&cfg.db_path()) {
-            if let Ok(guard) = conn.lock() {
-                if let Ok(Some(t)) = db::get_tenant(&guard, db::DEFAULT_TENANT) {
-                    if !t.kageha_url.trim().is_empty() {
-                        return (t.kageha_url, t.kageha_token);
-                    }
-                }
-            }
+        if let Some(t) = db::open(&cfg.db_path())
+            .ok()
+            .and_then(|c| c.lock().ok().and_then(|g| db::get_tenant(&g, db::DEFAULT_TENANT).ok().flatten()))
+            .filter(|t| !t.kageha_url.trim().is_empty())
+        {
+            return (t.kageha_url, t.kageha_token);
         }
     }
-    (
-        "http://127.0.0.1:8787".to_string(),
-        cfg.kageha_token.clone().unwrap_or_default(),
-    )
+    ("http://127.0.0.1:8787".to_string(), cfg.kageha_token.clone().unwrap_or_default())
 }
 
 async fn kageha_json(
@@ -242,10 +192,7 @@ async fn kageha_json(
     body: Option<Value>,
 ) -> Result<Value, String> {
     let (bytes, ct) = match body {
-        Some(v) => (
-            serde_json::to_vec(&v).map_err(|e| e.to_string())?,
-            Some("application/json"),
-        ),
+        Some(v) => (serde_json::to_vec(&v).map_err(|e| e.to_string())?, Some("application/json")),
         None => (Vec::new(), None),
     };
     let (status, _, _, raw) = client.proxy_raw(method, path, None, bytes, ct).await.map_err(|e| {
@@ -257,10 +204,7 @@ async fn kageha_json(
     })?;
     let val: Value = serde_json::from_slice(&raw).unwrap_or_else(|_| json!({}));
     if status >= 400 {
-        return Err(val["error"]
-            .as_str()
-            .map(str::to_string)
-            .unwrap_or_else(|| format!("Kageha returned HTTP {status}")));
+        return Err(val["error"].as_str().map(str::to_string).unwrap_or_else(|| format!("Kageha returned HTTP {status}")));
     }
     Ok(val)
 }
@@ -269,28 +213,20 @@ pub async fn run_models(args: &[String]) -> Result<(), String> {
     let cfg = config::Config::from_env();
     let (url, token) = resolve_kageha_connection(&cfg);
     let client = KagehaClient::new(&url, &token);
+    let arg = |i: usize| args.get(i).filter(|s| !s.trim().is_empty());
 
     match args.first().map(String::as_str).unwrap_or("list") {
         "list" | "status" => {
             let val = kageha_json(&cfg, &client, reqwest::Method::GET, "provider-setup", None).await?;
             let default_model = val["default_model"].as_str().unwrap_or("");
-            let ready: Vec<&Value> = val["models"]
-                .as_array()
-                .map(|a| a.iter().filter(|m| m["ready"] == true).collect())
-                .unwrap_or_default();
+            let ready: Vec<&Value> = val["models"].as_array().into_iter().flatten().filter(|m| m["ready"] == true).collect();
             println!("Yori AI Models (Kageha at {url})");
-            println!(
-                "  Default:  {}",
-                if default_model.is_empty() { "(none)" } else { default_model }
-            );
+            println!("  Default:  {}", if default_model.is_empty() { "(none)" } else { default_model });
             if val["credentials"]["locked"].as_bool().unwrap_or(false) {
                 println!("  Vault:    LOCKED — run `yori models unlock`");
             }
             if !cfg.channel_models.is_empty() {
-                println!(
-                    "  Override: YORI_CHANNEL_MODELS={} (overrides default for channel turns)",
-                    cfg.channel_models.join(",")
-                );
+                println!("  Override: YORI_CHANNEL_MODELS={} (overrides default for channel turns)", cfg.channel_models.join(","));
             }
             println!("  Ready ({}):", ready.len());
             for m in &ready {
@@ -302,54 +238,29 @@ pub async fn run_models(args: &[String]) -> Result<(), String> {
             if ready.is_empty() {
                 println!("    None ready. Run `yori models set-key openai <KEY>` or open Personal Desk -> Settings -> AI Models.");
             }
-            Ok(())
         }
         "set-default" => {
-            let model_id = args
-                .get(1)
-                .filter(|s| !s.trim().is_empty())
-                .ok_or("Usage: yori models set-default <model_id>")?;
-            kageha_json(
-                &cfg,
-                &client,
-                reqwest::Method::POST,
-                "provider-setup/roles",
-                Some(json!({ "default": model_id, "planner": "", "worker": "" })),
-            )
-            .await?;
+            let model_id = arg(1).ok_or("Usage: yori models set-default <model_id>")?;
+            kageha_json(&cfg, &client, reqwest::Method::POST, "provider-setup/roles", Some(json!({ "default": model_id, "planner": "", "worker": "" }))).await?;
             println!("Default model set to: {model_id}");
             if !cfg.channel_models.is_empty() {
-                println!(
-                    "Note: YORI_CHANNEL_MODELS={} is set in your environment/.env and overrides the default for channel turns.",
-                    cfg.channel_models.join(",")
-                );
+                println!("Note: YORI_CHANNEL_MODELS={} is set in your environment/.env and overrides the default for channel turns.", cfg.channel_models.join(","));
             }
-            Ok(())
         }
         "set-key" => {
-            let provider = args
-                .get(1)
-                .filter(|s| !s.trim().is_empty())
-                .ok_or("Usage: yori models set-key <openai|anthropic|gemini> [api_key]")?;
-            let key = match args.get(2).filter(|s| !s.trim().is_empty()) {
+            let provider = arg(1).ok_or("Usage: yori models set-key <openai|anthropic|gemini> [api_key]")?;
+            let key = match arg(2) {
                 Some(k) => k.clone(),
                 None => prompt_secret(&format!("API key for {provider}"))?,
             };
             if key.trim().is_empty() {
                 return Err("API key cannot be empty".into());
             }
-            kageha_json(
-                &cfg,
-                &client,
-                reqwest::Method::POST,
-                "provider-setup/key",
-                Some(json!({
-                    "provider": provider,
-                    "api_key": key.trim(),
-                    "verify": matches!(provider.as_str(), "openai" | "anthropic"),
-                })),
-            )
-            .await?;
+            kageha_json(&cfg, &client, reqwest::Method::POST, "provider-setup/key", Some(json!({
+                "provider": provider,
+                "api_key": key.trim(),
+                "verify": matches!(provider.as_str(), "openai" | "anthropic"),
+            }))).await?;
             println!("Saved {provider} API key into Kageha's credential vault.");
             if provider == "gemini" {
                 match client.connect_gemini_images(key.trim()).await {
@@ -357,32 +268,19 @@ pub async fn run_models(args: &[String]) -> Result<(), String> {
                     Err(e) => eprintln!("Note: could not also enable Gemini image/video media provider ({e})."),
                 }
             }
-            Ok(())
         }
         "test" => {
             let model_id = args.get(1).map(String::as_str).unwrap_or("");
-            let val = kageha_json(
-                &cfg,
-                &client,
-                reqwest::Method::POST,
-                "provider-setup/test",
-                Some(json!({ "model_id": model_id })),
-            )
-            .await?;
-            println!(
-                "Model test OK: {} ({})",
-                val["model_id"].as_str().unwrap_or("default"),
-                val["message"].as_str().unwrap_or("OK")
-            );
-            Ok(())
+            let val = kageha_json(&cfg, &client, reqwest::Method::POST, "provider-setup/test", Some(json!({ "model_id": model_id }))).await?;
+            println!("Model test OK: {} ({})", val["model_id"].as_str().unwrap_or("default"), val["message"].as_str().unwrap_or("OK"));
         }
         "unlock" => {
             kageha_json(&cfg, &client, reqwest::Method::POST, "provider-setup/unlock", Some(json!({}))).await?;
             println!("Kageha credential vault unlocked.");
-            Ok(())
         }
-        _ => Err("Usage: yori models [list | set-default <id> | set-key <provider> [key] | test [id] | unlock]".into()),
+        _ => return Err("Usage: yori models [list | set-default <id> | set-key <provider> [key] | test [id] | unlock]".into()),
     }
+    Ok(())
 }
 
 pub fn run_service(action: &str) -> Result<(), String> {
@@ -395,102 +293,44 @@ pub fn run_service(action: &str) -> Result<(), String> {
     let logs_dir = data_dir.join("logs");
     std::fs::create_dir_all(&logs_dir).map_err(|e| e.to_string())?;
     let path_env = std::env::var("PATH").unwrap_or_else(|_| {
-        format!(
-            "{home}/.local/bin:{home}/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
-        )
+        format!("{home}/.local/bin:{home}/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin")
     });
 
     if cfg!(target_os = "macos") {
         let agents_dir = PathBuf::from(&home).join("Library/LaunchAgents");
         let plist_path = agents_dir.join("com.yori.agent.plist");
+        let plist_str = plist_path.to_string_lossy();
         match action {
             "install" => {
                 std::fs::create_dir_all(&agents_dir).map_err(|e| e.to_string())?;
                 let plist = format!(
-                    r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>Label</key>
-    <string>com.yori.agent</string>
-    <key>ProgramArguments</key>
-    <array>
-        <string>{}</string>
-        <string>serve</string>
-    </array>
-    <key>EnvironmentVariables</key>
-    <dict>
-        <key>PATH</key>
-        <string>{}</string>
-        <key>YORI_DATA_DIR</key>
-        <string>{}</string>
-    </dict>
-    <key>RunAtLoad</key>
-    <true/>
-    <key>KeepAlive</key>
-    <true/>
-    <key>StandardOutPath</key>
-    <string>{}</string>
-    <key>StandardErrorPath</key>
-    <string>{}</string>
-</dict>
-</plist>
-"#,
-                    exe.display(),
-                    path_env,
-                    data_dir.display(),
-                    logs_dir.join("yori.out.log").display(),
-                    logs_dir.join("yori.err.log").display()
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n  <key>Label</key><string>com.yori.agent</string>\n  <key>ProgramArguments</key><array><string>{}</string><string>serve</string></array>\n  <key>EnvironmentVariables</key><dict><key>PATH</key><string>{}</string><key>YORI_DATA_DIR</key><string>{}</string></dict>\n  <key>RunAtLoad</key><true/><key>KeepAlive</key><true/>\n  <key>StandardOutPath</key><string>{}</string>\n  <key>StandardErrorPath</key><string>{}</string>\n</dict></plist>\n",
+                    exe.display(), path_env, data_dir.display(),
+                    logs_dir.join("yori.out.log").display(), logs_dir.join("yori.err.log").display()
                 );
                 std::fs::write(&plist_path, plist).map_err(|e| e.to_string())?;
-                let _ = Command::new("launchctl")
-                    .args(["unload", &plist_path.to_string_lossy()])
-                    .output();
-                let status = Command::new("launchctl")
-                    .args(["load", "-w", &plist_path.to_string_lossy()])
-                    .status()
-                    .map_err(|e| format!("launchctl load failed: {e}"))?;
-                if !status.success() {
-                    return Err("launchctl load returned non-zero status".into());
-                }
-                println!(
-                    "Installed and started macOS LaunchAgent: {}",
-                    plist_path.display()
-                );
-                println!("Logs: {}", logs_dir.display());
-                Ok(())
+                let _ = Command::new("launchctl").args(["unload", &plist_str]).output();
+                run_checked("launchctl", &["load", "-w", &plist_str], "launchctl load")?;
+                println!("Installed and started macOS LaunchAgent: {}\nLogs: {}", plist_path.display(), logs_dir.display());
             }
             "uninstall" => {
                 if plist_path.exists() {
-                    let _ = Command::new("launchctl")
-                        .args(["unload", "-w", &plist_path.to_string_lossy()])
-                        .status();
+                    let _ = Command::new("launchctl").args(["unload", "-w", &plist_str]).status();
                     let _ = std::fs::remove_file(&plist_path);
                     println!("Uninstalled LaunchAgent: {}", plist_path.display());
                 } else {
                     println!("LaunchAgent is not installed.");
                 }
-                Ok(())
             }
             "status" => {
-                let out = Command::new("launchctl")
-                    .args(["list", "com.yori.agent"])
-                    .output()
-                    .map_err(|e| e.to_string())?;
+                let out = Command::new("launchctl").args(["list", "com.yori.agent"]).output().map_err(|e| e.to_string())?;
                 if out.status.success() {
-                    println!(
-                        "com.yori.agent is loaded:\n{}",
-                        String::from_utf8_lossy(&out.stdout)
-                    );
+                    println!("com.yori.agent is loaded:\n{}", String::from_utf8_lossy(&out.stdout));
                 } else {
-                    println!(
-                        "com.yori.agent is not currently loaded (plist exists: {}).",
-                        plist_path.exists()
-                    );
+                    println!("com.yori.agent is not currently loaded (plist exists: {}).", plist_path.exists());
                 }
-                Ok(())
             }
-            _ => Err("Usage: yori service [install | uninstall | status]".into()),
+            _ => return Err("Usage: yori service [install | uninstall | status]".into()),
         }
     } else if cfg!(target_os = "linux") {
         let unit_dir = PathBuf::from(&home).join(".config/systemd/user");
@@ -499,122 +339,127 @@ pub fn run_service(action: &str) -> Result<(), String> {
             "install" => {
                 std::fs::create_dir_all(&unit_dir).map_err(|e| e.to_string())?;
                 let unit = format!(
-                    "[Unit]\nDescription=Yori Personal Assistant Runtime\nAfter=network-online.target\n\n[Service]\nType=simple\nEnvironment=\"PATH={}\"\nEnvironment=\"YORI_DATA_DIR={}\"\nExecStart={} serve\nRestart=on-failure\nRestartSec=3\n\n[Install]\nWantedBy=default.target\n",
-                    path_env,
-                    data_dir.display(),
-                    exe.display()
+                    "[Unit]\nDescription=Yori Personal Assistant Runtime\nAfter=network-online.target\n\n[Service]\nType=simple\nEnvironment=\"PATH={path_env}\"\nEnvironment=\"YORI_DATA_DIR={}\"\nExecStart={} serve\nRestart=on-failure\nRestartSec=3\n\n[Install]\nWantedBy=default.target\n",
+                    data_dir.display(), exe.display()
                 );
                 std::fs::write(&unit_path, unit).map_err(|e| e.to_string())?;
-                let _ = Command::new("systemctl")
-                    .args(["--user", "daemon-reload"])
-                    .status();
-                let status = Command::new("systemctl")
-                    .args(["--user", "enable", "--now", "yori.service"])
-                    .status()
-                    .map_err(|e| format!("systemctl enable failed: {e}"))?;
-                if !status.success() {
-                    return Err("systemctl --user enable failed".into());
-                }
-                println!(
-                    "Installed and started user systemd service: {}",
-                    unit_path.display()
-                );
+                let _ = Command::new("systemctl").args(["--user", "daemon-reload"]).status();
+                run_checked("systemctl", &["--user", "enable", "--now", "yori.service"], "systemctl --user enable")?;
+                println!("Installed and started user systemd service: {}", unit_path.display());
                 let user = std::env::var("USER").unwrap_or_default();
-                if !user.is_empty() {
-                    if let Ok(out) = Command::new("loginctl")
-                        .args(["show-user", &user, "-p", "Linger"])
-                        .output()
-                    {
-                        if String::from_utf8_lossy(&out.stdout).contains("Linger=no") {
-                            println!(
-                                "Note: systemd user lingering is off, so yori.service stops when you log out of SSH."
-                            );
-                            println!("      Keep Yori running 24/7 with: sudo loginctl enable-linger {user}");
-                        }
-                    }
+                if !user.is_empty() && Command::new("loginctl").args(["show-user", &user, "-p", "Linger"]).output().is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("Linger=no")) {
+                    println!("Note: systemd user lingering is off, so yori.service stops when you log out of SSH.\n      Keep Yori running 24/7 with: sudo loginctl enable-linger {user}");
                 }
-                Ok(())
             }
             "uninstall" => {
-                let _ = Command::new("systemctl")
-                    .args(["--user", "disable", "--now", "yori.service"])
-                    .status();
+                let _ = Command::new("systemctl").args(["--user", "disable", "--now", "yori.service"]).status();
                 if unit_path.exists() {
                     let _ = std::fs::remove_file(&unit_path);
-                    let _ = Command::new("systemctl")
-                        .args(["--user", "daemon-reload"])
-                        .status();
+                    let _ = Command::new("systemctl").args(["--user", "daemon-reload"]).status();
                 }
                 println!("Uninstalled user systemd service.");
-                Ok(())
             }
             "status" => {
-                let out = Command::new("systemctl")
-                    .args(["--user", "status", "--no-pager", "yori.service"])
-                    .output()
-                    .map_err(|e| e.to_string())?;
+                let out = Command::new("systemctl").args(["--user", "status", "--no-pager", "yori.service"]).output().map_err(|e| e.to_string())?;
                 println!("{}", String::from_utf8_lossy(&out.stdout));
-                Ok(())
             }
-            _ => Err("Usage: yori service [install | uninstall | status]".into()),
+            _ => return Err("Usage: yori service [install | uninstall | status]".into()),
         }
     } else {
-        Err("`yori service` is supported on macOS and Linux.".into())
-    }
-}
-
-pub fn run_upgrade() -> Result<(), String> {
-    println!("Upgrading Yori via official installer (veerupandey/yori)...");
-    let status = Command::new("sh")
-        .arg("-c")
-        .arg("YORI_UPGRADE_KAGEHA=1 curl -fsSL https://raw.githubusercontent.com/veerupandey/yori/main/install.sh | YORI_UPGRADE_KAGEHA=1 sh")
-        .status()
-        .map_err(|e| format!("Failed to launch installer: {e}"))?;
-    if !status.success() {
-        return Err("Installer exited with non-zero status".into());
+        return Err("`yori service` is supported on macOS and Linux.".into());
     }
     Ok(())
 }
 
-fn prompt(label: &str, default: &str) -> Result<String, String> {
-    if default.is_empty() {
-        print!("  {label}: ");
-    } else {
-        print!("  {label} [{default}]: ");
-    }
+fn run_checked(bin: &str, args: &[&str], label: &str) -> Result<(), String> {
+    let status = Command::new(bin).args(args).status().map_err(|e| format!("{label} failed: {e}"))?;
+    status.success().then_some(()).ok_or_else(|| format!("{label} returned non-zero status"))
+}
+
+pub fn run_upgrade() -> Result<(), String> {
+    println!("Upgrading Yori via official installer (veerupandey/yori)...");
+    run_checked(
+        "sh",
+        &["-c", "YORI_UPGRADE_KAGEHA=1 curl -fsSL https://raw.githubusercontent.com/veerupandey/yori/main/install.sh | YORI_UPGRADE_KAGEHA=1 sh"],
+        "Installer",
+    )
+}
+
+fn prompt_yes(label: &str, default: &str) -> Result<bool, String> {
+    let ans = prompt(label, default)?;
+    Ok(ans.eq_ignore_ascii_case("y") || ans.eq_ignore_ascii_case("yes"))
+}
+
+fn read_line_trimmed(prompt_text: &str) -> Result<String, String> {
+    print!("{prompt_text}");
     io::stdout().flush().map_err(|e| e.to_string())?;
     let mut buf = String::new();
     io::stdin().read_line(&mut buf).map_err(|e| e.to_string())?;
-    let trimmed = buf.trim();
-    if trimmed.is_empty() {
-        Ok(default.to_string())
-    } else {
-        Ok(trimmed.to_string())
-    }
+    Ok(buf.trim().to_string())
+}
+
+fn prompt(label: &str, default: &str) -> Result<String, String> {
+    let text = if default.is_empty() { format!("  {label}: ") } else { format!("  {label} [{default}]: ") };
+    let val = read_line_trimmed(&text)?;
+    Ok(if val.is_empty() { default.to_string() } else { val })
 }
 
 fn prompt_secret(label: &str) -> Result<String, String> {
-    print!("  {label}: ");
-    io::stdout().flush().map_err(|e| e.to_string())?;
     #[cfg(unix)]
     let echoed = {
         use std::io::IsTerminal;
-        if io::stdin().is_terminal() {
-            Command::new("stty")
-                .arg("-echo")
-                .status()
-                .is_ok_and(|s| s.success())
-        } else {
-            false
-        }
+        io::stdin().is_terminal() && Command::new("stty").arg("-echo").status().is_ok_and(|s| s.success())
     };
-    let mut buf = String::new();
-    let res = io::stdin().read_line(&mut buf).map_err(|e| e.to_string());
+    let res = read_line_trimmed(&format!("  {label}: "));
     #[cfg(unix)]
     if echoed {
         let _ = Command::new("stty").arg("echo").status();
         println!();
     }
-    res?;
-    Ok(buf.trim().to_string())
+    res
+}
+
+pub async fn run_usage(args: &[String]) -> Result<(), String> {
+    let cfg = config::Config::from_env();
+    let db = db::open(&cfg.db_path()).map_err(|e| e.to_string())?;
+    if args.iter().any(|a| a == "--sync") {
+        let tenant = {
+            let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
+            db::get_tenant(&conn, db::DEFAULT_TENANT).map_err(|e| e.to_string())?
+        }
+        .ok_or("Default tenant not found")?;
+        let n = crate::turn_runner::sync_usage_from_kageha(&db, &tenant, 50).await;
+        if !args.iter().any(|a| a == "--json") { eprintln!("Synced {n} task(s) from Kageha."); }
+    }
+    let report = {
+        let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
+        db::query_usage_report(&conn, db::DEFAULT_TENANT, "all", None, 25).map_err(|e| e.to_string())?
+    };
+    if args.iter().any(|a| a == "--json") {
+        println!("{}", serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?);
+        return Ok(());
+    }
+    let s = &report["summary"];
+    println!(
+        "Tasks: {} ({} ok, {} failed) | Calls: {} | In: {} (cached {}, {}) | Out: {} | Cost: {}",
+        s["task_count"], s["verified_count"], s["failed_count"], s["total_model_calls"],
+        s["total_input_tokens"], s["total_cached_tokens"],
+        s["cache_hit_rate_pct"].as_f64().map(|p| format!("{p:.1}%")).unwrap_or_else(|| "n/a".into()),
+        s["total_output_tokens"],
+        s["total_cost_usd"].as_f64().map(|c| match s["unpriced_task_count"].as_i64().unwrap_or(0) {
+            u if u > 0 => format!("${c:.4} (+{u} unpriced)"),
+            _ => format!("${c:.4}"),
+        }).unwrap_or_else(|| "unpriced".into()),
+    );
+    for t in report["tasks"].as_array().into_iter().flatten() {
+        let cache = t["cache_hit_pct"].as_f64().map(|p| format!("{p:5.1}%")).unwrap_or_else(|| "  n/a ".into());
+        let cost = t["cost_usd"].as_f64().map(|c| format!("${c:.4}")).unwrap_or_else(|| "unpriced".into());
+        println!(
+            "  [{:<11}] {:>2}c{} | in={:>8} ({cache}) | out={:>6} | {:>8} | {}",
+            t["result_status"].as_str().unwrap_or(""), t["model_calls"],
+            if t["usage_partial"] == true { "*" } else { " " },
+            t["input_tokens"], t["output_tokens"], cost, t["prompt_preview"].as_str().unwrap_or(""),
+        );
+    }
+    Ok(())
 }

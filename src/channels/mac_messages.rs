@@ -1,18 +1,14 @@
-use crate::channels::InboundMessage;
+use crate::channels::{
+    get_cursor, persist_poller_inbound, save_cursor, spawn_poller_inbound, InboundMessage,
+};
 use crate::config::Config;
-use crate::db::{now_ms, Db, DEFAULT_TENANT};
-use crate::router::{self, ChannelQueues};
+use crate::db::{now_ms, Db, IntakeOutcome, DEFAULT_TENANT};
+use crate::router::ChannelQueues;
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::process::Command;
-
-fn save_local_cursor(db: &Db, rowid: i64) -> bool {
-    db.lock()
-        .ok()
-        .is_some_and(|conn| crate::db::set_channel_cursor(&conn, DEFAULT_TENANT, "mac_imessage", "local", rowid).is_ok())
-}
 
 /// In-process macOS Messages.app watcher for single-owner local mode (`YORI_MAC_MESSAGES=1`).
 /// Zero second terminal and zero bridge token needed on the local Mac.
@@ -21,19 +17,13 @@ pub fn spawn_local_watcher(db: Db, cfg: Arc<Config>, queues: Arc<ChannelQueues>)
         return;
     }
     tokio::spawn(async move {
-        let Ok(home) = std::env::var("HOME") else {
-            return;
-        };
+        let Ok(home) = std::env::var("HOME") else { return };
         let chat_db_path = PathBuf::from(home).join("Library/Messages/chat.db");
-        let saved_rowid = db
-            .lock()
-            .ok()
-            .and_then(|conn| crate::db::get_channel_cursor(&conn, DEFAULT_TENANT, "mac_imessage", "local").ok().flatten());
-        let mut last_rowid = match saved_rowid {
-            Some(id) if id > 0 => id,
-            _ => match read_max_rowid(&chat_db_path) {
+        let mut last_rowid = match get_cursor(&db, "mac_imessage", "local").filter(|&id| id > 0) {
+            Some(id) => id,
+            None => match read_max_rowid(&chat_db_path) {
                 Ok(id) => {
-                    save_local_cursor(&db, id);
+                    save_cursor(&db, "mac_imessage", "local", id);
                     id
                 }
                 Err(e) => {
@@ -47,15 +37,15 @@ pub fn spawn_local_watcher(db: Db, cfg: Arc<Config>, queues: Arc<ChannelQueues>)
             if let Ok(rows) = read_new_messages(&chat_db_path, last_rowid) {
                 for row in rows {
                     let next_rowid = last_rowid.max(row.rowid);
-                    let skip = cfg.mac_allowed_handle.as_deref().is_some_and(|a| row.handle != a)
-                        || row.text.trim().is_empty();
-                    if skip {
-                        save_local_cursor(&db, next_rowid);
+                    if cfg.mac_allowed_handle.as_deref().is_some_and(|a| row.handle != a)
+                        || row.text.trim().is_empty()
+                    {
+                        save_cursor(&db, "mac_imessage", "local", next_rowid);
                         last_rowid = next_rowid;
                         continue;
                     }
                     let conv_kind = if row.is_group || row.handle.contains(";+;") { "group" } else { "private" };
-                    let msg = InboundMessage {
+                    let mut msg = InboundMessage {
                         tenant_id: DEFAULT_TENANT.into(),
                         channel_id: "mac_imessage".into(),
                         sender_id: Some(row.handle.clone()),
@@ -70,38 +60,16 @@ pub fn spawn_local_watcher(db: Db, cfg: Arc<Config>, queues: Arc<ChannelQueues>)
                     };
                     // Durably persist intake BEFORE advancing ROWID cursor; halt on error so
                     // contiguous updates are never skipped.
-                    let intake = match db.lock() {
-                        Ok(conn) => crate::db::record_inbound_request_with_meta(
-                            &conn,
-                            &msg.tenant_id,
-                            &msg.channel_id,
-                            &msg.provider_account,
-                            &msg.peer_id,
-                            msg.sender_id.as_deref().unwrap_or(""),
-                            &msg.conversation_kind,
-                            msg.external_msg_id.as_deref(),
-                            &msg.text,
-                            &msg.media,
-                            msg.reply_to_external_id.as_deref(),
-                            msg.received_at,
-                        ),
-                        Err(_) => break,
-                    };
-                    let Ok(outcome) = intake else {
+                    let Some(Ok(outcome)) = persist_poller_inbound(&db, &mut msg, false) else {
                         eprintln!("Mac Messages durable intake failed; halting cursor advance");
                         break;
                     };
-                    if !save_local_cursor(&db, next_rowid) {
+                    if !save_cursor(&db, "mac_imessage", "local", next_rowid) {
                         break;
                     }
                     last_rowid = next_rowid;
-                    if let crate::db::IntakeOutcome::Created(req_row) = outcome {
-                        let (db_c, cfg_c, q_c) = (db.clone(), cfg.clone(), queues.clone());
-                        tokio::spawn(async move {
-                            if let Err(e) = router::handle_durable_inbound(db_c, cfg_c, q_c, req_row, msg).await {
-                                eprintln!("Mac Messages inbound error: {e}");
-                            }
-                        });
+                    if let IntakeOutcome::Created(req_row) = outcome {
+                        spawn_poller_inbound(&db, &cfg, &queues, req_row, msg, "Mac Messages");
                     }
                 }
             }
@@ -110,15 +78,17 @@ pub fn spawn_local_watcher(db: Db, cfg: Arc<Config>, queues: Arc<ChannelQueues>)
     });
 }
 
-async fn run_osascript(script: &str, peer_id: &str, payload: &str, label: &str) -> Result<(), String> {
+async fn send_imessage_item(peer_id: &str, payload: &str, expr: &str, label: &str) -> Result<(), String> {
+    let script = format!(
+        "on run argv\n    tell application \"Messages\"\n        set targetService to 1st account whose service type = iMessage\n        send {expr} to (participant (item 1 of argv) of targetService)\n    end tell\nend run"
+    );
     let out = Command::new("osascript")
-        .args(["-e", script, "--", peer_id, payload])
+        .args(["-e", &script, "--", peer_id, payload])
         .output()
         .await
         .map_err(|e| format!("osascript {label} failed: {e}"))?;
     if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("Messages.app {label} failed: {stderr}"));
+        return Err(format!("Messages.app {label} failed: {}", String::from_utf8_lossy(&out.stderr)));
     }
     Ok(())
 }
@@ -129,22 +99,10 @@ pub async fn send_local_applescript(peer_id: &str, body: &str, media: &[Value]) 
         return Err("AppleScript Messages sending is only available on macOS".into());
     }
     if !body.trim().is_empty() {
-        let script = r#"on run argv
-            tell application "Messages"
-                set targetService to 1st account whose service type = iMessage
-                send (item 2 of argv) to (participant (item 1 of argv) of targetService)
-            end tell
-        end run"#;
-        run_osascript(script, peer_id, body, "send").await?;
+        send_imessage_item(peer_id, body, "(item 2 of argv)", "send").await?;
     }
     for path in media.iter().filter_map(|item| item["local_path"].as_str()) {
-        let script = r#"on run argv
-            tell application "Messages"
-                set targetService to 1st account whose service type = iMessage
-                send (POSIX file (item 2 of argv)) to (participant (item 1 of argv) of targetService)
-            end tell
-        end run"#;
-        run_osascript(script, peer_id, path, "media send").await?;
+        send_imessage_item(peer_id, path, "(POSIX file (item 2 of argv))", "media send").await?;
     }
     Ok(())
 }
@@ -175,64 +133,47 @@ pub async fn run_mac_bridge(
 
     loop {
         // 1. Poll Messages.app chat.db for new inbound messages
-        if let Ok(rows) = read_new_messages(&chat_db_path, last_rowid) {
-            for row in rows {
-                last_rowid = last_rowid.max(row.rowid);
-                if let Some(ref allowed) = allowed_handle {
-                    if row.handle != *allowed {
-                        continue;
-                    }
-                }
-                if row.text.trim().is_empty() {
-                    continue;
-                }
-                let payload = json!({
+        for row in read_new_messages(&chat_db_path, last_rowid).unwrap_or_default() {
+            last_rowid = last_rowid.max(row.rowid);
+            if allowed_handle.as_deref().is_some_and(|a| row.handle != a) || row.text.trim().is_empty() {
+                continue;
+            }
+            let _ = http
+                .post(format!("{hub}/api/hub/bridge/inbound"))
+                .bearer_auth(&bridge_token)
+                .json(&json!({
                     "peer_id": row.handle,
                     "text": row.text,
                     "external_msg_id": row.guid,
                     "reply_to_external_id": row.reply_guid,
                     "media": [],
-                });
-                let _ = http
-                    .post(format!("{hub}/api/hub/bridge/inbound"))
-                    .bearer_auth(&bridge_token)
-                    .json(&payload)
-                    .send()
-                    .await;
-            }
+                }))
+                .send()
+                .await;
         }
 
         // 2. Pull due outbound messages from Yori and send via AppleScript
-        if let Ok(resp) = http
-            .get(format!("{hub}/api/hub/bridge/outbox"))
-            .bearer_auth(&bridge_token)
-            .send()
-            .await
-        {
+        if let Ok(resp) = http.get(format!("{hub}/api/hub/bridge/outbox")).bearer_auth(&bridge_token).send().await {
             if resp.status().is_success() {
                 if let Ok(v) = resp.json::<Value>().await {
-                    if let Some(items) = v["items"].as_array() {
-                        for item in items {
-                            let id = item["id"].as_str().unwrap_or("");
-                            let peer = item["peer_id"].as_str().unwrap_or("");
-                            let body = item["body"].as_str().unwrap_or("");
-                            let media: Vec<Value> =
-                                item["media"].as_array().cloned().unwrap_or_default();
-                            if id.is_empty() || peer.is_empty() {
-                                continue;
-                            }
-                            let send_res = send_local_applescript(peer, body, &media).await;
-                            let ack = match send_res {
-                                Ok(()) => json!({ "id": id, "ok": true }),
-                                Err(err) => json!({ "id": id, "ok": false, "error": err }),
-                            };
-                            let _ = http
-                                .post(format!("{hub}/api/hub/bridge/ack"))
-                                .bearer_auth(&bridge_token)
-                                .json(&ack)
-                                .send()
-                                .await;
+                    for item in v["items"].as_array().into_iter().flatten() {
+                        let id = item["id"].as_str().unwrap_or("");
+                        let peer = item["peer_id"].as_str().unwrap_or("");
+                        if id.is_empty() || peer.is_empty() {
+                            continue;
                         }
+                        let body = item["body"].as_str().unwrap_or("");
+                        let media = item["media"].as_array().cloned().unwrap_or_default();
+                        let ack = match send_local_applescript(peer, body, &media).await {
+                            Ok(()) => json!({ "id": id, "ok": true }),
+                            Err(err) => json!({ "id": id, "ok": false, "error": err }),
+                        };
+                        let _ = http
+                            .post(format!("{hub}/api/hub/bridge/ack"))
+                            .bearer_auth(&bridge_token)
+                            .json(&ack)
+                            .send()
+                            .await;
                     }
                 }
             }

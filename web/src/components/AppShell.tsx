@@ -69,8 +69,7 @@ export function AppShell({
             </div>
           </div>
           <span className={`live-pill ${liveConnected ? "" : "offline"}`} title={liveConnected ? "Connected to live updates" : "Reconnecting…"}>
-            <span className="live-dot" />
-            {liveConnected ? "Live" : "Sync"}
+            <span className="live-dot" />{liveConnected ? "Live" : "Sync"}
           </span>
         </div>
 
@@ -93,13 +92,10 @@ export function AppShell({
             <Cpu size={14} style={{ color: "var(--accent)", flexShrink: 0 }} />
             <span className="rail-model-name">{activeModel || (readyModelCount === 0 ? "No model set" : "Auto model")}</span>
           </button>
-
           <div className="rail-footer-row">
             <div className="theme-toggle" role="group" aria-label="Color theme">
               {THEMES.map((t) => (
-                <button key={t.id} type="button" aria-label={t.label} title={t.label} className={theme === t.id ? "active" : ""} onClick={() => onThemeChange(t.id)}>
-                  {t.icon}
-                </button>
+                <button key={t.id} type="button" aria-label={t.label} title={t.label} className={theme === t.id ? "active" : ""} onClick={() => onThemeChange(t.id)}>{t.icon}</button>
               ))}
             </div>
             <button type="button" className="btn ghost sm" onClick={onSync} disabled={syncing} aria-label="Sync state">
@@ -141,9 +137,7 @@ export function AppShell({
         <nav className="mobile-nav" role="tablist" aria-label="Mobile navigation">
           {navItems.map((item) => (
             <button key={item.id} type="button" role="tab" aria-selected={space === item.id} className={space === item.id ? "active" : ""} onClick={() => onSelectSpace(item.id)}>
-              {item.icon}
-              <span>{item.shortLabel}</span>
-              {item.alert && <span className="mobile-nav-dot" />}
+              {item.icon}<span>{item.shortLabel}</span>{item.alert && <span className="mobile-nav-dot" />}
             </button>
           ))}
         </nav>

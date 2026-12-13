@@ -80,6 +80,12 @@ async fn main() {
                 std::process::exit(1);
             }
         }
+        "usage" | "cost" => {
+            if let Err(e) = cli::run_usage(args.get(2..).unwrap_or(&[])).await {
+                eprintln!("yori usage error: {e}");
+                std::process::exit(1);
+            }
+        }
         "doctor" => run_doctor().await,
         "backup" => {
             let cfg = Config::from_env();

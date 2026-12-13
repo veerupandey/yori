@@ -440,86 +440,39 @@ fn init(conn: &Connection) -> rusqlite::Result<()> {
              ON managed_gateway_tokens(tenant_id, revoked_at);",
     )?;
     // Idempotent migrations for existing databases.
-    let cols: Vec<String> = conn
-        .prepare("PRAGMA table_info(tenants)")?
-        .query_map([], |r| r.get::<_, String>(1))?
-        .flatten()
-        .collect();
-    if !cols.iter().any(|col| col == "public_url") {
-        conn.execute("ALTER TABLE tenants ADD COLUMN public_url TEXT", [])?;
-    }
-    if !cols.iter().any(|col| col == "autonomy") {
-        conn.execute(
-            "ALTER TABLE tenants ADD COLUMN autonomy TEXT NOT NULL DEFAULT 'full'",
-            [],
-        )?;
-    }
-    if !cols.iter().any(|col| col == "status") {
-        conn.execute(
-            "ALTER TABLE tenants ADD COLUMN status TEXT NOT NULL DEFAULT 'active'",
-            [],
-        )?;
-    }
-    if !cols.iter().any(|col| col == "assigned_email") {
-        conn.execute("ALTER TABLE tenants ADD COLUMN assigned_email TEXT", [])?;
-    }
+    ensure_columns(
+        conn,
+        "tenants",
+        &[
+            ("public_url", "TEXT"),
+            ("autonomy", "TEXT NOT NULL DEFAULT 'full'"),
+            ("status", "TEXT NOT NULL DEFAULT 'active'"),
+            ("assigned_email", "TEXT"),
+        ],
+    )?;
     conn.execute_batch(
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_tenants_assigned_email
          ON tenants(assigned_email) WHERE assigned_email IS NOT NULL;",
     )?;
 
-    let outbox_cols: Vec<String> = conn
-        .prepare("PRAGMA table_info(outbox)")?
-        .query_map([], |r| r.get::<_, String>(1))?
-        .flatten()
-        .collect();
-    let had_delivery_state = outbox_cols.iter().any(|c| c == "delivery_state");
-    for (name, def) in [
-        ("result_ref", "TEXT"),
-        ("part_index", "INTEGER NOT NULL DEFAULT 0"),
-        ("provider_request_key", "TEXT"),
-        ("provider_receipt", "TEXT"),
-        ("delivery_state", "TEXT NOT NULL DEFAULT 'queued'"),
-        ("sent_at", "INTEGER"),
-        ("confirmed_at", "INTEGER"),
-        ("source_due_at", "INTEGER"),
-        ("notification_created_at", "INTEGER"),
-        ("destination_link_id", "TEXT"),
-        ("provider_account", "TEXT NOT NULL DEFAULT ''"),
-    ] {
-        if !outbox_cols.iter().any(|c| c == name) {
-            conn.execute(&format!("ALTER TABLE outbox ADD COLUMN {name} {def}"), [])?;
-        }
-    }
-    let inbound_cols: Vec<String> = conn
-        .prepare("PRAGMA table_info(inbound_requests)")?
-        .query_map([], |r| r.get::<_, String>(1))?
-        .flatten()
-        .collect();
-    for (name, def) in [
-        ("sender_id", "TEXT NOT NULL DEFAULT ''"),
-        ("conversation_kind", "TEXT NOT NULL DEFAULT 'private'"),
-        ("origin_link_id", "TEXT"),
-    ] {
-        if !inbound_cols.iter().any(|c| c == name) {
-            conn.execute(
-                &format!("ALTER TABLE inbound_requests ADD COLUMN {name} {def}"),
-                [],
-            )?;
-        }
-    }
-    let vlink_cols: Vec<String> = conn
-        .prepare("PRAGMA table_info(verified_channel_links)")?
-        .query_map([], |r| r.get::<_, String>(1))?
-        .flatten()
-        .collect();
-    if !vlink_cols.iter().any(|c| c == "sender_id") {
-        conn.execute(
-            "ALTER TABLE verified_channel_links ADD COLUMN sender_id TEXT NOT NULL DEFAULT ''",
-            [],
-        )?;
-    }
-    if !had_delivery_state {
+    let outbox_cols = ensure_columns(
+        conn,
+        "outbox",
+        &[
+            ("result_ref", "TEXT"),
+            ("part_index", "INTEGER NOT NULL DEFAULT 0"),
+            ("provider_request_key", "TEXT"),
+            ("provider_receipt", "TEXT"),
+            ("delivery_state", "TEXT NOT NULL DEFAULT 'queued'"),
+            ("sent_at", "INTEGER"),
+            ("confirmed_at", "INTEGER"),
+            ("source_due_at", "INTEGER"),
+            ("notification_created_at", "INTEGER"),
+            ("destination_link_id", "TEXT"),
+            ("provider_account", "TEXT NOT NULL DEFAULT ''"),
+        ],
+    )?;
+    if !outbox_cols.iter().any(|c| c == "delivery_state") {
         conn.execute_batch(
             "UPDATE outbox SET delivery_state = CASE status
                 WHEN 'sent' THEN 'accepted'
@@ -531,23 +484,56 @@ fn init(conn: &Connection) -> rusqlite::Result<()> {
         )?;
     }
 
-    let sched_cols: Vec<String> = conn
-        .prepare("PRAGMA table_info(schedule_deliveries)")?
+    ensure_columns(
+        conn,
+        "inbound_requests",
+        &[
+            ("sender_id", "TEXT NOT NULL DEFAULT ''"),
+            ("conversation_kind", "TEXT NOT NULL DEFAULT 'private'"),
+            ("origin_link_id", "TEXT"),
+            ("usage_json", "TEXT"),
+        ],
+    )?;
+    ensure_columns(
+        conn,
+        "verified_channel_links",
+        &[("sender_id", "TEXT NOT NULL DEFAULT ''")],
+    )?;
+    ensure_columns(
+        conn,
+        "schedule_deliveries",
+        &[
+            ("outbox_id", "TEXT"),
+            ("delivery_state", "TEXT NOT NULL DEFAULT 'ingested'"),
+        ],
+    )?;
+    ensure_columns(conn, "threads", &[("last_context_tokens", "INTEGER")])?;
+    Ok(())
+}
+
+fn ensure_columns(
+    conn: &Connection,
+    table: &str,
+    defs: &[(&str, &str)],
+) -> rusqlite::Result<Vec<String>> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let cols: Vec<String> = stmt
         .query_map([], |r| r.get::<_, String>(1))?
         .flatten()
         .collect();
-    for (name, def) in [
-        ("outbox_id", "TEXT"),
-        ("delivery_state", "TEXT NOT NULL DEFAULT 'ingested'"),
-    ] {
-        if !sched_cols.iter().any(|c| c == name) {
-            conn.execute(
-                &format!("ALTER TABLE schedule_deliveries ADD COLUMN {name} {def}"),
-                [],
-            )?;
+    for &(name, def) in defs {
+        if !cols.iter().any(|c| c == name) {
+            conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {name} {def}"), [])?;
         }
     }
-    Ok(())
+    Ok(cols)
+}
+
+fn row_str_or(r: &rusqlite::Row<'_>, idx: usize, default: &str) -> String {
+    r.get::<_, Option<String>>(idx)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| default.into())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -611,6 +597,8 @@ pub struct ThreadRow {
     pub last_event_seq: i64,
     pub pending_rest: Option<String>,
     pub updated_at: i64,
+    #[serde(default)]
+    pub last_context_tokens: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -788,16 +776,7 @@ pub fn ensure_default_tenant(
     conn.execute(
         "INSERT INTO tenants(id, slug, kageha_url, kageha_token, timezone, quiet_start, quiet_end, created_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-        params![
-            DEFAULT_TENANT,
-            DEFAULT_TENANT,
-            kageha_url,
-            kageha_token,
-            timezone,
-            quiet_start as i64,
-            quiet_end as i64,
-            created_at
-        ],
+        params![DEFAULT_TENANT, DEFAULT_TENANT, kageha_url, kageha_token, timezone, quiet_start as i64, quiet_end as i64, created_at],
     )?;
     get_tenant(conn, DEFAULT_TENANT).map(|t| t.expect("inserted default tenant"))
 }
@@ -815,24 +794,16 @@ fn map_tenant(r: &rusqlite::Row<'_>) -> rusqlite::Result<Tenant> {
         quiet_end: r.get::<_, i64>(6)? as u8,
         digest_hour: r.get::<_, Option<i64>>(7)?.map(|h| h as u8),
         public_url: r.get(8)?,
-        autonomy: r
-            .get::<_, Option<String>>(9)?
-            .unwrap_or_else(|| "full".into()),
+        autonomy: row_str_or(r, 9, "full"),
         created_at: r.get(10)?,
-        status: r
-            .get::<_, Option<String>>(11)?
-            .unwrap_or_else(|| "active".into()),
+        status: row_str_or(r, 11, "active"),
         assigned_email: r.get(12).ok().flatten(),
     })
 }
 
 pub fn get_tenant(conn: &Connection, id: &str) -> rusqlite::Result<Option<Tenant>> {
-    conn.query_row(
-        &format!("SELECT {TENANT_COLS} FROM tenants WHERE id=?1"),
-        [id],
-        map_tenant,
-    )
-    .optional()
+    conn.query_row(&format!("SELECT {TENANT_COLS} FROM tenants WHERE id=?1"), [id], map_tenant)
+        .optional()
 }
 
 pub fn get_tenant_by_email(conn: &Connection, email: &str) -> rusqlite::Result<Option<Tenant>> {
@@ -846,9 +817,7 @@ pub fn get_tenant_by_email(conn: &Connection, email: &str) -> rusqlite::Result<O
 }
 
 pub fn list_tenants(conn: &Connection) -> rusqlite::Result<Vec<Tenant>> {
-    let mut stmt = conn.prepare(&format!(
-        "SELECT {TENANT_COLS} FROM tenants ORDER BY created_at ASC"
-    ))?;
+    let mut stmt = conn.prepare(&format!("SELECT {TENANT_COLS} FROM tenants ORDER BY created_at ASC"))?;
     let rows = stmt.query_map([], map_tenant)?.collect();
     rows
 }
@@ -908,22 +877,12 @@ pub fn get_provisioning_op(conn: &Connection, op_id: &str) -> rusqlite::Result<O
                 worker_data_dir, assigned_email, attempts, last_error, created_at, updated_at
          FROM tenant_provisioning_ops WHERE id=?1",
         [op_id],
-        |r| {
-            Ok(ProvisioningOpRow {
-                id: r.get(0)?,
-                tenant_id: r.get(1)?,
-                invite_code_hash: r.get(2)?,
-                redeemer_id: r.get(3)?,
-                state: r.get(4)?,
-                runtime_version: r.get(5)?,
-                worker_data_dir: r.get(6)?,
-                assigned_email: r.get(7)?,
-                attempts: r.get(8)?,
-                last_error: r.get(9)?,
-                created_at: r.get(10)?,
-                updated_at: r.get(11)?,
-            })
-        },
+        |r| Ok(ProvisioningOpRow {
+            id: r.get(0)?, tenant_id: r.get(1)?, invite_code_hash: r.get(2)?, redeemer_id: r.get(3)?,
+            state: r.get(4)?, runtime_version: r.get(5)?, worker_data_dir: r.get(6)?,
+            assigned_email: r.get(7)?, attempts: r.get(8)?, last_error: r.get(9)?,
+            created_at: r.get(10)?, updated_at: r.get(11)?,
+        }),
     )
     .optional()
 }
@@ -985,6 +944,39 @@ pub fn upsert_channel_config(
     Ok(())
 }
 
+fn opt_trimmed_str(v: &Value, key: &str) -> Option<String> {
+    v[key].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
+}
+
+fn set_opt_str(dst: &mut Option<String>, v: &Value, key: &str) {
+    if let Some(s) = opt_trimmed_str(v, key) { *dst = Some(s); }
+}
+
+fn opt_trimmed_url(v: &Value, key: &str) -> Option<String> {
+    opt_trimmed_str(v, key).map(|s| s.trim_end_matches('/').to_string())
+}
+
+fn opt_str_array(v: &Value, key: &str) -> Option<Vec<String>> {
+    v[key].as_array().map(|arr| {
+        arr.iter()
+            .filter_map(|x| x.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))
+            .collect()
+    })
+}
+
+fn parse_pending_senders(v: &Value) -> Vec<PendingSender> {
+    v["pending_senders"]
+        .as_array()
+        .map(|arr| arr.iter().filter_map(|x| serde_json::from_value(x.clone()).ok()).collect())
+        .unwrap_or_default()
+}
+
+fn load_channel_config_obj(conn: &Connection, tenant_id: &str, channel_id: &str) -> rusqlite::Result<Value> {
+    Ok(get_channel_config(conn, tenant_id, channel_id)?
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({})))
+}
+
 pub fn resolve_linq_config(
     conn: &Connection,
     tenant_id: &str,
@@ -993,44 +985,12 @@ pub fn resolve_linq_config(
     let mut cfg = fallback.clone();
     let mut pending = Vec::new();
     if let Ok(Some(saved)) = get_channel_config(conn, tenant_id, "linq") {
-        if let Some(base) = saved["api_base"]
-            .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            cfg.api_base = base.trim_end_matches('/').to_string();
-        }
-        if let Some(tok) = saved["api_token"]
-            .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            cfg.api_token = Some(tok.to_string());
-        }
-        if let Some(sec) = saved["webhook_secret"]
-            .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            cfg.webhook_secret = Some(sec.to_string());
-        }
-        if let Some(from) = saved["from_number"].as_str() {
-            let trimmed = from.trim();
-            cfg.from_number = (!trimmed.is_empty()).then(|| trimmed.to_string());
-        }
-        if let Some(arr) = saved["allowed_senders"].as_array() {
-            cfg.allowed_senders = arr
-                .iter()
-                .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
-                .map(str::to_string)
-                .collect();
-        }
-        if let Some(arr) = saved["pending_senders"].as_array() {
-            pending = arr
-                .iter()
-                .filter_map(|v| serde_json::from_value::<PendingSender>(v.clone()).ok())
-                .collect();
-        }
+        if let Some(v) = opt_trimmed_url(&saved, "api_base") { cfg.api_base = v; }
+        set_opt_str(&mut cfg.api_token, &saved, "api_token");
+        set_opt_str(&mut cfg.webhook_secret, &saved, "webhook_secret");
+        if saved["from_number"].is_string() { cfg.from_number = opt_trimmed_str(&saved, "from_number"); }
+        if let Some(v) = opt_str_array(&saved, "allowed_senders") { cfg.allowed_senders = v; }
+        pending = parse_pending_senders(&saved);
     }
     (cfg, pending)
 }
@@ -1043,29 +1003,11 @@ pub fn resolve_telegram_config(
     let mut cfg = fallback.clone();
     let mut bot_username = None;
     if let Ok(Some(saved)) = get_channel_config(conn, tenant_id, "telegram") {
-        if let Some(tok) = saved["bot_token"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
-            cfg.bot_token = Some(tok.to_string());
-        }
-        if let Some(sec) = saved["webhook_secret"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
-            cfg.webhook_secret = Some(sec.to_string());
-        }
-        if let Some(arr) = saved["allowed_chat_ids"].as_array() {
-            cfg.allowed_chat_ids = arr
-                .iter()
-                .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
-                .map(str::to_string)
-                .collect();
-        }
-        if let Some(poll) = saved["poll"].as_bool() {
-            cfg.poll = poll;
-        } else if cfg.bot_token.is_some() {
-            cfg.poll = true;
-        }
-        bot_username = saved["bot_username"]
-            .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
+        set_opt_str(&mut cfg.bot_token, &saved, "bot_token");
+        set_opt_str(&mut cfg.webhook_secret, &saved, "webhook_secret");
+        if let Some(v) = opt_str_array(&saved, "allowed_chat_ids") { cfg.allowed_chat_ids = v; }
+        cfg.poll = saved["poll"].as_bool().unwrap_or(cfg.poll || cfg.bot_token.is_some());
+        bot_username = opt_trimmed_str(&saved, "bot_username");
     }
     (cfg, bot_username)
 }
@@ -1078,18 +1020,10 @@ pub fn resolve_whatsapp_qr_config(
     let mut cfg = fallback.clone();
     let mut allow_self = true;
     if let Ok(Some(saved)) = get_channel_config(conn, tenant_id, "whatsapp_qr") {
-        if let Some(enabled) = saved["enabled"].as_bool() {
-            cfg.enabled = enabled;
-        }
-        if let Some(url) = saved["sidecar_url"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
-            cfg.sidecar_url = url.trim_end_matches('/').to_string();
-        }
-        if let Some(sec) = saved["shared_secret"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
-            cfg.shared_secret = Some(sec.to_string());
-        }
-        if let Some(v) = saved["allow_self"].as_bool() {
-            allow_self = v;
-        }
+        if let Some(v) = saved["enabled"].as_bool() { cfg.enabled = v; }
+        if let Some(v) = opt_trimmed_url(&saved, "sidecar_url") { cfg.sidecar_url = v; }
+        set_opt_str(&mut cfg.shared_secret, &saved, "shared_secret");
+        if let Some(v) = saved["allow_self"].as_bool() { allow_self = v; }
     }
     (cfg, allow_self)
 }
@@ -1101,24 +1035,12 @@ pub fn resolve_email_config(
     let mut cfg = crate::channels::email::EmailConfig::default();
     if let Ok(Some(saved)) = get_channel_config(conn, tenant_id, "email") {
         cfg.enabled = saved["enabled"].as_bool().unwrap_or(false);
-        if let Some(p) = saved["provider"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
-            cfg.provider = p.to_ascii_lowercase();
-        }
-        if let Some(addr) = saved["agent_email"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
-            cfg.agent_email = addr.to_ascii_lowercase();
-        }
-        if let Some(k) = saved["api_key"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
-            cfg.api_key = Some(k.to_string());
-        }
-        if let Some(inbox) = saved["inbox_id"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
-            cfg.inbox_id = Some(inbox.to_string());
-        }
-        if let Some(sec) = saved["webhook_secret"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
-            cfg.webhook_secret = Some(sec.to_string());
-        }
-        if let Some(base) = saved["api_base"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
-            cfg.api_base = Some(base.trim_end_matches('/').to_string());
-        }
+        if let Some(v) = opt_trimmed_str(&saved, "provider") { cfg.provider = v.to_ascii_lowercase(); }
+        if let Some(v) = opt_trimmed_str(&saved, "agent_email") { cfg.agent_email = v.to_ascii_lowercase(); }
+        set_opt_str(&mut cfg.api_key, &saved, "api_key");
+        set_opt_str(&mut cfg.inbox_id, &saved, "inbox_id");
+        set_opt_str(&mut cfg.webhook_secret, &saved, "webhook_secret");
+        if let Some(v) = opt_trimmed_url(&saved, "api_base") { cfg.api_base = Some(v); }
         cfg.poll = saved["poll"].as_bool().unwrap_or(cfg.provider == "agentmail");
     }
     cfg
@@ -1131,17 +1053,8 @@ pub fn record_pending_linq_sender(
     chat_id: Option<&str>,
     preview: &str,
 ) -> rusqlite::Result<()> {
-    let mut saved = get_channel_config(conn, tenant_id, "linq")?
-        .filter(|v| v.is_object())
-        .unwrap_or_else(|| json!({}));
-    let mut list: Vec<PendingSender> = saved["pending_senders"]
-        .as_array()
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| serde_json::from_value::<PendingSender>(v.clone()).ok())
-                .collect()
-        })
-        .unwrap_or_default();
+    let mut saved = load_channel_config_obj(conn, tenant_id, "linq")?;
+    let mut list = parse_pending_senders(&saved);
     let key = sender.trim().to_ascii_lowercase();
     list.retain(|p| p.sender.trim().to_ascii_lowercase() != key);
     list.insert(
@@ -1166,19 +1079,12 @@ pub fn resolve_pending_linq_sender(
     approve: bool,
 ) -> rusqlite::Result<Vec<String>> {
     let (resolved, mut pending) = resolve_linq_config(conn, tenant_id, fallback);
-    let mut saved = get_channel_config(conn, tenant_id, "linq")?
-        .filter(|v| v.is_object())
-        .unwrap_or_else(|| json!({}));
-    let target = sender.trim().to_ascii_lowercase();
-    pending.retain(|p| p.sender.trim().to_ascii_lowercase() != target);
+    let mut saved = load_channel_config_obj(conn, tenant_id, "linq")?;
+    let trimmed = sender.trim();
+    pending.retain(|p| !p.sender.trim().eq_ignore_ascii_case(trimmed));
     let mut allowed = resolved.allowed_senders;
-    if approve
-        && !sender.trim().is_empty()
-        && !allowed
-            .iter()
-            .any(|a| a.trim().eq_ignore_ascii_case(sender.trim()))
-    {
-        allowed.push(sender.trim().to_string());
+    if approve && !trimmed.is_empty() && !allowed.iter().any(|a| a.trim().eq_ignore_ascii_case(trimmed)) {
+        allowed.push(trimmed.to_string());
     }
     saved["allowed_senders"] = json!(allowed);
     saved["pending_senders"] = json!(pending);
@@ -1186,21 +1092,18 @@ pub fn resolve_pending_linq_sender(
     Ok(allowed)
 }
 
+const THREAD_COLS: &str = "id, tenant_id, channel_id, peer_id, kageha_session_id, title, state, waiting_for, last_turn_id, last_event_seq, pending_rest, updated_at, last_context_tokens";
+
 pub fn list_threads_for_tenant(
     conn: &Connection,
     tenant_id: &str,
     limit: usize,
 ) -> rusqlite::Result<Vec<ThreadRow>> {
-    let mut stmt = conn.prepare(
-        "SELECT id, tenant_id, channel_id, peer_id, kageha_session_id, title, state, waiting_for,
-                last_turn_id, last_event_seq, pending_rest, updated_at
-         FROM threads
-         WHERE tenant_id=?1 AND peer_id != 'system'
-         ORDER BY updated_at DESC
-         LIMIT ?2",
-    )?;
-    let rows = stmt.query_map(params![tenant_id, limit as i64], map_thread)?;
-    rows.collect()
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {THREAD_COLS} FROM threads WHERE tenant_id=?1 AND peer_id != 'system' ORDER BY updated_at DESC LIMIT ?2"
+    ))?;
+    let rows = stmt.query_map(params![tenant_id, limit as i64], map_thread)?.collect();
+    rows
 }
 
 pub fn ensure_desk_system_thread(conn: &Connection, tenant_id: &str) -> rusqlite::Result<String> {
@@ -1214,14 +1117,8 @@ pub fn ensure_desk_system_thread(conn: &Connection, tenant_id: &str) -> rusqlite
 }
 
 pub fn get_thread(conn: &Connection, thread_id: &str) -> rusqlite::Result<Option<ThreadRow>> {
-    conn.query_row(
-        "SELECT id, tenant_id, channel_id, peer_id, kageha_session_id, title, state, waiting_for,
-                last_turn_id, last_event_seq, pending_rest, updated_at
-         FROM threads WHERE id=?1",
-        [thread_id],
-        map_thread,
-    )
-    .optional()
+    conn.query_row(&format!("SELECT {THREAD_COLS} FROM threads WHERE id=?1"), [thread_id], map_thread)
+        .optional()
 }
 
 pub fn is_otp_like(text: &str) -> bool {
@@ -1317,18 +1214,7 @@ pub fn record_message(
     conn.execute(
         "INSERT INTO messages(id, tenant_id, thread_id, channel_id, external_msg_id, direction, body, media_json, reply_to_external_id, created_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-        params![
-            id,
-            tenant_id,
-            thread_id,
-            channel_id,
-            external_msg_id,
-            direction,
-            stored_body,
-            media_json,
-            reply_to_external_id,
-            now_ms()
-        ],
+        params![id, tenant_id, thread_id, channel_id, external_msg_id, direction, stored_body, media_json, reply_to_external_id, now_ms()],
     )?;
     Ok(id)
 }
@@ -1347,6 +1233,7 @@ fn map_thread(r: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadRow> {
         last_event_seq: r.get(9)?,
         pending_rest: r.get(10)?,
         updated_at: r.get(11)?,
+        last_context_tokens: r.get(12).ok().flatten(),
     })
 }
 
@@ -1372,15 +1259,13 @@ pub fn map_outbox(r: &rusqlite::Row<'_>) -> rusqlite::Result<OutboxRow> {
         part_index: r.get(15).unwrap_or(0),
         provider_request_key: r.get(16).ok().flatten(),
         provider_receipt: r.get(17).ok().flatten(),
-        delivery_state: r
-            .get::<_, String>(18)
-            .unwrap_or_else(|_| "queued".into()),
+        delivery_state: row_str_or(r, 18, "queued"),
         sent_at: r.get(19).ok().flatten(),
         confirmed_at: r.get(20).ok().flatten(),
         source_due_at: r.get(21).ok().flatten(),
         notification_created_at: r.get(22).ok().flatten(),
         destination_link_id: r.get(23).ok().flatten(),
-        provider_account: r.get::<_, String>(24).unwrap_or_default(),
+        provider_account: row_str_or(r, 24, ""),
     })
 }
 
@@ -1418,10 +1303,8 @@ fn map_inbound_request(r: &rusqlite::Row<'_>) -> rusqlite::Result<InboundRequest
         received_at: r.get(27)?,
         created_at: r.get(28)?,
         updated_at: r.get(29)?,
-        sender_id: r.get::<_, String>(30).unwrap_or_default(),
-        conversation_kind: r
-            .get::<_, String>(31)
-            .unwrap_or_else(|_| "private".into()),
+        sender_id: row_str_or(r, 30, ""),
+        conversation_kind: row_str_or(r, 31, "private"),
         origin_link_id: r.get(32).ok().flatten(),
     })
 }
@@ -1447,19 +1330,28 @@ pub fn record_inbound_request(
     received_at: i64,
 ) -> rusqlite::Result<IntakeOutcome> {
     record_inbound_request_with_meta(
-        conn,
-        tenant_id,
-        channel_id,
-        provider_account,
-        peer_id,
-        "",
-        "private",
-        provider_event_id,
-        raw_text,
-        media,
-        reply_to_external_id,
-        received_at,
+        conn, tenant_id, channel_id, provider_account, peer_id, "", "private",
+        provider_event_id, raw_text, media, reply_to_external_id, received_at,
     )
+}
+
+fn find_inbound_by_event(
+    conn: &Connection,
+    tenant_id: &str,
+    channel_id: &str,
+    provider_account: &str,
+    peer_id: &str,
+    provider_event_id: &str,
+) -> rusqlite::Result<Option<InboundRequestRow>> {
+    conn.query_row(
+        &format!(
+            "SELECT {INBOUND_REQUEST_COLS} FROM inbound_requests
+             WHERE tenant_id=?1 AND channel_id=?2 AND provider_account=?3 AND peer_id=?4 AND provider_event_id=?5"
+        ),
+        params![tenant_id, channel_id, provider_account, peer_id, provider_event_id],
+        map_inbound_request,
+    )
+    .optional()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1477,26 +1369,10 @@ pub fn record_inbound_request_with_meta(
     reply_to_external_id: Option<&str>,
     received_at: i64,
 ) -> rusqlite::Result<IntakeOutcome> {
-    let clean_event = provider_event_id
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let conv_kind = if conversation_kind.trim().is_empty() {
-        "private"
-    } else {
-        conversation_kind.trim()
-    };
+    let clean_event = provider_event_id.map(str::trim).filter(|s| !s.is_empty());
+    let conv_kind = if conversation_kind.trim().is_empty() { "private" } else { conversation_kind.trim() };
     if let Some(ev_id) = clean_event {
-        let existing = conn
-            .query_row(
-                &format!(
-                    "SELECT {INBOUND_REQUEST_COLS} FROM inbound_requests
-                     WHERE tenant_id=?1 AND channel_id=?2 AND provider_account=?3 AND peer_id=?4 AND provider_event_id=?5"
-                ),
-                params![tenant_id, channel_id, provider_account, peer_id, ev_id],
-                map_inbound_request,
-            )
-            .optional()?;
-        if let Some(row) = existing {
+        if let Some(row) = find_inbound_by_event(conn, tenant_id, channel_id, provider_account, peer_id, ev_id)? {
             return Ok(IntakeOutcome::Duplicate(row));
         }
     }
@@ -1513,38 +1389,11 @@ pub fn record_inbound_request_with_meta(
             admission_state, next_check_at, received_at, created_at, updated_at,
             sender_id, conversation_kind
          ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'received', ?11, ?12, ?13, ?14, ?15, ?16)",
-        params![
-            id,
-            tenant_id,
-            channel_id,
-            provider_account,
-            peer_id,
-            clean_event,
-            client_request_id,
-            stored_text,
-            media_json,
-            reply_to_external_id,
-            now,
-            received_at,
-            now,
-            now,
-            sender_id,
-            conv_kind,
-        ],
+        params![id, tenant_id, channel_id, provider_account, peer_id, clean_event, client_request_id, stored_text, media_json, reply_to_external_id, now, received_at, now, now, sender_id, conv_kind],
     )?;
     if inserted == 0 {
         if let Some(ev_id) = clean_event {
-            if let Some(row) = conn
-                .query_row(
-                    &format!(
-                        "SELECT {INBOUND_REQUEST_COLS} FROM inbound_requests
-                         WHERE tenant_id=?1 AND channel_id=?2 AND provider_account=?3 AND peer_id=?4 AND provider_event_id=?5"
-                    ),
-                    params![tenant_id, channel_id, provider_account, peer_id, ev_id],
-                    map_inbound_request,
-                )
-                .optional()?
-            {
+            if let Some(row) = find_inbound_by_event(conn, tenant_id, channel_id, provider_account, peer_id, ev_id)? {
                 return Ok(IntakeOutcome::Duplicate(row));
             }
         }
@@ -1700,20 +1549,7 @@ pub fn upsert_pending_decision(
             status='pending',
             expires_at=COALESCE(excluded.expires_at, pending_decisions.expires_at),
             updated_at=excluded.updated_at",
-        params![
-            id,
-            tenant_id,
-            request_id,
-            thread_id,
-            kageha_session_id,
-            turn_id,
-            kind,
-            decision_id,
-            detail,
-            expires_at,
-            now,
-            now
-        ],
+        params![id, tenant_id, request_id, thread_id, kageha_session_id, turn_id, kind, decision_id, detail, expires_at, now, now],
     )?;
     Ok(id)
 }
@@ -1726,6 +1562,26 @@ pub fn list_pending_decisions(
     list_pending_decisions_for_peer(conn, tenant_id, "desk", "owner", kind_filter)
 }
 
+const PENDING_DECISION_COLS: &str = "pd.id, pd.tenant_id, pd.request_id, pd.thread_id, pd.kageha_session_id, pd.turn_id, pd.kind, pd.decision_id, pd.detail, pd.status, pd.expires_at, pd.created_at, pd.updated_at";
+
+fn map_pending_decision(r: &rusqlite::Row<'_>) -> rusqlite::Result<PendingDecisionRow> {
+    Ok(PendingDecisionRow {
+        id: r.get(0)?,
+        tenant_id: r.get(1)?,
+        request_id: r.get(2)?,
+        thread_id: r.get(3)?,
+        kageha_session_id: r.get(4)?,
+        turn_id: r.get(5)?,
+        kind: r.get(6)?,
+        decision_id: r.get(7)?,
+        detail: r.get(8)?,
+        status: r.get(9)?,
+        expires_at: r.get(10)?,
+        created_at: r.get(11)?,
+        updated_at: r.get(12)?,
+    })
+}
+
 /// Lists pending decisions visible to the requesting sender.
 /// Authenticated Owner Desk sessions see all tenant decisions; external channels are strictly
 /// scoped to their own `(channel_id, peer_id)` threads until verified cross-channel owner links exist.
@@ -1736,47 +1592,26 @@ pub fn list_pending_decisions_for_peer(
     peer_id: &str,
     kind_filter: Option<&str>,
 ) -> rusqlite::Result<Vec<PendingDecisionRow>> {
-    let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<PendingDecisionRow> {
-        Ok(PendingDecisionRow {
-            id: r.get(0)?,
-            tenant_id: r.get(1)?,
-            request_id: r.get(2)?,
-            thread_id: r.get(3)?,
-            kageha_session_id: r.get(4)?,
-            turn_id: r.get(5)?,
-            kind: r.get(6)?,
-            decision_id: r.get(7)?,
-            detail: r.get(8)?,
-            status: r.get(9)?,
-            expires_at: r.get(10)?,
-            created_at: r.get(11)?,
-            updated_at: r.get(12)?,
-        })
-    };
     if channel_id == "desk" {
-        let mut stmt = conn.prepare(
-            "SELECT id, tenant_id, request_id, thread_id, kageha_session_id, turn_id,
-                    kind, decision_id, detail, status, expires_at, created_at, updated_at
-             FROM pending_decisions
-             WHERE tenant_id=?1 AND status='pending' AND (?2 IS NULL OR kind=?2)
-             ORDER BY updated_at DESC",
-        )?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {PENDING_DECISION_COLS} FROM pending_decisions pd
+             WHERE pd.tenant_id=?1 AND pd.status='pending' AND (?2 IS NULL OR pd.kind=?2)
+             ORDER BY pd.updated_at DESC"
+        ))?;
         return stmt
-            .query_map(params![tenant_id, kind_filter], map_row)?
+            .query_map(params![tenant_id, kind_filter], map_pending_decision)?
             .collect();
     }
 
-    let mut stmt = conn.prepare(
-        "SELECT pd.id, pd.tenant_id, pd.request_id, pd.thread_id, pd.kageha_session_id, pd.turn_id,
-                pd.kind, pd.decision_id, pd.detail, pd.status, pd.expires_at, pd.created_at, pd.updated_at
-         FROM pending_decisions pd
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {PENDING_DECISION_COLS} FROM pending_decisions pd
          JOIN threads t ON t.id = pd.thread_id
          WHERE pd.tenant_id=?1 AND pd.status='pending' AND t.channel_id=?2 AND t.peer_id=?3
            AND (?4 IS NULL OR pd.kind=?4)
-         ORDER BY pd.updated_at DESC",
-    )?;
+         ORDER BY pd.updated_at DESC"
+    ))?;
     let rows = stmt
-        .query_map(params![tenant_id, channel_id, peer_id, kind_filter], map_row)?
+        .query_map(params![tenant_id, channel_id, peer_id, kind_filter], map_pending_decision)?
         .collect();
     rows
 }
@@ -1817,7 +1652,7 @@ fn map_verified_link(r: &rusqlite::Row<'_>) -> rusqlite::Result<VerifiedChannelL
         revoked_at: r.get(9)?,
         expires_at: r.get(10)?,
         updated_at: r.get(11)?,
-        sender_id: r.get::<_, String>(12).unwrap_or_default(),
+        sender_id: row_str_or(r, 12, ""),
     })
 }
 
@@ -1828,11 +1663,10 @@ pub fn list_verified_links(
     tenant_id: &str,
 ) -> rusqlite::Result<Vec<VerifiedChannelLink>> {
     let mut stmt = conn.prepare(&format!(
-        "SELECT {VERIFIED_LINK_COLS} FROM verified_channel_links
-         WHERE tenant_id=?1 ORDER BY updated_at DESC"
+        "SELECT {VERIFIED_LINK_COLS} FROM verified_channel_links WHERE tenant_id=?1 ORDER BY updated_at DESC"
     ))?;
-    let rows = stmt.query_map([tenant_id], map_verified_link)?;
-    rows.collect()
+    let rows = stmt.query_map([tenant_id], map_verified_link)?.collect();
+    rows
 }
 
 pub fn find_active_verified_link(
@@ -1927,16 +1761,7 @@ pub fn set_preferred_link(
     link_id: Option<&str>,
 ) -> rusqlite::Result<()> {
     if let Some(lid) = link_id {
-        let valid: bool = conn.query_row(
-            "SELECT EXISTS(
-                SELECT 1 FROM verified_channel_links
-                WHERE id=?1 AND tenant_id=?2 AND status='active'
-                  AND (expires_at IS NULL OR expires_at > ?3)
-             )",
-            params![lid, tenant_id, now_ms()],
-            |r| r.get(0),
-        )?;
-        if !valid {
+        if !is_verified_link_active_by_id(conn, tenant_id, lid, now_ms())? {
             return Err(rusqlite::Error::QueryReturnedNoRows);
         }
     }
@@ -1963,4 +1788,246 @@ pub fn get_verified_link_by_id(
         map_verified_link,
     )
     .optional()
+}
+
+pub fn record_inbound_usage(
+    conn: &Connection,
+    request_id: &str,
+    thread_id: Option<&str>,
+    budget: &Value,
+    models: &[String],
+) -> rusqlite::Result<()> {
+    let mut stored = budget.clone();
+    if !models.is_empty() {
+        stored["model_used"] = json!(models.join(", "));
+    }
+    conn.execute(
+        "UPDATE inbound_requests SET usage_json=?1 WHERE id=?2",
+        params![stored.to_string(), request_id],
+    )?;
+    let ctx_tokens = budget["last_call_input_tokens"].as_i64().or_else(|| {
+        (budget["used_model_calls"].as_i64() == Some(1))
+            .then(|| budget["reported_input_tokens"].as_i64())
+            .flatten()
+    });
+    if let (Some(tid), Some(ctx)) = (thread_id, ctx_tokens) {
+        // Guard against historical backfills overwriting a thread's newer context estimate.
+        conn.execute(
+            "UPDATE threads
+             SET last_context_tokens=?1
+             WHERE id=?2
+               AND NOT EXISTS (
+                   SELECT 1 FROM inbound_requests newer
+                   WHERE newer.thread_id=?2
+                     AND newer.id != ?3
+                     AND newer.turn_id IS NOT NULL AND newer.turn_id != ''
+                     AND newer.usage_json IS NOT NULL AND newer.usage_json != ''
+                     AND newer.created_at > COALESCE(
+                         (SELECT created_at FROM inbound_requests WHERE id=?3),
+                         0
+                     )
+               )",
+            params![ctx, tid, request_id],
+        )?;
+    }
+    Ok(())
+}
+
+pub fn query_usage_report(
+    conn: &Connection,
+    tenant_id: &str,
+    window: &str,
+    since_ms: Option<i64>,
+    limit: usize,
+) -> rusqlite::Result<Value> {
+    let mut stmt = conn.prepare(
+        "SELECT id, thread_id, channel_id, raw_text, COALESCE(result_status, admission_state), usage_json, created_at
+         FROM inbound_requests
+         WHERE tenant_id=?1 AND turn_id IS NOT NULL AND turn_id != '' AND (?2 IS NULL OR created_at >= ?2)
+         ORDER BY created_at DESC",
+    )?;
+    let (mut task_count, mut verified, mut failed, mut calls) = (0i64, 0i64, 0i64, 0i64);
+    let (mut inp, mut cached, mut out, mut cache_inp, mut cache_hit_sum) = (0i64, 0i64, 0i64, 0i64, 0i64);
+    let (mut priced, mut unpriced, mut partial, mut reported) = (0i64, 0i64, 0i64, 0i64);
+    let (mut wasted_in, mut wasted_out, mut uncached_in, mut cost_sum) = (0i64, 0i64, 0i64, 0.0f64);
+    let mut tasks = Vec::new();
+
+    for row in stmt.query_map(params![tenant_id, since_ms], |r| {
+        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
+    })? {
+        let (id, thread_id, channel_id, raw_text, status, u_raw, created_at): (
+            String, Option<String>, String, String, String, Option<String>, i64,
+        ) = row?;
+        let u: Value = u_raw.as_deref().and_then(|s| serde_json::from_str(s).ok()).unwrap_or(Value::Null);
+        let c = u["used_model_calls"].as_i64().unwrap_or(0);
+        let ti = u["reported_input_tokens"].as_i64().unwrap_or(0);
+        let tc = u["cached_tokens"].as_i64().unwrap_or(0);
+        let to = u["reported_output_tokens"].as_i64().unwrap_or(0);
+        let ic = u["input_usage_calls"].as_i64().unwrap_or(0);
+        let oc = u["output_usage_calls"].as_i64().unwrap_or(0);
+        let cc = u["cache_usage_calls"].as_i64().unwrap_or(0);
+        let cost = u["cost_usd"].as_f64().filter(|v| v.is_finite() && *v >= 0.0);
+        let is_partial = c > 0 && (ic < c || oc < c);
+        let is_failed = matches!(status.as_str(), "failed" | "interrupted" | "cancelled" | "error");
+        let cache_pct = (ti > 0 && cc > 0).then(|| ((tc as f64 / ti as f64) * 100.0).clamp(0.0, 100.0));
+
+        let reported_fresh = u["reported_fresh_input_tokens"].as_i64().unwrap_or(0);
+        let fresh_in = ti.saturating_sub(tc).max(reported_fresh).max(0);
+
+        task_count += 1;
+        if status == "verified" { verified += 1; } else if is_failed { failed += 1; wasted_in += ti; wasted_out += to; }
+        calls += c; inp += ti; cached += tc; out += to; uncached_in += fresh_in;
+        if ic > 0 { reported += 1; }
+        if cc > 0 && ti > 0 { cache_inp += ti; cache_hit_sum += tc; }
+        if is_partial { partial += 1; }
+        if let Some(v) = cost { priced += 1; cost_sum += v; } else { unpriced += 1; }
+
+        if tasks.len() < limit.clamp(1, 200) {
+            let preview: String = raw_text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(80).collect();
+            tasks.push(json!({
+                "id": id, "thread_id": thread_id, "channel_id": channel_id, "prompt_preview": preview,
+                "result_status": status, "model_used": u["model_used"].as_str(), "model_calls": c,
+                "input_tokens": ti, "cached_tokens": tc, "output_tokens": to,
+                "last_context_tokens": u["last_call_input_tokens"].as_i64(),
+                "cache_hit_pct": cache_pct, "usage_partial": is_partial, "cost_usd": cost, "created_at": created_at,
+            }));
+        }
+    }
+    Ok(json!({
+        "window": window,
+        "summary": {
+            "task_count": task_count, "verified_count": verified, "failed_count": failed,
+            "total_model_calls": calls, "total_input_tokens": inp, "total_cached_tokens": cached,
+            "total_uncached_input_tokens": uncached_in,
+            "total_output_tokens": out, "cache_reported_input_tokens": cache_inp,
+            "cache_hit_rate_pct": (cache_inp > 0).then(|| ((cache_hit_sum as f64 / cache_inp as f64) * 100.0).clamp(0.0, 100.0)),
+            "avg_input_tokens_per_task": (reported > 0).then(|| inp as f64 / reported as f64),
+            "avg_output_tokens_per_task": (reported > 0).then(|| out as f64 / reported as f64),
+            "uncached_input_tokens_per_verified_task": (verified > 0).then(|| uncached_in as f64 / verified as f64),
+            "priced_task_count": priced, "unpriced_task_count": unpriced, "partial_usage_task_count": partial,
+            "total_cost_usd": (priced > 0).then_some(cost_sum),
+            "avg_cost_usd_per_priced_task": (priced > 0).then(|| cost_sum / priced as f64),
+            "wasted_input_tokens": wasted_in, "wasted_output_tokens": wasted_out,
+        },
+        "tasks": tasks,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn record_inbound_usage_updates_last_context_tokens_and_usage_report_metrics() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(&dir.path().join("yori.sqlite")).unwrap();
+        let conn = db.lock().unwrap();
+        ensure_default_tenant(&conn, "http://127.0.0.1:8787", "tok", "UTC", 22, 8).unwrap();
+        let thr = create_thread(&conn, DEFAULT_TENANT, "linq", "peer-1", "sess-1", "Usage").unwrap();
+        let now = now_ms();
+
+        conn.execute(
+            "INSERT INTO inbound_requests(
+                id, tenant_id, channel_id, provider_account, peer_id, client_request_id,
+                thread_id, kageha_session_id, turn_id, raw_text, admission_state, result_status,
+                received_at, created_at, updated_at
+             ) VALUES ('req_1', 'default', 'linq', '', 'peer-1', 'cr-1', ?1, 'sess-1', 'turn-1', 'hello', 'finished', 'verified', ?2, ?2, ?2)",
+            params![thr.id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO inbound_requests(
+                id, tenant_id, channel_id, provider_account, peer_id, client_request_id,
+                thread_id, kageha_session_id, turn_id, raw_text, admission_state, result_status,
+                received_at, created_at, updated_at
+             ) VALUES ('req_2', 'default', 'linq', '', 'peer-1', 'cr-2', ?1, 'sess-1', 'turn-2', 'fail task', 'finished', 'failed', ?2, ?3, ?3)",
+            params![thr.id, now + 1000, now + 1000],
+        )
+        .unwrap();
+
+        // Single-call fallback: no `last_call_input_tokens`, `used_model_calls == 1` uses `reported_input_tokens`.
+        record_inbound_usage(
+            &conn,
+            "req_1",
+            Some(&thr.id),
+            &json!({
+                "used_model_calls": 1,
+                "reported_input_tokens": 1200,
+                "reported_output_tokens": 200,
+                "cached_tokens": 600,
+                "input_usage_calls": 1,
+                "output_usage_calls": 1,
+                "cache_usage_calls": 1
+            }),
+            &["gpt-4o".into()],
+        )
+        .unwrap();
+        assert_eq!(
+            get_thread(&conn, &thr.id).unwrap().unwrap().last_context_tokens,
+            Some(1200)
+        );
+
+        // Multi-call explicit `last_call_input_tokens`, partial input usage, failed status, priced.
+        record_inbound_usage(
+            &conn,
+            "req_2",
+            Some(&thr.id),
+            &json!({
+                "used_model_calls": 3,
+                "reported_input_tokens": 3000,
+                "reported_output_tokens": 150,
+                "last_call_input_tokens": 1800,
+                "cached_tokens": 0,
+                "input_usage_calls": 2,
+                "output_usage_calls": 3,
+                "cache_usage_calls": 0,
+                "cost_usd": 0.05
+            }),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            get_thread(&conn, &thr.id).unwrap().unwrap().last_context_tokens,
+            Some(1800)
+        );
+
+        // Historical backfill on an OLDER turn must NOT overwrite newer `threads.last_context_tokens` (1800).
+        conn.execute(
+            "INSERT INTO inbound_requests(
+                id, tenant_id, channel_id, provider_account, peer_id, client_request_id,
+                thread_id, kageha_session_id, turn_id, raw_text, admission_state, result_status,
+                received_at, created_at, updated_at
+             ) VALUES ('req_0', 'default', 'linq', '', 'peer-1', 'cr-0', ?1, 'sess-1', 'turn-0', 'older', 'finished', 'verified', ?2, ?2, ?2)",
+            params![thr.id, now - 5000],
+        )
+        .unwrap();
+        record_inbound_usage(
+            &conn,
+            "req_0",
+            Some(&thr.id),
+            &json!({
+                "used_model_calls": 1,
+                "reported_input_tokens": 500,
+                "reported_output_tokens": 50,
+                "cached_tokens": 0,
+                "input_usage_calls": 1,
+                "output_usage_calls": 1
+            }),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            get_thread(&conn, &thr.id).unwrap().unwrap().last_context_tokens,
+            Some(1800)
+        );
+
+        let report = query_usage_report(&conn, DEFAULT_TENANT, "all", None, 20).unwrap();
+        let s = &report["summary"];
+        assert!((s["cache_hit_rate_pct"].as_f64().unwrap() - 50.0).abs() < 1e-6);
+        assert_eq!(s["wasted_input_tokens"], 3000);
+        assert_eq!(s["total_uncached_input_tokens"], 4100);
+        assert!((s["uncached_input_tokens_per_verified_task"].as_f64().unwrap() - 2050.0).abs() < 1e-6);
+        assert_eq!(s["partial_usage_task_count"], 1);
+        assert_eq!(s["unpriced_task_count"], 2);
+    }
 }

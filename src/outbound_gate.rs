@@ -55,35 +55,14 @@ fn insert_outbox_row(
             destination_link_id, provider_account
          ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
         params![
-            id,
-            req.tenant.id,
-            req.channel_id,
-            req.peer_id,
-            req.thread_id,
-            req.category.as_str(),
-            req.dedupe_key,
-            req.body,
-            media_json,
-            status,
-            suppression_reason,
-            next_attempt_at,
-            now_millis,
-            meta.result_ref,
-            meta.part_index,
-            provider_request_key,
-            delivery_state,
-            req.source_due_at,
-            meta.notification_created_at,
-            meta.destination_link_id,
-            meta.provider_account,
+            id, req.tenant.id, req.channel_id, req.peer_id, req.thread_id, req.category.as_str(),
+            req.dedupe_key, req.body, media_json, status, suppression_reason, next_attempt_at,
+            now_millis, meta.result_ref, meta.part_index, provider_request_key, delivery_state,
+            req.source_due_at, meta.notification_created_at, meta.destination_link_id, meta.provider_account,
         ],
     )?;
-    conn.query_row(
-        &format!("SELECT {OUTBOX_SELECT_COLS} FROM outbox WHERE id=?1"),
-        [&id],
-        map_outbox,
-    )
-    .map(Some)
+    conn.query_row(&format!("SELECT {OUTBOX_SELECT_COLS} FROM outbox WHERE id=?1"), [&id], map_outbox)
+        .map(Some)
 }
 
 /// Inserts an outbound item directly in `held` state (e.g., preferred verified link revoked/expired)
@@ -211,26 +190,18 @@ pub fn evaluate_policy(
         }
     }
 
-    if in_quiet_hours(
-        now_millis,
-        &tenant.timezone,
-        tenant.quiet_start,
-        tenant.quiet_end,
-    ) {
+    if in_quiet_hours(now_millis, &tenant.timezone, tenant.quiet_start, tenant.quiet_end) {
         return Ok(GateDecision::Defer {
             next_attempt_at: now_millis + 15 * 60 * 1000,
             reason: "quiet_hours",
         });
     }
-
-    let recent = count_recent_proactive(conn, &tenant.id, channel_id, now_millis)?;
-    if recent >= proactive_cap_per_hour {
+    if count_recent_proactive(conn, &tenant.id, channel_id, now_millis)? >= proactive_cap_per_hour {
         return Ok(GateDecision::Defer {
             next_attempt_at: now_millis + 15 * 60 * 1000,
             reason: "proactive_hourly_cap",
         });
     }
-
     Ok(GateDecision::Allow)
 }
 
@@ -263,32 +234,14 @@ pub fn enqueue_gated_with_meta(
     now_millis: i64,
 ) -> rusqlite::Result<Option<OutboxRow>> {
     let decision = evaluate_policy(
-        conn,
-        req.tenant,
-        req.channel_id,
-        req.category,
-        req.source_due_at,
-        req.proactive_cap_per_hour,
-        now_millis,
+        conn, req.tenant, req.channel_id, req.category, req.source_due_at, req.proactive_cap_per_hour, now_millis,
     )?;
-
     let (delivery_state, suppression_reason, next_attempt_at) = match decision {
         GateDecision::Allow => ("queued", None, now_millis),
-        GateDecision::Defer {
-            next_attempt_at,
-            reason,
-        } => ("queued", Some(reason), next_attempt_at),
+        GateDecision::Defer { next_attempt_at, reason } => ("queued", Some(reason), next_attempt_at),
         GateDecision::Suppress { reason } => ("suppressed", Some(reason), now_millis),
     };
-    insert_outbox_row(
-        conn,
-        req,
-        meta,
-        delivery_state,
-        suppression_reason,
-        next_attempt_at,
-        now_millis,
-    )
+    insert_outbox_row(conn, req, meta, delivery_state, suppression_reason, next_attempt_at, now_millis)
 }
 
 /// Authorizes a proactive or delegated outbound voice call through Yori's single safety gate
@@ -300,25 +253,13 @@ pub fn authorize_proactive_voice_call(
     now_millis: i64,
 ) -> rusqlite::Result<GateDecision> {
     if tenant.status != "active" {
-        return Ok(GateDecision::Suppress {
-            reason: "tenant_not_active",
-        });
+        return Ok(GateDecision::Suppress { reason: "tenant_not_active" });
     }
     let decision = evaluate_policy(
-        conn,
-        tenant,
-        "twilio_voice",
-        MessageCategory::VoiceCall,
-        Some(now_millis),
-        proactive_cap_per_hour,
-        now_millis,
+        conn, tenant, "twilio_voice", MessageCategory::VoiceCall, Some(now_millis), proactive_cap_per_hour, now_millis,
     )?;
     if decision == GateDecision::Allow {
-        conn.execute(
-            "INSERT INTO outbound_policy_log(tenant_id, channel_id, category, dispatched_at)
-             VALUES (?1, 'twilio_voice', 'voice_call', ?2)",
-            params![tenant.id, now_millis],
-        )?;
+        record_proactive_dispatch(conn, &tenant.id, "twilio_voice", "voice_call", now_millis)?;
     }
     Ok(decision)
 }
@@ -330,7 +271,7 @@ pub fn record_proactive_dispatch(
     category: &str,
     now_millis: i64,
 ) -> rusqlite::Result<()> {
-    if matches!(category, "reminder" | "event" | "digest") {
+    if matches!(category, "reminder" | "event" | "digest" | "voice_call") {
         conn.execute(
             "INSERT INTO outbound_policy_log(tenant_id, channel_id, category, dispatched_at)
              VALUES (?1, ?2, ?3, ?4)",
@@ -366,6 +307,14 @@ pub fn reconcile_orphaned_sending(conn: &Connection, now: i64, stale_before: i64
              )",
             params![now],
         );
+        let _ = conn.execute(
+            "UPDATE schedule_deliveries
+             SET delivery_state='unconfirmed'
+             WHERE outbox_id IN (
+                 SELECT id FROM outbox WHERE delivery_state='unconfirmed'
+             )",
+            [],
+        );
     }
     Ok(local_requeued + external_unconfirmed)
 }
@@ -378,10 +327,7 @@ pub fn is_destination_authorized(
     row: &OutboxRow,
     now: i64,
 ) -> rusqlite::Result<bool> {
-    if row.channel_id == "desk" || row.category == "verify_reply" {
-        return Ok(true);
-    }
-    // Check tenant status first: suspended or torn-down tenants NEVER dispatch externally!
+    // Check tenant status first: suspended or torn-down tenants NEVER dispatch (even to `desk` or `verify_reply`)!
     let tenant_active: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM tenants WHERE id=?1 AND status='active')",
         [&row.tenant_id],
@@ -389,6 +335,9 @@ pub fn is_destination_authorized(
     )?;
     if !tenant_active {
         return Ok(false);
+    }
+    if row.channel_id == "desk" || row.category == "verify_reply" {
+        return Ok(true);
     }
     // Validate the COMPLETE binding (`id`, `tenant_id`, `channel_id`, `provider_account`, `peer_id`)
     // so a valid link ID can never authorize a mismatched recipient or channel!
@@ -398,28 +347,15 @@ pub fn is_destination_authorized(
                 SELECT 1 FROM verified_channel_links
                 WHERE id=?1 AND tenant_id=?2 AND channel_id=?3
                   AND provider_account=?4 AND peer_id=?5
-                  AND status='active'
-                  AND (expires_at IS NULL OR expires_at > ?6)
+                  AND status='active' AND (expires_at IS NULL OR expires_at > ?6)
              )",
-            params![
-                link_id,
-                row.tenant_id,
-                row.channel_id,
-                row.provider_account,
-                row.peer_id,
-                now
-            ],
+            params![link_id, row.tenant_id, row.channel_id, row.provider_account, row.peer_id, now],
             |r| r.get(0),
         );
     }
-    let active = crate::db::find_active_verified_link(
-        conn,
-        &row.channel_id,
-        &row.provider_account,
-        &row.peer_id,
-        now,
-    )?;
-    if let Some(link) = active {
+    if let Some(link) = crate::db::find_active_verified_link(
+        conn, &row.channel_id, &row.provider_account, &row.peer_id, now,
+    )? {
         return Ok(link.tenant_id == row.tenant_id);
     }
     // Fail closed if this tenant has any revoked/expired link or any verified link configured;
@@ -432,22 +368,31 @@ pub fn is_destination_authorized(
     Ok(!has_any_links)
 }
 
-pub fn hold_outbox_row(conn: &Connection, row_id: &str, reason: &str) -> rusqlite::Result<()> {
-    let now = now_ms();
+fn set_row_terminal_state(
+    conn: &Connection,
+    id: &str,
+    state: &str,
+    reason: &str,
+    now: i64,
+) -> rusqlite::Result<()> {
     conn.execute(
-        "UPDATE outbox SET delivery_state='held', status='held', suppression_reason=?1 WHERE id=?2",
-        params![reason, row_id],
+        "UPDATE outbox SET delivery_state=?1, status=?2, suppression_reason=?3 WHERE id=?4",
+        params![state, legacy_status_for(state), reason, id],
     )?;
     let _ = conn.execute(
-        "UPDATE delivery_attempts SET outcome='held', error_detail=?1, finished_at=?2
-         WHERE outbox_id=?3 AND outcome='sending'",
-        params![reason, now, row_id],
+        "UPDATE delivery_attempts SET outcome=?1, error_detail=?2, finished_at=?3
+         WHERE outbox_id=?4 AND outcome='sending'",
+        params![state, reason, now, id],
     );
     let _ = conn.execute(
-        "UPDATE schedule_deliveries SET delivery_state='held' WHERE outbox_id=?1",
-        [row_id],
+        "UPDATE schedule_deliveries SET delivery_state=?1 WHERE outbox_id=?2",
+        params![state, id],
     );
     Ok(())
+}
+
+pub fn hold_outbox_row(conn: &Connection, row_id: &str, reason: &str) -> rusqlite::Result<()> {
+    set_row_terminal_state(conn, row_id, "held", reason, now_ms())
 }
 
 pub fn claim_due_outbox_with_cap(
@@ -458,42 +403,21 @@ pub fn claim_due_outbox_with_cap(
     proactive_cap_per_hour: usize,
 ) -> rusqlite::Result<Vec<OutboxRow>> {
     let now = now_ms();
-    let stale_before = now - 5 * 60 * 1000;
-    let _ = reconcile_orphaned_sending(conn, now, stale_before);
+    let _ = reconcile_orphaned_sending(conn, now, now - 5 * 60 * 1000);
 
-    let mut sql = format!(
-        "SELECT {OUTBOX_SELECT_COLS}
-         FROM outbox
-         WHERE delivery_state='queued' AND next_attempt_at <= ?1"
-    );
-    if channel_filter.is_some() {
-        sql.push_str(" AND channel_id = ?2");
-    }
-    if tenant_filter.is_some() {
-        sql.push_str(if channel_filter.is_some() {
-            " AND tenant_id = ?3"
-        } else {
-            " AND tenant_id = ?2"
-        });
-    }
-    sql.push_str(" ORDER BY created_at ASC, part_index ASC LIMIT ");
-    sql.push_str(&limit.max(1).to_string());
-
-    let mut stmt = conn.prepare(&sql)?;
-    let rows: Vec<OutboxRow> = match (channel_filter, tenant_filter) {
-        (Some(ch), Some(t)) => stmt
-            .query_map(params![now, ch, t], map_outbox)?
-            .collect::<rusqlite::Result<Vec<_>>>()?,
-        (Some(ch), None) => stmt
-            .query_map(params![now, ch], map_outbox)?
-            .collect::<rusqlite::Result<Vec<_>>>()?,
-        (None, Some(t)) => stmt
-            .query_map(params![now, t], map_outbox)?
-            .collect::<rusqlite::Result<Vec<_>>>()?,
-        (None, None) => stmt
-            .query_map(params![now], map_outbox)?
-            .collect::<rusqlite::Result<Vec<_>>>()?,
-    };
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {OUTBOX_SELECT_COLS} FROM outbox
+         WHERE delivery_state='queued' AND next_attempt_at <= ?1
+           AND (?2 IS NULL OR channel_id = ?2)
+           AND (?3 IS NULL OR tenant_id = ?3)
+         ORDER BY created_at ASC, part_index ASC LIMIT ?4"
+    ))?;
+    let rows: Vec<OutboxRow> = stmt
+        .query_map(
+            params![now, channel_filter, tenant_filter, limit.max(1) as i64],
+            map_outbox,
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
 
     let mut claimed = Vec::new();
     let mut batch_proactive: std::collections::HashMap<(String, String), usize> =
@@ -506,16 +430,11 @@ pub fn claim_due_outbox_with_cap(
                 let _ = hold_outbox_row(conn, &row.id, "link_revoked_or_expired");
                 continue;
             }
-            Err(_) => {
-                // Fail closed on verification query errors — do NOT dispatch.
-                continue;
-            }
+            Err(_) => continue, // Fail closed on verification query errors — do NOT dispatch.
         }
-        let is_proactive = matches!(row.category.as_str(), "reminder" | "event" | "digest");
-        if is_proactive {
+        if matches!(row.category.as_str(), "reminder" | "event" | "digest" | "voice_call") {
             // Re-enforce 24h expiry (using source_due_at when known), quiet hours, and rolling hourly cap at dispatch time
-            let reference_time = row.source_due_at.unwrap_or(row.created_at);
-            if now - reference_time > EXPIRED_PROACTIVE_MS {
+            if now - row.source_due_at.unwrap_or(row.created_at) > EXPIRED_PROACTIVE_MS {
                 let _ = conn.execute(
                     "UPDATE outbox SET delivery_state='suppressed', status='suppressed', suppression_reason='expired_over_24h' WHERE id=?1",
                     [&row.id],
@@ -523,21 +442,18 @@ pub fn claim_due_outbox_with_cap(
                 continue;
             }
             if let Ok(Some(tenant)) = crate::db::get_tenant(conn, &row.tenant_id) {
-                if in_quiet_hours(now, &tenant.timezone, tenant.quiet_start, tenant.quiet_end) {
-                    let _ = conn.execute(
-                        "UPDATE outbox SET next_attempt_at=?1, suppression_reason='quiet_hours' WHERE id=?2",
-                        params![now + 15 * 60 * 1000, row.id],
-                    );
-                    continue;
-                }
-                let sent_recent =
-                    count_recent_proactive(conn, &tenant.id, &row.channel_id, now).unwrap_or(0);
                 let key = (tenant.id.clone(), row.channel_id.clone());
-                let inflight = *batch_proactive.get(&key).unwrap_or(&0);
-                if sent_recent + inflight >= proactive_cap_per_hour {
+                let defer_reason = if in_quiet_hours(now, &tenant.timezone, tenant.quiet_start, tenant.quiet_end) {
+                    Some("quiet_hours")
+                } else {
+                    let sent_recent = count_recent_proactive(conn, &tenant.id, &row.channel_id, now).unwrap_or(0);
+                    let inflight = *batch_proactive.get(&key).unwrap_or(&0);
+                    (sent_recent + inflight >= proactive_cap_per_hour).then_some("proactive_hourly_cap")
+                };
+                if let Some(reason) = defer_reason {
                     let _ = conn.execute(
-                        "UPDATE outbox SET next_attempt_at=?1, suppression_reason='proactive_hourly_cap' WHERE id=?2",
-                        params![now + 15 * 60 * 1000, row.id],
+                        "UPDATE outbox SET next_attempt_at=?1, suppression_reason=?2 WHERE id=?3",
+                        params![now + 15 * 60 * 1000, reason, row.id],
                     );
                     continue;
                 }
@@ -545,14 +461,9 @@ pub fn claim_due_outbox_with_cap(
             }
         }
         let next_attempt = row.attempts + 1;
-        let req_key = row
-            .provider_request_key
-            .clone()
-            .unwrap_or_else(|| format!("yori-{}", row.id));
+        let req_key = row.provider_request_key.clone().unwrap_or_else(|| format!("yori-{}", row.id));
         conn.execute(
-            "UPDATE outbox
-             SET delivery_state='sending', status='claimed', attempts=?1, next_attempt_at=?2, provider_request_key=?3
-             WHERE id=?4",
+            "UPDATE outbox SET delivery_state='sending', status='claimed', attempts=?1, next_attempt_at=?2, provider_request_key=?3 WHERE id=?4",
             params![next_attempt, now, req_key, row.id],
         )?;
         let attempt_id = format!("att_{}", uuid::Uuid::new_v4().simple());
@@ -576,31 +487,18 @@ pub fn mark_accepted(
     provider_receipt: Option<&str>,
 ) -> rusqlite::Result<()> {
     let now = now_ms();
-    let state = if row.channel_id == "desk" {
-        "delivered"
-    } else {
-        "accepted"
-    };
-    let confirmed_at = if state == "delivered" { Some(now) } else { None };
+    let state = if row.channel_id == "desk" { "delivered" } else { "accepted" };
+    let confirmed_at = (state == "delivered").then_some(now);
     conn.execute(
         "UPDATE outbox
          SET delivery_state=?1, status=?2, suppression_reason=NULL,
              provider_receipt=COALESCE(?3, provider_receipt),
-             sent_at=COALESCE(sent_at, ?4),
-             confirmed_at=COALESCE(confirmed_at, ?5)
+             sent_at=COALESCE(sent_at, ?4), confirmed_at=COALESCE(confirmed_at, ?5)
          WHERE id=?6",
-        params![
-            state,
-            legacy_status_for(state),
-            provider_receipt,
-            now,
-            confirmed_at,
-            row.id
-        ],
+        params![state, legacy_status_for(state), provider_receipt, now, confirmed_at, row.id],
     )?;
     let _ = conn.execute(
-        "UPDATE delivery_attempts
-         SET outcome=?1, provider_receipt=COALESCE(?2, provider_receipt), finished_at=?3
+        "UPDATE delivery_attempts SET outcome=?1, provider_receipt=COALESCE(?2, provider_receipt), finished_at=?3
          WHERE outbox_id=?4 AND outcome='sending'",
         params![state, provider_receipt, now, row.id],
     );
@@ -608,70 +506,29 @@ pub fn mark_accepted(
         "UPDATE schedule_deliveries SET delivery_state=?1 WHERE outbox_id=?2",
         params![state, row.id],
     );
-    record_proactive_dispatch(
-        conn,
-        &row.tenant_id,
-        &row.channel_id,
-        &row.category,
-        now,
-    )?;
-    Ok(())
+    record_proactive_dispatch(conn, &row.tenant_id, &row.channel_id, &row.category, now)
 }
 
-pub fn mark_unconfirmed(
-    conn: &Connection,
-    row: &OutboxRow,
-    reason: &str,
-) -> rusqlite::Result<()> {
-    let now = now_ms();
-    conn.execute(
-        "UPDATE outbox
-         SET delivery_state='unconfirmed', status='unconfirmed', suppression_reason=?1
-         WHERE id=?2",
-        params![reason, row.id],
-    )?;
-    let _ = conn.execute(
-        "UPDATE delivery_attempts
-         SET outcome='unconfirmed', error_detail=?1, finished_at=?2
-         WHERE outbox_id=?3 AND outcome='sending'",
-        params![reason, now, row.id],
-    );
-    let _ = conn.execute(
-        "UPDATE schedule_deliveries SET delivery_state='unconfirmed' WHERE outbox_id=?1",
-        params![row.id],
-    );
-    Ok(())
+pub fn mark_unconfirmed(conn: &Connection, row: &OutboxRow, reason: &str) -> rusqlite::Result<()> {
+    set_row_terminal_state(conn, &row.id, "unconfirmed", reason, now_ms())
 }
 
-pub fn mark_retry_or_fail(
-    conn: &Connection,
-    id: &str,
-    attempts: i64,
-    reason: &str,
-) -> rusqlite::Result<()> {
+pub fn mark_retry_or_fail(conn: &Connection, id: &str, attempts: i64, reason: &str) -> rusqlite::Result<()> {
     let now = now_ms();
+    let clamped = attempts.clamp(0, 10);
+    if clamped >= 5 {
+        return set_row_terminal_state(conn, id, "failed", reason, now);
+    }
     let _ = conn.execute(
-        "UPDATE delivery_attempts
-         SET outcome='failed', error_detail=?1, finished_at=?2
+        "UPDATE delivery_attempts SET outcome='failed', error_detail=?1, finished_at=?2
          WHERE outbox_id=?3 AND outcome='sending'",
         params![reason, now, id],
     );
-    if attempts >= 5 {
-        conn.execute(
-            "UPDATE outbox SET delivery_state='failed', status='failed', suppression_reason=?1 WHERE id=?2",
-            params![reason, id],
-        )?;
-        let _ = conn.execute(
-            "UPDATE schedule_deliveries SET delivery_state='failed' WHERE outbox_id=?1",
-            params![id],
-        );
-    } else {
-        let backoff_ms = 5_000 * (1i64 << attempts.min(5));
-        conn.execute(
-            "UPDATE outbox SET delivery_state='queued', status='queued', suppression_reason=?1, next_attempt_at=?2 WHERE id=?3",
-            params![reason, now + backoff_ms, id],
-        )?;
-    }
+    let backoff_ms = 5_000 * (1i64 << clamped.min(5));
+    conn.execute(
+        "UPDATE outbox SET delivery_state='queued', status='queued', suppression_reason=NULL, next_attempt_at=?1 WHERE id=?2",
+        params![now + backoff_ms, id],
+    )?;
     Ok(())
 }
 
@@ -826,5 +683,272 @@ mod tests {
             .query_row("SELECT status FROM outbox WHERE id=?1", [&id], |r| r.get(0))
             .unwrap();
         assert_eq!(status_after_5, "failed");
+    }
+
+    #[test]
+    fn voice_call_counted_in_hourly_cap_and_claim_cap() {
+        let db = db::open_memory().unwrap();
+        let conn = db.lock().unwrap();
+        let tenant =
+            db::ensure_default_tenant(&conn, "http://127.0.0.1:8787", "", "UTC", 22, 8).unwrap();
+        let noon = utc_ms("2026-07-01T12:00:00Z");
+
+        for i in 0..3 {
+            record_proactive_dispatch(
+                &conn,
+                &tenant.id,
+                "twilio_voice",
+                "voice_call",
+                noon - i * 60_000,
+            )
+            .unwrap();
+        }
+        let capped = evaluate_policy(
+            &conn,
+            &tenant,
+            "twilio_voice",
+            MessageCategory::VoiceCall,
+            Some(noon),
+            3,
+            noon,
+        )
+        .unwrap();
+        assert!(matches!(
+            capped,
+            GateDecision::Defer {
+                reason: "proactive_hourly_cap",
+                ..
+            }
+        ));
+
+        // Claiming queued `voice_call` rows respects proactive_cap_per_hour
+        conn.execute(
+            "UPDATE tenants SET quiet_start=0, quiet_end=0 WHERE id=?1",
+            [&tenant.id],
+        )
+        .unwrap();
+        let mut cap_tenant = tenant.clone();
+        cap_tenant.quiet_start = 0;
+        cap_tenant.quiet_end = 0;
+        let cap_now = now_ms();
+        for idx in 0..3 {
+            let dedupe = format!("vc:{idx}");
+            let req = OutboundRequest {
+                tenant: &cap_tenant,
+                channel_id: "desk",
+                peer_id: "owner",
+                thread_id: None,
+                category: MessageCategory::VoiceCall,
+                dedupe_key: Some(&dedupe),
+                body: "Call status",
+                media: &[],
+                source_due_at: Some(cap_now),
+                proactive_cap_per_hour: 10,
+            };
+            enqueue_gated(&conn, &req, cap_now).unwrap();
+        }
+        let claimed = claim_due_outbox_with_cap(&conn, Some("desk"), Some(&tenant.id), 10, 2).unwrap();
+        assert_eq!(claimed.len(), 2);
+        let deferred_reason: Option<String> = conn
+            .query_row(
+                "SELECT suppression_reason FROM outbox WHERE dedupe_key='vc:2'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(deferred_reason.as_deref(), Some("proactive_hourly_cap"));
+    }
+
+    #[test]
+    fn suspended_tenant_blocked_even_for_desk_and_verify_reply() {
+        let db = db::open_memory().unwrap();
+        let conn = db.lock().unwrap();
+        let tenant =
+            db::ensure_default_tenant(&conn, "http://127.0.0.1:8787", "", "UTC", 22, 8).unwrap();
+        let now = utc_ms("2026-07-01T12:00:00Z");
+
+        let desk_req = OutboundRequest {
+            tenant: &tenant,
+            channel_id: "desk",
+            peer_id: "owner",
+            thread_id: None,
+            category: MessageCategory::Reply,
+            dedupe_key: Some("desk-1"),
+            body: "Hi",
+            media: &[],
+            source_due_at: None,
+            proactive_cap_per_hour: 3,
+        };
+        let desk_row = enqueue_gated(&conn, &desk_req, now).unwrap().unwrap();
+        assert!(is_destination_authorized(&conn, &desk_row, now).unwrap());
+
+        let verify_req = OutboundRequest {
+            tenant: &tenant,
+            channel_id: "telegram",
+            peer_id: "peer_1",
+            thread_id: None,
+            category: MessageCategory::VerifyReply,
+            dedupe_key: Some("ver-1"),
+            body: "Verified!",
+            media: &[],
+            source_due_at: None,
+            proactive_cap_per_hour: 3,
+        };
+        let verify_row = enqueue_gated(&conn, &verify_req, now).unwrap().unwrap();
+        assert!(is_destination_authorized(&conn, &verify_row, now).unwrap());
+
+        conn.execute(
+            "UPDATE tenants SET status='suspended' WHERE id=?1",
+            [&tenant.id],
+        )
+        .unwrap();
+        assert!(!is_destination_authorized(&conn, &desk_row, now).unwrap());
+        assert!(!is_destination_authorized(&conn, &verify_row, now).unwrap());
+    }
+
+    #[test]
+    fn quiet_hours_edge_cases_dst_and_zero_cap() {
+        // quiet_start == quiet_end disables quiet hours
+        for hour in ["00", "09", "17", "23"] {
+            let ts = utc_ms(&format!("2026-07-01T{hour}:30:00Z"));
+            assert!(!in_quiet_hours(ts, "UTC", 22, 22));
+        }
+
+        // Daytime quiet window (9..17) and exact boundary hours
+        assert!(!in_quiet_hours(utc_ms("2026-07-01T08:59:59Z"), "UTC", 9, 17));
+        assert!(in_quiet_hours(utc_ms("2026-07-01T09:00:00Z"), "UTC", 9, 17));
+        assert!(in_quiet_hours(utc_ms("2026-07-01T16:59:59Z"), "UTC", 9, 17));
+        assert!(!in_quiet_hours(utc_ms("2026-07-01T17:00:00Z"), "UTC", 9, 17));
+
+        // Overnight window exact boundary hours (22..8)
+        assert!(!in_quiet_hours(utc_ms("2026-07-01T21:59:59Z"), "UTC", 22, 8));
+        assert!(in_quiet_hours(utc_ms("2026-07-01T22:00:00Z"), "UTC", 22, 8));
+        assert!(in_quiet_hours(utc_ms("2026-07-02T07:59:59Z"), "UTC", 22, 8));
+        assert!(!in_quiet_hours(utc_ms("2026-07-02T08:00:00Z"), "UTC", 22, 8));
+
+        // DST spring-forward in America/Toronto (2026-03-08 02:00 jumps to 03:00 EDT)
+        // 06:59Z = 01:59 EST (hour 1); 07:00Z = 03:00 EDT (hour 3)
+        assert_eq!(local_hour(utc_ms("2026-03-08T06:59:00Z"), "America/Toronto"), 1);
+        assert_eq!(local_hour(utc_ms("2026-03-08T07:00:00Z"), "America/Toronto"), 3);
+        assert!(in_quiet_hours(
+            utc_ms("2026-03-08T07:00:00Z"),
+            "America/Toronto",
+            22,
+            8
+        ));
+
+        // DST fall-back in America/Toronto (2026-11-01 02:00 EDT -> 01:00 EST)
+        // 05:30Z = 01:30 EDT (hour 1); 06:30Z = 01:30 EST (hour 1)
+        assert_eq!(local_hour(utc_ms("2026-11-01T05:30:00Z"), "America/Toronto"), 1);
+        assert_eq!(local_hour(utc_ms("2026-11-01T06:30:00Z"), "America/Toronto"), 1);
+        assert!(in_quiet_hours(
+            utc_ms("2026-11-01T06:30:00Z"),
+            "America/Toronto",
+            22,
+            8
+        ));
+
+        // proactive_cap_per_hour == 0 defers immediately even with 0 prior dispatches
+        let db = db::open_memory().unwrap();
+        let conn = db.lock().unwrap();
+        let tenant =
+            db::ensure_default_tenant(&conn, "http://127.0.0.1:8787", "", "UTC", 22, 8).unwrap();
+        let noon = utc_ms("2026-07-01T12:00:00Z");
+        let decision = evaluate_policy(
+            &conn,
+            &tenant,
+            "telegram",
+            MessageCategory::Reminder,
+            Some(noon),
+            0,
+            noon,
+        )
+        .unwrap();
+        assert!(matches!(
+            decision,
+            GateDecision::Defer {
+                reason: "proactive_hourly_cap",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn reconcile_orphaned_sending_marks_schedule_deliveries_unconfirmed_and_negative_attempts_safe() {
+        let db = db::open_memory().unwrap();
+        let conn = db.lock().unwrap();
+        let tenant =
+            db::ensure_default_tenant(&conn, "http://127.0.0.1:8787", "", "UTC", 0, 0).unwrap();
+        let now = now_ms();
+        conn.execute(
+            "INSERT INTO verified_channel_links(
+                id, tenant_id, channel_id, provider_account, peer_id, display_label,
+                status, verified_at, updated_at
+             ) VALUES ('lnk_tg_99', ?1, 'telegram', '', '99', 'TG 99', 'active', ?2, ?2)",
+            params![tenant.id, now],
+        )
+        .unwrap();
+
+        let req = OutboundRequest {
+            tenant: &tenant,
+            channel_id: "telegram",
+            peer_id: "99",
+            thread_id: None,
+            category: MessageCategory::Digest,
+            dedupe_key: Some("sched-orphan-1"),
+            body: "Scheduled run",
+            media: &[],
+            source_due_at: Some(now),
+            proactive_cap_per_hour: 3,
+        };
+        let row = enqueue_gated(&conn, &req, now).unwrap().unwrap();
+        conn.execute(
+            "INSERT INTO schedule_deliveries(tenant_id, schedule_id, due_at, delivered_at, outbox_id, delivery_state)
+             VALUES (?1, 'sched_1', ?2, ?2, ?3, 'queued')",
+            params![tenant.id, now, row.id],
+        )
+        .unwrap();
+
+        let claimed = claim_due_outbox_with_cap(&conn, Some("telegram"), Some(&tenant.id), 5, 3).unwrap();
+        assert_eq!(claimed.len(), 1);
+        let reconciled = reconcile_orphaned_sending(&conn, now + 10_000, now + 10_000).unwrap();
+        assert_eq!(reconciled, 1);
+
+        let (ob_state, sd_state): (String, String) = conn
+            .query_row(
+                "SELECT o.delivery_state, sd.delivery_state
+                 FROM outbox o JOIN schedule_deliveries sd ON sd.outbox_id = o.id
+                 WHERE o.id=?1",
+                [&row.id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(ob_state, "unconfirmed");
+        assert_eq!(sd_state, "unconfirmed");
+
+        // mark_retry_or_fail with negative attempts does not panic and leaves suppression_reason NULL
+        let req2 = OutboundRequest {
+            tenant: &tenant,
+            channel_id: "telegram",
+            peer_id: "99",
+            thread_id: None,
+            category: MessageCategory::Reminder,
+            dedupe_key: Some("neg-attempt-1"),
+            body: "Retry me",
+            media: &[],
+            source_due_at: Some(now),
+            proactive_cap_per_hour: 3,
+        };
+        let row2 = enqueue_gated(&conn, &req2, now).unwrap().unwrap();
+        mark_retry_or_fail(&conn, &row2.id, -3, "transient network hiccup").unwrap();
+        let (st2, reason2): (String, Option<String>) = conn
+            .query_row(
+                "SELECT delivery_state, suppression_reason FROM outbox WHERE id=?1",
+                [&row2.id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(st2, "queued");
+        assert_eq!(reason2, None);
     }
 }

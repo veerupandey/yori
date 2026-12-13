@@ -1,3 +1,5 @@
+import { useState } from "react";
+
 export type NavSpace = "desk" | "schedule" | "files" | "connections" | "memory" | "settings";
 export type ThemeMode = "system" | "light" | "dark";
 
@@ -11,6 +13,7 @@ export interface Thread {
   waiting_for: string | null;
   last_turn_id: string | null;
   updated_at: number;
+  last_context_tokens?: number | null;
 }
 
 export interface PendingDecision {
@@ -24,6 +27,7 @@ export interface PendingDecision {
   decision_id: string;
   detail: string;
   status: string;
+  handoff_url?: string;
   expires_at: number | null;
   created_at: number;
   updated_at: number;
@@ -125,6 +129,7 @@ export interface Overview {
   deliveries?: DeliveryRecord[];
   links?: VerifiedChannelLink[];
   preferred_link_id?: string | null;
+  usage_today?: any;
 }
 
 export interface OwnerProfile {
@@ -155,34 +160,48 @@ export async function api<T = any>(path: string, init?: RequestInit): Promise<T>
     headers: { "content-type": "application/json", ...(headers || {}) },
   });
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    throw new ApiError(data.error || `Request failed (${res.status})`, res.status, data);
-  }
+  if (!res.ok) throw new ApiError(data.error || `Request failed (${res.status})`, res.status, data);
   return data as T;
 }
 
+export const apiSend = <T = any>(path: string, method: "POST" | "PUT" | "DELETE", body?: unknown) =>
+  api<T>(path, { method, ...(body !== undefined ? { body: JSON.stringify(body) } : method === "POST" ? { body: "{}" } : {}) });
+
+export function useRun(onNotice: (m: string) => void, onError: (m: string) => void, onAfter?: () => Promise<void>) {
+  const [busy, setBusy] = useState<string | null>(null);
+  async function run(tag: string, fn: () => Promise<void>, okMsg?: string) {
+    setBusy(tag);
+    try {
+      await fn();
+      if (okMsg) onNotice(okMsg);
+      if (onAfter) await onAfter();
+    } catch (err: any) {
+      onError(err.message || "Request failed");
+    } finally {
+      setBusy(null);
+    }
+  }
+  return { busy, setBusy, run };
+}
+
+export function useFields(init: Record<string, any> = {}) {
+  const [f, setF] = useState<Record<string, any>>(init);
+  const val = (k: string, d = "") => f[k] ?? d;
+  const set = (k: string, v: any) => setF((p) => ({ ...p, [k]: v }));
+  const inp = (k: string, d = "") => ({ value: val(k, d), onChange: (e: { target: { value: string } }) => set(k, e.target.value) });
+  return { f, setF, val, set, inp };
+}
+
 export function copyText(text: string, label: string, onNotice: (msg: string) => void) {
-  navigator.clipboard?.writeText(text).then(
-    () => onNotice(`Copied ${label}.`),
-    () => onNotice(text)
-  );
+  navigator.clipboard?.writeText(text).then(() => onNotice(`Copied ${label}.`), () => onNotice(text));
 }
 
 const CHANNEL_LABELS: Record<string, string> = {
-  linq: "iMessage",
-  mac_imessage: "Mac Messages",
-  desk: "Desk",
-  web: "Desk",
-  telegram: "Telegram",
-  twilio_sms: "SMS",
-  twilio_voice: "Voice",
-  whatsapp_qr: "WhatsApp",
-  email: "Email",
+  linq: "iMessage", mac_imessage: "Mac Messages", desk: "Desk", web: "Desk",
+  telegram: "Telegram", twilio_sms: "SMS", twilio_voice: "Voice", whatsapp_qr: "WhatsApp", email: "Email",
 };
 
-export function channelLabel(channelId: string): string {
-  return CHANNEL_LABELS[channelId] || channelId || "Desk";
-}
+export const channelLabel = (channelId: string) => CHANNEL_LABELS[channelId] || channelId || "Desk";
 
 const DELIVERY_STATUSES: Record<string, { label: string; tone: "ok" | "warn" | "danger" }> = {
   delivered: { label: "Delivered", tone: "ok" },
@@ -193,14 +212,19 @@ const DELIVERY_STATUSES: Record<string, { label: string; tone: "ok" | "warn" | "
   unconfirmed: { label: "Unconfirmed", tone: "warn" },
 };
 
-export function friendlyDeliveryStatus(state: string): { label: string; tone: "ok" | "warn" | "danger" } {
-  return DELIVERY_STATUSES[state] || { label: state || "Failed", tone: "danger" };
-}
+export const friendlyDeliveryStatus = (state: string) => DELIVERY_STATUSES[state] || { label: state || "Failed", tone: "danger" as const };
+export const toMs = (ts: number) => (ts > 1e11 ? ts : ts * 1000);
 
 export function formatRelativeTime(tsMs: number): string {
-  const ms = tsMs > 1e11 ? tsMs : tsMs * 1000;
+  const ms = toMs(tsMs);
   const diff = Date.now() - ms;
   if (diff < 60_000) return "Just now";
   if (diff < 3_600_000) return `${Math.floor(diff / 60_000)}m ago`;
   return new Date(ms).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
 }
+
+export const formatTokens = (n: number | null | undefined) =>
+  n == null || !Number.isFinite(n) ? "—" : n >= 1e6 ? `${(n / 1e6).toFixed(2)}M` : n >= 1e3 ? `${(n / 1e3).toFixed(1)}k` : String(Math.round(n));
+
+export const formatUsd = (v: number | null | undefined) =>
+  v == null || !Number.isFinite(v) ? "Unpriced" : v === 0 ? "$0.00" : v < 0.01 ? `$${v.toFixed(4)}` : `$${v.toFixed(2)}`;

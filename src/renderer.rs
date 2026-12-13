@@ -14,32 +14,57 @@ pub fn render_for_phone(text: &str) -> RenderedReply {
     render_with_limits(text, DEFAULT_CHUNK_CHARS, MAX_IMMEDIATE_CHUNKS)
 }
 
+const MORE_PROMPT: &str = "\n\n(More available — reply \"more\" for the rest.)";
+
 pub fn render_with_limits(text: &str, chunk_chars: usize, max_chunks: usize) -> RenderedReply {
     let cleaned = normalize_phone_text(text);
     if cleaned.is_empty() {
-        return RenderedReply {
-            chunks: vec![],
-            remainder: None,
-        };
+        return RenderedReply { chunks: vec![], remainder: None };
     }
 
-    let all_chunks = split_chunks(&cleaned, chunk_chars.max(80));
+    let max_chunks = max_chunks.max(1);
+    let limit = chunk_chars.max(80);
+    let all_chunks = split_chunks(&cleaned, limit);
     if all_chunks.len() <= max_chunks {
-        return RenderedReply {
-            chunks: all_chunks,
-            remainder: None,
-        };
+        return RenderedReply { chunks: all_chunks, remainder: None };
     }
 
     let mut immediate = all_chunks[..max_chunks].to_vec();
-    let rest = all_chunks[max_chunks..].join("\n\n");
+    let mut overflow_prefix = None;
+    let max_last_chars = limit.saturating_sub(MORE_PROMPT.chars().count());
     if let Some(last) = immediate.last_mut() {
-        last.push_str("\n\n(More available — reply \"more\" for the rest.)");
+        if last.chars().count() > max_last_chars {
+            let (head, tail) = split_for_suffix(last, max_last_chars);
+            *last = head;
+            if !tail.is_empty() {
+                overflow_prefix = Some(tail);
+            }
+        }
+        last.push_str(MORE_PROMPT);
     }
-    RenderedReply {
-        chunks: immediate,
-        remainder: Some(rest),
+    let rest = overflow_prefix
+        .iter()
+        .map(String::as_str)
+        .chain(all_chunks[max_chunks..].iter().map(String::as_str))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    RenderedReply { chunks: immediate, remainder: Some(rest) }
+}
+
+fn split_for_suffix(s: &str, max_chars: usize) -> (String, String) {
+    if max_chars == 0 {
+        return (String::new(), s.to_string());
     }
+    let Some((hard_byte, _)) = s.char_indices().nth(max_chars) else {
+        return (s.to_string(), String::new());
+    };
+    if let Some(ws_pos) = s[..hard_byte].rfind(char::is_whitespace) {
+        let head = s[..ws_pos].trim_end();
+        if !head.is_empty() {
+            return (head.to_string(), s[ws_pos..].trim_start().to_string());
+        }
+    }
+    (s[..hard_byte].to_string(), s[hard_byte..].trim_start().to_string())
 }
 
 pub fn normalize_phone_text(input: &str) -> String {
@@ -49,13 +74,10 @@ pub fn normalize_phone_text(input: &str) -> String {
 
     for raw_line in input.replace("\r\n", "\n").lines() {
         let trimmed = raw_line.trim();
-
-        // Strip markdown code fence delimiters (```lang / ```) while keeping the content readable.
         if trimmed.starts_with("```") {
             in_code_fence = !in_code_fence;
             continue;
         }
-
         if trimmed.is_empty() {
             blank_run += 1;
             if blank_run <= 1 && !out.is_empty() {
@@ -63,22 +85,17 @@ pub fn normalize_phone_text(input: &str) -> String {
             }
             continue;
         }
-
-        // Skip horizontal rules and markdown table separator rows (e.g. `---`, `| --- | --- |`).
         if !in_code_fence && (is_horizontal_rule(trimmed) || is_table_separator(trimmed)) {
             continue;
         }
-
         let formatted = if in_code_fence {
             raw_line.trim_end().to_string()
         } else {
             format_markdown_line(raw_line)
         };
-
         if formatted.trim().is_empty() {
             continue;
         }
-
         blank_run = 0;
         if !out.is_empty() {
             out.push('\n');
@@ -89,55 +106,40 @@ pub fn normalize_phone_text(input: &str) -> String {
 }
 
 fn is_horizontal_rule(trimmed: &str) -> bool {
-    let chars: Vec<char> = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
-    chars.len() >= 3
-        && (chars.iter().all(|&c| c == '-')
-            || chars.iter().all(|&c| c == '*')
-            || chars.iter().all(|&c| c == '_'))
+    let (mut count, mut kind) = (0usize, None);
+    for c in trimmed.chars().filter(|c| !c.is_whitespace()) {
+        if !matches!(c, '-' | '*' | '_') || *kind.get_or_insert(c) != c {
+            return false;
+        }
+        count += 1;
+    }
+    count >= 3
 }
 
 fn is_table_separator(trimmed: &str) -> bool {
-    trimmed.contains('|')
-        && trimmed
-            .chars()
-            .all(|c| matches!(c, '|' | '-' | ':' | ' ' | '\t'))
+    trimmed.contains('|') && trimmed.chars().all(|c| matches!(c, '|' | '-' | ':' | ' ' | '\t'))
 }
 
 fn format_markdown_line(raw: &str) -> String {
     let trimmed = raw.trim();
-
-    // Markdown pipe table row: `| Col A | Col B |` -> `Col A · Col B`
     if trimmed.starts_with('|') && trimmed.ends_with('|') && trimmed.len() > 2 {
-        let cells: Vec<String> = trimmed[1..trimmed.len() - 1]
+        return trimmed[1..trimmed.len() - 1]
             .split('|')
             .map(|c| strip_inline_markdown(c.trim()))
             .filter(|c| !c.is_empty())
-            .collect();
-        return cells.join(" · ");
+            .collect::<Vec<_>>()
+            .join(" · ");
     }
 
-    // Blockquote prefix `> `
-    let without_quote = trimmed
-        .strip_prefix("> ")
-        .or_else(|| trimmed.strip_prefix('>'))
-        .unwrap_or(trimmed)
-        .trim_start();
-
-    // ATX headings (`# Title`, `## Subtitle`, etc.) — require whitespace after `#` so `#hashtags` stay intact.
-    let hash_count = without_quote.bytes().take_while(|&b| b == b'#').count();
-    if (1..=6).contains(&hash_count)
-        && without_quote
-            .as_bytes()
-            .get(hash_count)
-            .is_some_and(|b| b.is_ascii_whitespace())
-    {
-        let stripped = without_quote[hash_count..].trim();
+    let without_quote = trimmed.strip_prefix("> ").or_else(|| trimmed.strip_prefix('>')).unwrap_or(trimmed).trim_start();
+    let hashes = without_quote.bytes().take_while(|&b| b == b'#').count();
+    if (1..=6).contains(&hashes) && without_quote.as_bytes().get(hashes).is_some_and(u8::is_ascii_whitespace) {
+        let stripped = without_quote[hashes..].trim();
         if !stripped.is_empty() {
             return strip_inline_markdown(stripped);
         }
     }
 
-    // Unordered list markers (`- item`, `* item`, `+ item`) -> clean `• item`
     for prefix in ["- ", "* ", "+ "] {
         if let Some(rest) = without_quote.strip_prefix(prefix) {
             let clean = strip_inline_markdown(rest.trim());
@@ -146,23 +148,15 @@ fn format_markdown_line(raw: &str) -> String {
             }
         }
     }
-
     strip_inline_markdown(without_quote)
 }
 
 fn strip_inline_markdown(input: &str) -> String {
-    // 1. Rewrite markdown links/images `[label](target)` cleanly before stripping emphasis.
-    let linked = rewrite_markdown_links(input);
-    // 2. Strip inline code backticks (`code` -> code).
-    let no_code = strip_paired_delim(&linked, '`');
-    // 3. Strip bold/strikethrough (`**text**`, `__text__`, `~~text~~`).
-    let no_bold = strip_double_delim(&no_code, "**");
-    let no_ubold = strip_double_delim(&no_bold, "__");
-    let no_strike = strip_double_delim(&no_ubold, "~~");
-    // 4. Strip single-star italic (`*text*`) while leaving spaced multiplication (`1080 * 1350`) intact.
-    let no_italic = strip_italic_stars(&no_strike);
-    // 5. Strip internal 32-hex artifact filename prefixes (`<32hex>-slide-01.png` -> `slide-01.png`).
-    strip_artifact_hash_prefixes(&no_italic)
+    let mut s = strip_delim(&rewrite_markdown_links(input), "`", true);
+    for d in ["**", "__", "~~"] {
+        s = strip_delim(&s, d, false);
+    }
+    strip_artifact_hash_prefixes(&strip_italic_stars(&s))
 }
 
 fn strip_artifact_hash_prefixes(s: &str) -> String {
@@ -174,7 +168,7 @@ fn strip_artifact_hash_prefixes(s: &str) -> String {
         if at_boundary
             && i + 33 < bytes.len()
             && bytes[i + 32] == b'-'
-            && bytes[i..i + 32].iter().all(|b| b.is_ascii_hexdigit())
+            && bytes[i..i + 32].iter().all(u8::is_ascii_hexdigit)
             && bytes[i + 33].is_ascii_alphanumeric()
         {
             i += 33;
@@ -192,32 +186,25 @@ fn rewrite_markdown_links(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        let is_img = bytes[i] == b'!' && i + 1 < bytes.len() && bytes[i + 1] == b'[';
-        let bracket_start = if is_img { i + 1 } else { i };
-        if bytes[bracket_start] == b'[' {
-            if let Some(rel_close) = s[bracket_start + 1..].find(']') {
-                let close_bracket = bracket_start + 1 + rel_close;
-                if close_bracket + 1 < bytes.len() && bytes[close_bracket + 1] == b'(' {
-                    if let Some(rel_paren) = s[close_bracket + 2..].find(')') {
-                        let close_paren = close_bracket + 2 + rel_paren;
-                        let label = s[bracket_start + 1..close_bracket].trim();
-                        let target = s[close_bracket + 2..close_paren].trim();
+        let b_start = if bytes[i] == b'!' && bytes.get(i + 1) == Some(&b'[') { i + 1 } else { i };
+        if bytes[b_start] == b'[' {
+            if let Some(rel_close) = s[b_start + 1..].find(']') {
+                let close_b = b_start + 1 + rel_close;
+                if bytes.get(close_b + 1) == Some(&b'(') {
+                    if let Some(rel_paren) = s[close_b + 2..].find(')') {
+                        let close_p = close_b + 2 + rel_paren;
+                        let label = s[b_start + 1..close_b].trim();
+                        let target = s[close_b + 2..close_p].trim();
                         if target.starts_with("http://") || target.starts_with("https://") {
                             if label.is_empty() || label == target {
                                 out.push_str(target);
                             } else {
-                                out.push_str(label);
-                                out.push_str(" (");
-                                out.push_str(target);
-                                out.push(')');
+                                out.push_str(&format!("{label} ({target})"));
                             }
-                        } else if !label.is_empty()
-                            && !label.to_ascii_lowercase().starts_with("download ")
-                        {
-                            // Internal workspace/artifact links: drop dead "Download ..." UI labels, keep clean human labels.
+                        } else if !label.is_empty() && !label.to_ascii_lowercase().starts_with("download ") {
                             out.push_str(label);
                         }
-                        i = close_paren + 1;
+                        i = close_p + 1;
                         continue;
                     }
                 }
@@ -230,39 +217,19 @@ fn rewrite_markdown_links(s: &str) -> String {
     out
 }
 
-fn strip_paired_delim(s: &str, delim: char) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut rest = s;
-    while let Some(start) = rest.find(delim) {
-        out.push_str(&rest[..start]);
-        let after = &rest[start + delim.len_utf8()..];
-        if let Some(end) = after.find(delim) {
-            out.push_str(&after[..end]);
-            rest = &after[end + delim.len_utf8()..];
-        } else {
-            out.push(delim);
-            rest = after;
-        }
-    }
-    out.push_str(rest);
-    out
-}
-
-fn strip_double_delim(s: &str, delim: &str) -> String {
+fn strip_delim(s: &str, delim: &str, allow_empty: bool) -> String {
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
     while let Some(start) = rest.find(delim) {
         out.push_str(&rest[..start]);
         let after = &rest[start + delim.len()..];
-        if let Some(end) = after.find(delim) {
-            if end > 0 {
-                out.push_str(&after[..end]);
-                rest = &after[end + delim.len()..];
-                continue;
-            }
+        if let Some(end) = after.find(delim).filter(|&e| allow_empty || e > 0) {
+            out.push_str(&after[..end]);
+            rest = &after[end + delim.len()..];
+        } else {
+            out.push_str(delim);
+            rest = after;
         }
-        out.push_str(delim);
-        rest = after;
     }
     out.push_str(rest);
     out
@@ -273,17 +240,13 @@ fn strip_italic_stars(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'*' {
-            let next_non_ws = i + 1 < bytes.len() && !bytes[i + 1].is_ascii_whitespace();
-            if next_non_ws {
-                if let Some(rel_end) = s[i + 1..].find('*') {
-                    let end = i + 1 + rel_end;
-                    let prev_non_ws = end > i + 1 && !bytes[end - 1].is_ascii_whitespace();
-                    if prev_non_ws {
-                        out.push_str(&s[i + 1..end]);
-                        i = end + 1;
-                        continue;
-                    }
+        if bytes[i] == b'*' && bytes.get(i + 1).is_some_and(|b| !b.is_ascii_whitespace()) {
+            if let Some(rel_end) = s[i + 1..].find('*') {
+                let end = i + 1 + rel_end;
+                if end > i + 1 && !bytes[end - 1].is_ascii_whitespace() {
+                    out.push_str(&s[i + 1..end]);
+                    i = end + 1;
+                    continue;
                 }
             }
         }
@@ -296,23 +259,30 @@ fn strip_italic_stars(s: &str) -> String {
 
 fn is_heading_or_leadin(paragraph: &str) -> bool {
     let trimmed = paragraph.trim();
-    if trimmed.is_empty() || trimmed.contains('\n') {
+    if trimmed.is_empty() || trimmed.contains('\n') || trimmed.chars().count() > 90 {
         return false;
     }
-    let char_len = trimmed.chars().count();
-    if char_len > 90 {
-        return false;
+    trimmed.ends_with(':')
+        || (!trimmed.ends_with(['.', '!', '?']) && !trimmed.starts_with(['•', '{']))
+}
+
+fn flush_slice(buf: &mut String, chunks: &mut Vec<String>) {
+    let flushed = std::mem::take(buf);
+    let trimmed = flushed.trim_end_matches('\n');
+    if !trimmed.is_empty() {
+        chunks.push(trimmed.to_string());
     }
-    if trimmed.ends_with(':') {
-        return true;
+}
+
+fn append_piece(buf: &mut String, chunks: &mut Vec<String>, piece: &str, sep: char, max_chars: usize) {
+    let needs_sep = !buf.is_empty() && !buf.ends_with('\n');
+    if !buf.is_empty() && buf.chars().count() + usize::from(needs_sep) + piece.chars().count() > max_chars {
+        flush_slice(buf, chunks);
     }
-    // Short single-line section title (e.g. `2. Kyoto and Uji transport`, `Budget breakdown`)
-    // that does not end a complete sentence with `.`, `!`, or `?`.
-    let ends_sentence = trimmed.ends_with('.') || trimmed.ends_with('!') || trimmed.ends_with('?');
-    if !ends_sentence && !trimmed.starts_with('•') && !trimmed.starts_with('{') {
-        return true;
+    if !buf.is_empty() && !buf.ends_with('\n') {
+        buf.push(sep);
     }
-    false
+    buf.push_str(piece);
 }
 
 fn split_chunks(text: &str, max_chars: usize) -> Vec<String> {
@@ -328,12 +298,8 @@ fn split_chunks(text: &str, max_chars: usize) -> Vec<String> {
         let para_len = paragraph.chars().count();
         let cur_len = current.chars().count();
         if !current.is_empty() && cur_len + 2 + para_len <= max_chars {
-            // Keep headings and lead-in lines glued to the paragraph/list that follows them
-            // rather than leaving an orphaned heading at the bottom of the previous bubble.
             let would_orphan = is_heading_or_leadin(paragraph)
-                && paragraphs.get(idx + 1).is_some_and(|next| {
-                    cur_len + 2 + para_len + 2 + next.chars().count() > max_chars
-                });
+                && paragraphs.get(idx + 1).is_some_and(|next| cur_len + 2 + para_len + 2 + next.chars().count() > max_chars);
             if !would_orphan {
                 current.push_str("\n\n");
                 current.push_str(paragraph);
@@ -345,31 +311,37 @@ fn split_chunks(text: &str, max_chars: usize) -> Vec<String> {
                 chunks.push(std::mem::take(&mut current));
             }
             current.push_str(paragraph);
+            continue;
+        }
+        let mut slice_buf = if !current.is_empty() && is_heading_or_leadin(&current) && cur_len + 20 < max_chars {
+            let mut h = std::mem::take(&mut current);
+            h.push_str("\n\n");
+            h
         } else {
-            // If `current` is a standalone heading, keep it glued to the start of the long paragraph.
-            let mut slice_buf = if !current.is_empty()
-                && is_heading_or_leadin(&current)
-                && current.chars().count() + 20 < max_chars
-            {
-                let mut h = std::mem::take(&mut current);
-                h.push_str("\n\n");
-                h
-            } else {
-                if !current.is_empty() {
-                    chunks.push(std::mem::take(&mut current));
-                }
-                String::new()
-            };
-            // Split long paragraph at whitespace boundaries safely across Unicode chars
-            for word in paragraph.split_whitespace() {
-                let wlen = word.chars().count();
-                let blen = slice_buf.chars().count();
-                let needs_space = !slice_buf.is_empty() && !slice_buf.ends_with('\n');
-                let sep = if needs_space { 1 } else { 0 };
-                if !slice_buf.is_empty() && blen + sep + wlen > max_chars {
+            if !current.is_empty() {
+                chunks.push(std::mem::take(&mut current));
+            }
+            String::new()
+        };
+        for line in paragraph.split('\n') {
+            if line.chars().count() <= max_chars {
+                append_piece(&mut slice_buf, &mut chunks, line, '\n', max_chars);
+                continue;
+            }
+            if !slice_buf.is_empty() && !slice_buf.ends_with('\n') {
+                if slice_buf.chars().count() + 2 < max_chars {
+                    slice_buf.push('\n');
+                } else {
                     chunks.push(std::mem::take(&mut slice_buf));
                 }
-                if wlen > max_chars {
+            }
+            for word in line.split_whitespace() {
+                if word.chars().count() <= max_chars {
+                    append_piece(&mut slice_buf, &mut chunks, word, ' ', max_chars);
+                } else {
+                    if !slice_buf.is_empty() {
+                        flush_slice(&mut slice_buf, &mut chunks);
+                    }
                     let mut chars = word.chars();
                     loop {
                         let part: String = chars.by_ref().take(max_chars).collect();
@@ -382,16 +354,11 @@ fn split_chunks(text: &str, max_chars: usize) -> Vec<String> {
                             slice_buf = part;
                         }
                     }
-                } else {
-                    if !slice_buf.is_empty() && !slice_buf.ends_with('\n') {
-                        slice_buf.push(' ');
-                    }
-                    slice_buf.push_str(word);
                 }
             }
-            if !slice_buf.is_empty() {
-                current = slice_buf;
-            }
+        }
+        if !slice_buf.is_empty() {
+            current = slice_buf;
         }
     }
     if !current.is_empty() {
@@ -485,5 +452,58 @@ Each slide is **1080 × 1350 pixels** (scale 2 * 3) with *warm* lighting.\n\n\
             .chunks
             .iter()
             .any(|c| c.contains("A workable budget for two:\n\n• Hotel: $600")));
+    }
+
+    #[test]
+    fn chunk_with_more_prompt_fits_limit_and_zero_max_chunks_does_not_drop() {
+        let long = (0..10)
+            .map(|i| format!("Paragraph {i}: {}", "word ".repeat(20)))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+
+        for limit in [80usize, 120, 200] {
+            let rendered = render_with_limits(&long, limit, 2);
+            assert_eq!(rendered.chunks.len(), 2);
+            for c in &rendered.chunks {
+                assert!(
+                    c.chars().count() <= limit,
+                    "chunk exceeded limit {limit}: len={} chunk={c:?}",
+                    c.chars().count()
+                );
+            }
+            assert!(rendered.chunks[1].contains("reply \"more\""));
+            assert!(rendered.remainder.is_some());
+        }
+
+        // max_chunks == 0 clamps to 1 and does not drop short or long messages
+        let short_rendered = render_with_limits("Hello there", 120, 0);
+        assert_eq!(short_rendered.chunks, vec!["Hello there"]);
+        assert_eq!(short_rendered.remainder, None);
+
+        let long_rendered = render_with_limits(&long, 120, 0);
+        assert_eq!(long_rendered.chunks.len(), 1);
+        assert!(long_rendered.chunks[0].chars().count() <= 120);
+        assert!(long_rendered.remainder.is_some());
+    }
+
+    #[test]
+    fn preserves_newlines_in_bullet_lists_and_splits_zwj_emoji_words_safely() {
+        let bullets = (1..=12)
+            .map(|i| format!("- Bullet item number {i} with details"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let rendered = render_with_limits(&bullets, 120, 5);
+        assert!(rendered.chunks.len() >= 2);
+        for chunk in &rendered.chunks {
+            assert!(chunk.contains('\n'), "chunk lost bullet line breaks: {chunk:?}");
+            assert!(chunk.chars().count() <= 120);
+        }
+
+        let zwj_word = "👩🏽‍🚀".repeat(40);
+        let zwj_rendered = render_with_limits(&zwj_word, 90, 5);
+        assert!(zwj_rendered.chunks.len() >= 2);
+        for chunk in &zwj_rendered.chunks {
+            assert!(chunk.chars().count() <= 90);
+        }
     }
 }

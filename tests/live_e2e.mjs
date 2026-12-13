@@ -183,7 +183,7 @@ try {
   // 6. Embedded Owner Desk PWA served cleanly
   const desk = await api("/desk/");
   assert.equal(desk.status, 200);
-  assert.match(desk.text, /Yori — Owner Desk/);
+  assert.match(desk.text, /Yori — (Owner|Personal) Desk/);
   console.log("PASS | Embedded Owner Desk PWA");
 
   // 7. Live LLM turn using injected Owner Profile (only if Kageha has a ready model)

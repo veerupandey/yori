@@ -3,7 +3,7 @@ import {
   Brain, CalendarClock, Cpu, FolderOpen, Globe, Mail, MessageCircle,
   MessageSquare, Moon, PhoneCall, Plug, RefreshCw, Settings, Sun,
 } from "lucide-react";
-import { api, FileItem, NavSpace, Overview, OwnerProfile, ThemeMode } from "./api";
+import { api, apiSend, FileItem, NavSpace, Overview, OwnerProfile, ThemeMode } from "./api";
 import { AppShell } from "./components/AppShell";
 import { AuthScreen } from "./components/AuthScreen";
 import { CommandAction, CommandPalette } from "./components/CommandPalette";
@@ -47,7 +47,6 @@ export default function App() {
   const [attachedFiles, setAttachedFiles] = useState<FileItem[]>([]);
   const [uploading, setUploading] = useState(false);
   const [sending, setSending] = useState(false);
-
   const dirtyProfile = useRef(false);
   const dirtySettings = useRef(false);
   const [checklistDismissed, setChecklistDismissed] = useState(() => localStorage.getItem("yori_checklist_dismissed") === "1");
@@ -80,7 +79,7 @@ export default function App() {
         else if (sub === "mcp" && third) { setConnSubTab("apps"); setConnDrawer(`mcp_keys:${decodeURIComponent(third)}`); }
       } else if (head === "settings") {
         setSpace("settings");
-        if (sub === "preferences" || sub === "models" || sub === "runtime") setSettingsSubTab(sub);
+        if (sub === "preferences" || sub === "models" || sub === "usage" || sub === "runtime") setSettingsSubTab(sub);
       }
     };
     applyHash();
@@ -108,30 +107,19 @@ export default function App() {
       setStaleScreen(false);
       if (ov.tenant?.public_url) setPublicUrl(ov.tenant.public_url);
 
-      const [prof, ch, fl, sc, intg, resp, mon, grt, sug, sk, meta] = await Promise.allSettled([
-        api<{ profile: OwnerProfile | null }>("/api/desk/profile"),
-        api<{ channels: Record<string, any>; public_url?: string }>("/api/desk/channels"),
-        api<{ files: FileItem[] }>("/api/desk/files"),
-        api<any>("/api/desk/schedules"),
-        api<any>("/api/desk/integrations"),
-        api<{ responsibilities?: any[] }>("/api/desk/kageha/responsibilities"),
-        api<{ monitors?: any[] }>("/api/desk/kageha/monitoring"),
-        api<{ grants?: any[] }>("/api/desk/kageha/grants"),
-        api<{ suggestions?: any[] }>("/api/desk/kageha/grants/suggestions"),
-        api<{ skills?: any[] }>("/api/desk/kageha/extensions/skills"),
-        api<any>("/api/desk/kageha/meta"),
+      await Promise.allSettled([
+        api<{ profile: OwnerProfile | null }>("/api/desk/profile").then((d) => { if (d.profile && !dirtyProfile.current) setProfile(d.profile); }),
+        api<{ channels: Record<string, any>; public_url?: string }>("/api/desk/channels").then((d) => { setChannels(d.channels || {}); if (d.public_url) setPublicUrl(d.public_url); }),
+        api<{ files: FileItem[] }>("/api/desk/files").then((d) => setFiles(d.files || [])),
+        api<any>("/api/desk/schedules").then((d) => setSchedules(Array.isArray(d) ? d : d.jobs || d.schedules || [])),
+        api<any>("/api/desk/integrations").then((d) => { setIntegrations(d || {}); if (d?.public_url) setPublicUrl(d.public_url); }),
+        api<{ responsibilities?: any[] }>("/api/desk/kageha/responsibilities").then((d) => setResponsibilities(d.responsibilities || [])),
+        api<{ monitors?: any[] }>("/api/desk/kageha/monitoring").then((d) => setMonitors(d.monitors || [])),
+        api<{ grants?: any[] }>("/api/desk/kageha/grants").then((d) => setGrants(d.grants || [])),
+        api<{ suggestions?: any[] }>("/api/desk/kageha/grants/suggestions").then((d) => setSuggestions(d.suggestions || [])),
+        api<{ skills?: any[] }>("/api/desk/kageha/extensions/skills").then((d) => setSkills(d.skills || [])),
+        api<any>("/api/desk/kageha/meta").then((d) => setKagehaMeta(d || null)),
       ]);
-      if (prof.status === "fulfilled" && prof.value.profile && !dirtyProfile.current) setProfile(prof.value.profile);
-      if (ch.status === "fulfilled") { setChannels(ch.value.channels || {}); if (ch.value.public_url) setPublicUrl(ch.value.public_url); }
-      if (fl.status === "fulfilled") setFiles(fl.value.files || []);
-      if (sc.status === "fulfilled") setSchedules(Array.isArray(sc.value) ? sc.value : sc.value.jobs || sc.value.schedules || []);
-      if (intg.status === "fulfilled") { setIntegrations(intg.value || {}); if (intg.value?.public_url) setPublicUrl(intg.value.public_url); }
-      if (resp.status === "fulfilled") setResponsibilities(resp.value.responsibilities || []);
-      if (mon.status === "fulfilled") setMonitors(mon.value.monitors || []);
-      if (grt.status === "fulfilled") setGrants(grt.value.grants || []);
-      if (sug.status === "fulfilled") setSuggestions(sug.value.suggestions || []);
-      if (sk.status === "fulfilled") setSkills(sk.value.skills || []);
-      if (meta.status === "fulfilled") setKagehaMeta(meta.value || null);
     } catch (e: any) {
       onError(e.message || "Failed to sync state");
     } finally {
@@ -144,8 +132,12 @@ export default function App() {
       setAuthError(null);
       const hash = new URLSearchParams(window.location.hash.replace(/^#/, ""));
       try {
-        if (hash.get("magic")) { await api("/api/auth/magic", { method: "POST", body: JSON.stringify({ token: hash.get("magic") }) }); window.history.replaceState(null, "", window.location.pathname); }
-        else if (hash.get("invite")) { await api("/api/auth/invite", { method: "POST", body: JSON.stringify({ code: hash.get("invite") }) }); window.history.replaceState(null, "", window.location.pathname); }
+        const magic = hash.get("magic");
+        const invite = hash.get("invite");
+        if (magic || invite) {
+          await apiSend(magic ? "/api/auth/magic" : "/api/auth/invite", "POST", magic ? { token: magic } : { code: invite });
+          window.history.replaceState(null, "", window.location.pathname);
+        }
         const me = await api<{ authenticated: boolean; mode: "local" | "hub" }>("/api/auth/me");
         setAuth(me);
         if (me.authenticated) await refreshAll();
@@ -176,12 +168,13 @@ export default function App() {
       const res = await fetch("/api/desk/files", { method: "POST", credentials: "include", body: form });
       const d = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(d.error || "Upload failed");
+      const f = d.file || d;
       const uploaded: FileItem = {
-        token: d.token || d.file?.token,
-        filename: d.filename || d.file?.filename || file.name,
-        mime_type: d.mime_type || d.file?.mime_type || file.type || "application/octet-stream",
-        size_bytes: d.size_bytes || d.file?.size_bytes || file.size,
-        url: d.url || d.file?.url,
+        token: d.token || f.token,
+        filename: d.filename || f.filename || file.name,
+        mime_type: d.mime_type || f.mime_type || file.type || "application/octet-stream",
+        size_bytes: d.size_bytes || f.size_bytes || file.size,
+        url: d.url || f.url,
       };
       onNotice(`Uploaded ${uploaded.filename}.`);
       await refreshAll();
@@ -199,15 +192,13 @@ export default function App() {
     if ((!draft.trim() && !attachedFiles.length) || sending) return;
     setSending(true);
     try {
-      await api("/api/desk/send", {
-        method: "POST",
-        body: JSON.stringify({
-          text: draft.trim() || "(attached file)",
-          client_send_id: `desk-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-          media: attachedFiles.map((f) => ({ token: f.token })),
-        }),
+      await apiSend("/api/desk/send", "POST", {
+        text: draft.trim() || "(attached file)",
+        client_send_id: `desk-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        media: attachedFiles.map((f) => ({ token: f.token })),
       });
-      setDraft(""); setAttachedFiles([]);
+      setDraft("");
+      setAttachedFiles([]);
       await refreshAll();
     } catch (err: any) {
       onError(err.message);
@@ -216,12 +207,14 @@ export default function App() {
     }
   }
 
-  async function runAction(fn: () => Promise<void>, okMsg?: string) {
+  async function runAction(fn: () => Promise<unknown>, okMsg?: string) {
     try { await fn(); if (okMsg) onNotice(okMsg); await refreshAll(); } catch (err: any) { onError(err.message); }
   }
 
   const activeModel: string | null = integrations?.models?.default || integrations?.models?.default_model || integrations?.models?.roles?.default || null;
   const readyModelCount: number | null = Array.isArray(integrations?.models?.ready) ? integrations.models.ready.length : null;
+  const openSettings = (tab: SettingsSubTab) => { setSpace("settings"); setSettingsSubTab(tab); };
+  const openConn = (tab: ConnectionsSubTab, drawer?: string) => { setSpace("connections"); setConnSubTab(tab); if (drawer) setConnDrawer(drawer); };
 
   const commandActions: CommandAction[] = useMemo(() => [
     { id: "n-desk", label: "Go to Desk", group: "Navigate", icon: <MessageSquare size={15} />, run: () => setSpace("desk") },
@@ -229,31 +222,29 @@ export default function App() {
     { id: "n-files", label: "Go to Files & Deliverables", group: "Navigate", icon: <FolderOpen size={15} />, run: () => setSpace("files") },
     { id: "n-conn", label: "Go to Connections", group: "Navigate", icon: <Plug size={15} />, run: () => setSpace("connections") },
     { id: "n-mem", label: "Go to Memory & Boundaries", group: "Navigate", icon: <Brain size={15} />, run: () => setSpace("memory") },
-    { id: "n-mod", label: "Configure AI Models & Providers", group: "Settings", icon: <Cpu size={15} />, run: () => { setSpace("settings"); setSettingsSubTab("models"); } },
-    { id: "n-pref", label: "Quiet Hours & Autonomy Settings", group: "Settings", icon: <Settings size={15} />, run: () => { setSpace("settings"); setSettingsSubTab("preferences"); } },
-    { id: "a-link", label: "Verify a New Messaging Channel", group: "Action", icon: <MessageCircle size={15} />, run: () => { setSpace("connections"); setConnSubTab("messaging"); setConnDrawer("verify_link"); } },
-    { id: "a-gm", label: "Connect or Manage Gmail", group: "Action", icon: <Mail size={15} />, run: () => { setSpace("connections"); setConnSubTab("apps"); setConnDrawer("gmail"); } },
-    { id: "a-vc", label: "Start a Delegated Voice Call", group: "Action", icon: <PhoneCall size={15} />, run: () => { setSpace("connections"); setConnSubTab("monitoring"); } },
+    { id: "n-mod", label: "Configure AI Models & Providers", group: "Settings", icon: <Cpu size={15} />, run: () => openSettings("models") },
+    { id: "n-pref", label: "Quiet Hours & Autonomy Settings", group: "Settings", icon: <Settings size={15} />, run: () => openSettings("preferences") },
+    { id: "a-link", label: "Verify a New Messaging Channel", group: "Action", icon: <MessageCircle size={15} />, run: () => openConn("messaging", "verify_link") },
+    { id: "a-gm", label: "Connect or Manage Gmail", group: "Action", icon: <Mail size={15} />, run: () => openConn("apps", "gmail") },
+    { id: "a-vc", label: "Start a Delegated Voice Call", group: "Action", icon: <PhoneCall size={15} />, run: () => openConn("monitoring") },
     { id: "a-tun", label: "Manage Public HTTPS Tunnel", group: "Action", icon: <Globe size={15} />, run: () => { setSpace("connections"); setConnDrawer("tunnel"); } },
     { id: "a-sync", label: "Sync State Now", group: "Action", icon: <RefreshCw size={15} />, run: () => void refreshAll() },
     { id: "t-dark", label: "Switch to Sumi Dark Theme", group: "Appearance", icon: <Moon size={15} />, run: () => setTheme("dark") },
     { id: "t-light", label: "Switch to Washi Light Theme", group: "Appearance", icon: <Sun size={15} />, run: () => setTheme("light") },
   ], [refreshAll]);
 
+  const signIn = async (path: string, body: unknown, mode: "local" | "hub") => {
+    setAuthError(null);
+    try { await apiSend(path, "POST", body); setAuth({ authenticated: true, mode }); await refreshAll(); } catch (e: any) { setAuthError(e.message); }
+  };
+
   if (!auth) return <div className="auth-screen"><div className="muted" role="status">Connecting to Yori…</div></div>;
   if (!auth.authenticated) {
     return (
       <AuthScreen
-        mode={auth.mode}
-        error={authError}
-        onLocalSignIn={async () => {
-          setAuthError(null);
-          try { await api("/api/auth/local", { method: "POST", body: "{}" }); setAuth({ authenticated: true, mode: "local" }); await refreshAll(); } catch (e: any) { setAuthError(e.message); }
-        }}
-        onRedeemInvite={async (code) => {
-          setAuthError(null);
-          try { await api("/api/auth/invite", { method: "POST", body: JSON.stringify({ code }) }); setAuth({ authenticated: true, mode: "hub" }); await refreshAll(); } catch (e: any) { setAuthError(e.message); }
-        }}
+        mode={auth.mode} error={authError}
+        onLocalSignIn={() => signIn("/api/auth/local", {}, "local")}
+        onRedeemInvite={(code) => signIn("/api/auth/invite", { code }, "hub")}
       />
     );
   }
@@ -264,13 +255,13 @@ export default function App() {
         space={space} onSelectSpace={setSpace} mode={auth.mode} liveConnected={liveConnected}
         syncing={syncing} onSync={() => void refreshAll()} theme={theme} onThemeChange={setTheme}
         onOpenPalette={() => setPaletteOpen(true)}
-        onOpenModels={() => { setSpace("settings"); setSettingsSubTab("models"); }}
-        onOpenDiagnostics={() => { setSpace("settings"); setSettingsSubTab("runtime"); }}
+        onOpenModels={() => openSettings("models")}
+        onOpenDiagnostics={() => openSettings("runtime")}
         activeModel={activeModel} readyModelCount={readyModelCount} pendingCount={overview?.pending_decisions?.length || 0}
         scheduleCount={(overview?.reminders.length || 0) + schedules.length} fileCount={files.length}
         staleScreen={staleScreen} kagehaReachable={kagehaReachable}
         vaultLocked={Boolean(integrations?.models?.credentials_locked)}
-        onUnlockVault={() => void runAction(() => api("/api/desk/kageha/provider-setup/unlock", { method: "POST", body: "{}" }), "Kageha credential vault unlocked.")}
+        onUnlockVault={() => void runAction(() => apiSend("/api/desk/kageha/provider-setup/unlock", "POST"), "Kageha credential vault unlocked.")}
       >
         {space === "desk" && (
           <DeskView
@@ -279,11 +270,12 @@ export default function App() {
             onRemoveAttachment={(tok) => setAttachedFiles((p) => p.filter((f) => f.token !== tok))}
             onUploadAndAttach={async (file) => { const up = await uploadFile(file); if (up) setAttachedFiles((p) => (p.some((f) => f.token === up.token) ? p : [...p, up])); }}
             uploading={uploading} sending={sending} onSend={sendDeskMessage}
-            onDecideApproval={(id, decision, sid, tid) => runAction(() => api("/api/desk/approvals", { method: "POST", body: JSON.stringify({ approval_id: id, decision, session_id: sid, thread_id: tid }) }), decision === "approve" ? "Approved." : "Denied.")}
-            onAnswerQuestion={(id, sid, tid, answer, skip = false) => runAction(() => api("/api/desk/questions", { method: "POST", body: JSON.stringify({ question_id: id, session_id: sid, thread_id: tid, answer: skip ? undefined : answer, skip }) }), skip ? "Skipped question." : "Answer sent.")}
-            onControlThread={(tid, action) => runAction(() => api(`/api/desk/threads/${tid}/control`, { method: "POST", body: JSON.stringify({ action }) }))}
-            onOpenModels={() => { setSpace("settings"); setSettingsSubTab("models"); }}
-            onGoConnections={() => { setSpace("connections"); setConnSubTab("messaging"); setConnDrawer("verify_link"); }}
+            onDecideApproval={(id, decision, sid, tid) => runAction(() => apiSend("/api/desk/approvals", "POST", { approval_id: id, decision, session_id: sid, thread_id: tid }), decision === "approve" ? "Approved." : "Denied.")}
+            onAnswerQuestion={(id, sid, tid, answer, skip = false) => runAction(() => apiSend("/api/desk/questions", "POST", { question_id: id, session_id: sid, thread_id: tid, answer: skip ? undefined : answer, skip }), skip ? "Skipped question." : "Answer sent.")}
+            onControlThread={(tid, action) => runAction(() => apiSend(`/api/desk/threads/${tid}/control`, "POST", { action }))}
+            onOpenModels={() => openSettings("models")}
+            onOpenUsage={() => openSettings("usage")}
+            onGoConnections={() => openConn("messaging", "verify_link")}
             checklistDismissed={checklistDismissed}
             onDismissChecklist={() => { localStorage.setItem("yori_checklist_dismissed", "1"); setChecklistDismissed(true); }}
           />
@@ -292,7 +284,7 @@ export default function App() {
         {space === "files" && (
           <FilesView
             files={files} uploading={uploading} onUpload={uploadFile}
-            onDelete={(tok) => runAction(() => api(`/api/desk/files/${tok}`, { method: "DELETE" }), "File removed.")}
+            onDelete={(tok) => runAction(() => apiSend(`/api/desk/files/${tok}`, "DELETE"), "File removed.")}
             onAttachToDesk={(f) => { setAttachedFiles((p) => (p.some((x) => x.token === f.token) ? p : [...p, f])); setSpace("desk"); onNotice(`Attached ${f.filename} to Desk.`); }}
           />
         )}

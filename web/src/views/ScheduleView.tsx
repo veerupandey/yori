@@ -1,6 +1,6 @@
-import React, { useState } from "react";
+import { useState } from "react";
 import { Bell, Calendar, CalendarPlus, Clock, Plus, Repeat, Trash2, Upload } from "lucide-react";
-import { api, Overview } from "../api";
+import { apiSend, Overview, useRun } from "../api";
 
 interface Props {
   overview: Overview | null;
@@ -25,12 +25,7 @@ export function ScheduleView({ overview, schedules, onUpdated, onNotice, onError
   const [schedTime, setSchedTime] = useState("09:00");
   const [showIcs, setShowIcs] = useState(false);
   const [icsText, setIcsText] = useState("");
-  const [busy, setBusy] = useState<string | null>(null);
-
-  async function run(tag: string, fn: () => Promise<void>, okMsg?: string) {
-    setBusy(tag);
-    try { await fn(); if (okMsg) onNotice(okMsg); await onUpdated(); } catch (err: any) { onError(err.message || "Request failed"); } finally { setBusy(null); }
-  }
+  const { busy, run } = useRun(onNotice, onError, onUpdated);
 
   function preset(kind: "1h" | "tonight" | "tomorrow") {
     const d = new Date();
@@ -59,14 +54,14 @@ export function ScheduleView({ overview, schedules, onUpdated, onNotice, onError
 
         <div className="grid-2" style={{ alignItems: "start" }}>
           <div className="stack" style={{ gap: 16 }}>
-            <div className="card" style={{ marginBottom: 0 }}>
+            <div className="card">
               <div className="card-header"><h2 className="card-title"><Bell size={16} style={{ color: "var(--accent)" }} /> Quick Reminder</h2></div>
               <form className="stack" onSubmit={(e) => {
                 e.preventDefault();
                 if (!remTitle.trim() || !remWhen) return;
                 const dueMs = new Date(remWhen).getTime();
                 if (Number.isNaN(dueMs)) return onError("Pick a valid date and time.");
-                void run("rem", async () => { await api("/api/desk/reminders", { method: "POST", body: JSON.stringify({ title: remTitle.trim(), due_at: dueMs }) }); setRemTitle(""); setRemWhen(""); }, "Reminder scheduled.");
+                void run("rem", async () => { await apiSend("/api/desk/reminders", "POST", { title: remTitle.trim(), due_at: dueMs }); setRemTitle(""); setRemWhen(""); }, "Reminder scheduled.");
               }}>
                 <input aria-label="Reminder title" value={remTitle} onChange={(e) => setRemTitle(e.target.value)} placeholder="Call dentist, follow up with Alex…" />
                 <div className="row">
@@ -81,7 +76,7 @@ export function ScheduleView({ overview, schedules, onUpdated, onNotice, onError
               </form>
             </div>
 
-            <div className="card" style={{ marginBottom: 0 }}>
+            <div className="card">
               <div className="card-header"><h2 className="card-title"><Clock size={16} style={{ color: "var(--accent)" }} /> Upcoming Reminders</h2><span className="pill tabular">{reminders.length}</span></div>
               {!reminders.length ? <p className="muted" style={{ margin: 0 }}>No reminders scheduled yet.</p> : reminders.map((r) => (
                 <div className="list-item between" key={r.id}>
@@ -89,7 +84,7 @@ export function ScheduleView({ overview, schedules, onUpdated, onNotice, onError
                     <div className="row" style={{ gap: 6 }}><strong>{r.title}</strong><span className={`pill ${r.status === "pending" ? "accent" : ""}`}>{r.status}</span></div>
                     <div className="subtle tabular" style={{ marginTop: 2 }}>{new Date(r.due_at).toLocaleString([], { weekday: "short", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })}</div>
                   </div>
-                  {r.status === "pending" && <button type="button" className="btn ghost sm" disabled={busy !== null} onClick={() => run(`dr:${r.id}`, () => api(`/api/desk/reminders/${r.id}`, { method: "DELETE" }), "Reminder cancelled.")}>Cancel</button>}
+                  {r.status === "pending" && <button type="button" className="btn ghost sm" disabled={busy !== null} onClick={() => run(`dr:${r.id}`, () => apiSend(`/api/desk/reminders/${r.id}`, "DELETE"), "Reminder cancelled.")}>Cancel</button>}
                 </div>
               ))}
             </div>
@@ -97,14 +92,14 @@ export function ScheduleView({ overview, schedules, onUpdated, onNotice, onError
 
           <div className="stack" style={{ gap: 16 }}>
             {showRoutine && (
-              <div className="card" style={{ marginBottom: 0, borderColor: "var(--accent)" }}>
+              <div className="card" style={{ borderColor: "var(--accent)" }}>
                 <div className="card-header"><h2 className="card-title"><Repeat size={16} style={{ color: "var(--accent)" }} /> Create Recurring Routine</h2></div>
                 <form className="stack" onSubmit={(e) => {
                   e.preventDefault();
                   if (!schedName.trim() || !schedInst.trim()) return;
                   const timing: Record<string, string> = { cadence: schedCadence, time: schedTime || "09:00", timezone: overview?.tenant.timezone || "UTC" };
                   if (schedCadence === "once" || schedCadence === "weekly" || schedCadence === "monthly") timing.start_date = new Date().toISOString().slice(0, 10);
-                  void run("sched", async () => { await api("/api/desk/schedules", { method: "POST", body: JSON.stringify({ name: schedName.trim(), instruction: schedInst.trim(), timing }) }); setSchedName(""); setSchedInst(""); setShowRoutine(false); }, "Recurring routine created.");
+                  void run("sched", async () => { await apiSend("/api/desk/schedules", "POST", { name: schedName.trim(), instruction: schedInst.trim(), timing }); setSchedName(""); setSchedInst(""); setShowRoutine(false); }, "Recurring routine created.");
                 }}>
                   <input value={schedName} onChange={(e) => setSchedName(e.target.value)} placeholder="Routine name (e.g. Morning brief)" />
                   <div className="row">
@@ -119,7 +114,7 @@ export function ScheduleView({ overview, schedules, onUpdated, onNotice, onError
               </div>
             )}
 
-            <div className="card" style={{ marginBottom: 0 }}>
+            <div className="card">
               <div className="card-header"><h2 className="card-title"><Repeat size={16} style={{ color: "var(--accent)" }} /> Recurring Routines</h2><span className="pill tabular">{schedules.length}</span></div>
               {!schedules.length ? <p className="muted" style={{ margin: 0 }}>No recurring routines yet.</p> : schedules.map((s: any, idx: number) => (
                 <div className="list-item between" key={s.id || idx}>
@@ -127,12 +122,12 @@ export function ScheduleView({ overview, schedules, onUpdated, onNotice, onError
                     <div className="row" style={{ gap: 6 }}><strong>{s.name || s.id}</strong><span className={`pill ${s.active === false ? "warn" : "ok"}`}>{s.timing?.cadence || "scheduled"}{s.timing?.time ? ` · ${s.timing.time}` : ""}</span></div>
                     {s.instruction && <div className="subtle" style={{ marginTop: 3 }}>{s.instruction}</div>}
                   </div>
-                  {s.id && <button type="button" className="btn ghost icon-only" title="Delete routine" disabled={busy !== null} onClick={() => run(`ds:${s.id}`, () => api(`/api/desk/schedules/${encodeURIComponent(s.id)}`, { method: "DELETE" }), "Routine deleted.")}><Trash2 size={14} /></button>}
+                  {s.id && <button type="button" className="btn ghost icon-only" title="Delete routine" disabled={busy !== null} onClick={() => run(`ds:${s.id}`, () => apiSend(`/api/desk/schedules/${encodeURIComponent(s.id)}`, "DELETE"), "Routine deleted.")}><Trash2 size={14} /></button>}
                 </div>
               ))}
             </div>
 
-            <div className="card" style={{ marginBottom: 0 }}>
+            <div className="card">
               <div className="card-header"><h2 className="card-title"><Calendar size={16} style={{ color: "var(--accent)" }} /> Followed Calendar Events</h2><span className="pill tabular">{events.length}</span></div>
               {!events.length && !showIcs ? <p className="muted" style={{ margin: 0 }}>No followed events yet. Import an <code>.ics</code> invite or connect Google Calendar.</p> : events.map((ev) => (
                 <div className="list-item" key={ev.id}>
@@ -144,7 +139,7 @@ export function ScheduleView({ overview, schedules, onUpdated, onNotice, onError
                 <form className="subcard stack" onSubmit={(e) => {
                   e.preventDefault();
                   if (!icsText.trim()) return;
-                  void run("ics", async () => { const r = await api<{ imported: number }>("/api/desk/events/ics", { method: "POST", body: JSON.stringify({ ics: icsText }) }); setIcsText(""); setShowIcs(false); onNotice(`Imported ${r.imported} event(s).`); });
+                  void run("ics", async () => { const r = await apiSend<{ imported: number }>("/api/desk/events/ics", "POST", { ics: icsText }); setIcsText(""); setShowIcs(false); onNotice(`Imported ${r.imported} event(s).`); });
                 }}>
                   <div className="between">
                     <strong style={{ fontSize: 13 }}><CalendarPlus size={14} style={{ verticalAlign: "-2px", marginRight: 6 }} /> Import .ics Invite</strong>

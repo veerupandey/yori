@@ -5,7 +5,6 @@
   --bg-canvas: #f6f4ef;
   --bg-rail: #efece5;
   --bg-surface: #ffffff;
-  --bg-surface-hover: #faf9f6;
   --bg-subtle: #f1eee7;
   --bg-input: #f7f5f0;
   --bg-overlay: rgba(25, 23, 21, 0.32);
@@ -14,11 +13,9 @@
   --ink-primary: #191715;
   --ink-secondary: #5c574f;
   --ink-tertiary: #8a847a;
-  --ink-inverse: #fbfaf7;
 
   --border: rgba(25, 23, 21, 0.09);
   --border-strong: rgba(25, 23, 21, 0.16);
-  --border-focus: rgba(31, 91, 76, 0.42);
 
   --accent: #1f5b4c;
   --accent-hover: #17473b;
@@ -63,7 +60,6 @@
     --bg-canvas: #11100f;
     --bg-rail: #161513;
     --bg-surface: #1c1a17;
-    --bg-surface-hover: #22201c;
     --bg-subtle: #24211d;
     --bg-input: #171513;
     --bg-overlay: rgba(0, 0, 0, 0.58);
@@ -72,11 +68,9 @@
     --ink-primary: #f4f1ea;
     --ink-secondary: #a8a298;
     --ink-tertiary: #767067;
-    --ink-inverse: #11100f;
 
     --border: rgba(244, 241, 234, 0.085);
     --border-strong: rgba(244, 241, 234, 0.16);
-    --border-focus: rgba(79, 178, 151, 0.45);
 
     --accent: #4fb297;
     --accent-hover: #62c4a9;
@@ -107,7 +101,6 @@
   --bg-canvas: #11100f;
   --bg-rail: #161513;
   --bg-surface: #1c1a17;
-  --bg-surface-hover: #22201c;
   --bg-subtle: #24211d;
   --bg-input: #171513;
   --bg-overlay: rgba(0, 0, 0, 0.58);
@@ -116,11 +109,9 @@
   --ink-primary: #f4f1ea;
   --ink-secondary: #a8a298;
   --ink-tertiary: #767067;
-  --ink-inverse: #11100f;
 
   --border: rgba(244, 241, 234, 0.085);
   --border-strong: rgba(244, 241, 234, 0.16);
-  --border-focus: rgba(79, 178, 151, 0.45);
 
   --accent: #4fb297;
   --accent-hover: #62c4a9;

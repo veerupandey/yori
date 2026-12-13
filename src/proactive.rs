@@ -41,7 +41,7 @@ pub fn parse_ics_events(ics: &str, fallback_tz: &str) -> Vec<ParsedIcsEvent> {
     let mut tzid: Option<String> = None;
     let mut location: Option<String> = None;
     let mut cancelled = false;
-    let mut exdates: Vec<String> = Vec::new();
+    let mut exdates: Vec<(String, Option<String>)> = Vec::new();
 
     for raw in unfolded.lines() {
         let line = raw.trim();
@@ -61,8 +61,9 @@ pub fn parse_ics_events(ics: &str, fallback_tz: &str) -> Vec<ParsedIcsEvent> {
             if !uid.is_empty() && !dtstart_raw.is_empty() {
                 let effective_tz = tzid.clone().unwrap_or_else(|| fallback_tz.to_string());
                 if let Some(start_at) = parse_ics_timestamp(&dtstart_raw, &effective_tz) {
-                    let excluded = exdates.iter().any(|ex| {
-                        parse_ics_timestamp(ex, &effective_tz)
+                    let excluded = exdates.iter().any(|(ex, ex_tz)| {
+                        let tz_for_ex = ex_tz.as_deref().unwrap_or(&effective_tz);
+                        parse_ics_timestamp(ex, tz_for_ex)
                             .map(|ex_ms| ex_ms == start_at)
                             .unwrap_or(false)
                     });
@@ -96,33 +97,19 @@ pub fn parse_ics_events(ics: &str, fallback_tz: &str) -> Vec<ParsedIcsEvent> {
             "UID" => uid = val.trim().to_string(),
             "SUMMARY" => title = val.trim().to_string(),
             "LOCATION" => {
-                let loc = val.trim();
-                if !loc.is_empty() {
-                    location = Some(loc.to_string());
-                }
+                location = (!val.trim().is_empty()).then(|| val.trim().to_string());
             }
-            "STATUS" => {
-                if val.trim().eq_ignore_ascii_case("CANCELLED") {
-                    cancelled = true;
-                }
-            }
+            "STATUS" if val.trim().eq_ignore_ascii_case("CANCELLED") => cancelled = true,
             "DTSTART" => {
                 dtstart_raw = val.trim().to_string();
-                for param in key_segments {
-                    if let Some(z) = param
-                        .strip_prefix("TZID=")
-                        .or_else(|| param.strip_prefix("tzid="))
-                    {
-                        tzid = Some(z.trim().to_string());
-                    }
+                if let Some(z) = extract_tzid(key_segments) {
+                    tzid = Some(z);
                 }
             }
             "EXDATE" => {
-                for item in val.split(',') {
-                    let trimmed = item.trim();
-                    if !trimmed.is_empty() {
-                        exdates.push(trimmed.to_string());
-                    }
+                let ex_tz = extract_tzid(key_segments);
+                for item in val.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    exdates.push((item.to_string(), ex_tz.clone()));
                 }
             }
             _ => {}
@@ -131,34 +118,46 @@ pub fn parse_ics_events(ics: &str, fallback_tz: &str) -> Vec<ParsedIcsEvent> {
     out
 }
 
+fn extract_tzid<'a>(mut params: impl Iterator<Item = &'a str>) -> Option<String> {
+    params.find_map(|param| {
+        let (k, v) = param.trim().split_once('=')?;
+        if !k.trim().eq_ignore_ascii_case("TZID") {
+            return None;
+        }
+        let val = v.trim();
+        let unquoted = val.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(val).trim();
+        (!unquoted.is_empty()).then(|| unquoted.to_string())
+    })
+}
+
 fn parse_ics_timestamp(raw: &str, tz_name: &str) -> Option<i64> {
     let s = raw.trim();
-    if s.len() == 16 && s.ends_with('Z') && s.as_bytes()[8] == b'T' {
-        let dt = parse_compact_dt(&s[..15])?;
-        let ts = TimeZone::UTC.to_ambiguous_timestamp(dt).compatible().ok()?;
-        return Some(ts.as_millisecond());
+    if !s.is_ascii() {
+        return None;
     }
-    if s.len() == 15 && s.as_bytes()[8] == b'T' {
-        let dt = parse_compact_dt(s)?;
-        let tz = TimeZone::get(tz_name).unwrap_or(TimeZone::UTC);
-        // `compatible` handles spring-forward gaps & fall-back DST ambiguity cleanly
-        let ts = tz.to_ambiguous_timestamp(dt).compatible().ok()?;
-        return Some(ts.as_millisecond());
-    }
-    if let Ok(ts) = s.parse::<Timestamp>() {
-        return Some(ts.as_millisecond());
-    }
-    None
+    let tz_for_name = || TimeZone::get(tz_name).unwrap_or(TimeZone::UTC);
+    let (dt, tz) = if s.len() == 16 && s.ends_with('Z') && s.as_bytes()[8] == b'T' {
+        (parse_compact_dt(&s[..15])?, TimeZone::UTC)
+    } else if s.len() == 15 && s.as_bytes()[8] == b'T' {
+        (parse_compact_dt(s)?, tz_for_name())
+    } else if s.len() == 8 && s.bytes().all(|b| b.is_ascii_digit()) {
+        let dt = DateTime::new(s[0..4].parse().ok()?, s[4..6].parse().ok()?, s[6..8].parse().ok()?, 0, 0, 0, 0).ok()?;
+        (dt, tz_for_name())
+    } else {
+        return s.parse::<Timestamp>().ok().map(|ts| ts.as_millisecond());
+    };
+    // `compatible` handles spring-forward gaps & fall-back DST ambiguity cleanly
+    tz.to_ambiguous_timestamp(dt).compatible().ok().map(|ts| ts.as_millisecond())
 }
 
 fn parse_compact_dt(s: &str) -> Option<DateTime> {
-    let year: i16 = s[0..4].parse().ok()?;
-    let month: i8 = s[4..6].parse().ok()?;
-    let day: i8 = s[6..8].parse().ok()?;
-    let hour: i8 = s[9..11].parse().ok()?;
-    let minute: i8 = s[11..13].parse().ok()?;
-    let second: i8 = s[13..15].parse().ok()?;
-    DateTime::new(year, month, day, hour, minute, second, 0).ok()
+    if !s.is_ascii() || s.len() < 15 {
+        return None;
+    }
+    DateTime::new(
+        s[0..4].parse().ok()?, s[4..6].parse().ok()?, s[6..8].parse().ok()?,
+        s[9..11].parse().ok()?, s[11..13].parse().ok()?, s[13..15].parse().ok()?, 0,
+    ).ok()
 }
 
 pub fn create_reminder(
@@ -204,25 +203,11 @@ pub fn upsert_event_follow(
         "INSERT INTO event_follows(id, tenant_id, channel_id, peer_id, source_uid, title, start_at, timezone, location, status, updated_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
          ON CONFLICT(tenant_id, source_uid) DO UPDATE SET
-            title=excluded.title,
-            start_at=excluded.start_at,
-            timezone=excluded.timezone,
-            location=excluded.location,
-            status=excluded.status,
+            channel_id=excluded.channel_id, peer_id=excluded.peer_id, title=excluded.title,
+            start_at=excluded.start_at, timezone=excluded.timezone, location=excluded.location, status=excluded.status,
+            reminded_at=CASE WHEN event_follows.start_at != excluded.start_at THEN NULL ELSE event_follows.reminded_at END,
             updated_at=excluded.updated_at",
-        params![
-            id,
-            tenant_id,
-            channel_id,
-            peer_id,
-            ev.uid,
-            ev.title,
-            ev.start_at,
-            ev.timezone,
-            ev.location,
-            status,
-            now
-        ],
+        params![id, tenant_id, channel_id, peer_id, ev.uid, ev.title, ev.start_at, ev.timezone, ev.location, status, now],
     )?;
     Ok(id)
 }
@@ -236,41 +221,22 @@ fn desk_or_verified_dest(
     now_millis: i64,
 ) -> rusqlite::Result<ProactiveDest> {
     if channel_id == "desk" {
-        Ok(ProactiveDest::Verified {
-            channel_id: channel_id.to_string(),
-            peer_id: peer_id.to_string(),
-            thread_id: thread_id.map(str::to_string),
-            link_id: None,
-            provider_account: String::new(),
-        })
+        Ok(local_verified_dest(channel_id, peer_id, thread_id))
     } else {
         resolve_proactive_destination(conn, tenant, None, now_millis)
     }
 }
 
-pub fn process_due_reminders(
-    conn: &Connection,
-    cfg: &Config,
-    now_millis: i64,
-) -> rusqlite::Result<usize> {
+pub fn process_due_reminders(conn: &Connection, cfg: &Config, now_millis: i64) -> rusqlite::Result<usize> {
     let mut stmt = conn.prepare(
         "SELECT id, tenant_id, channel_id, peer_id, thread_id, title, due_at, status, created_at
-         FROM reminders
-         WHERE status='pending' AND due_at <= ?1
-         ORDER BY due_at ASC LIMIT 50",
+         FROM reminders WHERE status='pending' AND due_at <= ?1 ORDER BY due_at ASC LIMIT 50",
     )?;
     let due: Vec<ReminderRow> = stmt
         .query_map([now_millis], |r| {
             Ok(ReminderRow {
-                id: r.get(0)?,
-                tenant_id: r.get(1)?,
-                channel_id: r.get(2)?,
-                peer_id: r.get(3)?,
-                thread_id: r.get(4)?,
-                title: r.get(5)?,
-                due_at: r.get(6)?,
-                status: r.get(7)?,
-                created_at: r.get(8)?,
+                id: r.get(0)?, tenant_id: r.get(1)?, channel_id: r.get(2)?, peer_id: r.get(3)?,
+                thread_id: r.get(4)?, title: r.get(5)?, due_at: r.get(6)?, status: r.get(7)?, created_at: r.get(8)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -282,81 +248,46 @@ pub fn process_due_reminders(
         };
         let overdue = now_millis - rem.due_at;
         if overdue > EXPIRED_PROACTIVE_MS {
-            conn.execute(
-                "UPDATE reminders SET status='missed' WHERE id=?1",
-                [&rem.id],
-            )?;
+            conn.execute("UPDATE reminders SET status='missed' WHERE id=?1", [&rem.id])?;
             continue;
         }
         let (next_status, body, dedupe) = if overdue > STALE_REMINDER_MS {
             (
                 "missed",
-                format!(
-                    "Missed reminder (was due {}): {}",
-                    format_local_time(rem.due_at, &tenant.timezone),
-                    rem.title
-                ),
+                format!("Missed reminder (was due {}): {}", format_local_time(rem.due_at, &tenant.timezone), rem.title),
                 format!("rem:{}:missed", rem.id),
             )
         } else {
-            (
-                "sent",
-                format!("Reminder: {}", rem.title),
-                format!("rem:{}:due", rem.id),
-            )
+            ("sent", format!("Reminder: {}", rem.title), format!("rem:{}:due", rem.id))
         };
 
         let dest = desk_or_verified_dest(conn, &tenant, &rem.channel_id, &rem.peer_id, rem.thread_id.as_deref(), now_millis)?;
-        enqueue_for_dest(
-            conn, &tenant, &dest,
-            ProactiveItem {
-                thread_id_override: rem.thread_id.as_deref(),
-                category: MessageCategory::Reminder,
-                dedupe_key: &dedupe,
-                body: &body,
-                source_due_at: Some(rem.due_at),
-                proactive_cap_per_hour: cfg.proactive_cap_per_hour,
-                result_ref: &rem.id,
-                notification_created_at: None,
-                now_millis,
-            },
-        )?;
-        conn.execute(
-            "UPDATE reminders SET status=?1 WHERE id=?2",
-            params![next_status, rem.id],
-        )?;
+        enqueue_for_dest(conn, cfg, &tenant, &dest, now_millis, ProactiveItem {
+            thread_id_override: rem.thread_id.as_deref(),
+            category: MessageCategory::Reminder,
+            dedupe_key: &dedupe,
+            body: &body,
+            source_due_at: rem.due_at,
+            result_ref: &rem.id,
+            notification_created_at: None,
+        })?;
+        conn.execute("UPDATE reminders SET status=?1 WHERE id=?2", params![next_status, rem.id])?;
         processed += 1;
     }
     Ok(processed)
 }
 
-pub fn process_due_events(
-    conn: &Connection,
-    cfg: &Config,
-    now_millis: i64,
-) -> rusqlite::Result<usize> {
-    let horizon = now_millis + EVENT_HEADS_UP_MS;
+pub fn process_due_events(conn: &Connection, cfg: &Config, now_millis: i64) -> rusqlite::Result<usize> {
     let mut stmt = conn.prepare(
         "SELECT id, tenant_id, channel_id, peer_id, source_uid, title, start_at, timezone, location, status, reminded_at, updated_at
-         FROM event_follows
-         WHERE status='active' AND reminded_at IS NULL AND start_at <= ?1
-         ORDER BY start_at ASC LIMIT 50",
+         FROM event_follows WHERE status='active' AND reminded_at IS NULL AND start_at <= ?1 ORDER BY start_at ASC LIMIT 50",
     )?;
     let events: Vec<EventFollowRow> = stmt
-        .query_map([horizon], |r| {
+        .query_map([now_millis + EVENT_HEADS_UP_MS], |r| {
             Ok(EventFollowRow {
-                id: r.get(0)?,
-                tenant_id: r.get(1)?,
-                channel_id: r.get(2)?,
-                peer_id: r.get(3)?,
-                source_uid: r.get(4)?,
-                title: r.get(5)?,
-                start_at: r.get(6)?,
-                timezone: r.get(7)?,
-                location: r.get(8)?,
-                status: r.get(9)?,
-                reminded_at: r.get(10)?,
-                updated_at: r.get(11)?,
+                id: r.get(0)?, tenant_id: r.get(1)?, channel_id: r.get(2)?, peer_id: r.get(3)?,
+                source_uid: r.get(4)?, title: r.get(5)?, start_at: r.get(6)?, timezone: r.get(7)?,
+                location: r.get(8)?, status: r.get(9)?, reminded_at: r.get(10)?, updated_at: r.get(11)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -368,92 +299,52 @@ pub fn process_due_events(
         };
         let overdue = now_millis - ev.start_at;
         if overdue > EXPIRED_PROACTIVE_MS {
-            conn.execute(
-                "UPDATE event_follows SET reminded_at=?1, status='missed' WHERE id=?2",
-                params![now_millis, ev.id],
-            )?;
+            conn.execute("UPDATE event_follows SET reminded_at=?1, status='missed' WHERE id=?2", params![now_millis, ev.id])?;
             continue;
         }
-        let loc_suffix = ev
-            .location
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .map(|l| format!(" @ {l}"))
-            .unwrap_or_default();
+        let loc = ev.location.as_deref().filter(|s| !s.is_empty()).map(|l| format!(" @ {l}")).unwrap_or_default();
         let when = format_local_time(ev.start_at, &ev.timezone);
         let (body, dedupe) = if overdue > 0 {
-            (
-                format!(
-                    "Missed event alert: {}{} (started {})",
-                    ev.title, loc_suffix, when
-                ),
-                format!("event:{}:missed:{}", ev.id, ev.start_at),
-            )
+            (format!("Missed event alert: {}{} (started {})", ev.title, loc, when), format!("event:{}:missed:{}", ev.id, ev.start_at))
         } else {
-            (
-                format!("Coming up: {}{} at {}", ev.title, loc_suffix, when),
-                format!("event:{}:heads_up:{}", ev.id, ev.start_at),
-            )
+            (format!("Coming up: {}{} at {}", ev.title, loc, when), format!("event:{}:heads_up:{}", ev.id, ev.start_at))
         };
 
         let dest = desk_or_verified_dest(conn, &tenant, &ev.channel_id, &ev.peer_id, None, now_millis)?;
-        enqueue_for_dest(
-            conn, &tenant, &dest,
-            ProactiveItem {
-                thread_id_override: None,
-                category: MessageCategory::Event,
-                dedupe_key: &dedupe,
-                body: &body,
-                source_due_at: Some(ev.start_at),
-                proactive_cap_per_hour: cfg.proactive_cap_per_hour,
-                result_ref: &ev.id,
-                notification_created_at: None,
-                now_millis,
-            },
-        )?;
-        conn.execute(
-            "UPDATE event_follows SET reminded_at=?1 WHERE id=?2",
-            params![now_millis, ev.id],
-        )?;
+        enqueue_for_dest(conn, cfg, &tenant, &dest, now_millis, ProactiveItem {
+            thread_id_override: None,
+            category: MessageCategory::Event,
+            dedupe_key: &dedupe,
+            body: &body,
+            source_due_at: ev.start_at,
+            result_ref: &ev.id,
+            notification_created_at: None,
+        })?;
+        conn.execute("UPDATE event_follows SET reminded_at=?1 WHERE id=?2", params![now_millis, ev.id])?;
         processed += 1;
     }
     Ok(processed)
 }
 
-pub fn process_daily_digests(
-    conn: &Connection,
-    cfg: &Config,
-    now_millis: i64,
-) -> rusqlite::Result<usize> {
-    let tenants = db::list_tenants(conn)?;
+pub fn process_daily_digests(conn: &Connection, cfg: &Config, now_millis: i64) -> rusqlite::Result<usize> {
     let mut sent = 0;
-    for tenant in tenants {
+    for tenant in db::list_tenants(conn)? {
         let Some(target_hour) = tenant.digest_hour else {
             continue;
         };
         let ts = Timestamp::from_millisecond(now_millis).unwrap_or_else(|_| Timestamp::now());
-        let tz = TimeZone::get(&tenant.timezone).unwrap_or(TimeZone::UTC);
-        let zoned = tz.to_datetime(ts);
+        let zoned = TimeZone::get(&tenant.timezone).unwrap_or(TimeZone::UTC).to_datetime(ts);
         if zoned.hour() as u8 != target_hour {
             continue;
         }
-        let date_key = format!(
-            "{:04}-{:02}-{:02}",
-            zoned.year(),
-            zoned.month(),
-            zoned.day()
-        );
-        let dedupe = format!("digest:{}:{}", tenant.id, date_key);
+        let date_key = format!("{:04}-{:02}-{:02}", zoned.year(), zoned.month(), zoned.day());
+        let dedupe = format!("digest:{}:{date_key}", tenant.id);
 
-        let pending_reminders: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM reminders WHERE tenant_id=?1 AND status='pending'",
+        let (pending_reminders, waiting_topics): (i64, i64) = conn.query_row(
+            "SELECT (SELECT COUNT(*) FROM reminders WHERE tenant_id=?1 AND status='pending'),
+                    (SELECT COUNT(*) FROM threads WHERE tenant_id=?1 AND state='waiting')",
             [&tenant.id],
-            |r| r.get(0),
-        )?;
-        let waiting_topics: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM threads WHERE tenant_id=?1 AND state='waiting'",
-            [&tenant.id],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         if pending_reminders == 0 && waiting_topics == 0 {
             continue;
@@ -462,21 +353,18 @@ pub fn process_daily_digests(
         let body = format!(
             "Morning brief ({date_key}): {pending_reminders} pending reminder(s), {waiting_topics} topic(s) waiting on you."
         );
-        let enqueued = enqueue_for_dest(
-            conn, &tenant, &dest,
-            ProactiveItem {
-                thread_id_override: None,
-                category: MessageCategory::Digest,
-                dedupe_key: &dedupe,
-                body: &body,
-                source_due_at: Some(now_millis),
-                proactive_cap_per_hour: cfg.proactive_cap_per_hour,
-                result_ref: &dedupe,
-                notification_created_at: None,
-                now_millis,
-            },
-        )?;
-        if matches!(dest, ProactiveDest::Verified { .. }) && enqueued.is_some() {
+        let enqueued = enqueue_for_dest(conn, cfg, &tenant, &dest, now_millis, ProactiveItem {
+            thread_id_override: None,
+            category: MessageCategory::Digest,
+            dedupe_key: &dedupe,
+            body: &body,
+            source_due_at: now_millis,
+            result_ref: &dedupe,
+            notification_created_at: None,
+        })?;
+        if matches!(dest, ProactiveDest::Verified { .. })
+            && enqueued.as_ref().is_some_and(|row| row.delivery_state == "queued" && row.suppression_reason.is_none())
+        {
             sent += 1;
         }
     }
@@ -499,51 +387,53 @@ pub enum ProactiveDest {
     },
 }
 
+impl ProactiveDest {
+    fn channel_peer(&self) -> (&str, &str) {
+        match self {
+            Self::Verified { channel_id, peer_id, .. } | Self::Held { channel_id, peer_id, .. } => {
+                (channel_id.as_str(), peer_id.as_str())
+            }
+        }
+    }
+}
+
+fn local_verified_dest(channel_id: &str, peer_id: &str, thread_id: Option<&str>) -> ProactiveDest {
+    ProactiveDest::Verified {
+        channel_id: channel_id.to_string(),
+        peer_id: peer_id.to_string(),
+        thread_id: thread_id.map(str::to_string),
+        link_id: None,
+        provider_account: String::new(),
+    }
+}
+
 struct ProactiveItem<'a> {
     thread_id_override: Option<&'a str>,
     category: MessageCategory,
     dedupe_key: &'a str,
     body: &'a str,
-    source_due_at: Option<i64>,
-    proactive_cap_per_hour: usize,
+    source_due_at: i64,
     result_ref: &'a str,
     notification_created_at: Option<i64>,
-    now_millis: i64,
 }
 
 fn enqueue_for_dest(
     conn: &Connection,
+    cfg: &Config,
     tenant: &Tenant,
     dest: &ProactiveDest,
+    now_millis: i64,
     item: ProactiveItem<'_>,
 ) -> rusqlite::Result<Option<db::OutboxRow>> {
-    let (channel_id, peer_id, thread_id, link_id, provider_account, hold_reason) = match dest {
-        ProactiveDest::Verified {
-            channel_id,
-            peer_id,
-            thread_id,
-            link_id,
-            provider_account,
-        } => (
-            channel_id.as_str(),
-            peer_id.as_str(),
+    let (channel_id, peer_id) = dest.channel_peer();
+    let (thread_id, link_id, provider_account, hold_reason) = match dest {
+        ProactiveDest::Verified { thread_id, link_id, provider_account, .. } => (
             item.thread_id_override.or(thread_id.as_deref()),
             link_id.as_deref(),
             provider_account.as_str(),
             None,
         ),
-        ProactiveDest::Held {
-            channel_id,
-            peer_id,
-            reason,
-        } => (
-            channel_id.as_str(),
-            peer_id.as_str(),
-            item.thread_id_override,
-            None,
-            "",
-            Some(*reason),
-        ),
+        ProactiveDest::Held { reason, .. } => (item.thread_id_override, None, "", Some(*reason)),
     };
     let req = OutboundRequest {
         tenant,
@@ -554,8 +444,8 @@ fn enqueue_for_dest(
         dedupe_key: Some(item.dedupe_key),
         body: item.body,
         media: &[],
-        source_due_at: item.source_due_at,
-        proactive_cap_per_hour: item.proactive_cap_per_hour,
+        source_due_at: Some(item.source_due_at),
+        proactive_cap_per_hour: cfg.proactive_cap_per_hour,
     };
     let meta = DeliveryMeta {
         result_ref: Some(item.result_ref),
@@ -565,9 +455,9 @@ fn enqueue_for_dest(
         provider_account,
     };
     if let Some(reason) = hold_reason {
-        outbound_gate::enqueue_held(conn, &req, &meta, reason, item.now_millis)
+        outbound_gate::enqueue_held(conn, &req, &meta, reason, now_millis)
     } else {
-        outbound_gate::enqueue_gated_with_meta(conn, &req, &meta, item.now_millis)
+        outbound_gate::enqueue_gated_with_meta(conn, &req, &meta, now_millis)
     }
 }
 
@@ -630,22 +520,10 @@ pub fn resolve_proactive_destination(
     // never pick an unverified external peer by recent thread activity.
     if let Some((ch, peer, tid)) = origin_peer_for_session(conn, &tenant.id, origin_session_id)? {
         if ch == "desk" {
-            return Ok(ProactiveDest::Verified {
-                channel_id: ch,
-                peer_id: peer,
-                thread_id: tid,
-                link_id: None,
-                provider_account: String::new(),
-            });
+            return Ok(local_verified_dest(&ch, &peer, tid.as_deref()));
         }
     }
-    Ok(ProactiveDest::Verified {
-        channel_id: "desk".into(),
-        peer_id: "owner".into(),
-        thread_id: None,
-        link_id: None,
-        provider_account: String::new(),
-    })
+    Ok(local_verified_dest("desk", "owner", None))
 }
 
 /// Converts a documented epoch timestamp (seconds or milliseconds) to epoch milliseconds once.
@@ -668,14 +546,10 @@ fn origin_peer_for_session(
     };
     let mut stmt = conn.prepare(
         "SELECT channel_id, peer_id, id FROM threads
-         WHERE tenant_id=?1 AND kageha_session_id=?2
-         ORDER BY updated_at DESC LIMIT 1",
+         WHERE tenant_id=?1 AND kageha_session_id=?2 ORDER BY updated_at DESC LIMIT 1",
     )?;
     let mut rows = stmt.query(params![tenant_id, sid])?;
-    if let Some(row) = rows.next()? {
-        return Ok(Some((row.get(0)?, row.get(1)?, Some(row.get(2)?))));
-    }
-    Ok(None)
+    rows.next()?.map(|r| Ok((r.get(0)?, r.get(1)?, Some(r.get(2)?)))).transpose()
 }
 
 pub fn ingest_kageha_notifications(
@@ -692,8 +566,7 @@ pub fn ingest_kageha_notifications(
             continue;
         }
         let nid = item["id"].as_str().unwrap_or("");
-        let summary = item["summary"]
-            .as_str()
+        let summary = item["summary"].as_str()
             .or_else(|| item["body"].as_str())
             .or_else(|| item["message"].as_str())
             .unwrap_or("")
@@ -701,34 +574,12 @@ pub fn ingest_kageha_notifications(
         if nid.is_empty() || summary.is_empty() {
             continue;
         }
-        let origin_sid = item["origin_session_id"].as_str();
-        let dest = resolve_proactive_destination(conn, tenant, origin_sid, now)?;
-        let (channel_id, peer_id) = match &dest {
-            ProactiveDest::Verified {
-                channel_id,
-                peer_id,
-                ..
-            }
-            | ProactiveDest::Held {
-                channel_id,
-                peer_id,
-                ..
-            } => (channel_id.as_str(), peer_id.as_str()),
-        };
+        let dest = resolve_proactive_destination(conn, tenant, item["origin_session_id"].as_str(), now)?;
+        let (channel_id, peer_id) = dest.channel_peer();
 
-        let notif_created_at = item["created_at"]
-            .as_i64()
-            .map(|t| normalize_epoch_ms(t, unit_hint));
-        let due_at = item["due_at"]
-            .as_i64()
-            .map(|t| normalize_epoch_ms(t, unit_hint))
-            .or_else(|| {
-                item["scheduled_for"]
-                    .as_i64()
-                    .map(|t| normalize_epoch_ms(t, unit_hint))
-            })
-            .or(notif_created_at)
-            .unwrap_or(now);
+        let norm = |k: &str| item[k].as_i64().map(|t| normalize_epoch_ms(t, unit_hint));
+        let notif_created_at = norm("created_at");
+        let due_at = norm("due_at").or_else(|| norm("scheduled_for")).or(notif_created_at).unwrap_or(now);
 
         let tx = conn.transaction()?;
         let already: bool = tx
@@ -740,45 +591,32 @@ pub fn ingest_kageha_notifications(
             .unwrap_or(true);
         if already {
             tx.commit()?;
-            to_mark_read.push(nid.to_string());
+            if !matches!(dest, ProactiveDest::Held { .. }) {
+                to_mark_read.push(nid.to_string());
+            }
             continue;
         }
-        let title = item["title"]
-            .as_str()
-            .or_else(|| item["job_name"].as_str())
-            .unwrap_or("Scheduled check");
-        let kind = item["kind"].as_str().unwrap_or("schedule_run");
-        let category = if kind.eq_ignore_ascii_case("reminder") {
+        let title = item["title"].as_str().or_else(|| item["job_name"].as_str()).unwrap_or("Scheduled check");
+        let category = if item["kind"].as_str().unwrap_or("schedule_run").eq_ignore_ascii_case("reminder") {
             MessageCategory::Reminder
         } else {
             MessageCategory::Digest
         };
-        let overdue = now - due_at;
-        let body = if category == MessageCategory::Reminder && overdue > STALE_REMINDER_MS {
-            format!(
-                "Missed reminder (was due {}): {}\n{}",
-                format_local_time(due_at, &tenant.timezone),
-                title,
-                summary
-            )
+        let body = if category == MessageCategory::Reminder && now - due_at > STALE_REMINDER_MS {
+            format!("Missed reminder (was due {}): {title}\n{summary}", format_local_time(due_at, &tenant.timezone))
         } else {
             format!("{title}:\n{summary}")
         };
-        let dedupe = format!("notif:{}:{}:{}:{}:part:0", tenant.id, nid, channel_id, peer_id);
-        let enqueued = enqueue_for_dest(
-            &tx, tenant, &dest,
-            ProactiveItem {
-                thread_id_override: None,
-                category,
-                dedupe_key: &dedupe,
-                body: &body,
-                source_due_at: Some(due_at),
-                proactive_cap_per_hour: cfg.proactive_cap_per_hour,
-                result_ref: nid,
-                notification_created_at: notif_created_at,
-                now_millis: now,
-            },
-        )?;
+        let dedupe = format!("notif:{}:{nid}:{due_at}:{channel_id}:{peer_id}:part:0", tenant.id);
+        let enqueued = enqueue_for_dest(&tx, cfg, tenant, &dest, now, ProactiveItem {
+            thread_id_override: None,
+            category,
+            dedupe_key: &dedupe,
+            body: &body,
+            source_due_at: due_at,
+            result_ref: nid,
+            notification_created_at: notif_created_at,
+        })?;
         let (outbox_id, delivery_state) = match enqueued {
             Some(row) => (Some(row.id), row.delivery_state),
             None => (None, "deduped".into()),
@@ -789,7 +627,9 @@ pub fn ingest_kageha_notifications(
             params![tenant.id, nid, due_at, now, outbox_id, delivery_state],
         )?;
         tx.commit()?;
-        to_mark_read.push(nid.to_string());
+        if !matches!(dest, ProactiveDest::Held { .. }) && delivery_state != "held" {
+            to_mark_read.push(nid.to_string());
+        }
     }
     Ok(to_mark_read)
 }
@@ -959,5 +799,245 @@ END:VCALENDAR";
             process_daily_digests(&conn, &cfg, morning + 60_000).unwrap(),
             0
         );
+    }
+
+    #[test]
+    fn parses_ics_edge_cases_safely_without_panics() {
+        // Non-ASCII 15/16-byte DTSTART with 'T' at byte 8 must not panic
+        let non_ascii_ics = "BEGIN:VCALENDAR\r\n\
+BEGIN:VEVENT\r\n\
+UID:utf8-15\r\n\
+DTSTART:20260715T1430é\r\n\
+END:VEVENT\r\n\
+BEGIN:VEVENT\r\n\
+UID:utf8-16\r\n\
+DTSTART:20260715T1430éZ\r\n\
+END:VEVENT\r\n\
+END:VCALENDAR";
+        assert!(parse_ics_events(non_ascii_ics, "UTC").is_empty());
+
+        // Quoted TZID, VALUE=DATE, folded lines (\r\n  and \n\t), STATUS:CANCELLED, EXDATE with different TZID
+        let ics = "BEGIN:VCALENDAR\r\n\
+BEGIN:VEVENT\r\n\
+UID:quoted-tz\r\n\
+SUMMARY:Quoted \r\n TZ Event\r\n\
+LOCATION:Room\n\t101\r\n\
+DTSTART;TZID=\"America/Toronto\":20260715T143000\r\n\
+END:VEVENT\r\n\
+BEGIN:VEVENT\r\n\
+UID:all-day\r\n\
+SUMMARY:Canada Day\r\n\
+DTSTART;VALUE=DATE:20260701\r\n\
+END:VEVENT\r\n\
+BEGIN:VEVENT\r\n\
+UID:cancelled-evt\r\n\
+SUMMARY:Cancelled Sync\r\n\
+DTSTART:20260715T120000Z\r\n\
+STATUS:CANCELLED\r\n\
+END:VEVENT\r\n\
+BEGIN:VEVENT\r\n\
+UID:exdate-diff-tz\r\n\
+SUMMARY:Excluded by UTC EXDATE\r\n\
+DTSTART;TZID=\"America/Toronto\":20260715T143000\r\n\
+EXDATE;TZID=UTC:20260715T183000\r\n\
+END:VEVENT\r\n\
+END:VCALENDAR";
+
+        let events = parse_ics_events(ics, "America/Toronto");
+        assert_eq!(events.len(), 3);
+
+        let q = events.iter().find(|e| e.uid == "quoted-tz").unwrap();
+        assert_eq!(q.title, "Quoted TZ Event");
+        assert_eq!(q.location.as_deref(), Some("Room101"));
+        assert_eq!(q.timezone, "America/Toronto");
+        assert!(!q.cancelled);
+        assert_eq!(
+            q.start_at,
+            "2026-07-15T18:30:00Z"
+                .parse::<Timestamp>()
+                .unwrap()
+                .as_millisecond()
+        );
+
+        let all_day = events.iter().find(|e| e.uid == "all-day").unwrap();
+        assert_eq!(
+            all_day.start_at,
+            "2026-07-01T04:00:00Z"
+                .parse::<Timestamp>()
+                .unwrap()
+                .as_millisecond()
+        );
+
+        let cancelled = events.iter().find(|e| e.uid == "cancelled-evt").unwrap();
+        assert!(cancelled.cancelled);
+    }
+
+    #[test]
+    fn upsert_event_follow_resets_reminded_at_on_reschedule_only() {
+        let db = db::open_memory().unwrap();
+        let conn = db.lock().unwrap();
+        db::ensure_default_tenant(&conn, "http://127.0.0.1:8787", "", "UTC", 22, 8).unwrap();
+
+        let mut ev = ParsedIcsEvent {
+            uid: "uid-resched-1".into(),
+            title: "Standup".into(),
+            start_at: 1_780_000_000_000,
+            timezone: "UTC".into(),
+            location: None,
+            cancelled: false,
+        };
+        upsert_event_follow(&conn, "default", "desk", "owner", &ev).unwrap();
+        conn.execute(
+            "UPDATE event_follows SET reminded_at=999 WHERE source_uid='uid-resched-1'",
+            [],
+        )
+        .unwrap();
+
+        // Same start_at keeps reminded_at
+        upsert_event_follow(&conn, "default", "desk", "owner", &ev).unwrap();
+        let kept: Option<i64> = conn
+            .query_row(
+                "SELECT reminded_at FROM event_follows WHERE source_uid='uid-resched-1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(kept, Some(999));
+
+        // Rescheduled start_at resets reminded_at and updates channel_id/peer_id
+        ev.start_at += 3_600_000;
+        upsert_event_follow(&conn, "default", "telegram", "peer_7", &ev).unwrap();
+        let (reset, ch, peer): (Option<i64>, String, String) = conn
+            .query_row(
+                "SELECT reminded_at, channel_id, peer_id FROM event_follows WHERE source_uid='uid-resched-1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(reset, None);
+        assert_eq!(ch, "telegram");
+        assert_eq!(peer, "peer_7");
+    }
+
+    #[test]
+    fn ingest_kageha_notifications_delivers_recurring_runs_and_skips_mark_read_when_held() {
+        let db = db::open_memory().unwrap();
+        let mut conn = db.lock().unwrap();
+        let cfg = Config::from_env();
+        let tenant =
+            db::ensure_default_tenant(&conn, "http://127.0.0.1:8787", "", "UTC", 22, 8).unwrap();
+
+        let base_sec = 1_780_000_000i64;
+        let run1 = serde_json::json!({
+            "id": "sched_daily_1",
+            "kind": "schedule_run",
+            "title": "Morning check",
+            "body": "Run 1",
+            "created_at": base_sec,
+            "due_at": base_sec
+        });
+        let run2 = serde_json::json!({
+            "id": "sched_daily_1",
+            "kind": "schedule_run",
+            "title": "Morning check",
+            "body": "Run 2",
+            "created_at": base_sec + 86_400,
+            "due_at": base_sec + 86_400
+        });
+        let ack1 = ingest_kageha_notifications(
+            &mut conn,
+            &cfg,
+            &tenant,
+            &[run1],
+            Some("seconds"),
+            base_sec * 1000,
+        )
+        .unwrap();
+        let ack2 = ingest_kageha_notifications(
+            &mut conn,
+            &cfg,
+            &tenant,
+            &[run2],
+            Some("seconds"),
+            (base_sec + 86_400) * 1000,
+        )
+        .unwrap();
+        assert_eq!(ack1, vec!["sched_daily_1"]);
+        assert_eq!(ack2, vec!["sched_daily_1"]);
+        let outbox_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM outbox WHERE result_ref='sched_daily_1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(outbox_count, 2);
+
+        // Held destination (revoked preferred link) must NOT mark notification read
+        conn.execute(
+            "INSERT INTO verified_channel_links(
+                id, tenant_id, channel_id, provider_account, peer_id, display_label,
+                status, verified_at, revoked_at, updated_at
+             ) VALUES ('revoked_link_1', ?1, 'telegram', 'bot', '999', 'TG', 'revoked', ?2, ?2, ?2)",
+            params![tenant.id, base_sec * 1000],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO owner_preferences(tenant_id, preferred_link_id, updated_at)
+             VALUES (?1, 'revoked_link_1', ?2)
+             ON CONFLICT(tenant_id) DO UPDATE SET preferred_link_id='revoked_link_1'",
+            params![tenant.id, base_sec * 1000],
+        )
+        .unwrap();
+        let held_item = serde_json::json!({
+            "id": "sched_held_1",
+            "kind": "schedule_run",
+            "title": "Hold check",
+            "body": "Should stay unread",
+            "created_at": base_sec,
+            "due_at": base_sec
+        });
+        let ack_held = ingest_kageha_notifications(
+            &mut conn,
+            &cfg,
+            &tenant,
+            &[held_item],
+            Some("seconds"),
+            base_sec * 1000,
+        )
+        .unwrap();
+        assert!(ack_held.is_empty());
+    }
+
+    #[test]
+    fn normalize_epoch_ms_boundary_and_daily_digest_deferred_not_counted_sent() {
+        assert_eq!(normalize_epoch_ms(0, None), 0);
+        assert_eq!(normalize_epoch_ms(-5, None), -5);
+        assert_eq!(normalize_epoch_ms(99_999_999_999, None), 99_999_999_999_000);
+        assert_eq!(normalize_epoch_ms(100_000_000_000, None), 100_000_000_000);
+        assert_eq!(normalize_epoch_ms(12345, Some("milliseconds")), 12345);
+
+        let db = db::open_memory().unwrap();
+        let conn = db.lock().unwrap();
+        let cfg = Config::from_env();
+        // Quiet hours 0..23 covers hour 9!
+        db::ensure_default_tenant(&conn, "http://127.0.0.1:8787", "", "UTC", 0, 23).unwrap();
+        conn.execute("UPDATE tenants SET digest_hour=9 WHERE id='default'", [])
+            .unwrap();
+        let morning = "2026-07-01T09:15:00Z"
+            .parse::<Timestamp>()
+            .unwrap()
+            .as_millisecond();
+        create_reminder(
+            &conn,
+            "default",
+            "telegram",
+            "42",
+            None,
+            "Deferred task",
+            morning + 3_600_000,
+        )
+        .unwrap();
+        assert_eq!(process_daily_digests(&conn, &cfg, morning).unwrap(), 0);
     }
 }

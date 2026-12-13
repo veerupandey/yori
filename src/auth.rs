@@ -81,46 +81,67 @@ pub fn verify_and_slide_session(
     Ok(Some(SessionAuth { tenant_id, role }))
 }
 
+fn hmac_sha256_hex(secret: &str, parts: &[&[u8]]) -> Option<String> {
+    let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).ok()?;
+    for part in parts {
+        mac.update(part);
+    }
+    Some(hex::encode(mac.finalize().into_bytes()))
+}
+
 pub fn sign_magic_token(secret: &str, tenant_id: &str, now: i64) -> String {
-    let exp = now + MAGIC_LINK_TTL_MS;
-    let payload = format!("{tenant_id}:{exp}");
-    let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).expect("hmac key");
-    mac.update(payload.as_bytes());
-    let sig = hex::encode(mac.finalize().into_bytes());
+    let payload = format!("{tenant_id}:{}", now + MAGIC_LINK_TTL_MS);
+    let sig = hmac_sha256_hex(secret, &[payload.as_bytes()]).expect("hmac key");
     format!("{payload}:{sig}")
 }
 
 pub fn verify_magic_token(secret: &str, token: &str, now: i64) -> Option<String> {
-    let parts: Vec<&str> = token.split(':').collect();
-    if parts.len() != 3 {
-        return None;
-    }
-    let (tenant_id, exp_str, sig_hex) = (parts[0], parts[1], parts[2]);
+    let (payload, sig_hex) = token.rsplit_once(':')?;
+    let (tenant_id, exp_str) = payload.split_once(':')?;
     let exp: i64 = exp_str.parse().ok()?;
     if exp < now || tenant_id.is_empty() {
         return None;
     }
-    let payload = format!("{tenant_id}:{exp_str}");
-    let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).ok()?;
-    mac.update(payload.as_bytes());
-    let expected = hex::encode(mac.finalize().into_bytes());
-    if ct_eq(expected.as_bytes(), sig_hex.as_bytes()) {
-        Some(tenant_id.to_string())
-    } else {
-        None
-    }
+    let expected = hmac_sha256_hex(secret, &[payload.as_bytes()])?;
+    ct_eq(expected.as_bytes(), sig_hex.as_bytes()).then(|| tenant_id.to_string())
 }
 
 pub fn sign_media_token(secret: &str, token: &str) -> String {
-    let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).expect("hmac key");
-    mac.update(b"media:");
-    mac.update(token.as_bytes());
-    hex::encode(mac.finalize().into_bytes())
+    hmac_sha256_hex(secret, &[b"media:", token.as_bytes()]).expect("hmac key")
 }
 
 pub fn verify_media_token(secret: &str, token: &str, sig: &str) -> bool {
-    let expected = sign_media_token(secret, token);
-    ct_eq(expected.as_bytes(), sig.trim().as_bytes())
+    ct_eq(sign_media_token(secret, token).as_bytes(), sig.trim().as_bytes())
+}
+
+pub fn sign_handoff_token(
+    secret: &str,
+    tenant_id: &str,
+    session_id: &str,
+    thread_id: &str,
+    ttl_ms: i64,
+) -> String {
+    let exp = now_ms() + ttl_ms.clamp(30_000, 3_600_000);
+    let payload_hex = hex::encode(format!("{tenant_id}|{session_id}|{thread_id}|{exp}"));
+    let sig = hmac_sha256_hex(secret, &[b"handoff:", payload_hex.as_bytes()]).expect("hmac key");
+    format!("{payload_hex}.{sig}")
+}
+
+pub fn verify_handoff_token(secret: &str, token: &str) -> Option<(String, String, String)> {
+    let (payload_hex, sig_hex) = token.trim().split_once('.')?;
+    let expected = hmac_sha256_hex(secret, &[b"handoff:", payload_hex.as_bytes()])?;
+    if !ct_eq(expected.as_bytes(), sig_hex.as_bytes()) {
+        return None;
+    }
+    let raw = String::from_utf8(hex::decode(payload_hex).ok()?).ok()?;
+    let mut parts = raw.splitn(4, '|');
+    let (tid, sid, thr, exp) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?.parse::<i64>().ok()?);
+    (exp >= now_ms() && !tid.is_empty() && !sid.is_empty()).then(|| (tid.into(), sid.into(), thr.into()))
+}
+
+pub fn handoff_url(public_url: &str, secret: &str, tenant_id: &str, session_id: &str, thread_id: &str) -> String {
+    let tok = sign_handoff_token(secret, tenant_id, session_id, thread_id, 15 * 60_000);
+    format!("{}/handoff/{tok}", public_url.trim_end_matches('/'))
 }
 
 pub fn create_invite(conn: &Connection, tenant_id: &str, ttl_ms: i64) -> rusqlite::Result<String> {
@@ -133,23 +154,22 @@ pub fn create_invite(conn: &Connection, tenant_id: &str, ttl_ms: i64) -> rusqlit
     Ok(code)
 }
 
-/// Atomically redeems a single-use invite so concurrent redemptions can NEVER both succeed.
-pub fn redeem_invite(conn: &Connection, code: &str) -> rusqlite::Result<Option<String>> {
-    let hash = sha256_hex(code);
-    let now = now_ms();
+fn redeem_invite_by_hash(conn: &Connection, hash: &str, now: i64) -> rusqlite::Result<Option<String>> {
     let changed = conn.execute(
-        "UPDATE invites SET used_at=?1 WHERE code_hash=?2 AND used_at IS NULL AND expires_at >= ?1",
-        params![now, &hash],
+        "UPDATE invites SET used_at=?1
+         WHERE code_hash=?2 AND used_at IS NULL AND expires_at >= ?1
+           AND EXISTS (SELECT 1 FROM tenants t WHERE t.id = invites.tenant_id AND t.status = 'active')",
+        params![now, hash],
     )?;
     if changed == 0 {
         return Ok(None);
     }
-    conn.query_row(
-        "SELECT tenant_id FROM invites WHERE code_hash=?1",
-        [&hash],
-        |r| r.get(0),
-    )
-    .optional()
+    conn.query_row("SELECT tenant_id FROM invites WHERE code_hash=?1", [hash], |r| r.get(0)).optional()
+}
+
+/// Atomically redeems a single-use invite so concurrent redemptions can NEVER both succeed.
+pub fn redeem_invite(conn: &Connection, code: &str) -> rusqlite::Result<Option<String>> {
+    redeem_invite_by_hash(conn, &sha256_hex(code.trim()), now_ms())
 }
 
 #[derive(Debug, Clone)]
@@ -189,6 +209,11 @@ pub fn claim_invite_for_provisioning(
             let op = crate::db::get_provisioning_op(&tx, &op_id)
                 .map_err(|e| e.to_string())?
                 .ok_or_else(|| "Provisioning op disappeared".to_string())?;
+            if op.state == "released" {
+                return Ok(ProvisionClaimOutcome::Conflict(
+                    "This provisioning operation has been released and cannot be resumed".into(),
+                ));
+            }
             tx.commit().map_err(|e| e.to_string())?;
             return Ok(ProvisionClaimOutcome::IdempotentExisting(op));
         }
@@ -197,51 +222,23 @@ pub fn claim_invite_for_provisioning(
         ));
     }
 
-    // Atomically mark invite used if unexpired and unused.
-    let changed = tx
-        .execute(
-            "UPDATE invites SET used_at=?1 WHERE code_hash=?2 AND used_at IS NULL AND expires_at >= ?1",
-            params![now, &hash],
-        )
-        .map_err(|e| e.to_string())?;
-    if changed == 0 {
+    // Atomically mark invite used if unexpired, unused, and target tenant is active.
+    let Some(tenant_id) = redeem_invite_by_hash(&tx, &hash, now).map_err(|e| e.to_string())? else {
         return Ok(ProvisionClaimOutcome::InvalidOrExpired);
-    }
-    let tenant_id: String = tx
-        .query_row(
-            "SELECT tenant_id FROM invites WHERE code_hash=?1",
-            [&hash],
-            |r| r.get(0),
-        )
-        .map_err(|e| e.to_string())?;
+    };
     let slug: String = tx
-        .query_row("SELECT slug FROM tenants WHERE id=?1", [&tenant_id], |r| {
-            r.get(0)
-        })
+        .query_row("SELECT slug FROM tenants WHERE id=?1", [&tenant_id], |r| r.get(0))
         .map_err(|e| e.to_string())?;
 
     let op_id = format!("prov_{}", uuid::Uuid::new_v4().simple());
-    let worker_dir = worker_data_root
-        .join("tenants")
-        .join(&tenant_id)
-        .to_string_lossy()
-        .to_string();
+    let worker_dir = worker_data_root.join("tenants").join(&tenant_id).to_string_lossy().to_string();
     let assigned_email = format!("{slug}@{email_domain}");
     tx.execute(
         "INSERT INTO tenant_provisioning_ops(
             id, tenant_id, invite_code_hash, redeemer_id, state, runtime_version,
             worker_data_dir, assigned_email, attempts, created_at, updated_at
          ) VALUES (?1, ?2, ?3, ?4, 'reserved', ?5, ?6, ?7, 1, ?8, ?8)",
-        params![
-            op_id,
-            tenant_id,
-            hash,
-            redeemer_id,
-            runtime_version,
-            worker_dir,
-            assigned_email,
-            now
-        ],
+        params![op_id, tenant_id, hash, redeemer_id, runtime_version, worker_dir, assigned_email, now],
     )
     .map_err(|e| e.to_string())?;
     let _ = tx.execute(
@@ -299,7 +296,7 @@ pub fn issue_bridge_token(conn: &Connection, tenant_id: &str) -> rusqlite::Resul
 pub fn verify_bridge_token(conn: &Connection, bearer: &str) -> rusqlite::Result<Option<String>> {
     let hash = sha256_hex(bearer);
     conn.query_row(
-        "SELECT id FROM tenants WHERE bridge_token_hash=?1",
+        "SELECT id FROM tenants WHERE bridge_token_hash=?1 AND status='active'",
         [&hash],
         |r| r.get(0),
     )
@@ -309,10 +306,8 @@ pub fn verify_bridge_token(conn: &Connection, bearer: &str) -> rusqlite::Result<
 pub const LINK_CHALLENGE_TTL_MS: i64 = 10 * 60 * 1000; // 10 minutes
 
 fn keyed_challenge_hash(secret: &str, code: &str) -> String {
-    let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).expect("hmac key");
-    mac.update(b"link-challenge:");
-    mac.update(code.trim().to_ascii_uppercase().as_bytes());
-    hex::encode(mac.finalize().into_bytes())
+    hmac_sha256_hex(secret, &[b"link-challenge:", code.trim().to_ascii_uppercase().as_bytes()])
+        .expect("hmac key")
 }
 
 /// Issues a short-lived, single-use, cryptographically random channel verification challenge
@@ -337,8 +332,7 @@ pub fn issue_channel_link_challenge(
         return Err("channel_id and peer_id are required".into());
     }
     let raw = random_token(8).to_ascii_uppercase(); // 16 hex chars (64-bit entropy)
-    let code = format!("{}-{}", &raw[0..4], &raw[4..8]);
-    let full_code = format!("{code}-{}-{}", &raw[8..12], &raw[12..16]);
+    let full_code = format!("{}-{}-{}-{}", &raw[0..4], &raw[4..8], &raw[8..12], &raw[12..16]);
     let hash = keyed_challenge_hash(secret, &full_code);
     let now = now_ms();
     let expires_at = now + ttl_ms.clamp(60_000, 30 * 60 * 1000);
@@ -354,16 +348,7 @@ pub fn issue_channel_link_challenge(
             code_hash, tenant_id, channel_id, provider_account, peer_id,
             conversation_kind, issued_by, attempts, max_attempts, expires_at, created_at
          ) VALUES (?1, ?2, ?3, ?4, ?5, 'private', ?6, 0, 5, ?7, ?8)",
-        params![
-            hash,
-            tenant_id,
-            channel_id,
-            provider_account,
-            peer_id,
-            issued_by,
-            expires_at,
-            now
-        ],
+        params![hash, tenant_id, channel_id, provider_account, peer_id, issued_by, expires_at, now],
     )
     .map_err(|e| e.to_string())?;
     Ok((full_code, expires_at))
@@ -453,60 +438,55 @@ pub fn verify_channel_link_from_channel_with_sender(
         revoked_at: Option<i64>,
     }
 
+    let matches_sender = |acct: &str, c_peer: &str| -> bool {
+        let acct_ok = acct.trim().is_empty()
+            || acct.trim().eq_ignore_ascii_case(provider_account.trim());
+        let peer_ok = identity_matches(c_peer, peer_id)
+            || sender_id.is_some_and(|s| identity_matches(c_peer, s));
+        acct_ok && peer_ok
+    };
+
     let found: Option<ChallengeRow> = tx
         .query_row(
             "SELECT tenant_id, provider_account, peer_id, conversation_kind, attempts, max_attempts, expires_at, used_at, revoked_at
-             FROM channel_link_challenges
-             WHERE code_hash=?1 AND channel_id=?2",
+             FROM channel_link_challenges WHERE code_hash=?1 AND channel_id=?2",
             params![hash, channel_id],
             |r| {
                 Ok(ChallengeRow {
-                    tenant_id: r.get(0)?,
-                    provider_account: r.get(1)?,
-                    peer_id: r.get(2)?,
-                    kind: r.get(3)?,
-                    attempts: r.get(4)?,
-                    max_attempts: r.get(5)?,
-                    expires_at: r.get(6)?,
-                    used_at: r.get(7)?,
-                    revoked_at: r.get(8)?,
+                    tenant_id: r.get(0)?, provider_account: r.get(1)?, peer_id: r.get(2)?,
+                    kind: r.get(3)?, attempts: r.get(4)?, max_attempts: r.get(5)?,
+                    expires_at: r.get(6)?, used_at: r.get(7)?, revoked_at: r.get(8)?,
                 })
             },
         )
         .optional()
         .map_err(|e| e.to_string())?;
 
-    let matched = found.filter(|c| {
-        let acct_ok = c.provider_account.trim().is_empty()
-            || c.provider_account.trim().eq_ignore_ascii_case(provider_account.trim());
-        let peer_ok = identity_matches(&c.peer_id, peer_id)
-            || sender_id.is_some_and(|s| identity_matches(&c.peer_id, s));
-        acct_ok && peer_ok
-    });
-
-    let Some(ChallengeRow {
-        tenant_id,
-        kind,
-        attempts,
-        max_attempts,
-        expires_at,
-        used_at,
-        revoked_at,
-        ..
-    }) = matched
+    let Some(ChallengeRow { tenant_id, kind, attempts, max_attempts, expires_at, used_at, revoked_at, .. }) =
+        found.filter(|c| matches_sender(&c.provider_account, &c.peer_id))
     else {
         // Increment attempt counter on any active challenge for this peer/sender to rate-limit brute force.
-        let sender_val = sender_id.unwrap_or("");
-        let _ = tx.execute(
-            "UPDATE channel_link_challenges
-             SET attempts = attempts + 1,
-                 revoked_at = CASE WHEN attempts + 1 >= max_attempts THEN ?1 ELSE revoked_at END
-             WHERE channel_id=?2
-               AND (provider_account=?3 OR provider_account='')
-               AND (peer_id=?4 OR (?5 != '' AND peer_id=?5))
-               AND used_at IS NULL AND revoked_at IS NULL AND expires_at >= ?1",
-            params![now, channel_id, provider_account, peer_id, sender_val],
-        );
+        let candidate_hashes: Vec<String> = tx
+            .prepare(
+                "SELECT code_hash, provider_account, peer_id FROM channel_link_challenges
+                 WHERE channel_id=?1 AND used_at IS NULL AND revoked_at IS NULL AND expires_at >= ?2",
+            )
+            .and_then(|mut stmt| {
+                let rows = stmt.query_map(params![channel_id, now], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+                })?;
+                Ok(rows.flatten().filter(|(_, acct, cp)| matches_sender(acct, cp)).map(|(h, _, _)| h).collect())
+            })
+            .unwrap_or_default();
+        for ch_hash in candidate_hashes {
+            let _ = tx.execute(
+                "UPDATE channel_link_challenges
+                 SET attempts = attempts + 1,
+                     revoked_at = CASE WHEN attempts + 1 >= max_attempts THEN ?1 ELSE revoked_at END
+                 WHERE code_hash=?2 AND used_at IS NULL AND revoked_at IS NULL AND expires_at >= ?1",
+                params![now, ch_hash],
+            );
+        }
         let _ = tx.commit();
         return Err("Invalid or expired verification code".into());
     };
@@ -572,23 +552,13 @@ pub fn verify_channel_link_from_channel_with_sender(
             id, tenant_id, owner_id, channel_id, provider_account, peer_id,
             display_label, status, verified_at, updated_at, sender_id
          ) VALUES (?1, ?2, 'owner', ?3, ?4, ?5, ?6, 'active', ?7, ?7, ?8)",
-        params![
-            link_id,
-            tenant_id,
-            channel_id,
-            provider_account,
-            peer_id,
-            label,
-            now,
-            bound_sender,
-        ],
+        params![link_id, tenant_id, channel_id, provider_account, peer_id, label, now, bound_sender],
     )
     .map_err(|e| e.to_string())?;
 
     // Set preferred link automatically if owner has not chosen one yet.
     let _ = tx.execute(
-        "INSERT OR IGNORE INTO owner_preferences(tenant_id, preferred_link_id, updated_at)
-         VALUES (?1, ?2, ?3)",
+        "INSERT OR IGNORE INTO owner_preferences(tenant_id, preferred_link_id, updated_at) VALUES (?1, ?2, ?3)",
         params![tenant_id, link_id, now],
     );
 
@@ -599,95 +569,69 @@ pub fn verify_channel_link_from_channel_with_sender(
 }
 
 /// Immediately revokes a verified channel link and invalidates all open challenges for that binding.
-pub fn revoke_channel_link(
-    conn: &mut Connection,
-    tenant_id: &str,
-    link_id: &str,
-) -> Result<bool, String> {
-    let now = now_ms();
-    let tx = conn.transaction().map_err(|e| e.to_string())?;
-    let binding: Option<(String, String, String)> = tx
-        .query_row(
-            "SELECT channel_id, provider_account, peer_id FROM verified_channel_links
-             WHERE id=?1 AND tenant_id=?2",
-            params![link_id, tenant_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .optional()
-        .map_err(|e| e.to_string())?;
-    let Some((channel_id, provider_account, peer_id)) = binding else {
-        return Ok(false);
-    };
-    tx.execute(
-        "UPDATE verified_channel_links
-         SET status='revoked', revoked_at=COALESCE(revoked_at, ?1), updated_at=?1
-         WHERE id=?2 AND tenant_id=?3",
-        params![now, link_id, tenant_id],
-    )
-    .map_err(|e| e.to_string())?;
-    let _ = tx.execute(
-        "UPDATE channel_link_challenges
-         SET revoked_at=COALESCE(revoked_at, ?1)
-         WHERE tenant_id=?2 AND channel_id=?3 AND provider_account=?4 AND peer_id=?5
-           AND used_at IS NULL",
-        params![now, tenant_id, channel_id, provider_account, peer_id],
-    );
-    // Hold any queued outbox rows targeted at this revoked link immediately (by link ID or binding).
-    let _ = tx.execute(
-        "UPDATE outbox
-         SET delivery_state='held', status='held', suppression_reason='link_revoked_or_expired'
-         WHERE delivery_state='queued'
-           AND (destination_link_id=?1
-                OR (tenant_id=?2 AND channel_id=?3 AND provider_account=?4 AND peer_id=?5))",
-        params![link_id, tenant_id, channel_id, provider_account, peer_id],
-    );
-    let _ = tx.execute(
-        "UPDATE schedule_deliveries
-         SET delivery_state='held'
-         WHERE outbox_id IN (
-             SELECT id FROM outbox
-             WHERE delivery_state='held'
-               AND (destination_link_id=?1
-                    OR (tenant_id=?2 AND channel_id=?3 AND provider_account=?4 AND peer_id=?5))
-         )",
-        params![link_id, tenant_id, channel_id, provider_account, peer_id],
-    );
-    tx.commit().map_err(|e| e.to_string())?;
-    Ok(true)
+pub fn revoke_channel_link(conn: &mut Connection, tenant_id: &str, link_id: &str) -> Result<bool, String> {
+    (|| -> rusqlite::Result<bool> {
+        let now = now_ms();
+        let tx = conn.transaction()?;
+        let Some((channel_id, provider_account, peer_id)): Option<(String, String, String)> = tx
+            .query_row(
+                "SELECT channel_id, provider_account, peer_id FROM verified_channel_links WHERE id=?1 AND tenant_id=?2",
+                params![link_id, tenant_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?
+        else {
+            return Ok(false);
+        };
+        tx.execute(
+            "UPDATE verified_channel_links SET status='revoked', revoked_at=COALESCE(revoked_at, ?1), updated_at=?1
+             WHERE id=?2 AND tenant_id=?3",
+            params![now, link_id, tenant_id],
+        )?;
+        let _ = tx.execute(
+            "UPDATE channel_link_challenges SET revoked_at=COALESCE(revoked_at, ?1)
+             WHERE tenant_id=?2 AND channel_id=?3 AND provider_account=?4 AND peer_id=?5 AND used_at IS NULL",
+            params![now, tenant_id, channel_id, provider_account, peer_id],
+        );
+        // Hold any queued outbox rows targeted at this revoked link immediately (by link ID or binding).
+        let _ = tx.execute(
+            "UPDATE outbox SET delivery_state='held', status='held', suppression_reason='link_revoked_or_expired'
+             WHERE delivery_state='queued'
+               AND (destination_link_id=?1 OR (tenant_id=?2 AND channel_id=?3 AND provider_account=?4 AND peer_id=?5))",
+            params![link_id, tenant_id, channel_id, provider_account, peer_id],
+        );
+        let _ = tx.execute(
+            "UPDATE schedule_deliveries SET delivery_state='held'
+             WHERE outbox_id IN (
+                 SELECT id FROM outbox
+                 WHERE delivery_state='held'
+                   AND (destination_link_id=?1 OR (tenant_id=?2 AND channel_id=?3 AND provider_account=?4 AND peer_id=?5))
+             )",
+            params![link_id, tenant_id, channel_id, provider_account, peer_id],
+        );
+        tx.commit()?;
+        Ok(true)
+    })()
+    .map_err(|e| e.to_string())
 }
 
 pub fn parse_cookie<'a>(cookie_header: &'a str, name: &str) -> Option<&'a str> {
-    for part in cookie_header.split(';') {
-        let trimmed = part.trim();
-        if let Some((k, v)) = trimmed.split_once('=') {
-            if k.trim() == name {
-                return Some(v.trim());
-            }
-        }
-    }
-    None
+    cookie_header.split(';').find_map(|part| {
+        let (k, v) = part.trim().split_once('=')?;
+        (k.trim() == name).then_some(v.trim())
+    })
 }
 
-pub fn verify_linq_signature(
-    secret: &str,
-    timestamp: &str,
-    body: &[u8],
-    signature_hex: &str,
-) -> bool {
-    let mut mac = match HmacSha256::new_from_slice(secret.as_bytes()) {
-        Ok(m) => m,
-        Err(_) => return false,
+pub fn verify_linq_signature(secret: &str, timestamp: &str, body: &[u8], signature_hex: &str) -> bool {
+    let prefix = (!timestamp.is_empty()).then(|| format!("{timestamp}."));
+    let parts: &[&[u8]] = match prefix.as_deref() {
+        Some(p) => &[p.as_bytes(), body],
+        None => &[body],
     };
-    if !timestamp.is_empty() {
-        mac.update(timestamp.as_bytes());
-        mac.update(b".");
-    }
-    mac.update(body);
-    let expected = hex::encode(mac.finalize().into_bytes());
-    let cleaned = signature_hex
-        .strip_prefix("sha256=")
-        .unwrap_or(signature_hex)
-        .trim();
+    let Some(expected) = hmac_sha256_hex(secret, parts) else {
+        return false;
+    };
+    let cleaned = signature_hex.strip_prefix("sha256=").unwrap_or(signature_hex).trim();
     ct_eq(expected.as_bytes(), cleaned.as_bytes())
 }
 
@@ -702,9 +646,8 @@ pub fn verify_twilio_signature(
         data.push_str(k);
         data.push_str(v);
     }
-    let mut mac = match HmacSha1::new_from_slice(auth_token.as_bytes()) {
-        Ok(m) => m,
-        Err(_) => return false,
+    let Ok(mut mac) = HmacSha1::new_from_slice(auth_token.as_bytes()) else {
+        return false;
     };
     mac.update(data.as_bytes());
     let expected = base64::engine::general_purpose::STANDARD.encode(mac.finalize().into_bytes());
@@ -712,10 +655,7 @@ pub fn verify_twilio_signature(
 }
 
 pub fn verify_telegram_secret(expected: &str, provided: Option<&str>) -> bool {
-    match provided {
-        Some(actual) => ct_eq(expected.as_bytes(), actual.as_bytes()),
-        None => false,
-    }
+    provided.is_some_and(|actual| ct_eq(expected.as_bytes(), actual.as_bytes()))
 }
 
 #[cfg(test)]
@@ -852,5 +792,165 @@ mod tests {
         assert_eq!(link.peer_id, "6c1b1405-chat-uuid");
         assert_eq!(link.sender_id, "+12369780550");
         assert_eq!(link.display_label, "linq:+12369780550");
+    }
+
+    #[test]
+    fn verify_bridge_token_rejects_suspended_and_teardown_tenants() {
+        let db = db::open_memory().unwrap();
+        let mut conn = db.lock().unwrap();
+        db::ensure_default_tenant(&conn, "http://127.0.0.1:8787", "", "UTC", 22, 8).unwrap();
+        conn.execute(
+            "INSERT INTO tenants(id, slug, kageha_url, kageha_token, timezone, quiet_start, quiet_end, created_at)
+             VALUES ('ten_b', 'bob', 'http://127.0.0.1:8787', '', 'UTC', 22, 8, 1)",
+            [],
+        )
+        .unwrap();
+
+        let tok = issue_bridge_token(&conn, "ten_b").unwrap();
+        assert_eq!(
+            verify_bridge_token(&conn, &tok).unwrap().as_deref(),
+            Some("ten_b")
+        );
+
+        assert!(db::set_tenant_status(&conn, "ten_b", "suspended").unwrap());
+        assert!(verify_bridge_token(&conn, &tok).unwrap().is_none());
+
+        assert!(db::set_tenant_status(&conn, "ten_b", "active").unwrap());
+        assert_eq!(
+            verify_bridge_token(&conn, &tok).unwrap().as_deref(),
+            Some("ten_b")
+        );
+
+        db::teardown_tenant_access(&mut conn, "ten_b").unwrap();
+        assert!(verify_bridge_token(&conn, &tok).unwrap().is_none());
+    }
+
+    #[test]
+    fn redeem_invite_trims_whitespace_and_rejects_inactive_tenant() {
+        let db = db::open_memory().unwrap();
+        let conn = db.lock().unwrap();
+        db::ensure_default_tenant(&conn, "http://127.0.0.1:8787", "", "UTC", 22, 8).unwrap();
+        conn.execute(
+            "INSERT INTO tenants(id, slug, kageha_url, kageha_token, timezone, quiet_start, quiet_end, created_at, status)
+             VALUES ('ten_susp', 'susp', 'http://127.0.0.1:8787', '', 'UTC', 22, 8, 1, 'suspended')",
+            [],
+        )
+        .unwrap();
+
+        let susp_code = create_invite(&conn, "ten_susp", 60_000).unwrap();
+        assert!(redeem_invite(&conn, &susp_code).unwrap().is_none());
+
+        // Reactivating allows the still-unused invite to be redeemed even with surrounding whitespace
+        db::set_tenant_status(&conn, "ten_susp", "active").unwrap();
+        let padded = format!("  {susp_code}\n\t");
+        assert_eq!(
+            redeem_invite(&conn, &padded).unwrap().as_deref(),
+            Some("ten_susp")
+        );
+        // Single-use: second redemption fails
+        assert!(redeem_invite(&conn, &susp_code).unwrap().is_none());
+    }
+
+    #[test]
+    fn link_challenge_failed_attempts_accumulate_across_phone_variants() {
+        let db = db::open_memory().unwrap();
+        let mut conn = db.lock().unwrap();
+        db::ensure_default_tenant(&conn, "http://127.0.0.1:8787", "", "UTC", 22, 8).unwrap();
+
+        let (code, _) = issue_channel_link_challenge(
+            &conn,
+            "sec",
+            "default",
+            "twilio_sms",
+            "+15550001111",
+            "+15551234567",
+            "private",
+            "owner",
+            LINK_CHALLENGE_TTL_MS,
+        )
+        .unwrap();
+
+        let variants = [
+            "+15551234567",
+            "1 (555) 123-4567",
+            "+1-555-123-4567",
+            "1.555.123.4567",
+            "15551234567",
+        ];
+        for (idx, variant) in variants.iter().enumerate() {
+            let err = verify_channel_link_from_channel_with_sender(
+                &mut conn,
+                "sec",
+                "twilio_sms",
+                "+15550001111",
+                variant,
+                Some(variant),
+                "private",
+                &format!("WRONG-{idx}"),
+                variant,
+            )
+            .unwrap_err();
+            assert!(err.contains("Invalid or expired"));
+        }
+
+        // At max_attempts (5), challenge is revoked and even the real code must be rejected
+        let locked = verify_channel_link_from_channel_with_sender(
+            &mut conn,
+            "sec",
+            "twilio_sms",
+            "+15550001111",
+            "+15551234567",
+            None,
+            "private",
+            &code,
+            "+15551234567",
+        );
+        assert!(locked.is_err());
+    }
+
+    #[test]
+    fn claim_invite_for_provisioning_cannot_resurrect_released_op() {
+        let db = db::open_memory().unwrap();
+        let mut conn = db.lock().unwrap();
+        db::ensure_default_tenant(&conn, "http://127.0.0.1:8787", "", "UTC", 22, 8).unwrap();
+        conn.execute(
+            "INSERT INTO tenants(id, slug, kageha_url, kageha_token, timezone, quiet_start, quiet_end, created_at)
+             VALUES ('ten_rel', 'rel', 'http://127.0.0.1:8787', '', 'UTC', 22, 8, 1)",
+            [],
+        )
+        .unwrap();
+        let code = create_invite(&conn, "ten_rel", 60_000).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+
+        let op = match claim_invite_for_provisioning(
+            &mut conn,
+            &code,
+            "dev-1",
+            "0.3.1",
+            tmp.path(),
+            "yori.local",
+        )
+        .unwrap()
+        {
+            ProvisionClaimOutcome::Created(op) => op,
+            other => panic!("expected Created, got {other:?}"),
+        };
+
+        conn.execute(
+            "UPDATE tenant_provisioning_ops SET state='released' WHERE id=?1",
+            [&op.id],
+        )
+        .unwrap();
+
+        let retry = claim_invite_for_provisioning(
+            &mut conn,
+            &code,
+            "dev-1",
+            "0.3.1",
+            tmp.path(),
+            "yori.local",
+        )
+        .unwrap();
+        assert!(matches!(retry, ProvisionClaimOutcome::Conflict(_)));
     }
 }

@@ -1,0 +1,334 @@
+use crate::api::AppState;
+use crate::channels::InboundMessage;
+use crate::kageha::KagehaClient;
+use crate::{auth, db, router, turn_runner};
+use axum::extract::ws::{Message as AxumWsMsg, WebSocket, WebSocketUpgrade};
+use axum::extract::{Path, Query, State};
+use axum::http::{header, HeaderValue, StatusCode};
+use axum::response::{Html, IntoResponse, Response};
+use axum::Json;
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Mutex, OnceLock};
+use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message as UpstreamWsMsg};
+
+static BURNED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+
+fn burned() -> &'static Mutex<HashSet<String>> {
+    BURNED.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+struct HandoffCtx {
+    tenant: db::Tenant,
+    session_id: String,
+    thread_id: String,
+    kageha: KagehaClient,
+}
+
+fn resolve(st: &AppState, token: &str) -> Result<HandoffCtx, Response> {
+    if burned().lock().map(|b| b.contains(token)).unwrap_or(false) {
+        return Err((StatusCode::GONE, "This handoff link was already completed.").into_response());
+    }
+    let Some((tenant_id, session_id, thread_id)) = auth::verify_handoff_token(&st.cfg.auth_secret, token) else {
+        return Err((StatusCode::NOT_FOUND, "Expired or invalid browser handoff link.").into_response());
+    };
+    let tenant = st
+        .db
+        .lock()
+        .ok()
+        .and_then(|c| db::get_tenant(&c, &tenant_id).ok().flatten())
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "Tenant not found.").into_response())?;
+    let kageha = KagehaClient::new(&tenant.kageha_url, &tenant.kageha_token);
+    Ok(HandoffCtx { tenant, session_id, thread_id, kageha })
+}
+
+fn raw_resp(status: u16, ct: Option<String>, bytes: Vec<u8>) -> Response {
+    let mut r = (StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY), bytes).into_response();
+    if let Some(v) = ct.and_then(|s| HeaderValue::from_str(&s).ok()) {
+        r.headers_mut().insert(header::CONTENT_TYPE, v);
+    }
+    r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    r
+}
+
+pub async fn page(State(st): State<AppState>, Path(token): Path<String>) -> Response {
+    if let Err(r) = resolve(&st, &token) {
+        return r;
+    }
+    Html(HANDOFF_HTML.replace("__TOKEN__", &token)).into_response()
+}
+
+pub async fn state(State(st): State<AppState>, Path(token): Path<String>) -> Response {
+    let ctx = match resolve(&st, &token) { Ok(c) => c, Err(r) => return r };
+    match ctx.kageha.proxy_raw(reqwest::Method::GET, &format!("sessions/{}/browser", ctx.session_id), None, Vec::new(), None).await {
+        Ok((s, ct, _, b)) => raw_resp(s, ct, b),
+        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({"error": e}))).into_response(),
+    }
+}
+
+pub async fn frame(
+    State(st): State<AppState>,
+    Path(token): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let ctx = match resolve(&st, &token) { Ok(c) => c, Err(r) => return r };
+    let qs = q.get("binding").map(|b| format!("binding={b}"));
+    match ctx.kageha.proxy_raw(reqwest::Method::GET, &format!("sessions/{}/browser/frame", ctx.session_id), qs.as_deref(), Vec::new(), None).await {
+        Ok((s, ct, _, b)) => raw_resp(s, ct, b),
+        Err(e) => (StatusCode::BAD_GATEWAY, e).into_response(),
+    }
+}
+
+pub async fn op(
+    State(st): State<AppState>,
+    Path((token, op)): Path<(String, String)>,
+    Json(body): Json<Value>,
+) -> Response {
+    if !matches!(op.as_str(), "lease" | "action" | "layout" | "connect") {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": "Unsupported browser op"}))).into_response();
+    }
+    let ctx = match resolve(&st, &token) { Ok(c) => c, Err(r) => return r };
+    let payload = serde_json::to_vec(&body).unwrap_or_default();
+    match ctx.kageha.proxy_raw(reqwest::Method::POST, &format!("sessions/{}/browser/{op}", ctx.session_id), None, payload, Some("application/json")).await {
+        Ok((s, ct, _, b)) => raw_resp(s, ct, b),
+        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({"error": e}))).into_response(),
+    }
+}
+
+pub async fn done(
+    State(st): State<AppState>,
+    Path(token): Path<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    let ctx = match resolve(&st, &token) { Ok(c) => c, Err(r) => return r };
+    let mut lease_body = json!({"action": "return"});
+    for k in ["bindingId", "controlGeneration", "handoffId"] {
+        if !body[k].is_null() { lease_body[k] = body[k].clone(); }
+    }
+    let _ = ctx.kageha.proxy_raw(
+        reqwest::Method::POST,
+        &format!("sessions/{}/browser/lease", ctx.session_id),
+        None,
+        serde_json::to_vec(&lease_body).unwrap_or_default(),
+        Some("application/json"),
+    ).await;
+
+    if let Ok(mut b) = burned().lock() {
+        if b.len() > 512 { b.clear(); }
+        b.insert(token);
+    }
+
+    // Wake a waiting turn or nudge an idle thread so Yori continues automatically.
+    let thread = st.db.lock().ok().and_then(|c| {
+        if !ctx.thread_id.is_empty() {
+            db::get_thread(&c, &ctx.thread_id).ok().flatten().filter(|t| t.tenant_id == ctx.tenant.id)
+        } else {
+            db::list_threads_for_tenant(&c, &ctx.tenant.id, 30)
+                .ok()
+                .and_then(|ts| ts.into_iter().find(|t| t.kageha_session_id == ctx.session_id))
+        }
+    });
+    if let Some(t) = thread {
+        if t.state == "waiting" {
+            let (db_c, cfg_c, ev_c, tenant, kageha) = (st.db.clone(), st.cfg.clone(), st.events.clone(), ctx.tenant, ctx.kageha);
+            tokio::spawn(async move {
+                let tid_owner = tenant.id.clone();
+                let _ = turn_runner::poll_until_settled(db_c, cfg_c, tenant, kageha, t.clone(), None, t.last_turn_id.clone(), t.last_event_seq).await;
+                let _ = ev_c.send(crate::api::DeskEvent { tenant_id: tid_owner, kind: "update" });
+            });
+        } else if t.state != "working" {
+            let (db_c, cfg_c, q_c, ev_c, tid_owner) = (st.db.clone(), st.cfg.clone(), st.queues.clone(), st.events.clone(), ctx.tenant.id.clone());
+            tokio::spawn(async move {
+                let msg = InboundMessage {
+                    tenant_id: tid_owner.clone(),
+                    channel_id: t.channel_id,
+                    peer_id: t.peer_id,
+                    text: "I completed the browser handoff — inspect the current tab and continue.".into(),
+                    external_msg_id: Some(format!("handoff-done-{}", db::now_ms())),
+                    reply_to_external_id: None,
+                    media: Vec::new(),
+                    received_at: db::now_ms(),
+                    provider_account: String::new(),
+                    sender_id: None,
+                    conversation_kind: "private".into(),
+                };
+                let _ = router::handle_inbound(db_c, cfg_c, q_c, msg).await;
+                let _ = ev_c.send(crate::api::DeskEvent { tenant_id: tid_owner, kind: "update" });
+            });
+        }
+    }
+    Json(json!({"ok": true})).into_response()
+}
+
+pub async fn live_ws(State(st): State<AppState>, Path(tok): Path<String>, ws: WebSocketUpgrade) -> Response {
+    ws_proxy(st, &tok, ws, "live-ws")
+}
+
+pub async fn input_ws(State(st): State<AppState>, Path(tok): Path<String>, ws: WebSocketUpgrade) -> Response {
+    ws_proxy(st, &tok, ws, "ws")
+}
+
+fn ws_proxy(st: AppState, token: &str, ws: WebSocketUpgrade, suffix: &str) -> Response {
+    let ctx = match resolve(&st, token) { Ok(c) => c, Err(r) => return r };
+    let url = ctx.kageha.ws_url(&format!("sessions/{}/browser/{suffix}", ctx.session_id));
+    let auth = ctx.kageha.token().to_string();
+    ws.on_upgrade(move |cli| relay_ws(cli, url, auth))
+}
+
+fn to_up(m: AxumWsMsg) -> Option<UpstreamWsMsg> {
+    Some(match m { AxumWsMsg::Text(t) => UpstreamWsMsg::Text(t.as_str().into()), AxumWsMsg::Binary(b) => UpstreamWsMsg::Binary(b), AxumWsMsg::Ping(b) => UpstreamWsMsg::Ping(b), AxumWsMsg::Pong(b) => UpstreamWsMsg::Pong(b), AxumWsMsg::Close(_) => return None })
+}
+fn to_cli(m: UpstreamWsMsg) -> Option<AxumWsMsg> {
+    Some(match m { UpstreamWsMsg::Text(t) => AxumWsMsg::Text(t.as_str().into()), UpstreamWsMsg::Binary(b) => AxumWsMsg::Binary(b), UpstreamWsMsg::Ping(b) => AxumWsMsg::Ping(b), UpstreamWsMsg::Pong(b) => AxumWsMsg::Pong(b), UpstreamWsMsg::Frame(_) | UpstreamWsMsg::Close(_) => return None })
+}
+
+async fn relay_ws(mut cli: WebSocket, upstream_url: String, auth_token: String) {
+    let Ok(mut req) = upstream_url.into_client_request() else { let _ = cli.close().await; return; };
+    if !auth_token.is_empty() {
+        if let Ok(v) = HeaderValue::from_str(&format!("Bearer {auth_token}")) { req.headers_mut().insert(header::AUTHORIZATION, v); }
+    }
+    let Ok((up, _)) = tokio_tungstenite::connect_async(req).await else { let _ = cli.close().await; return; };
+    let (mut c_tx, mut c_rx) = cli.split();
+    let (mut u_tx, mut u_rx) = up.split();
+    loop {
+        tokio::select! {
+            m = c_rx.next() => match m.transpose() {
+                Ok(Some(msg)) => match to_up(msg) {
+                    Some(u) => if u_tx.send(u).await.is_err() { break; },
+                    None => { let _ = u_tx.close().await; break; }
+                },
+                _ => { let _ = u_tx.close().await; break; }
+            },
+            m = u_rx.next() => match m.transpose() {
+                Ok(Some(UpstreamWsMsg::Frame(_))) => {}
+                Ok(Some(msg)) => match to_cli(msg) {
+                    Some(c) => if c_tx.send(c).await.is_err() { break; },
+                    None => { let _ = c_tx.close().await; break; }
+                },
+                _ => { let _ = c_tx.close().await; break; }
+            },
+        }
+    }
+}
+
+const HANDOFF_HTML: &str = r#"<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1"><title>Yori Live Browser Handoff</title><style>*{box-sizing:border-box}html,body{height:100%;height:100dvh;margin:0;overflow:hidden;background:#0f1115;color:#eef1f6;font-family:-apple-system,system-ui,sans-serif;overscroll-behavior:none}body{display:flex;flex-direction:column;padding:6px;gap:6px}.bar{display:flex;gap:6px;width:100%;flex-wrap:wrap;align-items:center;flex:none}select,input{padding:7px 10px;border-radius:8px;border:1px solid #353d52;background:#181c24;color:#fff;font-size:14px}#tabs{max-width:260px}#txt{flex:1;min-width:120px}#err{display:none;color:#f87171;font-size:13px;font-weight:600}button{padding:7px 11px;border:0;border-radius:8px;background:#3b82f6;color:#fff;font-weight:600;cursor:pointer;font-size:14px}button.done{background:#10b981}button.sec{background:#2b3245}button.on{background:#f59e0b;color:#111}#stage{flex:1;min-height:0;width:100%;display:flex;align-items:center;justify-content:center;overflow:hidden;position:relative}#empty{color:#9aa4b5;font-size:14px;text-align:center;padding:20px;max-width:420px}#view{display:none;border:1px solid #2a3040;border-radius:8px;cursor:default;background:#000;touch-action:none;user-select:none;-webkit-user-select:none;outline:none}.dot{position:fixed;width:18px;height:18px;margin:-9px 0 0 -9px;border:2px solid #38bdf8;border-radius:50%;pointer-events:none;animation:p .35s ease-out forwards}@keyframes p{to{transform:scale(2.2);opacity:0}}</style></head><body><div class="bar"><select id="tabs" title="Switch tab"></select><input id="txt" type="text" placeholder="Type text (or click page)" autocomplete="off"><button onclick="sendText()">Send</button><button class="sec" onclick="sendKey('Enter')">↵</button><button class="sec" onclick="sendKey('Backspace')">⌫</button><button class="sec on" id="fitBtn" onclick="toggleFit()" title="Fit browser viewport to this window">Fit</button><button class="sec" id="dragBtn" onclick="toggleDrag()" title="Toggle touch drag for slider CAPTCHAs">Drag</button><button class="sec" onclick="toggleFs()" title="Fullscreen">⛶</button><span id="err"></span><button class="done" onclick="finish()">Done — Hand Back</button></div><div id="stage"><div id="empty">Connecting to live browser…</div><canvas id="view" tabindex="0" aria-label="Live browser view"></canvas></div><script>
+const base='/handoff/__TOKEN__',ctx=view.getContext('2d'),clamp=(v,a,b)=>Math.min(b,Math.max(a,v));
+const wsUrl=p=>(location.protocol==='https:'?'wss:':'ws:')+'//'+location.host+base+p;
+const post=(p,b)=>fetch(base+p,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)});
+const showErr=m=>{err.textContent=m||'';err.style.display=m?'inline':'none';};
+const mods=e=>(e.altKey?1:0)|(e.ctrlKey?2:0)|(e.metaKey?4:0)|(e.shiftKey?8:0);
+const btn=b=>b===2?'right':b===1?'middle':'left';
+const combo=e=>[e.metaKey&&'Meta',e.ctrlKey&&'Control',e.altKey&&'Alt',e.shiftKey&&'Shift',e.key===' '?'Space':e.key].filter(Boolean).join('+');
+let bindingId=null,gen=null,handoffId=null,hasTabs=false,alive=true,fitMode=true,drag=false,vpW=1280,vpH=800,hasLive=false;
+let liveWs=null,inWs=null,inSeq=0,pendingFrame=null,decoding=false,snapBusy=false,snapTm=null,resizeTm=null,lastLayout='';
+let press=null,lastClk=null,touch=null,pendingMove=null,moveRaf=null,moveInFlight=null,moveTimer=null;
+let wdx=0,wdy=0,wpt=null,wmods=0,wheelRaf=null,wheelInFlight=null,wheelTimer=null,httpQ=Promise.resolve();
+function fitCanvas(){if(!hasLive)return;const sw=stage.clientWidth,sh=stage.clientHeight;if(!sw||!sh||!vpW||!vpH)return;const s=Math.min(sw/vpW,sh/vpH);view.style.width=Math.max(1,Math.floor(vpW*s))+'px';view.style.height=Math.max(1,Math.floor(vpH*s))+'px';}
+function setVp(w,h){const nw=+w,nh=+h;if(nw>0&&nh>0&&(nw!==vpW||nh!==vpH)){vpW=nw;vpH=nh;fitCanvas();}}
+function renderTabs(list){
+  hasTabs=Array.isArray(list)&&list.length>0;if(!hasTabs){hasLive=false;view.style.display='none';empty.style.display='block';empty.textContent='No open browser tabs in this session yet (if Yori restarted, ask it to reopen the page).';}
+  if(document.activeElement===tabs||!Array.isArray(list))return;tabs.innerHTML='';for(const t of list){const o=document.createElement('option');o.value=t.tabHandle;o.textContent=(t.title||t.url||'Tab').slice(0,52);if(t.active)o.selected=true;tabs.appendChild(o);}
+}
+function applyState(d){if(!d||typeof d!=='object')return;if(d.bindingId)bindingId=d.bindingId;if(d.controlGeneration!=null)gen=d.controlGeneration;if(d.viewport)setVp(d.viewport.width,d.viewport.height);if(Array.isArray(d.tabs))renderTabs(d.tabs);const mh=d.manualHandoff,mt=mh?.tabHandle&&(d.tabs||[]).find(t=>t.tabHandle===mh.tabHandle);if(mt&&mh?.id)handoffId=mh.id;}
+async function syncState(take){
+  try{
+    const r=await fetch(base+'/state');if(!r.ok){showErr('Browser unavailable ('+r.status+')');return false;}
+    const d=await r.json();if(!d.connected&&take){const cr=await post('/op/connect',{bindingId:d.bindingId||''});if(cr.ok)Object.assign(d,await cr.json());}
+    const mh=d.manualHandoff,mt=mh?.tabHandle&&(d.tabs||[]).find(t=>t.tabHandle===mh.tabHandle);if(take&&mt&&!mt.active){const sr=await post('/op/action',{action:'tab_select',tabHandle:mh.tabHandle});if(sr.ok)Object.assign(d,await sr.json());}
+    applyState(d);
+    if(take&&gen==null&&bindingId&&hasTabs){let lr=await post('/op/lease',{action:'take',bindingId,...(handoffId?{handoffId}:{})});if(!lr.ok&&handoffId){handoffId=null;lr=await post('/op/lease',{action:'take',bindingId});}if(lr.ok){applyState(await lr.json());showErr('');}else showErr((await lr.json().catch(()=>({}))).error||'Could not take control');}
+    if(take&&fitMode&&bindingId&&hasTabs)scheduleResize(10);return true;
+  }catch{showErr('Connection lost');return false;}
+}
+async function drainFrames(){
+  if(decoding||!pendingFrame||!alive)return;decoding=true;
+  while(pendingFrame&&alive){const buf=pendingFrame;pendingFrame=null;try{const bmp=await createImageBitmap(new Blob([buf],{type:'image/jpeg'}));if(!alive){bmp.close();break;}if(view.width!==bmp.width||view.height!==bmp.height){view.width=bmp.width;view.height=bmp.height;}ctx.drawImage(bmp,0,0);bmp.close();hasLive=true;showErr('');view.style.display='block';empty.style.display='none';fitCanvas();}catch{}}
+  decoding=false;
+}
+async function fetchSnap(){if(!alive||snapBusy||hasLive)return;snapBusy=true;try{if(!bindingId||!hasTabs)await syncState(true);if(bindingId&&hasTabs&&!hasLive){const r=await fetch(base+'/frame?binding='+encodeURIComponent(bindingId));if(r.ok&&!hasLive){pendingFrame=await r.arrayBuffer();void drainFrames();}else if(r.status===409)await syncState(true);}}catch{}snapBusy=false;if(alive&&!hasLive)snapTm=setTimeout(fetchSnap,500);}
+function connectWs(path,onOpen,onMsg){let b=400,t=null,cur=null;const go=()=>{if(!alive)return;const ws=new WebSocket(wsUrl(path));cur=ws;ws.binaryType='arraybuffer';ws.onopen=()=>{if(!alive){ws.close();return;}b=400;onOpen(ws);};ws.onmessage=ev=>{if(alive)onMsg(ev,ws);};ws.onclose=()=>{if(alive){t=setTimeout(go,b);b=Math.min(2000,Math.round(b*1.5));}};};go();return()=>{clearTimeout(t);try{cur?.close();}catch{}};}
+const stopLive=connectWs('/live-ws',ws=>{liveWs=ws;showErr('');},ev=>{if(ev.data instanceof ArrayBuffer){pendingFrame=ev.data;void drainFrames();return;}if(typeof ev.data!=='string')return;let e;try{e=JSON.parse(ev.data);}catch{return;}if(e.kind==='state'&&e.state){applyState(e.state);if(fitMode)scheduleResize(30);}else if(e.kind==='meta'){if(e.bindingId)bindingId=e.bindingId;if(e.width>0&&e.height>0)setVp(e.width,e.height);if(e.cssCursor)view.style.cursor=e.cssCursor;}});
+const stopIn=connectWs('/ws',ws=>{inWs=ws;if(fitMode)scheduleResize(20);},ev=>{if(typeof ev.data!=='string')return;let a;try{a=JSON.parse(ev.data);}catch{return;}if(a.id!=null){if(a.id===moveInFlight){moveInFlight=null;clearTimeout(moveTimer);moveTimer=null;if(pendingMove)scheduleMove();}if(a.id===wheelInFlight){wheelInFlight=null;clearTimeout(wheelTimer);wheelTimer=null;if(wdx||wdy)scheduleWheel();}}if(a.bindingId)bindingId=a.bindingId;if(a.controlGeneration!=null)gen=a.controlGeneration;if(a.cssCursor)view.style.cursor=a.cssCursor;if(a.ok===false&&a.error){if(/changed|expired|Take control/i.test(a.error))void syncState(true);else showErr(a.error);}});
+function sendWs(action,payload){if(!bindingId)return null;if(inWs&&inWs.readyState===1){const id=++inSeq;inWs.send(JSON.stringify({id,action,bindingId,controlGeneration:gen,autoTake:true,...payload}));return id;}httpQ=httpQ.then(async()=>{if(!bindingId||gen==null)await syncState(true);if(!bindingId||gen==null)return;const r=await post('/op/action',{action,...payload,bindingId,controlGeneration:gen,fast:true});if(!r.ok)await syncState(true);}).catch(()=>{});return null;}
+// Map clicks to Chrome CSS viewport (vpW x vpH), never Retina backing pixels.
+const pt=e=>{const r=view.getBoundingClientRect();return r.width&&r.height?{x:clamp(Math.floor(((e.clientX-r.left)/r.width)*vpW),0,Math.max(0,Math.floor(vpW)-1)),y:clamp(Math.floor(((e.clientY-r.top)/r.height)*vpH),0,Math.max(0,Math.floor(vpH)-1))}:null;};
+const ring=(x,y)=>{const d=document.createElement('div');d.className='dot';d.style.left=x+'px';d.style.top=y+'px';document.body.appendChild(d);setTimeout(()=>d.remove(),360);};
+const sendLayout=b=>inWs&&inWs.readyState===1?inWs.send(JSON.stringify({id:++inSeq,...b})):void post('/op/layout',b).catch(()=>{});
+function scheduleResize(delay=120){
+  if(!fitMode||!stage.clientWidth||!stage.clientHeight)return;
+  clearTimeout(resizeTm);resizeTm=setTimeout(()=>{resizeTm=null;if(!fitMode||!alive)return;const w=clamp(Math.round(stage.clientWidth),320,1920),h=clamp(Math.round(stage.clientHeight),320,1200),dpr=clamp(window.devicePixelRatio||1,1,2),mob=w<640,k=`${w}x${h}x${dpr}x${mob}`;if(k!==lastLayout){lastLayout=k;sendLayout({action:'resize',width:w,height:h,dpr,mobile:mob});}},delay);
+}
+if(typeof ResizeObserver!=='undefined')new ResizeObserver(()=>{fitCanvas();scheduleResize(120);}).observe(stage);else window.addEventListener('resize',()=>{fitCanvas();scheduleResize(120);});
+function toggleFit(){fitMode=!fitMode;fitBtn.classList.toggle('on',fitMode);fitBtn.textContent=fitMode?'Fit':'1280';lastLayout='';if(fitMode)scheduleResize(10);else sendLayout({action:'layout',mode:'native'});fitCanvas();}
+function toggleFs(){document.fullscreenElement?document.exitFullscreen():document.documentElement.requestFullscreen?.();}
+function toggleDrag(){drag=!drag;dragBtn.classList.toggle('on',drag);}
+function sendText(){if(!txt.value)return;const t=txt.value;txt.value='';sendWs('type',{text:t});}
+function sendKey(key){sendWs('press',{key});}
+tabs.onchange=async()=>{const r=await post('/op/action',{action:'tab_select',tabHandle:tabs.value});if(r.ok)applyState(await r.json());tabs.blur();await syncState(true);};
+const flushMove=dispatch=>{if(moveRaf!=null){cancelAnimationFrame(moveRaf);moveRaf=null;}const m=pendingMove;pendingMove=null;return dispatch&&m?sendWs('move',m):null;};
+function scheduleMove(){if(moveRaf==null)moveRaf=requestAnimationFrame(()=>{moveRaf=null;if(!pendingMove||(moveInFlight!=null&&pendingMove.buttons===0))return;const id=flushMove(true);if(id!=null){clearTimeout(moveTimer);moveInFlight=id;moveTimer=setTimeout(()=>{if(moveInFlight===id){moveInFlight=null;if(pendingMove)scheduleMove();}},250);}});}
+function scheduleWheel(){if(wheelRaf==null)wheelRaf=requestAnimationFrame(()=>{wheelRaf=null;if((!wdx&&!wdy)||!wpt||wheelInFlight!=null)return;const id=sendWs('wheel',{x:wpt.x,y:wpt.y,deltaX:Math.round(wdx),deltaY:Math.round(wdy),modifiers:wmods});wdx=0;wdy=0;if(id!=null){wheelInFlight=id;clearTimeout(wheelTimer);wheelTimer=setTimeout(()=>{if(wheelInFlight===id){wheelInFlight=null;if(wdx||wdy)scheduleWheel();}},250);}});}
+view.addEventListener('contextmenu',e=>e.preventDefault());
+view.addEventListener('pointerdown',e=>{e.preventDefault();view.focus();flushMove(false);const p=pt(e);if(!p)return;ring(e.clientX,e.clientY);try{view.setPointerCapture(e.pointerId);}catch{}if(e.pointerType==='touch'&&!drag){touch={cx:e.clientX,cy:e.clientY,lx:e.clientX,ly:e.clientY,moved:false,p};return;}const now=Date.now(),multi=lastClk&&lastClk.b===e.button&&now-lastClk.t<=500&&Math.hypot(p.x-lastClk.x,p.y-lastClk.y)<=10,cnt=e.detail>1?clamp(e.detail,1,3):multi?clamp(lastClk.c+1,1,3):1;lastClk={x:p.x,y:p.y,b:e.button,t:now,c:cnt};press={b:e.button,c:cnt,p,moved:false};sendWs('mousedown',{x:p.x,y:p.y,button:btn(e.button),clickCount:cnt,modifiers:mods(e)});});
+view.addEventListener('pointermove',e=>{const p=pt(e);if(!p)return;if(touch){if(Math.hypot(e.clientX-touch.cx,e.clientY-touch.cy)>=10){touch.moved=true;wdx+=(touch.lx-e.clientX)*2;wdy+=(touch.ly-e.clientY)*2;touch.lx=e.clientX;touch.ly=e.clientY;wpt=touch.p;wmods=0;scheduleWheel();}return;}if(press){if(e.buttons===0){const pr=press;press=null;flushMove(false);sendWs('mouseup',{x:p.x,y:p.y,button:btn(pr.b),clickCount:pr.c,modifiers:mods(e)});return;}if(p.x!==press.p.x||p.y!==press.p.y)press.moved=true;}pendingMove={x:p.x,y:p.y,buttons:e.buttons,modifiers:mods(e)};scheduleMove();});
+const endPtr=e=>{if(touch){const c=touch;touch=null;if(!c.moved)sendWs('click',{x:c.p.x,y:c.p.y,button:'left',clickCount:1,modifiers:0});return;}if(!press)return;const pr=press;press=null;flushMove(pr.moved);const p=pt(e)||pr.p;sendWs('mouseup',{x:p.x,y:p.y,button:btn(pr.b),clickCount:pr.c,modifiers:mods(e)});try{if(view.hasPointerCapture(e.pointerId))view.releasePointerCapture(e.pointerId);}catch{}};
+view.addEventListener('pointerup',endPtr);view.addEventListener('pointercancel',endPtr);view.addEventListener('lostpointercapture',endPtr);
+view.addEventListener('wheel',e=>{e.preventDefault();const p=pt(e);if(!p)return;wdx+=e.deltaX;wdy+=e.deltaY;wpt=p;wmods=mods(e);scheduleWheel();},{passive:false});
+view.addEventListener('keydown',e=>{if(e.isComposing||['Meta','Control','Shift','Alt'].includes(e.key))return;if((e.metaKey||e.ctrlKey)&&!e.altKey&&e.key.toLowerCase()==='v')return;if(!e.metaKey&&!e.ctrlKey&&!e.altKey&&e.key.length===1){e.preventDefault();sendWs('type',{text:e.key});return;}if(e.metaKey||e.ctrlKey||e.altKey||['Enter','Backspace','Tab','Escape','ArrowUp','ArrowDown','ArrowLeft','ArrowRight','PageUp','PageDown','Delete','Home','End'].includes(e.key)){e.preventDefault();sendWs('press',{key:combo(e)});}});
+document.addEventListener('paste',e=>{if(document.activeElement===txt)return;const t=e.clipboardData?.getData('text');if(t){e.preventDefault();sendWs('type',{text:t});}});
+txt.addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();sendText();}});
+async function finish(){alive=false;clearTimeout(snapTm);clearTimeout(resizeTm);stopLive();stopIn();await httpQ;await post('/done',{bindingId,controlGeneration:gen,handoffId});document.body.innerHTML='<h2 style="margin:40px auto;color:#6ee7b7">Handed back to Yori. You can close this tab.</h2>';}
+syncState(true).then(()=>{if(!hasLive)snapTm=setTimeout(fetchSnap,150);});
+setInterval(()=>{if(alive&&gen!=null)post('/op/lease',{action:'renew',controlGeneration:gen}).catch(()=>{});},20000);
+setInterval(()=>{if(alive&&(!liveWs||liveWs.readyState!==1))syncState(false);},5000);
+</script></body></html>"#;
+
+#[cfg(test)]
+mod tests {
+    use super::{burned, HANDOFF_HTML};
+    use crate::{api, auth, config::Config, db, kageha::{KagehaClient, WorkerPool}, router::ChannelQueues, tunnel};
+    use std::sync::Arc;
+    use tokio_tungstenite::tungstenite::Error as WsErr;
+
+    #[test]
+    fn kageha_ws_url_converts_scheme_and_trims_slashes() {
+        assert_eq!(KagehaClient::new("http://127.0.0.1:49979/", "tok").ws_url("sessions/s1/browser/live-ws"), "ws://127.0.0.1:49979/api/sessions/s1/browser/live-ws");
+        let https = KagehaClient::new("https://kageha.example", "tok");
+        assert_eq!(https.ws_url("/sessions/s1/browser/ws"), "wss://kageha.example/api/sessions/s1/browser/ws");
+        assert_eq!(https.token(), "tok");
+    }
+
+    #[test]
+    fn handoff_html_uses_canvas_websockets_and_css_viewport_coords() {
+        for needle in ["<canvas id=\"view\"", "height:100dvh", "'/live-ws'", "'/ws'", "*vpW", "*vpH"] {
+            assert!(HANDOFF_HTML.contains(needle), "missing {needle}");
+        }
+        assert!(!HANDOFF_HTML.contains("naturalWidth") && !HANDOFF_HTML.contains("naturalHeight"));
+    }
+
+    #[tokio::test]
+    async fn invalid_and_burned_tokens_rejected_on_ws_routes() {
+        let (db, cfg) = (db::open_memory().unwrap(), Arc::new(Config::from_env()));
+        db::ensure_default_tenant(&db.lock().unwrap(), "http://127.0.0.1:1", "", "America/Toronto", 22, 8).unwrap();
+        let valid = auth::sign_handoff_token(&cfg.auth_secret, db::DEFAULT_TENANT, "s1", "t1", 60_000);
+        let used = auth::sign_handoff_token(&cfg.auth_secret, db::DEFAULT_TENANT, "s1", "t2", 60_000);
+        burned().lock().unwrap().insert(used.clone());
+        let (events, _) = tokio::sync::broadcast::channel(8);
+        let state = api::AppState {
+            db, cfg, queues: Arc::new(ChannelQueues::default()), http: reqwest::Client::new(),
+            local_bootstrap_token: "test".into(), events, tunnel: Arc::new(tunnel::TunnelManager::new()),
+            workers: Arc::new(WorkerPool::new()), whatsapp: Arc::new(crate::channels::whatsapp_qr::WhatsappSidecarManager::new()),
+        };
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l, api::build_router(state)).await.unwrap(); });
+        for (url, expected) in [(format!("ws://{addr}/handoff/bogus/live-ws"), 404), (format!("ws://{addr}/handoff/{used}/ws"), 410)] {
+            match tokio_tungstenite::connect_async(url).await.unwrap_err() {
+                WsErr::Http(r) => assert_eq!(r.status().as_u16(), expected),
+                e => panic!("expected HTTP {expected}, got {e:?}"),
+            }
+        }
+        assert!(reqwest::get(format!("http://{addr}/handoff/{valid}")).await.unwrap().text().await.unwrap().contains("<canvas id=\"view\""));
+    }
+}

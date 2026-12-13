@@ -1,15 +1,15 @@
 import React, { useEffect, useState } from "react";
-import { Check, Cpu, KeyRound, Lock, Moon, RefreshCw, Server, Shield, Sliders, Sparkles, Zap } from "lucide-react";
-import { api, Overview } from "../api";
+import { BarChart3, Check, Cpu, KeyRound, Lock, Moon, RefreshCw, Server, Shield, Sliders, Sparkles, Zap } from "lucide-react";
+import { api, apiSend, formatTokens, formatUsd, Overview, useFields, useRun } from "../api";
 
-export type SettingsSubTab = "preferences" | "models" | "runtime";
+export type SettingsSubTab = "preferences" | "models" | "usage" | "runtime";
 
 interface ProviderSetup {
   credentials?: { locked?: boolean };
   connections?: Array<{ id: string; ready?: boolean }>;
   models?: Array<{ id: string; display_name?: string; provider?: string; ready?: boolean }>;
   default_model?: string;
-  roles?: { default?: string; planner?: string; worker?: string };
+  roles?: { default?: string; planner?: string; worker?: string; route?: string };
   search?: { configured?: string; options?: Array<{ id: string; label: string; ready?: boolean }> };
   gemini_images?: { ready?: boolean; configured?: boolean };
 }
@@ -46,31 +46,27 @@ const PRESETS = [
   { label: "LM Studio", provider: "lmstudio", url: "http://127.0.0.1:1234/v1", protocol: "openai_compat" },
 ] as const;
 
-const postSetup = <T = any>(path: string, body: unknown = {}) =>
-  api<T>(`/api/desk/kageha/provider-setup/${path}`, { method: "POST", body: JSON.stringify(body) });
-const modelLabel = (m: { id: string; display_name?: string }) =>
-  m.display_name?.trim() ? `${m.display_name} (${m.id})` : m.id;
+const postSetup = <T = any>(path: string, body: unknown = {}) => apiSend<T>(`/api/desk/kageha/provider-setup/${path}`, "POST", body);
+const modelLabel = (m: { id: string; display_name?: string }) => (m.display_name?.trim() ? `${m.display_name} (${m.id})` : m.id);
 const isQuiet = (h: number, s: number, e: number) => (s === e ? false : s < e ? h >= s && h < e : h >= s || h < e);
 
 export function SettingsView({
   subTab, onSubTabChange, overview, setOverview, dirtySettings, mode,
   kagehaReachable, kagehaMeta, integrations, onUpdated, onNotice, onError,
 }: Props) {
-  const [busy, setBusy] = useState<string | null>(null);
-  const [setup, setSetup] = useState<ProviderSetup | null>(null);
-  const [vaultLocked, setVaultLocked] = useState(false);
-  const [roles, setRoles] = useState({ default: "", planner: "", worker: "" });
-  const [provider, setProvider] = useState<BuiltinProvider>("openai");
-  const [discovered, setDiscovered] = useState<string[]>([]);
-  const [codexUrl, setCodexUrl] = useState<string | null>(null);
-  const [f, setF] = useState<Record<string, any>>({
+  const { busy, run } = useRun(onNotice, onError);
+  const { f, val, set, inp } = useFields({
     kagehaUrl: overview?.tenant.kageha_url || "http://127.0.0.1:8787",
     verifyKey: true, cProv: "ollama", cUrl: "http://127.0.0.1:11434/v1", cProto: "openai_compat", search: "auto",
   });
+  const [setup, setSetup] = useState<ProviderSetup | null>(null);
+  const [vaultLocked, setVaultLocked] = useState(false);
+  const [roles, setRoles] = useState({ default: "", planner: "", worker: "", route: "" });
+  const [usage, setUsage] = useState<any>(null);
+  const [provider, setProvider] = useState<BuiltinProvider>("openai");
+  const [discovered, setDiscovered] = useState<string[]>([]);
+  const [codexUrl, setCodexUrl] = useState<string | null>(null);
 
-  const val = (k: string, d = "") => f[k] ?? d;
-  const set = (k: string, v: any) => setF((p) => ({ ...p, [k]: v }));
-  const inp = (k: string, d = "") => ({ value: val(k, d), onChange: (e: any) => set(k, e.target.value) });
   const setTenant = (patch: Partial<Overview["tenant"]>) => {
     dirtySettings.current = true;
     setOverview((prev) => (prev ? { ...prev, tenant: { ...prev.tenant, ...patch } } : prev));
@@ -87,20 +83,9 @@ export function SettingsView({
       default: def,
       planner: data.roles?.planner && data.roles.planner !== def ? data.roles.planner : "",
       worker: data.roles?.worker && data.roles.worker !== def ? data.roles.worker : "",
+      route: data.roles?.route && data.roles.route !== def ? data.roles.route : "",
     });
     if (data.search?.configured) set("search", data.search.configured);
-  }
-
-  async function run(tag: string, fn: () => Promise<void>, okMsg?: string) {
-    setBusy(tag);
-    try {
-      await fn();
-      if (okMsg) onNotice(okMsg);
-    } catch (err: any) {
-      onError(err.message || "Request failed");
-    } finally {
-      setBusy(null);
-    }
   }
 
   async function loadSetup() {
@@ -117,8 +102,14 @@ export function SettingsView({
     });
   }
 
+  const loadUsage = (sync = false) => run("usage", async () => {
+    setUsage(await api(`/api/desk/usage?window=all&limit=40${sync ? "&sync=1" : ""}`));
+    if (sync) await onUpdated();
+  });
+
   useEffect(() => {
     if (subTab === "models" && kagehaReachable) void loadSetup();
+    if (subTab === "usage") void loadUsage(false);
   }, [subTab, kagehaReachable]);
 
   const readyModels = (setup?.models || []).filter((m) => m.ready);
@@ -127,8 +118,9 @@ export function SettingsView({
   const mp = integrations?.models?.media_providers || {};
   const mpProviders = mp?.providers || mp || {};
   const hasMedia = (k: "image" | "video") => Array.isArray(mpProviders?.[k]) ? mpProviders[k].some((p: any) => p?.ready) : Boolean(mpProviders?.[k]?.ready);
-  const imageReady = Boolean(hasMedia("image") || mp?.gemini_images?.ready || setup?.gemini_images?.ready || setup?.gemini_images?.configured || isReady("openai"));
-  const videoReady = Boolean(hasMedia("video") || mp?.gemini_images?.ready || setup?.gemini_images?.ready || setup?.gemini_images?.configured);
+  const geminiImg = Boolean(mp?.gemini_images?.ready || setup?.gemini_images?.ready || setup?.gemini_images?.configured);
+  const imageReady = Boolean(hasMedia("image") || geminiImg || isReady("openai"));
+  const videoReady = Boolean(hasMedia("video") || geminiImg);
   const visionReady = Boolean((integrations?.models?.ready_models || []).some((m: any) => m.capabilities?.includes("vision")) || isReady("gemini") || isReady("openai") || isReady("anthropic"));
 
   const autonomy = overview?.tenant.autonomy || "full";
@@ -150,6 +142,7 @@ export function SettingsView({
           {([
             ["preferences", "Preferences", <Sliders size={14} key="p" />],
             ["models", "AI Models", <Cpu size={14} key="m" />],
+            ["usage", "Usage & Cost", <BarChart3 size={14} key="u" />],
             ["runtime", "Runtime", <Server size={14} key="r" />],
           ] as const).map(([id, label, icon]) => (
             <button key={id} type="button" role="tab" aria-selected={subTab === id} className={subTab === id ? "active" : ""} onClick={() => onSubTabChange(id)}>
@@ -162,12 +155,12 @@ export function SettingsView({
           <form className="stack" style={{ gap: 16 }} onSubmit={(e) => {
             e.preventDefault();
             void run("prefs", async () => {
-              await api("/api/desk/settings", { method: "PUT", body: JSON.stringify({ timezone: overview.tenant.timezone, quiet_start: overview.tenant.quiet_start, quiet_end: overview.tenant.quiet_end, digest_hour: overview.tenant.digest_hour, autonomy }) });
+              await apiSend("/api/desk/settings", "PUT", { timezone: overview.tenant.timezone, quiet_start: overview.tenant.quiet_start, quiet_end: overview.tenant.quiet_end, digest_hour: overview.tenant.digest_hour, autonomy });
               dirtySettings.current = false;
               await onUpdated();
             }, "Preferences & quiet hours saved.");
           }}>
-            <div className="card" style={{ marginBottom: 0 }}>
+            <div className="card">
               <div className="card-header"><h2 className="card-title"><Sparkles size={16} style={{ color: "var(--accent)" }} /> Assistant Autonomy</h2></div>
               <p className="card-desc">Choose how independently Yori works. Real external-world safety gates stay enforced in every mode.</p>
               <div className="autonomy-grid">
@@ -183,7 +176,7 @@ export function SettingsView({
               </div>
             </div>
 
-            <div className="card" style={{ marginBottom: 0 }}>
+            <div className="card">
               <div className="card-header">
                 <h2 className="card-title"><Moon size={16} style={{ color: "var(--accent)" }} /> Quiet Hours &amp; Daily Brief</h2>
                 <span className="pill tabular">{qStart}:00 – {qEnd}:00</span>
@@ -198,11 +191,11 @@ export function SettingsView({
                 <span>12 AM</span><span>6 AM</span><span>12 PM</span><span>6 PM</span><span>11 PM</span>
               </div>
               <div className="grid-2">
-                <div className="field" style={{ marginBottom: 0 }}><label htmlFor="s-tz">Timezone (IANA)</label><input id="s-tz" value={overview.tenant.timezone} onChange={(e) => setTenant({ timezone: e.target.value })} /></div>
+                <div className="field"><label htmlFor="s-tz">Timezone (IANA)</label><input id="s-tz" value={overview.tenant.timezone} onChange={(e) => setTenant({ timezone: e.target.value })} /></div>
                 <div className="grid-3">
-                  <div className="field" style={{ marginBottom: 0 }}><label htmlFor="s-qs">Quiet Start</label><input id="s-qs" type="number" min={0} max={23} value={qStart} onChange={(e) => setTenant({ quiet_start: Number(e.target.value) })} /></div>
-                  <div className="field" style={{ marginBottom: 0 }}><label htmlFor="s-qe">Quiet End</label><input id="s-qe" type="number" min={0} max={23} value={qEnd} onChange={(e) => setTenant({ quiet_end: Number(e.target.value) })} /></div>
-                  <div className="field" style={{ marginBottom: 0 }}><label htmlFor="s-dh">Brief Hour</label><input id="s-dh" type="number" min={0} max={23} value={dHour ?? ""} placeholder="Off" onChange={(e) => setTenant({ digest_hour: e.target.value === "" ? null : Number(e.target.value) })} /></div>
+                  <div className="field"><label htmlFor="s-qs">Quiet Start</label><input id="s-qs" type="number" min={0} max={23} value={qStart} onChange={(e) => setTenant({ quiet_start: Number(e.target.value) })} /></div>
+                  <div className="field"><label htmlFor="s-qe">Quiet End</label><input id="s-qe" type="number" min={0} max={23} value={qEnd} onChange={(e) => setTenant({ quiet_end: Number(e.target.value) })} /></div>
+                  <div className="field"><label htmlFor="s-dh">Brief Hour</label><input id="s-dh" type="number" min={0} max={23} value={dHour ?? ""} placeholder="Off" onChange={(e) => setTenant({ digest_hour: e.target.value === "" ? null : Number(e.target.value) })} /></div>
                 </div>
               </div>
               <div style={{ marginTop: 16 }}><button type="submit" className="btn primary" disabled={busy !== null}>{busy === "prefs" ? "Saving…" : "Save Preferences"}</button></div>
@@ -217,14 +210,14 @@ export function SettingsView({
             ) : (
               <>
                 {(vaultLocked || setup?.credentials?.locked) && (
-                  <div className="card between" style={{ borderColor: "var(--warn)", marginBottom: 0 }}>
+                  <div className="card between" style={{ borderColor: "var(--warn)" }}>
                     <div><div className="card-title"><Lock size={16} style={{ color: "var(--warn)" }} /> Kageha Vault Locked</div><div className="muted">Unlock Kageha's vault to load saved models &amp; keys.</div></div>
                     <button type="button" className="btn primary" disabled={busy !== null} onClick={() => run("unlock", async () => { await postSetup("unlock"); setVaultLocked(false); await loadSetup(); await onUpdated(); }, "Vault unlocked.")}>Unlock Vault</button>
                   </div>
                 )}
                 {channelModels.length > 0 && <div className="banner"><span><code>YORI_CHANNEL_MODELS={channelModels.join(",")}</code> overrides the default model for channel turns.</span></div>}
 
-                <div className="card" style={{ marginBottom: 0 }}>
+                <div className="card">
                   <div className="card-header">
                     <h2 className="card-title"><Cpu size={16} style={{ color: "var(--accent)" }} /> Active Model &amp; Roles</h2>
                     <div className="row">
@@ -243,10 +236,10 @@ export function SettingsView({
                           {readyModels.map((m) => <option key={m.id} value={m.id}>{modelLabel(m)}</option>)}
                         </select>
                       </div>
-                      <div className="grid-2" style={{ marginBottom: 14 }}>
-                        {(["planner", "worker"] as const).map((r) => (
-                          <div className="field" style={{ marginBottom: 0 }} key={r}>
-                            <label>{r[0].toUpperCase() + r.slice(1)} Role (optional)</label>
+                      <div className="grid-3" style={{ marginBottom: 14 }}>
+                        {(["planner", "worker", "route"] as const).map((r) => (
+                          <div className="field" key={r}>
+                            <label>{r === "route" ? "Router Role (cheap/fast)" : `${r[0].toUpperCase() + r.slice(1)} Role (optional)`}</label>
                             <select value={roles[r]} onChange={(e) => setRoles({ ...roles, [r]: e.target.value })}>
                               <option value="">Same as default</option>
                               {readyModels.map((m) => <option key={m.id} value={m.id}>{modelLabel(m)}</option>)}
@@ -265,9 +258,9 @@ export function SettingsView({
                           })}>{busy === "test_m" ? "Testing…" : "Test Live"}</button>
                         </div>
                         <div className="row">
-                          <span className={`pill ${imageReady ? "ok" : "warn"}`}>Images: {imageReady ? "Ready" : "Off"}</span>
-                          <span className={`pill ${videoReady ? "ok" : "warn"}`}>Video: {videoReady ? "Ready" : "Off"}</span>
-                          <span className={`pill ${visionReady ? "ok" : "warn"}`}>Vision: {visionReady ? "Ready" : "Off"}</span>
+                          {([["Images", imageReady], ["Video", videoReady], ["Vision", visionReady]] as const).map(([lbl, ok]) => (
+                            <span key={lbl} className={`pill ${ok ? "ok" : "warn"}`}>{lbl}: {ok ? "Ready" : "Off"}</span>
+                          ))}
                         </div>
                       </div>
                     </form>
@@ -275,7 +268,7 @@ export function SettingsView({
                 </div>
 
                 <div className="grid-2" style={{ alignItems: "start" }}>
-                  <div className="card" style={{ marginBottom: 0 }}>
+                  <div className="card">
                     <div className="card-header"><h2 className="card-title"><KeyRound size={16} style={{ color: "var(--accent)" }} /> Provider API Keys</h2></div>
                     <div className="row" style={{ marginBottom: 12 }}>
                       {(Object.keys(PROVIDERS) as BuiltinProvider[]).map((id) => (
@@ -311,7 +304,7 @@ export function SettingsView({
                     {codexUrl && <div className="subtle" style={{ marginTop: 6 }}><a href={codexUrl} target="_blank" rel="noreferrer">Open Codex Authorization</a></div>}
                   </div>
 
-                  <div className="card" style={{ marginBottom: 0 }}>
+                  <div className="card">
                     <div className="card-header"><h2 className="card-title"><Server size={16} style={{ color: "var(--accent)" }} /> Local / Custom Endpoint</h2></div>
                     <div className="row" style={{ marginBottom: 10 }}>
                       {PRESETS.map((p) => <button key={p.provider} type="button" className="btn sm" onClick={() => { set("cProv", p.provider); set("cUrl", p.url); set("cProto", p.protocol); setDiscovered([]); }}>{p.label}</button>)}
@@ -363,8 +356,38 @@ export function SettingsView({
           </div>
         )}
 
+        {subTab === "usage" && (
+          <div className="card">
+            <div className="card-header">
+              <h2 className="card-title"><BarChart3 size={16} style={{ color: "var(--accent)" }} /> Usage, Cache Hit &amp; Cost</h2>
+              <button type="button" className="btn sm" disabled={busy !== null} onClick={() => void loadUsage(true)}><RefreshCw size={13} /> Sync</button>
+            </div>
+            {usage?.summary ? (
+              <>
+                <div className="row tabular" style={{ gap: 8, flexWrap: "wrap", marginBottom: 12 }}>
+                  <span className="pill">{usage.summary.task_count} tasks · {usage.summary.total_model_calls} calls</span>
+                  <span className="pill">Avg {formatTokens(usage.summary.avg_input_tokens_per_task)} in / {formatTokens(usage.summary.avg_output_tokens_per_task)} out</span>
+                  <span className="pill ok">Cache {usage.summary.cache_hit_rate_pct != null ? `${usage.summary.cache_hit_rate_pct.toFixed(1)}%` : "n/a"}</span>
+                  <span className="pill">Cost {formatUsd(usage.summary.total_cost_usd)}{usage.summary.total_cost_usd != null && usage.summary.unpriced_task_count > 0 ? ` (+${usage.summary.unpriced_task_count} unpriced)` : ""}</span>
+                  {usage.summary.wasted_input_tokens > 0 && <span className="pill warn">Failed {formatTokens(usage.summary.wasted_input_tokens)} in</span>}
+                </div>
+                <div className="stack" style={{ gap: 0 }}>
+                  {(usage.tasks || []).map((t: any) => (
+                    <div className="list-item between" key={t.id}>
+                      <span style={{ fontSize: 13 }}>{t.prompt_preview || "(empty)"}</span>
+                      <span className="subtle tabular" style={{ fontSize: 12 }}>
+                        {t.model_calls}c{t.usage_partial ? "*" : ""} · {formatTokens(t.input_tokens)} in{t.cache_hit_pct != null ? ` (${Math.round(t.cache_hit_pct)}%)` : ""} · {formatTokens(t.output_tokens)} out · {formatUsd(t.cost_usd)}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </>
+            ) : <p className="muted" style={{ margin: 0 }}>Loading…</p>}
+          </div>
+        )}
+
         {subTab === "runtime" && (
-          <div className="card" style={{ marginBottom: 0 }}>
+          <div className="card">
             <div className="card-header">
               <h2 className="card-title"><Server size={16} style={{ color: "var(--accent)" }} /> Kageha Runtime &amp; Diagnostics</h2>
               <span className={`pill ${kagehaReachable ? "ok" : "danger"}`}>{kagehaReachable ? "Connected" : "Unreachable"}</span>
@@ -382,14 +405,14 @@ export function SettingsView({
             <form className="stack" style={{ maxWidth: 520 }} onSubmit={(e) => {
               e.preventDefault();
               void run("k_conn", async () => {
-                const res = await api<{ kageha_reachable: boolean }>("/api/desk/kageha", { method: "PUT", body: JSON.stringify({ kageha_url: val("kagehaUrl").trim(), kageha_token: val("kagehaTok").trim() || undefined }) });
+                const res = await apiSend<{ kageha_reachable: boolean }>("/api/desk/kageha", "PUT", { kageha_url: val("kagehaUrl").trim(), kageha_token: val("kagehaTok").trim() || undefined });
                 set("kagehaTok", "");
                 onNotice(res.kageha_reachable ? "Connected to Kageha runtime." : "Saved URL, but Kageha is unreachable.");
                 await onUpdated();
               });
             }}>
-              <div className="field" style={{ marginBottom: 0 }}><label htmlFor="rt-url">Kageha URL</label><input id="rt-url" {...inp("kagehaUrl")} /></div>
-              <div className="field" style={{ marginBottom: 0 }}><label htmlFor="rt-tok">Kageha Token (leave blank to keep current)</label><input id="rt-tok" type="password" {...inp("kagehaTok")} /></div>
+              <div className="field"><label htmlFor="rt-url">Kageha URL</label><input id="rt-url" {...inp("kagehaUrl")} /></div>
+              <div className="field"><label htmlFor="rt-tok">Kageha Token (leave blank to keep current)</label><input id="rt-tok" type="password" {...inp("kagehaTok")} /></div>
               <div><button type="submit" className="btn primary" disabled={busy !== null}>Update Runtime Connection</button></div>
             </form>
           </div>
