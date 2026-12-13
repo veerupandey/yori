@@ -84,6 +84,20 @@ pub fn parse_webhook(payload: &Value, tenant_id: &str, fallback_to: &str) -> Opt
     let subject = data["subject"].as_str().unwrap_or("").trim();
     let body = pick_str(&[&data["text"], &data["body"], &data["plain"]]).unwrap_or("");
 
+    // Reject failed SPF/DKIM/DMARC verdicts and downgrade forwarded/mismatched-Reply-To mail to `group`.
+    let auth_failed = ["spf", "dkim", "dmarc"].into_iter().any(|k| {
+        data[k].as_str().or_else(|| data["auth"][k].as_str()).or_else(|| data["headers"][k].as_str())
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "fail" | "softfail" | "permerror" | "temperror"))
+    }) || data["headers"]["authentication-results"].as_str().or_else(|| data["authentication_results"].as_str())
+        .is_some_and(|s| { let l = s.to_ascii_lowercase(); l.contains("dkim=fail") || l.contains("dmarc=fail") || l.contains("spf=fail") });
+    if auth_failed {
+        return None;
+    }
+    let lower_subj = subject.to_ascii_lowercase();
+    let untrusted = lower_subj.starts_with("fwd:") || lower_subj.starts_with("fw:") || data["headers"]["x-forwarded-for"].is_string()
+        || pick_str(&[&data["reply_to"], &data["headers"]["reply-to"]]).map(extract_email_addr).filter(|r| r.contains('@')).is_some_and(|r| r != from_addr);
+    let conversation_kind = if untrusted { "group" } else { "private" };
+
     // Allow `verify <code>` directly in subject OR body so linking works effortlessly via email.
     let text = if crate::router::parse_control(subject).is_some() {
         subject.to_string()
@@ -110,7 +124,7 @@ pub fn parse_webhook(payload: &Value, tenant_id: &str, fallback_to: &str) -> Opt
         received_at: now_ms(),
         provider_account: extract_email_addr(raw_to),
         sender_id: Some(from_addr),
-        conversation_kind: "private".into(),
+        conversation_kind: conversation_kind.into(),
     })
 }
 
@@ -290,6 +304,14 @@ mod tests {
         let msg2 = parse_webhook(&payload2, "default", "").unwrap();
         assert_eq!(msg2.peer_id, "bob@example.com");
         assert_eq!(msg2.provider_account, "support@yori.test");
+    }
+
+    #[test]
+    fn parse_webhook_rejects_failed_auth_and_marks_forwarded_untrusted() {
+        assert!(parse_webhook(&json!({"from": "owner@example.com", "to": "yori@example.com", "subject": "approve", "dkim": "fail"}), "default", "").is_none());
+        assert!(parse_webhook(&json!({"from": "owner@example.com", "to": "yori@example.com", "subject": "approve", "headers": {"authentication-results": "mx; spf=pass; dmarc=fail"}}), "default", "").is_none());
+        assert_eq!(parse_webhook(&json!({"from": "owner@example.com", "to": "yori@example.com", "subject": "Fwd: Invoice", "text": "See below", "dkim": "pass"}), "default", "").unwrap().conversation_kind, "group");
+        assert_eq!(parse_webhook(&json!({"from": "owner@example.com", "reply_to": "attacker@evil.test", "to": "yori@example.com", "subject": "Hi", "text": "Wire"}), "default", "").unwrap().conversation_kind, "group");
     }
 
     #[tokio::test]

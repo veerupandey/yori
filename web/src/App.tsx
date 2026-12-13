@@ -107,7 +107,7 @@ export default function App() {
       setStaleScreen(false);
       if (ov.tenant?.public_url) setPublicUrl(ov.tenant.public_url);
 
-      await Promise.allSettled([
+      const settled = await Promise.allSettled([
         api<{ profile: OwnerProfile | null }>("/api/desk/profile").then((d) => { if (d.profile && !dirtyProfile.current) setProfile(d.profile); }),
         api<{ channels: Record<string, any>; public_url?: string }>("/api/desk/channels").then((d) => { setChannels(d.channels || {}); if (d.public_url) setPublicUrl(d.public_url); }),
         api<{ files: FileItem[] }>("/api/desk/files").then((d) => setFiles(d.files || [])),
@@ -120,6 +120,10 @@ export default function App() {
         api<{ skills?: any[] }>("/api/desk/kageha/extensions/skills").then((d) => setSkills(d.skills || [])),
         api<any>("/api/desk/kageha/meta").then((d) => setKagehaMeta(d || null)),
       ]);
+      const failedCount = settled.filter((r) => r.status === "rejected").length;
+      if (failedCount > 0 && health.kageha_reachable) {
+        setStaleScreen(true);
+      }
     } catch (e: any) {
       onError(e.message || "Failed to sync state");
     } finally {

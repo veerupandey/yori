@@ -1,5 +1,5 @@
 import React, { useState } from "react";
-import { AlertTriangle, BookOpen, History, Lock, RotateCcw, Shield, Sparkles, User } from "lucide-react";
+import { AlertTriangle, BookOpen, Check, History, Lock, Plus, RotateCcw, Shield, Sparkles, User } from "lucide-react";
 import { api, ApiError, apiSend, OwnerProfile, useRun } from "../api";
 
 interface Props {
@@ -21,7 +21,35 @@ export function MemoryView({
 }: Props) {
   const [conflict, setConflict] = useState<{ current_revision: number; current_profile: OwnerProfile } | null>(null);
   const [skillVersions, setSkillVersions] = useState<Record<string, any[]>>({});
+  const [ruleDraft, setRuleDraft] = useState<Record<string, any> | null>(null);
   const { busy, setBusy, run } = useRun(onNotice, onError);
+
+  const openRuleDraft = (s?: any) => setRuleDraft({
+    action: s?.action || "gmail.send", account: s?.account || "primary", recipient: s?.recipient || "",
+    max_per_action: s?.max_per_action_cents ? String(s.max_per_action_cents / 100) : "",
+    max_cumulative: s?.max_cumulative_cents ? String(s.max_cumulative_cents / 100) : "",
+    currency: s?.currency || "USD", expires_days: "30",
+    permitted_facts: Array.isArray(s?.permitted_facts) ? s.permitted_facts.join(", ") : "", from_suggestion: Boolean(s),
+  });
+
+  async function activateRule(e: React.FormEvent) {
+    e.preventDefault();
+    if (!ruleDraft?.action?.trim() || !ruleDraft?.recipient?.trim()) return;
+    await run("grant:add", async () => {
+      const toCents = (v: string) => (v.trim() !== "" && !Number.isNaN(Number(v)) ? Math.round(Number(v) * 100) : undefined);
+      const [per, cum, days] = [toCents(ruleDraft.max_per_action), toCents(ruleDraft.max_cumulative), Number(ruleDraft.expires_days)];
+      const facts = String(ruleDraft.permitted_facts).split(",").map((s) => s.trim()).filter(Boolean);
+      await apiSend("/api/desk/kageha/grants", "POST", {
+        action: ruleDraft.action.trim(), account: ruleDraft.account.trim() || "*", recipient: ruleDraft.recipient.trim(), owner_confirmed: true,
+        ...(per !== undefined ? { max_per_action_cents: per, currency: ruleDraft.currency || "USD" } : {}),
+        ...(cum !== undefined ? { max_cumulative_cents: cum, currency: ruleDraft.currency || "USD" } : {}),
+        ...(days > 0 ? { expires_at: Math.floor(Date.now() / 1000) + Math.round(days * 86400) } : {}),
+        ...(facts.length ? { permitted_facts: facts } : {}),
+      });
+      setRuleDraft(null);
+      await onUpdated();
+    }, "Standing rule activated.");
+  }
 
   const updateField = <K extends keyof OwnerProfile>(k: K, v: OwnerProfile[K]) => {
     dirtyProfile.current = true;
@@ -104,8 +132,38 @@ export function MemoryView({
 
           <div className="stack" style={{ gap: 16 }}>
             <div className="card">
-              <div className="card-header"><h2 className="card-title"><Shield size={16} style={{ color: "var(--accent)" }} /> Standing Rules</h2><span className="pill tabular">{activeGrants.length}</span></div>
-              <p className="card-desc">Scoped permissions for recurring external actions within your limits. Revoking takes effect immediately.</p>
+              <div className="card-header">
+                <div className="row" style={{ gap: 8 }}>
+                  <h2 className="card-title"><Shield size={16} style={{ color: "var(--accent)" }} /> Standing Rules</h2>
+                  <span className="pill tabular">{activeGrants.length}</span>
+                </div>
+                {kagehaReachable && (
+                  <button type="button" className="btn sm" disabled={busy !== null} onClick={() => openRuleDraft()}><Plus size={13} /> Add Rule</button>
+                )}
+              </div>
+              <p className="card-desc">Scoped permissions for recurring external actions within your limits. Only you can activate a rule; revoking takes effect immediately.</p>
+              {ruleDraft && (
+                <form className="subcard stack" style={{ marginBottom: 12, borderColor: "var(--accent)" }} onSubmit={activateRule}>
+                  <strong style={{ fontSize: 13 }}>{ruleDraft.from_suggestion ? "Review & Activate Suggested Rule" : "New Scoped Standing Rule"}</strong>
+                  <div className="grid-2">
+                    <div className="field"><label htmlFor="gr-act">Action</label><input id="gr-act" value={ruleDraft.action} onChange={(e) => setRuleDraft({ ...ruleDraft, action: e.target.value })} placeholder="gmail.send" required /></div>
+                    <div className="field"><label htmlFor="gr-acct">Account</label><input id="gr-acct" value={ruleDraft.account} onChange={(e) => setRuleDraft({ ...ruleDraft, account: e.target.value })} placeholder="primary or *" /></div>
+                  </div>
+                  <div className="grid-2">
+                    <div className="field"><label htmlFor="gr-rec">Recipient Scope</label><input id="gr-rec" value={ruleDraft.recipient} onChange={(e) => setRuleDraft({ ...ruleDraft, recipient: e.target.value })} placeholder="supplier@example.com" required /></div>
+                    <div className="field"><label htmlFor="gr-exp">Expires In (Days)</label><input id="gr-exp" type="number" min={1} max={365} value={ruleDraft.expires_days} onChange={(e) => setRuleDraft({ ...ruleDraft, expires_days: e.target.value })} /></div>
+                  </div>
+                  <div className="grid-2">
+                    <div className="field"><label htmlFor="gr-per">Max Per Action (USD, optional)</label><input id="gr-per" type="number" min={0} step="0.01" value={ruleDraft.max_per_action} onChange={(e) => setRuleDraft({ ...ruleDraft, max_per_action: e.target.value })} placeholder="e.g. 30" /></div>
+                    <div className="field"><label htmlFor="gr-cum">Max Cumulative (USD, optional)</label><input id="gr-cum" type="number" min={0} step="0.01" value={ruleDraft.max_cumulative} onChange={(e) => setRuleDraft({ ...ruleDraft, max_cumulative: e.target.value })} placeholder="e.g. 150" /></div>
+                  </div>
+                  <div className="field"><label htmlFor="gr-facts">Permitted Facts (comma-separated, optional)</label><input id="gr-facts" value={ruleDraft.permitted_facts} onChange={(e) => setRuleDraft({ ...ruleDraft, permitted_facts: e.target.value })} placeholder="available meeting times, order ID" /></div>
+                  <div className="row">
+                    <button type="submit" className="btn primary sm" disabled={busy !== null}><Check size={13} /> Activate Rule</button>
+                    <button type="button" className="btn ghost sm" onClick={() => setRuleDraft(null)}>Cancel</button>
+                  </div>
+                </form>
+              )}
               {!kagehaReachable ? <p className="muted" style={{ margin: 0 }}>Connect Kageha runtime to inspect rules.</p> : !activeGrants.length ? <p className="muted" style={{ margin: 0 }}>No active standing rules yet.</p> : activeGrants.map((g) => {
                 const pct = g.max_cumulative_cents > 0 ? Math.min(100, Math.round(((g.spent_cents || 0) / g.max_cumulative_cents) * 100)) : null;
                 return (
@@ -128,8 +186,13 @@ export function MemoryView({
               })}
               {suggestions.length > 0 && (
                 <div className="subcard" style={{ marginTop: 12 }}>
-                  <div className="row" style={{ gap: 6, marginBottom: 6, fontSize: 12.5, fontWeight: 600 }}><Sparkles size={13} style={{ color: "var(--accent)" }} /> Suggested Rules</div>
-                  {suggestions.map((s, i) => <div className="list-item subtle" key={i}>Approved <strong>{s.action}</strong> for <code>{s.recipient}</code> ({s.account}) {s.approvals}×.</div>)}
+                  <div className="row" style={{ gap: 6, marginBottom: 6, fontSize: 12.5, fontWeight: 600 }}><Sparkles size={13} style={{ color: "var(--accent)" }} /> Suggested Rules (Owner Approval Required)</div>
+                  {suggestions.map((s, i) => (
+                    <div className="list-item between" key={i}>
+                      <div className="subtle">Approved <strong>{s.action}</strong> for <code>{s.recipient}</code> ({s.account}) {s.approvals}×.</div>
+                      <button type="button" className="btn sm" disabled={busy !== null} onClick={() => openRuleDraft(s)}>Review</button>
+                    </div>
+                  ))}
                 </div>
               )}
             </div>

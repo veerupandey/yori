@@ -273,6 +273,10 @@ async fn ingest_media_item(
     warnings: &mut Vec<String>,
 ) {
     let TurnCtx { db, tenant, kageha, thread, .. } = *ctx;
+    if let Some(err) = item["download_error"].as_str().filter(|s| !s.trim().is_empty()) {
+        warnings.push(err.trim().to_string());
+        return;
+    }
     let upload = if let Some(token) = item["token"].as_str().filter(|s| !s.is_empty()) {
         let meta: Option<(String, String, String)> = db.lock().ok().and_then(|conn| {
             conn.query_row(
@@ -373,10 +377,19 @@ pub async fn run_durable_turn(
         return finish_turn(&ctx, Some(&lease), thread.last_event_seq, "failed", &honest_reply, &[]).await;
     }
 
-    let effective_prompt = if inbound_warnings.is_empty() {
-        prompt.clone()
+    let has_voice_note = media.iter().any(|item| {
+        item["kind"].as_str() == Some("audio")
+            || item["mime_type"].as_str().is_some_and(|m| m.starts_with("audio/"))
+    });
+    let base_prompt = if prompt.trim().is_empty() && has_voice_note && !kageha_attachments.is_empty() {
+        "[Voice note attached — listen/transcribe and respond to the owner's request.]".to_string()
     } else {
-        format!("[Attachment ingestion notice: {}]\n\n{}", inbound_warnings.join("; "), prompt)
+        prompt.clone()
+    };
+    let effective_prompt = if inbound_warnings.is_empty() {
+        base_prompt
+    } else {
+        format!("[Attachment ingestion notice: {}]\n\n{}", inbound_warnings.join("; "), base_prompt)
     };
 
     let personal_context = build_personal_context(&db, &cfg, &tenant, &thread, autonomy);

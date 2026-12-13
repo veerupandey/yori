@@ -89,14 +89,23 @@ export function DeskView({
       {pendingDecisions.length > 0 && (
         <section className="inspector-section" aria-label="Needs your input">
           <div className="inspector-title"><span>Needs Your Input</span><span className="pill warn tabular">{pendingDecisions.length}</span></div>
-          {pendingDecisions.map((d) => {
+          {pendingDecisions.map((d: any) => {
             const exp = d.expires_at ? new Date(toMs(d.expires_at)).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }) : null;
+            const terms = [
+              d.action && `Action: ${d.action}`,
+              d.account && `Account: ${d.account}`,
+              d.recipient && `Recipient: ${d.recipient}`,
+              d.amount_cents ? `Amount: $${(d.amount_cents / 100).toFixed(2)} ${d.currency || ""}`.trim() : null,
+            ].filter(Boolean);
             return (
               <div className="inspector-card attention" key={d.id}>
                 <div className="between" style={{ marginBottom: 6 }}>
                   <strong style={{ fontSize: 13 }}>{d.kind === "approval" ? "Approval Requested" : d.kind === "browser_handoff" ? "Verification Handoff" : "Quick Question"}</strong>
                   {exp && <span className="pill warn">Until {exp}</span>}
                 </div>
+                {terms.length > 0 && (
+                  <div className="subtle" style={{ marginBottom: 6, fontSize: 12 }}>{terms.join(" · ")}</div>
+                )}
                 <p style={{ margin: "0 0 10px", fontSize: 13, color: "var(--ink-secondary)" }}>{d.detail || "Review details before continuing."}</p>
                 {d.kind === "approval" && (
                   <div className="row">

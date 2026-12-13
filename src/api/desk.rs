@@ -530,6 +530,7 @@ pub async fn put_profile(State(st): State<AppState>, headers: HeaderMap, Json(mu
     let tenant = require_tenant!(st, headers);
     let kageha = kageha_for(&tenant);
     let expected_rev = body.get("expected_revision").and_then(|v| v.as_i64());
+
     let current = kageha.get_owner_profile().await.ok();
     let current_rev = current
         .as_ref()
@@ -548,9 +549,18 @@ pub async fn put_profile(State(st): State<AppState>, headers: HeaderMap, Json(mu
             .into_response();
     }
     if let Some(obj) = body.as_object_mut() {
-        obj.remove("expected_revision");
         obj.insert("revision".into(), json!(current_rev + 1));
     }
+    if expected_rev.is_some() {
+        let raw = serde_json::to_vec(&body).unwrap_or_default();
+        if let Ok((st_code, ct, loc, bytes)) = kageha.proxy_raw(reqwest::Method::PUT, "owner-profile", None, raw, Some("application/json")).await {
+            if st_code != 400 || !String::from_utf8_lossy(&bytes).contains("expected_revision") {
+                if (200..300).contains(&st_code) { st.notify(&tenant.id, "update"); }
+                return raw_proxy_response(st_code, ct, loc, bytes);
+            }
+        }
+    }
+    if let Some(obj) = body.as_object_mut() { obj.remove("expected_revision"); }
     match kageha.put_owner_profile(&body).await {
         Ok(v) => {
             st.notify(&tenant.id, "update");

@@ -382,24 +382,50 @@ export function ConnectionsView({
               <div className="card-header"><h2 className="card-title"><Eye size={16} style={{ color: "var(--accent)" }} /> Background Monitoring (Explicit Opt-In)</h2></div>
               <p className="card-desc">Toggle Email or Calendar monitoring explicitly below; disabling immediately cancels queued checks.</p>
               {!kagehaReachable ? <p className="muted" style={{ margin: 0 }}>Connect Kageha runtime in Settings → Runtime.</p> : [
-                { kind: "email" as const, title: "Email Watch", desc: "Watch replies for open follow-ups; silent when nothing needs you.", key: "monEmail", active: emailMon },
-                { kind: "calendar" as const, title: "Calendar Watch", desc: "Watch schedule changes for commitments and availability.", key: "monCal", active: calMon },
-              ].map((m) => (
-                <div className="list-item between" key={m.kind}>
-                  <div style={{ flex: 1, minWidth: 220 }}>
-                    <div className="row" style={{ gap: 8 }}><strong>{m.title}</strong><span className={`pill ${m.active ? "ok" : ""}`}>{m.active ? `Active (${m.active.account_id})` : "Off"}</span></div>
-                    <div className="subtle" style={{ marginTop: 2 }}>{m.desc}</div>
+                { kind: "email" as const, title: "Email Watch", desc: "Watch replies for open follow-ups; silent when nothing needs you.", key: "monEmail", cadKey: "cadEmail", active: emailMon },
+                { kind: "calendar" as const, title: "Calendar Watch", desc: "Watch schedule changes for commitments and availability.", key: "monCal", cadKey: "cadCal", active: calMon },
+              ].map((m) => {
+                const fmtTs = (sec?: number | null) => sec ? new Date(sec * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }) : null;
+                const [lastChecked, nextCheck] = [fmtTs(m.active?.last_checked_at), fmtTs(m.active?.next_check_at)];
+                const cadenceMin = Math.round((m.active?.cadence_secs || Number(val(m.cadKey, "300"))) / 60);
+                return (
+                  <div className="list-item" key={m.kind}>
+                    <div className="between">
+                      <div style={{ flex: 1, minWidth: 220 }}>
+                        <div className="row" style={{ gap: 8 }}>
+                          <strong>{m.title}</strong>
+                          <span className={`pill ${!m.active ? "" : m.active.last_error ? "warn" : "ok"}`}>{!m.active ? "Off" : `${m.active.last_error ? "Error" : "Active"} (${m.active.account_id})`}</span>
+                          {m.active && <span className="pill tabular">Every {cadenceMin}m</span>}
+                        </div>
+                        <div className="subtle" style={{ marginTop: 2 }}>{m.desc}</div>
+                        {m.active && <div className="subtle tabular" style={{ marginTop: 4 }}>Last check: {lastChecked ? `${lastChecked}${m.active.last_result ? ` (${m.active.last_result})` : ""}` : "Waiting for first check"}{nextCheck ? ` · Next: ${nextCheck}` : ""}</div>}
+                        {m.active?.last_error && <div className="subtle" role="alert" style={{ marginTop: 4, color: "var(--danger)" }}>Last error: {m.active.last_error}</div>}
+                      </div>
+                      <div className="row">
+                        {!m.active ? (
+                          <>
+                            <input style={{ width: 120 }} aria-label={`${m.title} account`} placeholder="primary" {...inp(m.key, "primary")} />
+                            <select aria-label={`${m.title} cadence`} style={{ width: 92 }} {...inp(m.cadKey, "300")}>
+                              <option value="300">5 min</option><option value="900">15 min</option><option value="1800">30 min</option><option value="3600">60 min</option>
+                            </select>
+                          </>
+                        ) : (
+                          <button type="button" className="btn sm" disabled={busy !== null} onClick={() => run(`mon_now:${m.kind}`, async () => {
+                            await apiSend("/api/desk/kageha/monitoring", "POST", { source_kind: m.kind, account_id: m.active.account_id, enabled: true, cadence_secs: m.active.cadence_secs || 300, run_now: true });
+                            onNotice(`Checked ${m.kind} watch for ${m.active.account_id}.`);
+                          })}>Check Now</button>
+                        )}
+                        <button type="button" role="switch" aria-checked={Boolean(m.active)} aria-label={`Toggle ${m.title}`} className={`switch ${m.active ? "on" : ""}`} disabled={busy !== null} onClick={() => run(`mon:${m.kind}`, async () => {
+                          const acct = (m.active ? m.active.account_id : val(m.key, "primary")).trim() || "primary";
+                          const cad = Number(val(m.cadKey, String(m.active?.cadence_secs || 300))) || 300;
+                          const res = await apiSend<any>("/api/desk/kageha/monitoring", "POST", { source_kind: m.kind, account_id: acct, enabled: !m.active, cadence_secs: cad });
+                          onNotice(!m.active ? `Enabled ${m.kind} watch (${acct}, every ${Math.round(cad / 60)}m).` : `Disabled ${m.kind} watch (${res.cancelled_wakeups || 0} wakeup(s) cancelled).`);
+                        })}><span className="switch-knob" /></button>
+                      </div>
+                    </div>
                   </div>
-                  <div className="row">
-                    {!m.active && <input style={{ width: 130 }} aria-label={`${m.title} account`} placeholder="primary" {...inp(m.key, "primary")} />}
-                    <button type="button" role="switch" aria-checked={Boolean(m.active)} aria-label={`Toggle ${m.title}`} className={`switch ${m.active ? "on" : ""}`} disabled={busy !== null} onClick={() => run(`mon:${m.kind}`, async () => {
-                      const acct = (m.active ? m.active.account_id : val(m.key, "primary")).trim() || "primary";
-                      const res = await apiSend<any>("/api/desk/kageha/monitoring", "POST", { source_kind: m.kind, account_id: acct, enabled: !m.active, cadence_secs: 300 });
-                      onNotice(!m.active ? `Enabled ${m.kind} watch (${acct}).` : `Disabled ${m.kind} watch (${res.cancelled_wakeups || 0} wakeup(s) cancelled).`);
-                    })}><span className="switch-knob" /></button>
-                  </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
 
             <div className="card">

@@ -32,14 +32,23 @@ pub fn parse_update(update: &Value, tenant_id: &str, allowed: &[String]) -> Opti
     if let Some(fid) = msg["photo"].as_array().and_then(|p| p.last()).and_then(|b| b["file_id"].as_str()) {
         media.push(json!({"kind": "image", "telegram_file_id": fid}));
     }
-    if let Some(doc) = msg.get("document").filter(|v| v.is_object()) {
-        if let Some(fid) = doc["file_id"].as_str() {
-            media.push(json!({
-                "kind": "file",
-                "telegram_file_id": fid,
-                "name": doc["file_name"].as_str().unwrap_or("attachment"),
-                "mime_type": doc["mime_type"].as_str().unwrap_or("application/octet-stream"),
-            }));
+    for (field, kind, def_name, def_mime) in [
+        ("document", "file", "attachment", "application/octet-stream"),
+        ("voice", "audio", "voice-note.ogg", "audio/ogg"),
+        ("audio", "audio", "audio.mp3", "audio/mpeg"),
+        ("video", "video", "video.mp4", "video/mp4"),
+        ("video_note", "video", "video-note.mp4", "video/mp4"),
+    ] {
+        if let Some(obj) = msg.get(field).filter(|v| v.is_object()) {
+            if let Some(fid) = obj["file_id"].as_str() {
+                let mime = obj["mime_type"].as_str().unwrap_or(def_mime);
+                let fallback = if field == "audio" && mime.contains("ogg") { "audio.ogg" } else if field == "audio" && (mime.contains("mp4") || mime.contains("m4a")) { "audio.m4a" } else { def_name };
+                media.push(json!({
+                    "kind": kind, "telegram_file_id": fid, "mime_type": mime,
+                    "name": obj["file_name"].as_str().filter(|s| !s.is_empty()).unwrap_or(fallback),
+                    "duration_secs": obj["duration"].as_i64(), "file_size": obj["file_size"].as_i64(),
+                }));
+            }
         }
     }
     if text.is_empty() && media.is_empty() {
@@ -91,25 +100,33 @@ pub async fn send_typing(http: &reqwest::Client, token: &str, chat_id: &str) {
 }
 
 pub async fn resolve_media_urls(http: &reqwest::Client, token: &str, media: &mut [Value]) {
+    const MAX_TG_BYTES: i64 = 16 * 1024 * 1024;
     for item in media.iter_mut() {
-        let Some(fid) = item["telegram_file_id"].as_str().filter(|s| !s.is_empty()).map(str::to_string) else {
-            continue;
-        };
-        if item["url"].as_str().is_some_and(|u| !u.is_empty()) {
+        let Some(fid) = item["telegram_file_id"].as_str().filter(|s| !s.is_empty()).map(str::to_string) else { continue };
+        if item["url"].as_str().is_some_and(|u| !u.is_empty()) { continue; }
+        let label = item["name"].as_str().filter(|s| !s.is_empty()).unwrap_or("Telegram attachment").to_string();
+        if item["file_size"].as_i64().is_some_and(|sz| sz > MAX_TG_BYTES) {
+            item["download_error"] = json!(format!("{label} exceeds the 16 MB upload limit"));
             continue;
         }
-        let Ok(res) = http.get(tg_url(token, &format!("getFile?file_id={fid}"))).send().await else {
-            continue;
+        let v = match http.get(tg_url(token, &format!("getFile?file_id={fid}"))).send().await {
+            Ok(r) => match r.json::<Value>().await {
+                Ok(v) => v,
+                Err(e) => { item["download_error"] = json!(format!("{label}: invalid Telegram getFile response ({e})")); continue; }
+            },
+            Err(e) => { item["download_error"] = json!(format!("{label}: Telegram getFile failed ({e})")); continue; }
         };
-        if let Ok(v) = res.json::<Value>().await {
-            if let Some(fp) = v["result"]["file_path"].as_str().filter(|s| !s.is_empty()) {
-                item["url"] = json!(format!("https://api.telegram.org/file/bot{token}/{fp}"));
-                if item["name"].as_str().is_none_or(str::is_empty) {
-                    if let Some(name) = fp.rsplit('/').next().filter(|s| !s.is_empty()) {
-                        item["name"] = json!(name);
-                    }
-                }
+        if v["ok"].as_bool() != Some(true) {
+            item["download_error"] = json!(format!("{label}: {}", v["description"].as_str().unwrap_or("Telegram rejected getFile")));
+        } else if v["result"]["file_size"].as_i64().is_some_and(|sz| sz > MAX_TG_BYTES) {
+            item["download_error"] = json!(format!("{label} exceeds the 16 MB upload limit"));
+        } else if let Some(fp) = v["result"]["file_path"].as_str().filter(|s| !s.is_empty()) {
+            item["url"] = json!(format!("https://api.telegram.org/file/bot{token}/{fp}"));
+            if item["name"].as_str().is_none_or(str::is_empty) {
+                if let Some(name) = fp.rsplit('/').next().filter(|s| !s.is_empty()) { item["name"] = json!(name); }
             }
+        } else {
+            item["download_error"] = json!(format!("{label}: Telegram returned no file_path"));
         }
     }
 }
@@ -320,6 +337,28 @@ mod tests {
         assert_eq!(msg.media[0]["telegram_file_id"], "full_2");
         assert_eq!(msg.media[1]["telegram_file_id"], "doc_3");
         assert_eq!(msg.media[1]["name"], "invoice.pdf");
+    }
+
+    #[tokio::test]
+    async fn parse_update_rich_media_and_oversized_guard() {
+        let msg = parse_update(&json!({
+            "update_id": 9002,
+            "message": { "message_id": 43, "from": { "id": 777 }, "chat": { "id": 123456, "type": "private" },
+                "voice": { "file_id": "voice_fid_1", "mime_type": "audio/ogg", "duration": 14, "file_size": 24576 } }
+        }), "default", &[]).unwrap();
+        assert!(msg.text.is_empty() && msg.media[0]["kind"] == "audio" && msg.media[0]["name"] == "voice-note.ogg");
+
+        let msg2 = parse_update(&json!({
+            "update_id": 9003,
+            "message": { "message_id": 44, "from": { "id": 777 }, "chat": { "id": 123456, "type": "private" },
+                "audio": { "file_id": "aud_1", "mime_type": "audio/mp4", "file_name": "memo.m4a" },
+                "video_note": { "file_id": "vn_1", "duration": 9 } }
+        }), "default", &[]).unwrap();
+        assert_eq!((msg2.media.len(), msg2.media[0]["name"].as_str(), msg2.media[1]["kind"].as_str()), (2, Some("memo.m4a"), Some("video")));
+
+        let mut big = vec![json!({"kind": "audio", "telegram_file_id": "too_big_1", "name": "long.ogg", "file_size": 20 * 1024 * 1024})];
+        resolve_media_urls(&reqwest::Client::new(), "fake-tok", &mut big).await;
+        assert!(big[0]["url"].is_null() && big[0]["download_error"].as_str().is_some_and(|e| e.contains("16 MB")));
     }
 
     #[tokio::test]

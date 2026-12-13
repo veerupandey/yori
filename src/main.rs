@@ -4407,4 +4407,49 @@ httpd.serve_forever()
         assert_eq!(sent[0]["from"], "yori@myagent.test");
         assert_eq!(sent[0]["to"][0], "owner@myagent.test");
     }
+
+    #[tokio::test]
+    async fn p1_six_channel_adapter_contract_matrix() {
+        let db = db::open_memory().unwrap();
+        db::ensure_default_tenant(&db.lock().unwrap(), "http://127.0.0.1:1", "tok", "America/Toronto", 22, 8).unwrap();
+
+        let linq_msg = match channels::linq::parse_webhook(&json!({
+            "event_type": "message.received",
+            "data": { "id": "linq-evt-100", "chat_id": "chat-linq-1", "from": "+15551112222", "to": "+12055550100",
+                "reply_to": { "message_id": "linq-prev-99" }, "parts": [{ "type": "text", "value": "status" }] }
+        }), "default", &["+15551112222".into()]) {
+            channels::linq::LinqWebhookOutcome::Accepted(m) => m,
+            other => panic!("expected Linq Accepted, got {other:?}"),
+        };
+        assert_eq!(linq_msg.reply_to_external_id.as_deref(), Some("linq-prev-99"));
+
+        let tg_msg = channels::telegram::parse_update(&json!({
+            "update_id": 5001,
+            "message": { "message_id": 55, "from": { "id": 888 }, "chat": { "id": 888, "type": "private" },
+                "reply_to_message": { "message_id": 54 }, "voice": { "file_id": "tg_v_1", "mime_type": "audio/ogg", "duration": 7 } }
+        }), "default", &[]).unwrap();
+        assert_eq!((tg_msg.reply_to_external_id.as_deref(), tg_msg.media[0]["kind"].as_str()), (Some("54"), Some("audio")));
+
+        let tw_form: std::collections::HashMap<String, String> = [("MessageSid", "SM_CONTRACT_1"), ("From", "+15553334444"), ("To", "+15559990000"), ("Body", "reminders")]
+            .into_iter().map(|(k, v)| (k.into(), v.into())).collect();
+        let tw_msg = channels::twilio::parse_inbound_form(&tw_form, "default", false).unwrap();
+        let wa_msg = channels::whatsapp_qr::parse_webhook(&json!({"id": "wa-msg-1", "from": "15557778888@s.whatsapp.net", "text": "status", "reply_to_id": "wa-prev-0"}), "default").unwrap();
+        let em_ok = channels::email::parse_webhook(&json!({"from": "owner@example.com", "to": "yori@example.com", "subject": "status", "message_id": "<m1@ex>", "dkim": "pass"}), "default", "yori@example.com").unwrap();
+        assert!(channels::email::parse_webhook(&json!({"from": "owner@example.com", "to": "yori@example.com", "subject": "status", "dkim": "fail"}), "default", "yori@example.com").is_none());
+        let desk_msg = channels::InboundMessage {
+            tenant_id: "default".into(), channel_id: "desk".into(), peer_id: "owner".into(), text: "status".into(),
+            external_msg_id: Some("desk-send-contract-1".into()), reply_to_external_id: None, media: vec![],
+            received_at: db::now_ms(), provider_account: String::new(), sender_id: Some("owner".into()), conversation_kind: "private".into(),
+        };
+
+        let conn = db.lock().unwrap();
+        for msg in [&linq_msg, &tg_msg, &tw_msg, &wa_msg, &em_ok, &desk_msg] {
+            let rec = || db::record_inbound_request(&conn, &msg.tenant_id, &msg.channel_id, &msg.provider_account, &msg.peer_id, msg.external_msg_id.as_deref(), &msg.text, &msg.media, msg.reply_to_external_id.as_deref(), db::now_ms()).unwrap();
+            assert!(matches!(rec(), db::IntakeOutcome::Created(_)), "expected Created for {}", msg.channel_id);
+            assert!(matches!(rec(), db::IntakeOutcome::Duplicate(_)), "expected Duplicate for {}", msg.channel_id);
+        }
+        let long_text = (1..=30).map(|i| format!("Line {i}: Important update for your upcoming trip.")).collect::<Vec<_>>().join("\n");
+        let rendered = renderer::render_for_phone(&long_text);
+        assert!(!rendered.chunks.is_empty() && rendered.chunks.iter().all(|c| c.len() <= 1450));
+    }
 }

@@ -207,8 +207,8 @@ try {
     YORI_DATA_DIR: dataA,
     YORI_PUBLIC_URL: baseA,
     YORI_TIMEZONE: "America/Toronto",
-    YORI_QUIET_START_HOUR: "22",
-    YORI_QUIET_END_HOUR: "8",
+    YORI_QUIET_START_HOUR: "0",
+    YORI_QUIET_END_HOUR: "0",
     KAGEHA_WORKSPACE: wsA,
     KAGEHA_HOME: path.join(dirA, "kageha-home"),
     KAGEHA_BIN,
@@ -380,8 +380,8 @@ try {
     YORI_DATA_DIR: dataB,
     YORI_PUBLIC_URL: baseB,
     YORI_TIMEZONE: "America/Toronto",
-    YORI_QUIET_START_HOUR: "22",
-    YORI_QUIET_END_HOUR: "8",
+    YORI_QUIET_START_HOUR: "0",
+    YORI_QUIET_END_HOUR: "0",
     KAGEHA_URL: kag.url,
     KAGEHA_TOKEN: kag.token,
     LINQ_API_TOKEN: "e2e-linq-token",
@@ -688,6 +688,35 @@ try {
     "revoking verified channel must hold its queued sends immediately"
   );
   console.log("PASS | [B9] Revoking verified Linq link immediately holds queued outbound sends");
+
+  // B10. P1 live contracts: Monitoring run_now telemetry, Standing Rule activate/revoke, Telegram voice intake
+  assert.equal((await clientB.api("/api/desk/kageha/monitoring", { method: "POST", body: JSON.stringify({ source_kind: "email", account_id: "primary", enabled: true, cadence_secs: 300, run_now: true }) })).status, 200);
+  const monList = await clientB.api("/api/desk/kageha/monitoring");
+  const emailMon = (monList.json?.monitors || []).find((m) => m.source_kind === "email" && m.account_id === "primary");
+  assert.ok(emailMon?.enabled && emailMon.last_checked_at > 0 && emailMon.next_check_at > emailMon.last_checked_at && emailMon.last_result === "error" && emailMon.last_error, `bad monitor telemetry: ${monList.text}`);
+  assert.equal((await clientB.api("/api/desk/kageha/monitoring", { method: "POST", body: JSON.stringify({ source_kind: "email", account_id: "primary", enabled: false, cadence_secs: 300 }) })).status, 200);
+
+  const grantCreate = await clientB.api("/api/desk/kageha/grants", {
+    method: "POST",
+    body: JSON.stringify({ action: "gmail.send", account: "primary", recipient: "supplier@example.com", max_per_action_cents: 3000, currency: "USD", permitted_facts: ["available meeting times"], owner_confirmed: true }),
+  });
+  const grantId = grantCreate.json?.grant?.id;
+  assert.ok(grantCreate.status === 200 && grantId, `grant create failed: ${grantCreate.text}`);
+  assert.equal((await clientB.api(`/api/desk/kageha/grants/${encodeURIComponent(grantId)}/revoke`, { method: "POST", body: "{}" })).status, 200);
+
+  const tgVoiceRes = await fetch(`${baseB}/hooks/telegram`, {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-telegram-bot-api-secret-token": tgSecret },
+    body: JSON.stringify({ update_id: 7003, message: { message_id: 103, chat: { id: 990011, type: "private" }, from: { id: 990011 }, voice: { file_id: "e2e_voice_fid_1", mime_type: "audio/ogg", duration: 6, file_size: 8192 } } }),
+  });
+  assert.equal(tgVoiceRes.status, 200);
+  let voiceMedia = "";
+  for (let i = 0; i < 20 && !voiceMedia; i++) {
+    voiceMedia = sqlExec(dbPathB, "SELECT media_json FROM inbound_requests WHERE channel_id='telegram' AND provider_event_id='upd:7003' LIMIT 1;");
+    if (!voiceMedia) await sleep(100);
+  }
+  assert.ok(/e2e_voice_fid_1/.test(voiceMedia) && /audio\/ogg/.test(voiceMedia), `expected durable voice media_json, got: ${voiceMedia}`);
+  console.log("PASS | [B10] Monitoring telemetry (run_now), Standing Rule activate/revoke & Telegram voice-note intake");
 
   console.log("\nALL PAIRED YORI x KAGEHA LIVE E2E & CRASH-RECOVERY CHECKS PASSED!");
 } finally {

@@ -35,6 +35,9 @@ export function ScheduleView({ overview, schedules, onUpdated, onNotice, onError
     setRemWhen(toLocal(d));
   }
 
+  const ownerTz = overview?.tenant.timezone || Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+  const fmtOwnerDateTime = (ms: number, opts: Intl.DateTimeFormatOptions) => { try { return new Date(ms).toLocaleString([], { ...opts, timeZone: ownerTz }); } catch { return new Date(ms).toLocaleString([], opts); } };
+  const ownerTodayIso = () => { try { return new Intl.DateTimeFormat("en-CA", { timeZone: ownerTz, year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date()); } catch { return new Date().toISOString().slice(0, 10); } };
   const reminders = overview?.reminders || [];
   const events = overview?.events || [];
 
@@ -82,7 +85,7 @@ export function ScheduleView({ overview, schedules, onUpdated, onNotice, onError
                 <div className="list-item between" key={r.id}>
                   <div>
                     <div className="row" style={{ gap: 6 }}><strong>{r.title}</strong><span className={`pill ${r.status === "pending" ? "accent" : ""}`}>{r.status}</span></div>
-                    <div className="subtle tabular" style={{ marginTop: 2 }}>{new Date(r.due_at).toLocaleString([], { weekday: "short", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })}</div>
+                    <div className="subtle tabular" style={{ marginTop: 2 }}>{fmtOwnerDateTime(r.due_at, { weekday: "short", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })}</div>
                   </div>
                   {r.status === "pending" && <button type="button" className="btn ghost sm" disabled={busy !== null} onClick={() => run(`dr:${r.id}`, () => apiSend(`/api/desk/reminders/${r.id}`, "DELETE"), "Reminder cancelled.")}>Cancel</button>}
                 </div>
@@ -97,8 +100,8 @@ export function ScheduleView({ overview, schedules, onUpdated, onNotice, onError
                 <form className="stack" onSubmit={(e) => {
                   e.preventDefault();
                   if (!schedName.trim() || !schedInst.trim()) return;
-                  const timing: Record<string, string> = { cadence: schedCadence, time: schedTime || "09:00", timezone: overview?.tenant.timezone || "UTC" };
-                  if (schedCadence === "once" || schedCadence === "weekly" || schedCadence === "monthly") timing.start_date = new Date().toISOString().slice(0, 10);
+                  const timing: Record<string, string> = { cadence: schedCadence, time: schedTime || "09:00", timezone: ownerTz };
+                  if (schedCadence === "once" || schedCadence === "weekly" || schedCadence === "monthly") timing.start_date = ownerTodayIso();
                   void run("sched", async () => { await apiSend("/api/desk/schedules", "POST", { name: schedName.trim(), instruction: schedInst.trim(), timing }); setSchedName(""); setSchedInst(""); setShowRoutine(false); }, "Recurring routine created.");
                 }}>
                   <input value={schedName} onChange={(e) => setSchedName(e.target.value)} placeholder="Routine name (e.g. Morning brief)" />
@@ -132,7 +135,7 @@ export function ScheduleView({ overview, schedules, onUpdated, onNotice, onError
               {!events.length && !showIcs ? <p className="muted" style={{ margin: 0 }}>No followed events yet. Import an <code>.ics</code> invite or connect Google Calendar.</p> : events.map((ev) => (
                 <div className="list-item" key={ev.id}>
                   <strong>{ev.title}</strong>
-                  <div className="subtle tabular" style={{ marginTop: 2 }}>{new Date(ev.start_at).toLocaleString()} ({ev.timezone}){ev.location ? ` · ${ev.location}` : ""}</div>
+                  <div className="subtle tabular" style={{ marginTop: 2 }}>{fmtOwnerDateTime(ev.start_at, { weekday: "short", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })} ({ev.timezone}){ev.location ? ` · ${ev.location}` : ""}</div>
                 </div>
               ))}
               {showIcs && (
