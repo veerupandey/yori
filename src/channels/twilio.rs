@@ -202,11 +202,27 @@ pub fn voice_twiml_hold(spoken: &str, poll_url: &str) -> String {
     ))
 }
 
-pub fn voice_twiml_bridge(owner_phone: &str, action_url: &str) -> String {
+pub fn voice_twiml_bridge(owner_phone: &str, dial_action_url: &str, owner_leg_status_url: &str) -> String {
     twiml_wrap(&format!(
-        "<Dial action=\"{}\" method=\"POST\">{}</Dial>",
-        xml_escape(action_url),
-        xml_escape(owner_phone)
+        "<Dial action=\"{}\" method=\"POST\" timeout=\"25\"><Number statusCallback=\"{}\" statusCallbackMethod=\"POST\" statusCallbackEvent=\"initiated ringing answered completed\">{}</Number></Dial>",
+        xml_escape(dial_action_url),
+        xml_escape(owner_leg_status_url),
+        xml_escape(owner_phone),
+    ))
+}
+
+pub fn voice_twiml_stream(ws_url: &str, token: &str, tenant_id: &str, call_id: &str, greeting: Option<&str>) -> String {
+    let say = greeting
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|g| format!("<Say>{}</Say>", xml_escape(g)))
+        .unwrap_or_default();
+    twiml_wrap(&format!(
+        "{say}<Connect><Stream url=\"{}\"><Parameter name=\"token\" value=\"{}\"/><Parameter name=\"tenant\" value=\"{}\"/><Parameter name=\"call_id\" value=\"{}\"/></Stream></Connect>",
+        xml_escape(ws_url),
+        xml_escape(token),
+        xml_escape(tenant_id),
+        xml_escape(call_id),
     ))
 }
 

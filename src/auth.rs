@@ -60,18 +60,23 @@ pub fn verify_and_slide_session(
 ) -> rusqlite::Result<Option<SessionAuth>> {
     let hash = sha256_hex(raw_token);
     let now = now_ms();
-    let found: Option<(String, String, i64)> = conn
+    let found: Option<(String, String, i64, String)> = conn
         .query_row(
-            "SELECT tenant_id, role, expires_at FROM auth_sessions WHERE token_hash=?1",
+            "SELECT s.tenant_id, s.role, s.expires_at, t.status
+             FROM auth_sessions s
+             JOIN tenants t ON t.id = s.tenant_id
+             WHERE s.token_hash=?1",
             [&hash],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()?;
-    let Some((tenant_id, role, expires_at)) = found else {
+    let Some((tenant_id, role, expires_at, tenant_status)) = found else {
         return Ok(None);
     };
-    if expires_at <= now {
-        let _ = conn.execute("DELETE FROM auth_sessions WHERE token_hash=?1", [&hash]);
+    if expires_at <= now || tenant_status != "active" {
+        if expires_at <= now {
+            let _ = conn.execute("DELETE FROM auth_sessions WHERE token_hash=?1", [&hash]);
+        }
         return Ok(None);
     }
     let _ = conn.execute(
@@ -144,6 +149,36 @@ pub fn handoff_url(public_url: &str, secret: &str, tenant_id: &str, session_id: 
     format!("{}/handoff/{tok}", public_url.trim_end_matches('/'))
 }
 
+pub fn sign_voice_stream_token(secret: &str, tenant_id: &str, call_id: &str, call_sid: &str, ttl_ms: i64) -> String {
+    let (exp, nonce) = (now_ms() + ttl_ms.clamp(30_000, 600_000), random_token(12));
+    let payload_hex = hex::encode(format!("{tenant_id}|{call_id}|{call_sid}|{exp}|{nonce}"));
+    let sig = hmac_sha256_hex(secret, &[b"voice-ws:", payload_hex.as_bytes()]).expect("hmac key");
+    format!("{payload_hex}.{sig}")
+}
+
+pub fn verify_voice_stream_token(secret: &str, token: &str) -> Option<(String, String, String, String, i64)> {
+    let (payload_hex, sig_hex) = token.trim().split_once('.')?;
+    let expected = hmac_sha256_hex(secret, &[b"voice-ws:", payload_hex.as_bytes()])?;
+    if !ct_eq(expected.as_bytes(), sig_hex.as_bytes()) { return None; }
+    let raw = String::from_utf8(hex::decode(payload_hex).ok()?).ok()?;
+    let mut p = raw.splitn(5, '|');
+    let (tid, cid, sid, exp, nonce) = (p.next()?, p.next()?, p.next()?, p.next()?.parse::<i64>().ok()?, p.next()?);
+    (exp >= now_ms() && !tid.is_empty() && !cid.is_empty() && !nonce.is_empty()).then(|| (tid.into(), cid.into(), sid.into(), nonce.into(), exp))
+}
+
+pub fn sign_provision_retry_token(secret: &str, op_id: &str, invite_code_hash: &str) -> String {
+    let exp = (now_ms() + 3_600_000).to_string();
+    let sig = hmac_sha256_hex(secret, &[b"prov-retry:", op_id.as_bytes(), b"|", invite_code_hash.as_bytes(), b"|", exp.as_bytes()]).expect("hmac key");
+    format!("{exp}.{sig}")
+}
+
+pub fn verify_provision_retry_token(secret: &str, token: &str, op_id: &str, invite_code_hash: &str) -> bool {
+    let Some((exp_s, sig_hex)) = token.trim().split_once('.') else { return false; };
+    let Ok(exp) = exp_s.parse::<i64>() else { return false; };
+    exp >= now_ms() && hmac_sha256_hex(secret, &[b"prov-retry:", op_id.as_bytes(), b"|", invite_code_hash.as_bytes(), b"|", exp_s.as_bytes()])
+        .is_some_and(|e| ct_eq(e.as_bytes(), sig_hex.as_bytes()))
+}
+
 pub fn create_invite(conn: &Connection, tenant_id: &str, ttl_ms: i64) -> rusqlite::Result<String> {
     let code = random_token(18);
     let hash = sha256_hex(&code);
@@ -158,7 +193,7 @@ fn redeem_invite_by_hash(conn: &Connection, hash: &str, now: i64) -> rusqlite::R
     let changed = conn.execute(
         "UPDATE invites SET used_at=?1
          WHERE code_hash=?2 AND used_at IS NULL AND expires_at >= ?1
-           AND EXISTS (SELECT 1 FROM tenants t WHERE t.id = invites.tenant_id AND t.status = 'active')",
+           AND EXISTS (SELECT 1 FROM tenants t WHERE t.id = invites.tenant_id AND t.status IN ('active', 'provisioning'))",
         params![now, hash],
     )?;
     if changed == 0 {

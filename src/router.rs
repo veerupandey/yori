@@ -1124,12 +1124,12 @@ async fn choose_thread(
         return Ok(new_topic(&msg.text));
     }
 
-    // Warm-cache burst window: stay in the active thread with 0 `/api/decide` calls while
-    // provider KV cache is warm (< 5 min) and context is light (< 24K); otherwise let `/api/decide`
-    // route so unrelated tasks never inherit stale 50K+ context.
-    const ACTIVE_BURST_MS: i64 = 5 * 60 * 1000;
-    const WARM_CONTEXT_LIMIT: i64 = 24_000;
-    if !matches!(candidates[0].state.as_str(), "waiting" | "working" | "paused")
+    // Warm-cache burst window: stay in the active same-channel thread with 0 `/api/decide` calls
+    // for recent replies (like 1:1 Telegram/iMessage chats) unless context is very large (>120K),
+    // where `/api/decide` can split genuinely unrelated topics while still preserving follow-ups.
+    const ACTIVE_BURST_MS: i64 = 10 * 60 * 1000;
+    const WARM_CONTEXT_LIMIT: i64 = 120_000;
+    if candidates[0].state == "active"
         && candidates[0].channel_id == msg.channel_id
         && msg.received_at.saturating_sub(candidates[0].updated_at) <= ACTIVE_BURST_MS
         && candidates[0].last_context_tokens.unwrap_or(0) < WARM_CONTEXT_LIMIT
@@ -1137,7 +1137,8 @@ async fn choose_thread(
         return Ok(RouteChoice::Existing(Box::new(candidates[0].clone())));
     }
 
-    // 5. Model-assisted `/api/decide` topic routing with last-message context
+    // 5. Model-assisted `/api/decide` topic routing with head+tail last-message context
+    //    (questions and calls-to-action live at the end of assistant messages).
     let topic_rows: Vec<Value> = {
         let conn = lock_db(db)?;
         candidates
@@ -1151,7 +1152,7 @@ async fn choose_thread(
                         |r| r.get(0),
                     )
                     .ok()
-                    .map(|s: String| s.chars().take(80).collect());
+                    .map(|s: String| excerpt_head_tail(&s, 80, 240));
                 let idle_mins = msg.received_at.saturating_sub(t.updated_at) / 60_000;
                 json!({
                     "id": t.id,
@@ -1176,7 +1177,7 @@ async fn choose_thread(
         "required": ["action"],
         "additionalProperties": false
     });
-    let instructions = "Return 'continue' (with thread_id) for follow-ups/answers/retries; 'new' (with title) for topic shifts or independent asks on heavy (>=35K) threads.";
+    let instructions = "1:1 personal assistant chat — continuity is the default. Return 'continue' (with thread_id) for replies, choices, confirmations, follow-ups, or anything referencing a topic's last_message. Return 'new' (with title) only for a clearly unrelated new task (or an unrelated ask while a topic is paused or waiting on approval/browser handoff).";
     let message_preview: String = msg.text.chars().take(300).collect();
     let input = json!({
         "message": message_preview,
@@ -1185,7 +1186,7 @@ async fn choose_thread(
     });
 
     if let Some(val) = kageha
-        .decide("route", instructions, input, schema, &[], 3000)
+        .decide("route", instructions, input, schema, &[], 5000)
         .await
         .ok()
         .filter(|r| r.is_ok())
@@ -1214,16 +1215,28 @@ async fn choose_thread(
         }
     }
 
-    // Safe fallback if classifier is unavailable: never blindly hijack waiting/paused threads
-    // or heavily bloated (>=35K) sessions with unquoted text — open a fresh topic so prior tasks
-    // stay intact (preserving cross-channel continuity on light active threads).
-    const FALLBACK_MAX_CONTEXT_TOKENS: i64 = 35_000;
-    if matches!(candidates[0].state.as_str(), "waiting" | "paused")
-        || candidates[0].last_context_tokens.unwrap_or(0) >= FALLBACK_MAX_CONTEXT_TOKENS
-    {
+    // Safe fallback if classifier is unavailable: never hijack paused threads or pending
+    // approval/browser-handoff waits; otherwise preserve continuity (including active heavy
+    // threads and pending `question:` waits) so replies never drop into an empty session.
+    let waiting_non_question = candidates[0].state == "waiting"
+        && !candidates[0]
+            .waiting_for
+            .as_deref()
+            .is_some_and(|w| w.starts_with("question:"));
+    if candidates[0].state == "paused" || waiting_non_question {
         return Ok(new_topic(&msg.text));
     }
     Ok(RouteChoice::Existing(Box::new(candidates[0].clone())))
+}
+
+fn excerpt_head_tail(s: &str, head: usize, tail: usize) -> String {
+    let chars: Vec<char> = s.trim().chars().collect();
+    if chars.len() <= head + tail + 5 {
+        return chars.into_iter().collect();
+    }
+    let h: String = chars[..head].iter().collect();
+    let t: String = chars[chars.len() - tail..].iter().collect();
+    format!("{h} ... {t}")
 }
 
 fn enqueue_gated_chunks(
@@ -1421,10 +1434,10 @@ mod tests {
             let conn = db.lock().unwrap();
             let tenant = db::ensure_default_tenant(&conn, &format!("http://{addr}"), "tok", "UTC", 22, 8).unwrap();
             let mut list = Vec::new();
-            let long_body = "m".repeat(200);
+            let long_body = format!("Paused here so we resume cleanly. {} Reply 'go with recommended' to proceed.", "m".repeat(450));
             for i in 0..6 {
                 let mut t = db::create_thread(&conn, &tenant.id, "linq", "peer-1", &format!("sess_{i}"), &format!("Topic {i}")).unwrap();
-                db::record_message(&conn, &tenant.id, &t.id, "linq", None, "in", &long_body, &[], None).unwrap();
+                db::record_message(&conn, &tenant.id, &t.id, "linq", None, "out", &long_body, &[], None).unwrap();
                 conn.execute("UPDATE threads SET updated_at=?1 WHERE id=?2", rusqlite::params![old_ts, t.id]).unwrap();
                 t.updated_at = old_ts;
                 t.last_context_tokens = Some((i as i64 + 1) * 10_000);
@@ -1449,7 +1462,9 @@ mod tests {
         let topics = body["input"]["topics"].as_array().unwrap();
         assert_eq!(topics.len(), 4);
         for (idx, t) in topics.iter().enumerate() {
-            assert!(t["last_message"].as_str().unwrap().chars().count() <= 80);
+            let preview = t["last_message"].as_str().unwrap();
+            assert!(preview.chars().count() <= 325);
+            assert!(preview.contains("reply 'go with recommended'") || preview.contains("Reply 'go with recommended'"));
             assert_eq!(t["context_tokens"], ((idx as i64) + 1) * 10_000);
         }
     }
@@ -1483,7 +1498,7 @@ mod tests {
         };
         let kageha = KagehaClient::new(&tenant.kageha_url, &tenant.kageha_token);
 
-        let base_thread = |id: &str, channel: &str, state: &str, ctx_tokens: Option<i64>| db::ThreadRow {
+        let base_thread = |id: &str, channel: &str, state: &str, wf: Option<&str>, ctx: Option<i64>| db::ThreadRow {
             id: id.into(),
             tenant_id: tenant.id.clone(),
             channel_id: channel.into(),
@@ -1491,60 +1506,54 @@ mod tests {
             kageha_session_id: format!("sess_{id}"),
             title: "Topic".into(),
             state: state.into(),
-            waiting_for: None,
+            waiting_for: wf.map(str::to_string),
             last_turn_id: None,
             last_event_seq: 0,
             pending_rest: None,
-            updated_at: now - 30_000,
-            last_context_tokens: ctx_tokens,
+            updated_at: now - 60_000,
+            last_context_tokens: ctx,
         };
 
-        // 1. Warm-cache burst hits for active, same-channel, recent, <24k context tokens (0 /api/decide calls).
-        let msg = make_inbound("linq", "follow up", now);
-        let active_ok = base_thread("t_ok", "linq", "active", Some(5_000));
+        // 1. Warm-cache burst hits for active, same-channel, recent, even with 45K context (0 /api/decide calls).
+        let msg = make_inbound("telegram", "Go with recommended", now);
+        let active_ok = base_thread("t_ok", "telegram", "active", None, Some(45_000));
         match choose_thread(&db, &tenant, &kageha, &msg, &[active_ok]).await.unwrap() {
             RouteChoice::Existing(t) => assert_eq!(t.id, "t_ok"),
             RouteChoice::New { .. } => panic!("expected warm-cache hit"),
         }
         assert_eq!(decide_calls.load(Ordering::SeqCst), 0);
 
-        // 2. Skips paused thread -> invokes /api/decide; fallback opens new topic (never hijacks paused).
-        let paused = base_thread("t_paused", "linq", "paused", Some(5_000));
-        match choose_thread(&db, &tenant, &kageha, &msg, &[paused]).await.unwrap() {
-            RouteChoice::New { .. } => {}
-            RouteChoice::Existing(_) => panic!("expected new thread when /api/decide fails on paused"),
-        }
+        // 2. Paused thread -> invokes /api/decide; fallback opens new topic (never hijacks paused).
+        let paused = base_thread("t_paused", "telegram", "paused", None, Some(5_000));
+        assert!(matches!(choose_thread(&db, &tenant, &kageha, &msg, &[paused]).await.unwrap(), RouteChoice::New { .. }));
         assert_eq!(decide_calls.load(Ordering::SeqCst), 1);
 
-        // 3. Skips warm-cache on cross-channel thread -> invokes /api/decide (fallback preserves light cross-channel continuity).
-        let cross_ch = base_thread("t_tg", "telegram", "active", Some(5_000));
+        // 3. Cross-channel active thread -> invokes /api/decide; fallback preserves continuity even at 45K.
+        let cross_ch = base_thread("t_desk", "desk", "active", None, Some(45_000));
         match choose_thread(&db, &tenant, &kageha, &msg, &[cross_ch]).await.unwrap() {
-            RouteChoice::Existing(t) => assert_eq!(t.id, "t_tg"),
-            RouteChoice::New { .. } => panic!("expected light cross-channel continuity on fallback"),
+            RouteChoice::Existing(t) => assert_eq!(t.id, "t_desk"),
+            RouteChoice::New { .. } => panic!("expected cross-channel continuity on fallback"),
         }
         assert_eq!(decide_calls.load(Ordering::SeqCst), 2);
 
-        // 4. Triggers /api/decide when last_context_tokens >= 24_000 (fallback still reuses <35K same-channel active).
-        let heavy = base_thread("t_heavy", "linq", "active", Some(24_000));
+        // 4. Very heavy (>120K) active thread -> invokes /api/decide; fallback STILL preserves continuity.
+        let heavy = base_thread("t_heavy", "telegram", "active", None, Some(150_000));
         match choose_thread(&db, &tenant, &kageha, &msg, &[heavy]).await.unwrap() {
             RouteChoice::Existing(t) => assert_eq!(t.id, "t_heavy"),
-            RouteChoice::New { .. } => panic!("expected fallback reuse for 24K (<35K) active same-channel thread"),
+            RouteChoice::New { .. } => panic!("expected continuity on heavy active thread fallback"),
         }
         assert_eq!(decide_calls.load(Ordering::SeqCst), 3);
 
-        // 5. Fallback opens fresh topic when candidate context_tokens >= 35_000.
-        let bloated = base_thread("t_bloat", "linq", "active", Some(40_000));
-        match choose_thread(&db, &tenant, &kageha, &msg, &[bloated]).await.unwrap() {
-            RouteChoice::New { .. } => {}
-            RouteChoice::Existing(_) => panic!("expected new thread when /api/decide fails on >=35K thread"),
-        }
+        // 5. Waiting on non-question (approval/handoff) -> invokes /api/decide; fallback opens new topic.
+        let wait_handoff = base_thread("t_wait_h", "telegram", "waiting", Some("browser_handoff"), Some(5_000));
+        assert!(matches!(choose_thread(&db, &tenant, &kageha, &msg, &[wait_handoff]).await.unwrap(), RouteChoice::New { .. }));
         assert_eq!(decide_calls.load(Ordering::SeqCst), 4);
 
-        // 6. Opens new thread when /api/decide fails on waiting thread.
-        let waiting = base_thread("t_wait", "linq", "waiting", Some(1_000));
-        match choose_thread(&db, &tenant, &kageha, &msg, &[waiting]).await.unwrap() {
-            RouteChoice::New { .. } => {}
-            RouteChoice::Existing(_) => panic!("expected new thread when /api/decide fails on waiting"),
+        // 6. Waiting on pending `question:` -> invokes /api/decide; fallback CONTINUES so answer reaches question.
+        let wait_q = base_thread("t_wait_q", "telegram", "waiting", Some("question:q-1"), Some(45_000));
+        match choose_thread(&db, &tenant, &kageha, &msg, &[wait_q]).await.unwrap() {
+            RouteChoice::Existing(t) => assert_eq!(t.id, "t_wait_q"),
+            RouteChoice::New { .. } => panic!("expected fallback to continue waiting question thread"),
         }
         assert_eq!(decide_calls.load(Ordering::SeqCst), 5);
     }

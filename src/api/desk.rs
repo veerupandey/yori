@@ -1071,6 +1071,25 @@ pub async fn update_kageha_connection(
     json_res!({ "ok": true, "kageha_url": url, "kageha_reachable": reachable })
 }
 
+pub async fn get_allowance(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    let tenant = require_tenant!(st, headers);
+    match KagehaClient::new(&tenant.kageha_url, &tenant.kageha_token).allowance_status().await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => err_json(StatusCode::BAD_GATEWAY, e),
+    }
+}
+
+pub async fn set_allowance_consent(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    let tenant = require_tenant!(st, headers);
+    let Some(consent) = body.get("personal_fallback_consent").and_then(Value::as_bool) else {
+        return bad_req("personal_fallback_consent boolean is required");
+    };
+    match KagehaClient::new(&tenant.kageha_url, &tenant.kageha_token).set_allowance_consent(consent).await {
+        Ok(v) => { st.notify(&tenant.id, "update"); Json(v).into_response() }
+        Err(e) => err_json(StatusCode::BAD_GATEWAY, e),
+    }
+}
+
 pub async fn list_files(State(st): State<AppState>, headers: HeaderMap) -> Response {
     let tenant = require_tenant!(st, headers);
     let conn = lock_db!(st);
@@ -1698,6 +1717,11 @@ pub async fn test_verified_link(
     }
 }
 
+pub(crate) fn carrier_public_url(st: &AppState, tenant: &db::Tenant) -> String {
+    if st.cfg.mode == crate::config::Mode::Hub { st.cfg.public_url.trim_end_matches('/').to_string() }
+    else { db::effective_public_url(tenant, &st.cfg.public_url) }
+}
+
 pub async fn start_delegated_voice_call(
     State(st): State<AppState>,
     headers: HeaderMap,
@@ -1726,8 +1750,12 @@ pub async fn start_delegated_voice_call(
         Some(v) => v,
         None => st.cfg.twilio.voice_configured(),
     };
+    let mut sanitized = json!({ "destination": body["destination"], "purpose": body["purpose"] });
+    for f in ["counterparty", "assistant_disclosure", "permitted_disclosures", "spending_ceiling_cents", "currency", "callback_instructions", "task_id", "session_id"] {
+        if let Some(v) = body.get(f) { sanitized[f] = v.clone(); }
+    }
     let kageha = kageha_for(&tenant);
-    let (status, ct, bytes) = match kageha_proxy_json(&kageha, reqwest::Method::POST, "voice/calls", &body).await {
+    let (status, ct, bytes) = match kageha_proxy_json(&kageha, reqwest::Method::POST, "voice/calls", &sanitized).await {
         Ok(res) => res,
         Err(e) => return bad_gw(e),
     };
@@ -1740,7 +1768,7 @@ pub async fn start_delegated_voice_call(
     if call_id.is_empty() || destination.is_empty() {
         return ok_json(created);
     }
-    let public_url = db::effective_public_url(&tenant, &st.cfg.public_url);
+    let public_url = carrier_public_url(&st, &tenant);
     let twiml_url = format!("{public_url}/hooks/twilio/voice/delegated/{call_id}?tenant={}", tenant.id);
     let status_url = format!("{public_url}/hooks/twilio/voice/status/{call_id}?tenant={}", tenant.id);
     match twilio::place_call(&st.http, &st.cfg.twilio, &destination, &twiml_url, &status_url).await {
@@ -1798,20 +1826,23 @@ pub async fn takeover_voice_call(
         };
         let norm = |s: &str| s.chars().filter(|c| c.is_ascii_digit()).collect::<String>();
         let want = norm(&owner_phone);
-        let verified_phone_match = !want.is_empty()
-            && links.iter().any(|l| {
+        let verified_link = (!want.is_empty()).then(|| {
+            links.into_iter().find(|l| {
                 l.status == "active"
                     && l.revoked_at.is_none()
                     && l.expires_at.is_none_or(|exp| exp > now)
                     && matches!(l.channel_id.as_str(), "linq" | "twilio_sms" | "twilio_whatsapp" | "mac_imessage" | "whatsapp_qr")
                     && norm(&l.peer_id) == want
-            });
-        if !verified_phone_match {
+            })
+        }).flatten();
+        let Some(verified_link) = verified_link else {
             return err_json(
                 StatusCode::FORBIDDEN,
                 "owner_phone must match an active, unexpired verified phone channel before bridging a live call",
             );
-        }
+        };
+        // Dial the canonical stored verified peer_id rather than trusting raw caller input.
+        let canonical_owner_phone = verified_link.peer_id;
         if st.cfg.twilio.voice_configured() {
             let Some(sid) = fetch_voice_carrier_sid(&kageha, &call_id).await else {
                 return (
@@ -1825,9 +1856,16 @@ pub async fn takeover_voice_call(
                 )
                     .into_response();
             };
-            let public_url = db::effective_public_url(&tenant, &st.cfg.public_url);
-            let status_url = format!("{public_url}/hooks/twilio/voice/status/{call_id}?tenant={}", tenant.id);
-            let twiml = twilio::voice_twiml_bridge(&owner_phone, &status_url);
+            match kageha_proxy_json(&kageha, reqwest::Method::POST, &format!("voice/calls/{call_id}/transfer-pending"), &json!({"owner_phone": canonical_owner_phone})).await {
+                Ok((200..=299, _, _)) => {}
+                Ok((code, ct, bytes)) => return raw_proxy_response(code, ct, None, bytes),
+                Err(e) => return bad_gw(e),
+            }
+            crate::api::voice_ws::clear_active_stream(&tenant.id, &call_id);
+            let public_url = carrier_public_url(&st, &tenant);
+            let attempt_id = crate::api::voice_ws::register_bridge_attempt(&tenant.id, &call_id, &sid, &canonical_owner_phone);
+            let base = format!("{public_url}/hooks/twilio/voice/owner-leg/{call_id}?tenant={}&attempt={attempt_id}", tenant.id);
+            let twiml = twilio::voice_twiml_bridge(&canonical_owner_phone, &format!("{base}&phase=dial"), &format!("{base}&phase=number"));
             match twilio::update_call_twiml(&st.http, &st.cfg.twilio, &sid, &twiml).await {
                 Ok(()) => {
                     transfer_initiated = true;
@@ -1875,6 +1913,7 @@ pub async fn takeover_voice_call(
 pub async fn hangup_voice_call(State(st): State<AppState>, headers: HeaderMap, Path(call_id): Path<String>) -> Response {
     let tenant = require_tenant!(st, headers);
     let kageha = kageha_for(&tenant);
+    crate::api::voice_ws::close_active_stream(&tenant.id, &call_id);
     if st.cfg.twilio.voice_configured() {
         let Some(sid) = fetch_voice_carrier_sid(&kageha, &call_id).await else {
             return (
@@ -1902,6 +1941,24 @@ pub async fn hangup_voice_call(State(st): State<AppState>, headers: HeaderMap, P
         }
         Err(e) => bad_gw(e),
     }
+}
+
+async fn proxy_voice_post(st: &AppState, headers: &HeaderMap, subpath: &str, payload: &Value) -> Response {
+    let tenant = require_tenant!(*st, headers);
+    match kageha_proxy_json(&kageha_for(&tenant), reqwest::Method::POST, subpath, payload).await {
+        Ok((status, ct, bytes)) => { st.notify(&tenant.id, "update"); raw_proxy_response(status, ct, None, bytes) }
+        Err(e) => bad_gw(e),
+    }
+}
+
+pub async fn decide_voice_offer(State(st): State<AppState>, headers: HeaderMap, Path((call_id, offer_id)): Path<(String, String)>, Json(body): Json<Value>) -> Response {
+    let Some(approved) = body.get("approved").and_then(Value::as_bool) else { return bad_req("approved boolean is required"); };
+    let Some(terms) = trimmed_str(&body, "terms_digest") else { return bad_req("terms_digest is required to confirm exact offer terms"); };
+    proxy_voice_post(&st, &headers, &format!("voice/calls/{call_id}/offer/{offer_id}/decide"), &json!({"approved": approved, "terms_digest": terms})).await
+}
+
+pub async fn return_voice_control(State(st): State<AppState>, headers: HeaderMap, Path(call_id): Path<String>) -> Response {
+    proxy_voice_post(&st, &headers, &format!("voice/calls/{call_id}/return-control"), &json!({})).await
 }
 
 pub async fn usage_report(

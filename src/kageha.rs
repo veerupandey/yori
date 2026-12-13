@@ -40,7 +40,15 @@ pub struct KagehaCapabilities {
     #[serde(default)]
     pub managed_allowance: bool,
     #[serde(default)]
+    pub provider_boundary_allowance: bool,
+    #[serde(default)]
+    pub allowance_resume: bool,
+    #[serde(default)]
     pub voice_delegation: bool,
+    #[serde(default)]
+    pub voice_media_streams: bool,
+    #[serde(default)]
+    pub carrier_verified_takeover: bool,
     #[serde(default)]
     pub schedule_time_unit: Option<String>,
 }
@@ -67,7 +75,11 @@ impl KagehaCapabilities {
             (false, self.disclosure_scoping, "disclosure_scoping", "Upgrade Kageha to enable private-fact disclosure scoping on external sends."),
             (false, self.skill_learning, "skill_learning", "Upgrade Kageha to enable private versioned learned skills with fixtures."),
             (false, self.managed_allowance, "managed_allowance", "Upgrade Kageha to enable managed allowance reserve/settle metering."),
+            (false, self.provider_boundary_allowance, "provider_boundary_allowance", "Upgrade Kageha to enable per-attempt provider-boundary metering and observed-cost settlement."),
+            (false, self.allowance_resume, "allowance_resume", "Upgrade Kageha to enable durable auto-resume after allowance top-up or fallback consent."),
             (false, self.voice_delegation, "voice_delegation", "Upgrade Kageha to enable delegated voice calls and verified owner takeover."),
+            (false, self.voice_media_streams, "voice_media_streams", "Upgrade Kageha to enable live bidirectional Twilio Media Streams and barge-in."),
+            (false, self.carrier_verified_takeover, "carrier_verified_takeover", "Upgrade Kageha to enable transfer-pending silencing and carrier-verified owner leg takeover."),
         ] {
             if !ok {
                 let tag = if required {
@@ -600,6 +612,14 @@ impl KagehaClient {
         self.get_json(&format!("/api/integrations/{provider}"), 8).await
     }
 
+    pub async fn allowance_status(&self) -> Result<Value, String> { self.get_json("/api/allowance", 10).await }
+    pub async fn configure_allowance(&self, spec: &Value) -> Result<Value, String> {
+        self.send_json(reqwest::Method::POST, "/api/allowance", Some(spec), Some(15), "configure_allowance").await
+    }
+    pub async fn set_allowance_consent(&self, consent: bool) -> Result<Value, String> {
+        self.send_json(reqwest::Method::POST, "/api/allowance/consent", Some(&json!({ "personal_fallback_consent": consent })), Some(15), "set_allowance_consent").await
+    }
+
     pub async fn proxy_raw(
         &self,
         method: reqwest::Method,
@@ -689,29 +709,31 @@ fn discover_chromium_bin() -> Option<PathBuf> {
     })
 }
 
+fn apply_managed_base_env(cmd: &mut Command, home: &std::path::Path, tmp: &std::path::Path) {
+    cmd.env_clear()
+        .env("PATH", std::env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".into()))
+        .env("HOME", home)
+        .env("TMPDIR", tmp);
+    for k in ["LANG", "LC_ALL", "SSL_CERT_FILE", "SSL_CERT_DIR", "TZ"] {
+        if let Ok(v) = std::env::var(k) { if !v.trim().is_empty() { cmd.env(k, v); } }
+    }
+}
+
 async fn maybe_spawn_browser(
     loop_bin: &std::path::Path,
     data_dir: &std::path::Path,
+    managed_isolated: bool,
 ) -> (Option<Child>, Option<PathBuf>) {
-    if std::env::var_os("KAGEHA_BROWSER_STATE_DIR").is_some() {
-        return (None, None);
-    }
-    let Some(browser_bin) = discover_sibling_browser_bin(loop_bin) else {
-        return (None, None);
-    };
+    if !managed_isolated && std::env::var_os("KAGEHA_BROWSER_STATE_DIR").is_some() { return (None, None); }
+    let Some(browser_bin) = discover_sibling_browser_bin(loop_bin) else { return (None, None); };
     let state_dir = data_dir.join("browser-standalone");
-    if std::fs::create_dir_all(&state_dir).is_err() {
-        return (None, None);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700));
-    }
+    if std::fs::create_dir_all(&state_dir).is_err() { return (None, None); }
+    #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; let _ = std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700)); }
     let daemon_json = state_dir.join("daemon.json");
     let _ = std::fs::remove_file(&daemon_json);
 
     let mut bcmd = Command::new(&browser_bin);
+    if managed_isolated { apply_managed_base_env(&mut bcmd, &data_dir.join("home"), &data_dir.join("tmp")); }
     bcmd.arg("--state-dir")
         .arg(&state_dir)
         .args(["--instance-id", "yori", "--application-id", "yori", "--standalone", "on"])
@@ -747,20 +769,37 @@ async fn maybe_spawn_browser(
 /// Ensures a private 32-byte `vault.key` (0600) for Kageha's `KAGEHA_CREDENTIAL_KEY_FILE`
 /// (matching Kageha Personal) so macOS Keychain never locks across `kageha-loop` rebuilds.
 /// Preserves existing Keychain-backed vaults when `credentials/vault.sqlite` already exists without `vault.key`.
+#[cfg(test)]
 fn resolve_or_create_vault_key(
     data_dir: &std::path::Path,
     state_dir: &std::path::Path,
 ) -> Result<Option<PathBuf>, String> {
-    if std::env::var_os("KAGEHA_CREDENTIAL_KEY_FILE").is_some()
-        || std::env::var_os("KAGEHA_CREDENTIAL_BACKENDS").is_some()
+    resolve_or_create_vault_key_inner(data_dir, state_dir, false)
+}
+
+fn resolve_or_create_vault_key_inner(
+    data_dir: &std::path::Path,
+    state_dir: &std::path::Path,
+    managed_strict: bool,
+) -> Result<Option<PathBuf>, String> {
+    if !managed_strict
+        && (std::env::var_os("KAGEHA_CREDENTIAL_KEY_FILE").is_some()
+            || std::env::var_os("KAGEHA_CREDENTIAL_BACKENDS").is_some())
     {
         return Ok(None);
     }
     let key_path = data_dir.join("vault.key");
     if key_path.exists() {
+        if managed_strict {
+            let meta = std::fs::symlink_metadata(&key_path).map_err(|e| format!("Failed to inspect {}: {e}", key_path.display()))?;
+            if meta.file_type().is_symlink() || !meta.is_file() || meta.len() != 32 {
+                return Err(format!("Refusing unsafe managed vault key {}", key_path.display()));
+            }
+            #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; if meta.permissions().mode() & 0o077 != 0 { return Err(format!("Refusing overly permissive managed vault key {}", key_path.display())); } }
+        }
         return Ok(Some(key_path));
     }
-    if state_dir.join("credentials").join("vault.sqlite").exists() {
+    if !managed_strict && state_dir.join("credentials").join("vault.sqlite").exists() {
         return Ok(None);
     }
     let mut raw = [0u8; 32];
@@ -849,17 +888,64 @@ impl KagehaSupervisor {
         data_dir: PathBuf,
         resource_dir: Option<PathBuf>,
     ) -> Result<Self, String> {
+        Self::spawn_inner(bin, workspace, data_dir, resource_dir, None, None, false).await
+    }
+
+    /// Spawns a strictly isolated managed tenant worker with a cleared environment and
+    /// explicit allowlist so host/shared-gateway secrets can NEVER leak into tenant processes.
+    pub async fn spawn_managed(
+        bin: PathBuf,
+        workspace: PathBuf,
+        data_dir: PathBuf,
+        resource_dir: Option<PathBuf>,
+        gateway_url: Option<String>,
+        gateway_token: Option<String>,
+    ) -> Result<Self, String> {
+        Self::spawn_inner(bin, workspace, data_dir, resource_dir, gateway_url, gateway_token, true).await
+    }
+
+    async fn spawn_inner(
+        bin: PathBuf,
+        workspace: PathBuf,
+        data_dir: PathBuf,
+        resource_dir: Option<PathBuf>,
+        gateway_url: Option<String>,
+        gateway_token: Option<String>,
+        managed_isolated: bool,
+    ) -> Result<Self, String> {
         let state_dir = data_dir.join("kageha-state");
-        for dir in [&workspace, &data_dir, &state_dir] {
+        let home_dir = data_dir.join("home");
+        let tmp_dir = data_dir.join("tmp");
+        let dirs: Vec<&PathBuf> = if managed_isolated {
+            vec![&workspace, &data_dir, &state_dir, &home_dir, &tmp_dir]
+        } else {
+            vec![&workspace, &data_dir, &state_dir]
+        };
+        for dir in dirs {
             std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+            #[cfg(unix)]
+            if managed_isolated {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+                    .map_err(|e| format!("Failed to set 0700 on {}: {e}", dir.display()))?;
+            }
         }
         let token = crate::auth::random_token(24);
-        let ready_file = data_dir.join(format!("kageha-ready-{}.txt", std::process::id()));
+        let ready_file = data_dir.join(format!("kageha-ready-{}.txt", crate::auth::random_token(6)));
         let _ = std::fs::remove_file(&ready_file);
 
-        let (mut browser_child, browser_state_dir) = maybe_spawn_browser(&bin, &data_dir).await;
-        let vault_key = resolve_or_create_vault_key(&data_dir, &state_dir)?;
+        let (mut browser_child, browser_state_dir) = maybe_spawn_browser(&bin, &data_dir, managed_isolated).await;
+        let vault_key = resolve_or_create_vault_key_inner(&data_dir, &state_dir, managed_isolated)?;
         let mut cmd = Command::new(&bin);
+        if managed_isolated {
+            apply_managed_base_env(&mut cmd, &home_dir, &tmp_dir);
+            cmd.env("KAGEHA_HOME", &state_dir).env("KAGEHA_WORKSPACE", &workspace).env("KAGEHA_MANAGED_MODE", "1");
+            for (src, dst) in [("YORI_MANAGED_GEMINI_API_KEY", "GEMINI_API_KEY"), ("YORI_MANAGED_OPENAI_API_KEY", "OPENAI_API_KEY"), ("YORI_MANAGED_ANTHROPIC_API_KEY", "ANTHROPIC_API_KEY")] {
+                if let Ok(v) = std::env::var(src) { if !v.trim().is_empty() { cmd.env(dst, v); } }
+            }
+            if let Some(u) = gateway_url.filter(|s| !s.trim().is_empty()) { cmd.env("YORI_GATEWAY_URL", u); }
+            if let Some(t) = gateway_token.filter(|s| !s.trim().is_empty()) { cmd.env("YORI_GATEWAY_TOKEN", t); }
+        }
         cmd.arg("serve")
             .arg(&workspace)
             .arg(&state_dir)
@@ -878,10 +964,12 @@ impl KagehaSupervisor {
         if let Some(res_dir) = resource_dir {
             cmd.env("KAGEHA_RESOURCE_DIR", &res_dir).env("KAGEHA_RESOURCE_ROOT", &res_dir);
         }
-        let non_empty = |k| std::env::var(k).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
-        if non_empty("GEMINI_API_KEY").is_none() {
-            if let Some(gk) = non_empty("GOOGLE_API_KEY") {
-                cmd.env("GEMINI_API_KEY", gk);
+        if !managed_isolated {
+            let non_empty = |k| std::env::var(k).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+            if non_empty("GEMINI_API_KEY").is_none() {
+                if let Some(gk) = non_empty("GOOGLE_API_KEY") {
+                    cmd.env("GEMINI_API_KEY", gk);
+                }
             }
         }
         let mut child = cmd
@@ -943,6 +1031,8 @@ impl KagehaSupervisor {
 #[derive(Default)]
 pub struct WorkerPool {
     inner: tokio::sync::Mutex<std::collections::HashMap<String, KagehaSupervisor>>,
+    start_locks: tokio::sync::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    lifecycle_locks: tokio::sync::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl WorkerPool {
@@ -950,12 +1040,21 @@ impl WorkerPool {
         Self::default()
     }
 
+    async fn lock_from(map: &tokio::sync::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>, id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        map.lock().await.entry(id.to_string()).or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))).clone()
+    }
+    pub async fn lifecycle_lock(&self, tenant_id: &str) -> Arc<tokio::sync::Mutex<()>> { Self::lock_from(&self.lifecycle_locks, tenant_id).await }
+    async fn tenant_lock(&self, tenant_id: &str) -> Arc<tokio::sync::Mutex<()>> { Self::lock_from(&self.start_locks, tenant_id).await }
+
     pub async fn ensure_worker(
         &self,
         tenant_id: &str,
         worker_data_dir: &std::path::Path,
         cfg: &crate::config::Config,
+        gateway_token: Option<&str>,
     ) -> Result<(String, String), String> {
+        let tlock = self.tenant_lock(tenant_id).await;
+        let _serial = tlock.lock().await;
         let dead = {
             let mut guard = self.inner.lock().await;
             if let Some(sup) = guard.get_mut(tenant_id) {
@@ -974,11 +1073,13 @@ impl WorkerPool {
             .kageha_bin
             .clone()
             .ok_or_else(|| "KAGEHA_BIN is not configured for managed worker spawning".to_string())?;
-        let sup = KagehaSupervisor::spawn(
+        let sup = KagehaSupervisor::spawn_managed(
             bin,
             worker_data_dir.join("workspace"),
             worker_data_dir.to_path_buf(),
             cfg.kageha_resource_dir.clone(),
+            Some(cfg.public_url.clone()),
+            gateway_token.map(str::to_string),
         )
         .await?;
         let pair = (sup.url.clone(), sup.token.clone());
@@ -989,6 +1090,8 @@ impl WorkerPool {
     }
 
     pub async fn stop_worker(&self, tenant_id: &str) -> bool {
+        let tlock = self.tenant_lock(tenant_id).await;
+        let _serial = tlock.lock().await;
         if let Some(sup) = self.inner.lock().await.remove(tenant_id) {
             sup.shutdown().await;
             true

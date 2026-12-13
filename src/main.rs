@@ -266,7 +266,7 @@ async fn run_serve(open_browser: bool) -> Result<(), String> {
     }
 
     let queues = Arc::new(ChannelQueues::default());
-    let local_bootstrap_token = auth::random_token(20);
+    let (local_bootstrap_token, bootstrap_token_path) = config::load_or_create_bootstrap_token(&cfg.data_dir);
 
     // Start background workers
     channels::spawn_outbox_dispatcher(db.clone(), cfg.clone());
@@ -341,6 +341,11 @@ async fn run_serve(open_browser: bool) -> Result<(), String> {
         };
         let desk_url = format!("http://{local_host}/desk/#magic={magic}");
         eprintln!("Owner Desk: {desk_url}");
+        if let Some(ref tok_path) = bootstrap_token_path {
+            eprintln!("Remote/tunnel sign-in bootstrap token file: {}", tok_path.display());
+        } else {
+            eprintln!("Remote/tunnel sign-in enabled via YORI_BOOTSTRAP_TOKEN.");
+        }
         if open_browser {
             cli::open_in_browser(&desk_url);
         }
@@ -3312,6 +3317,8 @@ mod integration_tests {
         assert_eq!(inter.status(), StatusCode::SERVICE_UNAVAILABLE);
         let inter_body: Value = inter.json().await.unwrap();
         let op_a = inter_body["operation"]["id"].as_str().unwrap().to_string();
+        let retry_tok_a = inter_body["retry_token"].as_str().unwrap().to_string();
+        assert!(inter_body["operation"].get("worker_data_dir").is_none(), "worker_data_dir must never leak publicly");
 
         // Competing redeemer on same single-use invite MUST be rejected with 409 Conflict!
         let conflict = client
@@ -3320,13 +3327,12 @@ mod integration_tests {
             .send().await.unwrap();
         assert_eq!(conflict.status(), StatusCode::CONFLICT);
 
-        // Retry interrupted op -> completes cleanly & issues tenant-bound gateway token!
-        let active_a: Value = client
-            .post(format!("http://{addr}/api/hub/provision/{op_a}/retry"))
-            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(client.post(format!("http://{addr}/api/hub/provision/{op_a}/retry")).send().await.unwrap().status(), StatusCode::UNAUTHORIZED);
+        let active_a: Value = client.post(format!("http://{addr}/api/hub/provision/{op_a}/retry")).header("x-yori-retry-token", &retry_tok_a).send().await.unwrap().json().await.unwrap();
         assert_eq!(active_a["ok"], true);
-        let gw_a = active_a["gateway_token"].as_str().unwrap().to_string();
+        assert!(active_a.get("gateway_token").is_none() && active_a.get("kageha_url").is_none() && active_a["operation"].get("worker_data_dir").is_none());
         let email_a = active_a["assigned_email"].as_str().unwrap().to_string();
+        let gw_a = client.post(format!("http://{addr}/api/hub/tenants/{tid_a}/gateway-token")).bearer_auth("adm-secret-m4").send().await.unwrap().json::<Value>().await.unwrap()["gateway_token"].as_str().unwrap().to_string();
 
         // Provision Bob concurrently / independently.
         let active_b: Value = client
@@ -3382,6 +3388,13 @@ mod integration_tests {
             }))
             .send().await.unwrap();
         assert_eq!(wrong_rcpt.status(), StatusCode::FORBIDDEN);
+
+        let gw_proactive: Value = client.post(format!("http://{addr}/api/hub/gateway/deliver")).bearer_auth(&gw_a)
+            .json(&json!({"tenant_id": tid_a, "channel_id": "email", "provider_account": email_a, "peer_id": "alice@real.test", "destination_link_id": link_a.id, "body": "unsolicited proactive update"}))
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(gw_proactive["ok"], true);
+        let cat: String = db.lock().unwrap().query_row("SELECT category FROM outbox WHERE id=?1", [gw_proactive["outbox_id"].as_str().unwrap()], |r| r.get(0)).unwrap();
+        assert_eq!(cat, "event", "gateway_deliver without inbound evidence must be proactive (event)");
 
         // 4. Teardown revokes Alice's gateway token, verified links, and pauses routing immediately!
         let td: Value = client
@@ -3595,7 +3608,11 @@ mod integration_tests {
             disclosure_scoping: true,
             skill_learning: true,
             managed_allowance: true,
+            provider_boundary_allowance: true,
+            allowance_resume: true,
             voice_delegation: true,
+            voice_media_streams: true,
+            carrier_verified_takeover: true,
             schedule_time_unit: Some("seconds".into()),
         };
         let full_report = full_caps.evaluate_compatibility();
@@ -3720,6 +3737,22 @@ mod integration_tests {
                                 return (axum::http::StatusCode::CONFLICT, axum::Json(serde_json::json!({"error":"silenced"})));
                             }
                             (axum::http::StatusCode::OK, axum::Json(serde_json::json!({"ok":true,"spoken":body["text"]})))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/api/voice/calls/vcall_live_1/transfer-pending",
+                post({
+                    let cs = call_state.clone();
+                    move || {
+                        let cs = cs.clone();
+                        async move {
+                            let mut c = cs.lock().unwrap();
+                            c["call_status"] = serde_json::json!("transfer_pending");
+                            c["yori_silenced"] = serde_json::json!(true);
+                            c["speaking_authority"] = serde_json::json!("transfer_pending");
+                            axum::Json(serde_json::json!({ "ok": true, "transfer_pending": true, "call": c.clone() }))
                         }
                     }
                 }),
@@ -3980,19 +4013,224 @@ mod integration_tests {
     }
 
     #[tokio::test]
+    async fn m5_voice_media_streams_ws_barge_in_and_carrier_verified_owner_leg() {
+        use axum::routing::{get, post};
+        use base64::Engine as _;
+        use futures_util::{SinkExt, StreamExt};
+        use hmac::{Hmac, Mac};
+        use sha1::Sha1;
+        use std::sync::Mutex;
+        use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message as WsMsg};
+
+        let twilio_updates = Arc::new(Mutex::new(Vec::<String>::new()));
+        let tw_log = twilio_updates.clone();
+        let mock_twilio = axum::Router::new().route("/2010-04-01/Accounts/AC_WS/Calls/CA_ws_777.json", post(move |body: String| {
+            let log = tw_log.clone();
+            async move { log.lock().unwrap().push(body); axum::Json(json!({"sid": "CA_ws_777", "status": "in-progress"})) }
+        }));
+        let tw_l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tw_addr = tw_l.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(tw_l, mock_twilio).await.unwrap() });
+
+        let (events_log, takeover_log) = (Arc::new(Mutex::new(Vec::<String>::new())), Arc::new(Mutex::new(Vec::<Value>::new())));
+        let call_state = Arc::new(Mutex::new(json!({
+            "id": "vcall_ws_1", "destination": "+15559990000", "purpose": "Confirm dental visit",
+            "assistant_disclosure": "Hi, I am Yori, an AI assistant.", "call_status": "connected",
+            "call_connected_at": 1700000000, "carrier_leg_id": "CA_ws_777", "speaking_authority": "assistant",
+            "yori_silenced": false, "agreement_status": "none",
+        })));
+        let (cs1, ev1, cs2, ev2, cs3, tl1) = (call_state.clone(), events_log.clone(), call_state.clone(), events_log.clone(), call_state.clone(), takeover_log.clone());
+        let mock_kageha = axum::Router::new()
+            .route("/api/voice/calls/vcall_ws_1", get(move || { let cs = cs1.clone(); async move { axum::Json(json!({"ok": true, "call": cs.lock().unwrap().clone()})) } }))
+            .route("/api/voice/calls/vcall_ws_1/event", post(move |axum::Json(b): axum::Json<Value>| {
+                let evs = ev1.clone();
+                async move { evs.lock().unwrap().push(b["kind"].as_str().unwrap_or("").into()); axum::Json(json!({"ok": true})) }
+            }))
+            .route("/api/voice/calls/vcall_ws_1/speak", post(|| async { axum::Json(json!({"ok": true})) }))
+            .route("/api/voice/calls/vcall_ws_1/transfer-pending", post(move || {
+                let (cs, evs) = (cs2.clone(), ev2.clone());
+                async move {
+                    evs.lock().unwrap().push("transfer_pending".into());
+                    let mut c = cs.lock().unwrap();
+                    (c["call_status"], c["yori_silenced"], c["speaking_authority"]) = (json!("transfer_pending"), json!(true), json!("transfer_pending"));
+                    axum::Json(json!({"ok": true, "call": c.clone()}))
+                }
+            }))
+            .route("/api/voice/calls/vcall_ws_1/takeover", post(move |axum::Json(b): axum::Json<Value>| {
+                let (cs, tl) = (cs3.clone(), tl1.clone());
+                async move {
+                    tl.lock().unwrap().push(b.clone());
+                    let ver = b["owner_leg_verified"].as_bool().unwrap_or(false);
+                    let mut c = cs.lock().unwrap();
+                    if ver { (c["call_status"], c["yori_silenced"], c["speaking_authority"]) = (json!("bridged_owner"), json!(true), json!("owner")); }
+                    axum::Json(json!({"ok": true, "takeover_completed": ver, "call": c.clone()}))
+                }
+            }));
+        let kag_l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let kag_addr = kag_l.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(kag_l, mock_kageha).await.unwrap() });
+
+        let yori_l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let yori_addr = yori_l.local_addr().unwrap();
+        let public_url = format!("http://{yori_addr}");
+        let db = db::open_memory().unwrap();
+        {
+            let conn = db.lock().unwrap();
+            db::ensure_default_tenant(&conn, &format!("http://{kag_addr}"), "", "UTC", 2, 2).unwrap();
+            conn.execute("UPDATE tenants SET public_url=?1 WHERE id='default'", [&public_url]).unwrap();
+            let now = db::now_ms();
+            conn.execute("INSERT INTO verified_channel_links(id,tenant_id,owner_id,channel_id,provider_account,peer_id,display_label,status,verified_at,updated_at) VALUES ('lnk_ws_owner','default','owner','linq','','+15550109999','Owner Phone','active',?1,?1)", rusqlite::params![now]).unwrap();
+        }
+        let mut cfg = Config::from_env();
+        cfg.mode = config::Mode::Local;
+        cfg.public_url = public_url.clone();
+        cfg.twilio = config::TwilioConfig {
+            account_sid: Some("AC_WS".into()), auth_token: Some("ws-twilio-secret".into()),
+            sms_from: Some("+12055550100".into()), whatsapp_from: None, voice_from: Some("+12055550199".into()), api_base: format!("http://{tw_addr}"),
+        };
+        let (events_tx, _) = tokio::sync::broadcast::channel(16);
+        let state = api::AppState {
+            db: db.clone(), cfg: Arc::new(cfg), queues: Arc::new(router::ChannelQueues::default()),
+            http: reqwest::Client::new(), local_bootstrap_token: "tok".into(), events: events_tx,
+            tunnel: Arc::new(tunnel::TunnelManager::new()), workers: Arc::new(kageha::WorkerPool::new()),
+            whatsapp: Arc::new(channels::whatsapp_qr::WhatsappSidecarManager::new()),
+        };
+        tokio::spawn(async move { axum::serve(yori_l, api::build_router(state)).await.unwrap() });
+
+        let sign_twilio = |full_url: &str, params: &[(&str, &str)]| -> String {
+            let mut sorted = params.to_vec();
+            sorted.sort_by(|a, b| a.0.cmp(b.0));
+            let mut p = full_url.to_string();
+            for (k, v) in sorted { p.push_str(k); p.push_str(v); }
+            let mut mac = Hmac::<Sha1>::new_from_slice(b"ws-twilio-secret").unwrap();
+            mac.update(p.as_bytes());
+            base64::engine::general_purpose::STANDARD.encode(mac.finalize().into_bytes())
+        };
+        let client = reqwest::Client::new();
+        let cookie = client.post(format!("{public_url}/api/auth/local")).json(&json!({})).send().await.unwrap()
+            .headers().get(reqwest::header::SET_COOKIE).unwrap().to_str().unwrap().split(';').next().unwrap().to_string();
+
+        // 1. Stream-mode TwiML omits query params on <Stream url> and passes tenant/token as <Parameter>.
+        let stream_hook = format!("{public_url}/hooks/twilio/voice/delegated/vcall_ws_1?tenant=default&mode=stream");
+        let init_p = [("CallSid", "CA_ws_777")];
+        let twiml = client.post(&stream_hook).header("x-twilio-signature", sign_twilio(&stream_hook, &init_p)).form(&init_p).send().await.unwrap().text().await.unwrap();
+        assert!(twiml.contains("<Connect><Stream url=\"ws://") && !twiml.contains("?tenant=") && twiml.contains("<Parameter name=\"tenant\" value=\"default\"/>"));
+        let ts = twiml.find("name=\"token\" value=\"").unwrap() + 20;
+        let stream_token = twiml[ts..ts + twiml[ts..].find('"').unwrap()].to_string();
+
+        // 2. Forged WS signature rejected; valid sig + single-use token authenticates; replay closes cleanly!
+        let ws_url = format!("ws://{yori_addr}/ws/twilio/media/vcall_ws_1");
+        let mut bad_req = ws_url.clone().into_client_request().unwrap();
+        bad_req.headers_mut().insert("x-twilio-signature", "forged".parse().unwrap());
+        assert!(tokio_tungstenite::connect_async(bad_req).await.is_err());
+
+        let connect_signed = || {
+            let mut req = ws_url.clone().into_client_request().unwrap();
+            req.headers_mut().insert("x-twilio-signature", sign_twilio(&ws_url, &[]).parse().unwrap());
+            tokio_tungstenite::connect_async(req)
+        };
+        let (mut ws, _) = connect_signed().await.unwrap();
+        let start_frame = json!({"event": "start", "streamSid": "MZ_stream_1", "start": {"streamSid": "MZ_stream_1", "callSid": "CA_ws_777", "customParameters": {"token": stream_token, "tenant": "default"}}}).to_string();
+        ws.send(WsMsg::Text(start_frame.clone().into())).await.unwrap();
+        for _ in 0..40 { if events_log.lock().unwrap().iter().any(|e| e == "connected") { break; } tokio::time::sleep(Duration::from_millis(10)).await; }
+        assert!(events_log.lock().unwrap().iter().any(|e| e == "connected"));
+
+        let (mut ws_rep, _) = connect_signed().await.unwrap();
+        ws_rep.send(WsMsg::Text(start_frame.into())).await.unwrap();
+        assert!(matches!(ws_rep.next().await, None | Some(Ok(WsMsg::Close(_))) | Some(Err(_))));
+
+        // 3. Emit media -> caller loud μ-law audio triggers immediate `clear` + Kageha `barge_in`!
+        assert!(api::voice_ws::emit_test_media("default", "vcall_ws_1", "fw=="));
+        assert!(ws.next().await.unwrap().unwrap().into_text().unwrap().contains("\"event\":\"media\""));
+        assert!(ws.next().await.unwrap().unwrap().into_text().unwrap().contains("\"event\":\"mark\""));
+        let loud = base64::engine::general_purpose::STANDARD.encode(vec![0x00u8; 32]);
+        ws.send(WsMsg::Text(json!({"event": "media", "sequenceNumber": "2", "media": {"payload": loud}}).to_string().into())).await.unwrap();
+        let clr = ws.next().await.unwrap().unwrap().into_text().unwrap();
+        assert!(clr.contains("\"event\":\"clear\"") && clr.contains("MZ_stream_1"));
+        for _ in 0..40 { if events_log.lock().unwrap().iter().any(|e| e == "barge_in") { break; } tokio::time::sleep(Duration::from_millis(10)).await; }
+        assert!(events_log.lock().unwrap().iter().any(|e| e == "barge_in"));
+
+        // 4. Takeover #1 -> clears WS, sets transfer_pending, dials canonical peer_id with opaque attempt ID!
+        let post_signed = |url: &str, params: &[(&str, &str)]| {
+            client.post(url).header("x-twilio-signature", sign_twilio(url, params)).form(params).send()
+        };
+        assert_eq!(client.post(format!("{public_url}/api/desk/voice/calls/vcall_ws_1/takeover")).header(reqwest::header::COOKIE, &cookie).json(&json!({"owner_phone": "1 (555) 010-9999"})).send().await.unwrap().status(), 202);
+        assert!(ws.next().await.unwrap().unwrap().into_text().unwrap().contains("\"event\":\"clear\""));
+        assert!(events_log.lock().unwrap().iter().any(|e| e == "transfer_pending"));
+
+        let extract_cb = |tw_body: &str| {
+            let dec = reqwest::Url::parse(&format!("http://x?{tw_body}")).unwrap().query_pairs().find(|(k, _)| k == "Twiml").unwrap().1.to_string();
+            let s = dec.find("statusCallback=\"").unwrap() + 16;
+            (dec.clone(), dec[s..s + dec[s..].find('"').unwrap()].replace("&amp;", "&"))
+        };
+        let (dec1, cb1) = extract_cb(&twilio_updates.lock().unwrap().last().cloned().unwrap());
+        assert!(dec1.contains(">+15550109999</Number>") && !cb1.contains("5550109999") && cb1.contains("attempt=br_"));
+
+        // 5. Attempt #1 `no-answer` -> owner_leg_verified:false + gated fallback notice; replay MUST 409!
+        assert_eq!(post_signed(&cb1, &[("ParentCallSid", "CA_ws_777"), ("CallSid", "CA_child_1"), ("CallStatus", "no-answer"), ("SequenceNumber", "1")]).await.unwrap().status(), 200);
+        assert_eq!(takeover_log.lock().unwrap().last().unwrap()["owner_leg_verified"], false);
+        assert_eq!(db.lock().unwrap().query_row::<i64, _, _>("SELECT COUNT(*) FROM outbox WHERE dedupe_key LIKE 'voice-takeover-fallback:%'", [], |r| r.get(0)).unwrap(), 1);
+        assert_eq!(post_signed(&cb1, &[("ParentCallSid", "CA_ws_777"), ("CallSid", "CA_child_2"), ("CallStatus", "answered"), ("SequenceNumber", "2")]).await.unwrap().status(), 409);
+
+        // 6. Fresh takeover #2 -> owner-leg `answered` verifies owner join -> bridged_owner!
+        call_state.lock().unwrap()["call_status"] = json!("connected");
+        assert_eq!(client.post(format!("{public_url}/api/desk/voice/calls/vcall_ws_1/takeover")).header(reqwest::header::COOKIE, &cookie).json(&json!({"owner_phone": "+15550109999"})).send().await.unwrap().status(), 202);
+        let (_, cb2) = extract_cb(&twilio_updates.lock().unwrap().last().cloned().unwrap());
+        assert_eq!(post_signed(&cb2, &[("ParentCallSid", "CA_ws_777"), ("CallSid", "CA_child_2"), ("CallStatus", "answered"), ("SequenceNumber", "2")]).await.unwrap().status(), 200);
+        assert_eq!(takeover_log.lock().unwrap().last().unwrap()["owner_leg_verified"], true);
+        assert_eq!(call_state.lock().unwrap()["call_status"], "bridged_owner");
+    }
+
+    #[tokio::test]
+    async fn local_tunnel_bootstrap_token_signin_and_persistence() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (tok, path) = config::load_or_create_bootstrap_token(tmp.path());
+        assert_eq!(tok, config::load_or_create_bootstrap_token(tmp.path()).0);
+        assert!(path.unwrap().is_file());
+
+        let db = db::open_memory().unwrap();
+        db::ensure_default_tenant(&db.lock().unwrap(), "http://127.0.0.1:1", "", "UTC", 22, 8).unwrap();
+        let mut cfg = Config::from_env();
+        (cfg.mode, cfg.data_dir) = (config::Mode::Local, tmp.path().to_path_buf());
+        let (events, _) = tokio::sync::broadcast::channel(16);
+        let state = api::AppState {
+            db, cfg: Arc::new(cfg), queues: Arc::new(router::ChannelQueues::default()), http: reqwest::Client::new(),
+            local_bootstrap_token: tok.clone(), events, tunnel: Arc::new(tunnel::TunnelManager::new()),
+            workers: Arc::new(kageha::WorkerPool::new()), whatsapp: Arc::new(channels::whatsapp_qr::WhatsappSidecarManager::new()),
+        };
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/api/auth/local", l.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(l, api::build_router(state).into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap() });
+        let c = reqwest::Client::new();
+        let via_tunnel = |body: Value| c.post(&url).header("host", "demo.ngrok-free.dev").header("x-forwarded-for", "203.0.113.55").header("x-forwarded-proto", "https").json(&body).send();
+        assert_eq!(via_tunnel(json!({})).await.unwrap().status(), StatusCode::FORBIDDEN);
+        assert_eq!(via_tunnel(json!({"token": "wrong-token"})).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+        let ok_remote = via_tunnel(json!({"token": format!("  {tok}\n")})).await.unwrap();
+        assert_eq!(ok_remote.status(), StatusCode::OK);
+        let sc = ok_remote.headers().get(reqwest::header::SET_COOKIE).unwrap().to_str().unwrap();
+        assert!(sc.contains("yori_session=") && sc.contains("Secure"));
+        let ok_local = c.post(&url).json(&json!({})).send().await.unwrap();
+        assert!(ok_local.status() == StatusCode::OK && ok_local.headers().contains_key(reqwest::header::SET_COOKIE));
+    }
+
+    #[tokio::test]
     async fn phase3_managed_worker_spawn_isolation_suspend_and_teardown() {
         use std::os::unix::fs::PermissionsExt;
 
         let tmp = tempfile::tempdir().unwrap();
         let mock_bin = tmp.path().join("mock-kageha-loop");
         // Lightweight real child-process worker implementing Kageha's serve contract:
-        // binds 127.0.0.1:0, verifies KAGEHA_CREDENTIAL_KEY_FILE (32 bytes, 0600), writes ready file,
-        // and serves /api/health gated by its tenant-unique KAGEHA_SERVER_TOKEN.
+        // binds 127.0.0.1:0, verifies KAGEHA_CREDENTIAL_KEY_FILE (32 bytes, 0600), strict env isolation,
+        // writes ready file, and serves /api/meta gated by its tenant-unique KAGEHA_SERVER_TOKEN.
         let script = r#"#!/usr/bin/env python3
 import http.server, json, os, socketserver, sys
 key_file = os.environ.get("KAGEHA_CREDENTIAL_KEY_FILE", "")
 assert key_file and len(open(key_file, "rb").read()) == 32, "missing 32-byte vault.key"
 assert (os.stat(key_file).st_mode & 0o077) == 0, "vault.key must be 0600"
+assert os.environ.get("KAGEHA_MANAGED_MODE") == "1", "missing KAGEHA_MANAGED_MODE=1"
+assert os.environ.get("YORI_ADMIN_TOKEN") is None, "host YORI_ADMIN_TOKEN leaked into worker!"
+assert os.environ.get("YORI_AUTH_SECRET") is None, "host YORI_AUTH_SECRET leaked into worker!"
+assert os.environ.get("YORI_GATEWAY_TOKEN", "").startswith("yori_gw_"), "missing private YORI_GATEWAY_TOKEN"
 token = os.environ.get("KAGEHA_SERVER_TOKEN", "")
 ready_file = os.environ["KAGEHA_LOCAL_READY_FILE"]
 state_dir = sys.argv[3]
@@ -4001,7 +4239,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         if self.headers.get("Authorization") != f"Bearer {token}":
             self.send_response(401); self.end_headers(); return
-        body = json.dumps({"ok": True, "brand": "kageha", "state_dir": state_dir}).encode()
+        body = json.dumps({"ok": True, "brand": "kageha", "state_dir": state_dir, "home": os.environ.get("HOME")}).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.end_headers()
@@ -4082,7 +4320,30 @@ httpd.serve_forever()
         assert_eq!(res_b["ok"], true, "beta provision failed: {res_b}");
         assert_eq!(res_a["worker_spawned"], true);
         assert_eq!(res_b["worker_spawned"], true);
-        assert_ne!(res_a["kageha_url"], res_b["kageha_url"]);
+        assert!(res_a.get("kageha_url").is_none(), "internal worker URL must stay private");
+        assert!(res_a.get("gateway_token").is_none(), "gateway_token must stay private");
+        let url_a = db::get_tenant(&db.lock().unwrap(), &tid_a).unwrap().unwrap().kageha_url;
+        let url_b = db::get_tenant(&db.lock().unwrap(), &tid_b).unwrap().unwrap().kageha_url;
+        assert_ne!(url_a, url_b);
+
+        // Verify unified /api/auth/invite provisions a managed 'provisioning' tenant created without kageha_url
+        // and issues an owner session cookie ONLY after activation succeeds.
+        let t_gamma: serde_json::Value = client
+            .post(format!("{base}/api/hub/tenants"))
+            .bearer_auth("hub-admin-secret")
+            .json(&serde_json::json!({ "slug": "gamma" }))
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(t_gamma["status"], "provisioning");
+        let inv_gamma = t_gamma["invite_code"].as_str().unwrap().to_string();
+        let auth_res = client.post(format!("{base}/api/auth/invite")).json(&json!({"code": inv_gamma})).send().await.unwrap();
+        assert_eq!(auth_res.status(), StatusCode::OK);
+        let gamma_cookie = auth_res.headers().get(reqwest::header::SET_COOKIE).unwrap().to_str().unwrap().split(';').next().unwrap().to_string();
+        assert_eq!(client.post(format!("{base}/api/auth/invite")).json(&json!({"code": inv_gamma})).send().await.unwrap().status(), StatusCode::UNAUTHORIZED);
+        let tid_gamma = t_gamma["tenant_id"].as_str().unwrap().to_string();
+        assert_eq!(db::get_tenant(&db.lock().unwrap(), &tid_gamma).unwrap().unwrap().status, "active");
+        assert_eq!(client.get(format!("{base}/api/desk/overview")).header(reqwest::header::COOKIE, &gamma_cookie).send().await.unwrap().status(), StatusCode::OK);
+        let _ = client.post(format!("{base}/api/hub/tenants/{tid_gamma}/teardown")).bearer_auth("hub-admin-secret").send().await.unwrap();
+        assert_eq!(client.get(format!("{base}/api/desk/overview")).header(reqwest::header::COOKIE, &gamma_cookie).send().await.unwrap().status(), StatusCode::UNAUTHORIZED);
 
         // Verify isolated 0600 vault.key files exist in separate per-tenant directories
         let dir_a = tmp.path().join("hub-data/tenants/ten_alpha/vault.key");

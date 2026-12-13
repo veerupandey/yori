@@ -195,6 +195,32 @@ export function ConnectionsView({
     if (mode === "local") api<TunnelInfo>("/api/desk/tunnel").then(setTunnel).catch(() => {});
   }, [mode, publicUrl]);
 
+  // Keep live delegated voice call card synchronized with carrier joins, incoming offers, and termination.
+  useEffect(() => {
+    if (subTab !== "monitoring" || !kagehaReachable) return;
+    let alive = true;
+    const syncCalls = () => {
+      api<{ calls?: any[] }>("/api/desk/kageha/voice/calls")
+        .then((res) => {
+          if (!alive) return;
+          const calls = Array.isArray(res?.calls) ? res.calls : [];
+          const live = calls.find((c) => !["terminated", "disconnected"].includes(String(c?.call_status || "")));
+          setActiveCall((prev: any) => {
+            if (live) return live;
+            if (prev?.id) {
+              const updated = calls.find((c) => c.id === prev.id);
+              return updated || null;
+            }
+            return null;
+          });
+        })
+        .catch(() => {});
+    };
+    syncCalls();
+    const id = window.setInterval(syncCalls, 2500);
+    return () => { alive = false; window.clearInterval(id); };
+  }, [subTab, kagehaReachable]);
+
   function openOAuth(res: any, signInPath: string, label: string) {
     if (res.connected) return onNotice(`Connected ${label}.`);
     const url = res.sign_in_attempt ? `${signInPath}?attempt=${res.sign_in_attempt}` : res.authorization_url;
@@ -435,20 +461,56 @@ export function ConnectionsView({
               </div>
               <p className="card-desc">Place delegated calls with automatic private-fact guards, spending holds, and instant owner takeover.</p>
               {activeCall && (
-                <div className="subcard" style={{ borderColor: "var(--accent)", marginBottom: 14 }}>
-                  <div className="between" style={{ marginBottom: 8 }}>
-                    <div className="row"><Activity size={15} style={{ color: "var(--accent)" }} /><strong>Active: {activeCall.counterparty || activeCall.destination}</strong><span className="pill accent">{activeCall.state || "active"}</span></div>
+                <div className="subcard stack" style={{ borderColor: "var(--accent)", marginBottom: 14, gap: 10 }}>
+                  <div className="between">
+                    <div className="row" style={{ flexWrap: "wrap", gap: 6 }}>
+                      <Activity size={15} style={{ color: "var(--accent)" }} />
+                      <strong>Active: {activeCall.counterparty || activeCall.destination}</strong>
+                      <span className="pill accent">Call: {activeCall.call_status || activeCall.state || "active"}</span>
+                      <span className="pill">Agreement: {activeCall.agreement_status || "none"}</span>
+                      <span className={`pill ${activeCall.external_action_status === "completed" ? "ok" : ""}`}>
+                        Action: {activeCall.external_action_status || "none"}{activeCall.external_receipt ? ` (${activeCall.external_receipt})` : ""}
+                      </span>
+                    </div>
                     <span className="subtle mono">{activeCall.id}</span>
                   </div>
+                  {activeCall.pending_offer && (
+                    <div className="subcard between" style={{ borderColor: "var(--warn)", gap: 10 }}>
+                      <div style={{ fontSize: 12.5 }}>
+                        <strong>Pending Offer: ${(activeCall.pending_offer.amount_cents / 100).toFixed(2)} {activeCall.pending_offer.currency}</strong>
+                        {activeCall.pending_offer.description ? ` — ${activeCall.pending_offer.description}` : ""}
+                        <div className="subtle mono" style={{ fontSize: 11 }}>Terms: {activeCall.pending_offer.terms_digest}</div>
+                      </div>
+                      <div className="row">
+                        <button type="button" className="btn primary sm" disabled={busy !== null} onClick={() => run("v_off_ok", async () => {
+                          const res = await apiSend<any>(`/api/desk/voice/calls/${encodeURIComponent(activeCall.id)}/offers/${encodeURIComponent(activeCall.pending_offer.id)}/decide`, "POST", { approved: true, terms_digest: activeCall.pending_offer.terms_digest });
+                          if (res.call) setActiveCall(res.call);
+                          onNotice("Approved verbal offer terms.");
+                        })}>Approve</button>
+                        <button type="button" className="btn sm" disabled={busy !== null} onClick={() => run("v_off_no", async () => {
+                          const res = await apiSend<any>(`/api/desk/voice/calls/${encodeURIComponent(activeCall.id)}/offers/${encodeURIComponent(activeCall.pending_offer.id)}/decide`, "POST", { approved: false, terms_digest: activeCall.pending_offer.terms_digest });
+                          if (res.call) setActiveCall(res.call);
+                          onNotice("Declined offer terms.");
+                        })}>Decline</button>
+                      </div>
+                    </div>
+                  )}
                   <div className="row">
-                    <input style={{ flex: 1, minWidth: 170 }} placeholder="Your phone (+1...) to bridge live (optional)" {...inp("voiceOwner")} />
+                    <input style={{ flex: 1, minWidth: 170 }} placeholder="Your verified phone (+1...) to bridge live" {...inp("voiceOwner")} />
                     <button type="button" className="btn primary sm" disabled={busy !== null} onClick={() => run("v_take", async () => {
                       const res = await apiSend<any>(`/api/desk/voice/calls/${encodeURIComponent(activeCall.id)}/takeover`, "POST", { owner_phone: val("voiceOwner").trim() || undefined });
                       if (res.call) setActiveCall(res.call);
                       if (res.transfer_error) onError(`Takeover transfer failed: ${res.transfer_error}`);
                       else if (res.takeover_completed) onNotice("Owner takeover active — Yori is silenced.");
-                      else onNotice("Takeover requested — waiting for verified owner leg confirmation.");
+                      else onNotice("Takeover requested — Yori silenced while awaiting carrier join.");
                     })}>Take Over</button>
+                    {activeCall.yori_silenced && (
+                      <button type="button" className="btn sm" disabled={busy !== null} onClick={() => run("v_ret", async () => {
+                        const res = await apiSend<any>(`/api/desk/voice/calls/${encodeURIComponent(activeCall.id)}/return-control`, "POST");
+                        if (res.call) setActiveCall(res.call);
+                        onNotice("Returned speaking control to Yori.");
+                      })}>Return Control</button>
+                    )}
                     <button type="button" className="btn danger sm" disabled={busy !== null} onClick={() => run("v_hang", async () => {
                       await apiSend(`/api/desk/voice/calls/${encodeURIComponent(activeCall.id)}/hangup`, "POST");
                       setActiveCall(null);

@@ -237,9 +237,9 @@ export default function App() {
     { id: "t-light", label: "Switch to Washi Light Theme", group: "Appearance", icon: <Sun size={15} />, run: () => setTheme("light") },
   ], [refreshAll]);
 
-  const signIn = async (path: string, body: unknown, mode: "local" | "hub") => {
+  const signIn = async (path: string, body: unknown, mode: "local" | "hub"): Promise<boolean> => {
     setAuthError(null);
-    try { await apiSend(path, "POST", body); setAuth({ authenticated: true, mode }); await refreshAll(); } catch (e: any) { setAuthError(e.message); }
+    try { await apiSend(path, "POST", body); setAuth({ authenticated: true, mode }); await refreshAll(); return true; } catch (e: any) { setAuthError(e.message); return false; }
   };
 
   if (!auth) return <div className="auth-screen"><div className="muted" role="status">Connecting to Yori…</div></div>;
@@ -247,7 +247,7 @@ export default function App() {
     return (
       <AuthScreen
         mode={auth.mode} error={authError}
-        onLocalSignIn={() => signIn("/api/auth/local", {}, "local")}
+        onLocalSignIn={(token) => signIn("/api/auth/local", token ? { token } : {}, "local")}
         onRedeemInvite={(code) => signIn("/api/auth/invite", { code }, "hub")}
       />
     );

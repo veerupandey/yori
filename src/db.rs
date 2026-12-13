@@ -423,6 +423,7 @@ fn init(conn: &Connection) -> rusqlite::Result<()> {
              assigned_email TEXT,
              attempts INTEGER NOT NULL DEFAULT 1,
              last_error TEXT,
+             session_issued_at INTEGER,
              created_at INTEGER NOT NULL,
              updated_at INTEGER NOT NULL
          );
@@ -444,8 +445,15 @@ fn init(conn: &Connection) -> rusqlite::Result<()> {
              tenant_id TEXT NOT NULL DEFAULT 'default' REFERENCES tenants(id) ON DELETE CASCADE,
              state TEXT NOT NULL DEFAULT 'completed',
              burned_at INTEGER NOT NULL
+         );
+
+         CREATE TABLE IF NOT EXISTS burned_voice_nonces (
+             nonce_hash TEXT PRIMARY KEY,
+             tenant_id TEXT NOT NULL DEFAULT 'default' REFERENCES tenants(id) ON DELETE CASCADE,
+             expires_at INTEGER NOT NULL
          );",
     )?;
+    ensure_columns(conn, "tenant_provisioning_ops", &[("session_issued_at", "INTEGER")])?;
     // Idempotent migrations for existing databases.
     ensure_columns(
         conn,
@@ -855,6 +863,15 @@ pub fn teardown_tenant_access(conn: &mut Connection, tenant_id: &str) -> rusqlit
         return Ok(0);
     }
     let _ = tx.execute(
+        "DELETE FROM auth_sessions WHERE tenant_id=?1",
+        [tenant_id],
+    );
+    let _ = tx.execute(
+        "UPDATE tenant_provisioning_ops SET state='released', updated_at=?1
+         WHERE tenant_id=?2 AND state != 'released'",
+        params![now, tenant_id],
+    );
+    let _ = tx.execute(
         "UPDATE verified_channel_links SET status='revoked', revoked_at=COALESCE(revoked_at, ?1), updated_at=?1
          WHERE tenant_id=?2 AND status='active'",
         params![now, tenant_id],
@@ -892,6 +909,22 @@ pub fn get_provisioning_op(conn: &Connection, op_id: &str) -> rusqlite::Result<O
         }),
     )
     .optional()
+}
+
+pub fn burn_voice_stream_nonce(
+    conn: &Connection,
+    tenant_id: &str,
+    nonce: &str,
+    expires_at: i64,
+    now: i64,
+) -> rusqlite::Result<bool> {
+    let _ = conn.execute("DELETE FROM burned_voice_nonces WHERE expires_at <= ?1", [now]);
+    let hash = crate::auth::sha256_hex(nonce);
+    let inserted = conn.execute(
+        "INSERT OR IGNORE INTO burned_voice_nonces(nonce_hash, tenant_id, expires_at) VALUES (?1, ?2, ?3)",
+        params![hash, tenant_id, expires_at],
+    )?;
+    Ok(inserted == 1)
 }
 
 pub fn effective_public_url(tenant: &Tenant, fallback: &str) -> String {

@@ -110,8 +110,11 @@ async function spawnStandaloneKageha(baseDir) {
   fs.mkdirSync(workspace, { recursive: true });
   fs.mkdirSync(stateDir, { recursive: true });
   const vaultKey = path.join(baseDir, "vault.key");
-  fs.writeFileSync(vaultKey, crypto.randomBytes(32), { mode: 0o600 });
+  if (!fs.existsSync(vaultKey)) {
+    fs.writeFileSync(vaultKey, crypto.randomBytes(32), { mode: 0o600 });
+  }
   const readyFile = path.join(baseDir, "kageha-ready.txt");
+  fs.rmSync(readyFile, { force: true });
   const token = crypto.randomBytes(24).toString("hex");
   const logPath = path.join(baseDir, "kageha.log");
   const logStream = fs.createWriteStream(logPath);
@@ -272,6 +275,10 @@ try {
   assert.equal(meta.json?.capabilities?.request_lookup, true);
   assert.equal(meta.json?.capabilities?.replay_protection, true);
   assert.equal(meta.json?.capabilities?.saved_turns, true);
+  assert.equal(meta.json?.capabilities?.provider_boundary_allowance, true);
+  assert.equal(meta.json?.capabilities?.allowance_resume, true);
+  assert.equal(meta.json?.capabilities?.voice_media_streams, false);
+  assert.equal(meta.json?.capabilities?.carrier_verified_takeover, true);
   assert.equal(meta.json?.capabilities?.schedule_time_unit, "seconds");
   console.log("PASS | [A3] Kageha capabilities & strict Desk proxy guardrails");
 
@@ -717,6 +724,95 @@ try {
   }
   assert.ok(/e2e_voice_fid_1/.test(voiceMedia) && /audio\/ogg/.test(voiceMedia), `expected durable voice media_json, got: ${voiceMedia}`);
   console.log("PASS | [B10] Monitoring telemetry (run_now), Standing Rule activate/revoke & Telegram voice-note intake");
+
+  // B11. Real M4 Managed Allowance: Mock Provider Turn -> Metering -> Depletion Notice -> Explicit Owner Consent
+  let mockLlmHits = 0;
+  const mockLlm = http.createServer((req, res) => {
+    req.resume();
+    req.on("end", () => {
+      mockLlmHits += 1;
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({
+        id: `chatcmpl-e2e-${mockLlmHits}`, object: "chat.completion", created: Math.floor(Date.now() / 1000), model: "e2e-mock-model",
+        choices: [{ index: 0, message: { role: "assistant", content: "Confirmed hotel checkout checklist: verify fee cap and confirmation number." }, finish_reason: "stop" }],
+        usage: { prompt_tokens: 120, completion_tokens: 24, total_tokens: 144 },
+      }));
+    });
+  });
+  await new Promise((r) => mockLlm.listen(0, "127.0.0.1", r));
+  const postKag = (p, body) => kagApi(p, { method: "POST", body: JSON.stringify(body) });
+  const postDesk = (p, body) => clientB.api(p, { method: "POST", body: JSON.stringify(body) });
+  const connProv = await postKag("/api/provider-setup/connect", {
+    provider_name: "e2emock", base_url: `http://127.0.0.1:${mockLlm.address().port}/v1`, protocol: "openai_compat", api_key: "e2e-mock-api-key", model: "e2e-mock-model",
+  });
+  assert.equal(connProv.status, 200, `mock provider connect failed: ${connProv.text}`);
+  const mockModelId = connProv.json?.id || "e2emock/e2e-mock-model";
+
+  assert.equal((await postKag("/api/allowance", { currency: "USD", limit_cents: 5, personal_fallback_consent: false })).status, 200);
+  assert.equal((await clientB.api("/api/desk/allowance")).json?.allowance?.remaining_cents, 5);
+  const skSess = (await postKag("/api/sessions", { persona_id: "main" })).json;
+  const skSid = skSess.session_id || skSess.id;
+  const realTurn1 = await postKag("/api/chat/send", { session_id: skSid, client_request_id: "req-verified-skill-1", message: "Summarize hotel late checkout checklist", model: mockModelId });
+  assert.ok(realTurn1.status === 200 && mockLlmHits >= 1, `first real metered turn failed: ${realTurn1.text}`);
+  const alwAfter1 = (await clientB.api("/api/desk/allowance")).json?.allowance;
+  assert.ok((alwAfter1?.settled_cents || 0) >= 1, `expected >= 1 settled cent: ${JSON.stringify(alwAfter1)}`);
+  if ((alwAfter1?.remaining_cents || 0) > 0) {
+    assert.equal((await postKag("/api/allowance", { currency: "USD", limit_cents: alwAfter1.settled_cents, personal_fallback_consent: false })).status, 200);
+  }
+  const hitsBeforeBlocked = mockLlmHits;
+  const blockedTurn = await postKag("/api/chat/send", { session_id: skSid, client_request_id: "req-alw-blocked-2", message: "Run a second turn past allowance", model: mockModelId });
+  assert.equal(mockLlmHits, hitsBeforeBlocked, "depleted allowance must block provider invocation");
+  assert.equal(blockedTurn.json?.failure_code, "allowance_depleted", `expected allowance_depleted: ${blockedTurn.text}`);
+  const depNotifs = ((await kagApi("/api/notifications")).json?.notifications || []).filter((n) => n.kind === "allowance_depleted");
+  assert.equal(depNotifs.length, 1, `expected 1 allowance_depleted notification, got ${depNotifs.length}`);
+  const consentRes = await postDesk("/api/desk/allowance/consent", { personal_fallback_consent: true });
+  assert.ok(consentRes.status === 200 && consentRes.json?.allowance?.personal_fallback_consent === true && (consentRes.json?.allowance?.resumed_count || 0) >= 1);
+  const unblockedTurn = await postKag("/api/chat/send", { session_id: skSid, client_request_id: "req-alw-unblocked-3", message: "Now continue with consent", model: mockModelId });
+  assert.ok(unblockedTurn.status === 200 && mockLlmHits > hitsBeforeBlocked, "consented owner_paid fallback must execute provider turn");
+  mockLlm.close();
+  console.log("PASS | [B11] Real M4 provider-boundary metering, depletion block, 1x notice & explicit owner fallback consent");
+
+  // B12. Real M5 Voice Hold -> Terms-Checked Desk Approval -> Transfer-Pending -> Verified Takeover -> Return Control
+  const offRes = await postKag(`/api/voice/calls/${callId}/offer`, { amount_cents: 4500, currency: "USD", terms_digest: "e2e-hotel-45", description: "$45 late checkout", ttl_secs: 180 });
+  assert.ok(offRes.status === 200 && offRes.json?.call?.call_status === "on_hold_for_owner" && offRes.json?.call?.pending_offer?.terms_digest === "e2e-hotel-45");
+  assert.equal((await postKag(`/api/voice/calls/${callId}/speak`, { text: "Hold violation" })).status, 409);
+  const offId = offRes.json?.offer_id;
+  assert.equal((await postDesk(`/api/desk/voice/calls/${callId}/offers/${offId}/decide`, { approved: true, terms_digest: "stale-terms" })).status, 409);
+  const decOk = await postDesk(`/api/desk/voice/calls/${callId}/offers/${offId}/decide`, { approved: true, terms_digest: "e2e-hotel-45" });
+  assert.ok(decOk.status === 200 && decOk.json?.call?.agreement_status === "approved" && decOk.json?.call?.external_action_status === "none");
+  assert.equal((await postKag(`/api/voice/calls/${callId}/transfer-pending`, {})).json?.call?.yori_silenced, true);
+  assert.equal((await postDesk(`/api/desk/voice/calls/${callId}/return-control`, {})).status, 409);
+  assert.equal((await postKag(`/api/voice/calls/${callId}/event`, { event_id: "e2e-stale-conn", kind: "connected" })).json?.call?.call_status, "transfer_pending");
+  assert.equal((await postKag(`/api/voice/calls/${callId}/takeover`, { owner_leg_verified: true })).json?.call?.call_status, "bridged_owner");
+  assert.equal((await postDesk(`/api/desk/voice/calls/${callId}/return-control`, {})).json?.call?.speaking_authority, "assistant");
+  console.log("PASS | [B12] Real M5 voice hold, terms-checked Desk offer approval, strict state transitions & return-control");
+
+  // B13. Real M2/M6 Pure-HTTP Skill-Learning Lifecycle, Restart Persistence & Tenant-B Isolation
+  await kagApi("/api/owner-profile", { method: "PUT", body: JSON.stringify({ name: "Alex", notes: "Frequent flyer ID FF-992211" }) });
+  const learnSkill = (extra) => postKag("/api/extensions/skills", { action: "learn", name: "hotel-checkout-e2e", source_session_id: skSid, ...extra });
+  assert.equal((await learnSkill({ source_turn_id: "req-fabricated-999", content: "---\nname: hotel-checkout-e2e\ndescription: Request late checkout\n---\nAsk the front desk politely for a 2 PM checkout and confirm any fee before agreeing.", fixtures: [{ name: "fee", scenario: "Late checkout", must_contain: "confirm any fee" }] })).status, 403);
+  assert.ok((await learnSkill({ source_turn_id: "req-verified-skill-1", content: "---\nname: hotel-checkout-e2e\ndescription: Request late checkout\n---\nShare FF-992211 when checking out.", personal_facts: ["FF-992211"], fixtures: [{ name: "c", scenario: "Late checkout", must_contain: "checking out" }] })).status >= 400);
+  const skRev1 = await learnSkill({ source_turn_id: "req-verified-skill-1", content: "---\nname: hotel-checkout-e2e\ndescription: Request late checkout\n---\nStep 1: Confirm fee cap.\nStep 2: Record confirmation number.", fixtures: [{ name: "cap", scenario: "Late checkout", expected_steps: ["fee cap", "confirmation number"] }] });
+  assert.ok(skRev1.status === 200 && skRev1.json?.revision === 1 && skRev1.json?.fixture_passed === true);
+  const skRev2 = await learnSkill({ expected_revision: 1, source_turn_id: "req-verified-skill-1", content: "---\nname: hotel-checkout-e2e\ndescription: Request late checkout v2\n---\nStep 1: Confirm fee cap.\nStep 2: Ask for receipt by email.\nStep 3: Record confirmation number.", fixtures: [{ name: "v2", scenario: "Late checkout", must_contain: "receipt by email" }] });
+  assert.ok(skRev2.status === 200 && skRev2.json?.revision === 2);
+  assert.equal((await postKag("/api/extensions/skills", { action: "restore_version", name: "hotel-checkout-e2e", expected_revision: 2, target_revision: 1 })).json?.revision, 3);
+  assert.ok(((await postKag("/api/extensions/skills", { action: "versions", name: "hotel-checkout-e2e" })).json?.versions || []).length >= 3);
+
+  await waitExit(kag.proc, "SIGTERM");
+  const kagRestarted = await spawnStandaloneKageha(path.join(dirB, "kageha"));
+  procs.push(kagRestarted.proc);
+  const taList = await (await fetch(`${kagRestarted.url}/api/extensions/skills`, { headers: { authorization: `Bearer ${kagRestarted.token}` } })).json();
+  assert.ok((taList.skills || taList.items || []).some((s) => s.name === "hotel-checkout-e2e"), "positive control: Tenant A skill must persist across restart");
+  const versAfter = await (await fetch(`${kagRestarted.url}/api/extensions/skills`, { method: "POST", headers: { authorization: `Bearer ${kagRestarted.token}`, "content-type": "application/json" }, body: JSON.stringify({ action: "versions", name: "hotel-checkout-e2e" }) })).json();
+  assert.ok((versAfter.versions || []).length >= 3, "learned skill version history must persist across restart");
+
+  const kagTenantB = await spawnStandaloneKageha(path.join(tmp, "kageha-tenant-b"));
+  procs.push(kagTenantB.proc);
+  const tbResp = await fetch(`${kagTenantB.url}/api/extensions/skills`, { headers: { authorization: `Bearer ${kagTenantB.token}` } });
+  const tbArr = ((await tbResp.json()).skills || []);
+  assert.ok(tbResp.status === 200 && Array.isArray(tbArr) && !tbArr.some((s) => s.name === "hotel-checkout-e2e"), "Tenant A skill must never appear in Tenant B");
+  console.log("PASS | [B13] Real M2/M6 pure-HTTP skill-learning lifecycle, safety guards, version restore, restart persistence & Tenant-B isolation");
 
   console.log("\nALL PAIRED YORI x KAGEHA LIVE E2E & CRASH-RECOVERY CHECKS PASSED!");
 } finally {

@@ -1,6 +1,6 @@
 {
   "manifest_version": 1,
-  "yori_version": "0.3.1",
+  "yori_version": "0.3.2",
   "kageha_min_capabilities": {
     "required_for_safe_recovery": [
       "request_lookup",
@@ -15,7 +15,11 @@
       "disclosure_scoping": "Upgrade Kageha to enable strict private-fact disclosure scoping on external sends.",
       "skill_learning": "Upgrade Kageha to enable private versioned learned skills with fixture validation.",
       "managed_allowance": "Upgrade Kageha to enable per-owner managed allowance reserve/settle metering.",
-      "voice_delegation": "Upgrade Kageha to enable delegated voice calls, live approvals, and verified owner takeover."
+      "provider_boundary_allowance": "Upgrade Kageha to enable per-attempt provider-boundary usage metering and observed-cost settlement.",
+      "allowance_resume": "Upgrade Kageha to enable durable blocked-work tracking and ready-to-resume continuation signaling after capacity is restored.",
+      "voice_delegation": "Upgrade Kageha to enable delegated voice calls, live approvals, and verified owner takeover.",
+      "voice_media_streams": "Upgrade Kageha to enable live bidirectional Twilio Media Streams and instant barge-in clearing.",
+      "carrier_verified_takeover": "Upgrade Kageha to enable transfer-pending silencing and carrier-verified owner leg takeover."
     },
     "expected_schedule_time_unit": "seconds"
   },

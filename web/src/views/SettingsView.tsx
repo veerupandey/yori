@@ -63,6 +63,7 @@ export function SettingsView({
   const [vaultLocked, setVaultLocked] = useState(false);
   const [roles, setRoles] = useState({ default: "", planner: "", worker: "", route: "" });
   const [usage, setUsage] = useState<any>(null);
+  const [allowance, setAllowance] = useState<any>(null);
   const [provider, setProvider] = useState<BuiltinProvider>("openai");
   const [discovered, setDiscovered] = useState<string[]>([]);
   const [codexUrl, setCodexUrl] = useState<string | null>(null);
@@ -104,6 +105,12 @@ export function SettingsView({
 
   const loadUsage = (sync = false) => run("usage", async () => {
     setUsage(await api(`/api/desk/usage?window=all&limit=40${sync ? "&sync=1" : ""}`));
+    try {
+      const alw = await api<any>("/api/desk/allowance");
+      setAllowance(alw?.allowance ?? null);
+    } catch {
+      setAllowance(null);
+    }
     if (sync) await onUpdated();
   });
 
@@ -357,32 +364,72 @@ export function SettingsView({
         )}
 
         {subTab === "usage" && (
-          <div className="card">
-            <div className="card-header">
-              <h2 className="card-title"><BarChart3 size={16} style={{ color: "var(--accent)" }} /> Usage, Cache Hit &amp; Cost</h2>
-              <button type="button" className="btn sm" disabled={busy !== null} onClick={() => void loadUsage(true)}><RefreshCw size={13} /> Sync</button>
-            </div>
-            {usage?.summary ? (
-              <>
+          <div className="stack" style={{ gap: 16 }}>
+            {allowance?.configured && (
+              <div className="card">
+                <div className="card-header">
+                  <h2 className="card-title"><Shield size={16} style={{ color: "var(--accent)" }} /> Managed Usage Allowance</h2>
+                  <span className={`pill ${allowance.depleted ? "danger" : "ok"}`}>
+                    {allowance.depleted ? "Allowance reached" : `$${(allowance.remaining_cents / 100).toFixed(2)} remaining`}
+                  </span>
+                </div>
                 <div className="row tabular" style={{ gap: 8, flexWrap: "wrap", marginBottom: 12 }}>
-                  <span className="pill">{usage.summary.task_count} tasks · {usage.summary.total_model_calls} calls</span>
-                  <span className="pill">Avg {formatTokens(usage.summary.avg_input_tokens_per_task)} in / {formatTokens(usage.summary.avg_output_tokens_per_task)} out</span>
-                  <span className="pill ok">Cache {usage.summary.cache_hit_rate_pct != null ? `${usage.summary.cache_hit_rate_pct.toFixed(1)}%` : "n/a"}</span>
-                  <span className="pill">Cost {formatUsd(usage.summary.total_cost_usd)}{usage.summary.total_cost_usd != null && usage.summary.unpriced_task_count > 0 ? ` (+${usage.summary.unpriced_task_count} unpriced)` : ""}</span>
-                  {usage.summary.wasted_input_tokens > 0 && <span className="pill warn">Failed {formatTokens(usage.summary.wasted_input_tokens)} in</span>}
+                  <span className="pill">Limit ${(allowance.limit_cents / 100).toFixed(2)} {allowance.currency}</span>
+                  <span className="pill">Settled ${(allowance.settled_cents / 100).toFixed(2)}</span>
+                  <span className="pill">Reserved ${(allowance.reserved_cents / 100).toFixed(2)}</span>
+                  {allowance.blocked_count > 0 && <span className="pill warn">{allowance.blocked_count} paused waiting for capacity</span>}
+                  {allowance.missing_cost_count > 0 && <span className="pill warn">{allowance.missing_cost_count} call(s) missing provider cost</span>}
                 </div>
-                <div className="stack" style={{ gap: 0 }}>
-                  {(usage.tasks || []).map((t: any) => (
-                    <div className="list-item between" key={t.id}>
-                      <span style={{ fontSize: 13 }}>{t.prompt_preview || "(empty)"}</span>
-                      <span className="subtle tabular" style={{ fontSize: 12 }}>
-                        {t.model_calls}c{t.usage_partial ? "*" : ""} · {formatTokens(t.input_tokens)} in{t.cache_hit_pct != null ? ` (${Math.round(t.cache_hit_pct)}%)` : ""} · {formatTokens(t.output_tokens)} out · {formatUsd(t.cost_usd)}
-                      </span>
-                    </div>
-                  ))}
+                <div className="subcard between" style={{ gap: 12 }}>
+                  <div>
+                    <strong style={{ fontSize: 13 }}>Personal-provider fallback</strong>
+                    <p className="muted" style={{ margin: "4px 0 0", fontSize: 12 }}>
+                      Yori never switches to your personal provider keys silently. Turn this on only if you want paused &amp; new work to continue on your own provider credentials when managed allowance is exhausted.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    className={`btn sm ${allowance.personal_fallback_consent ? "primary" : ""}`}
+                    disabled={busy !== null}
+                    onClick={() => void run("alw_consent", async () => {
+                      const next = !allowance.personal_fallback_consent;
+                      const res = await apiSend<any>("/api/desk/allowance/consent", "POST", { personal_fallback_consent: next });
+                      setAllowance(res?.allowance ?? allowance);
+                      onNotice(next ? "Personal-provider fallback enabled." : "Personal-provider fallback disabled.");
+                    })}
+                  >
+                    {allowance.personal_fallback_consent ? "Enabled" : "Disabled"}
+                  </button>
                 </div>
-              </>
-            ) : <p className="muted" style={{ margin: 0 }}>Loading…</p>}
+              </div>
+            )}
+            <div className="card">
+              <div className="card-header">
+                <h2 className="card-title"><BarChart3 size={16} style={{ color: "var(--accent)" }} /> Usage, Cache Hit &amp; Cost</h2>
+                <button type="button" className="btn sm" disabled={busy !== null} onClick={() => void loadUsage(true)}><RefreshCw size={13} /> Sync</button>
+              </div>
+              {usage?.summary ? (
+                <>
+                  <div className="row tabular" style={{ gap: 8, flexWrap: "wrap", marginBottom: 12 }}>
+                    <span className="pill">{usage.summary.task_count} tasks · {usage.summary.total_model_calls} calls</span>
+                    <span className="pill">Avg {formatTokens(usage.summary.avg_input_tokens_per_task)} in / {formatTokens(usage.summary.avg_output_tokens_per_task)} out</span>
+                    <span className="pill ok">Cache {usage.summary.cache_hit_rate_pct != null ? `${usage.summary.cache_hit_rate_pct.toFixed(1)}%` : "n/a"}</span>
+                    <span className="pill">Cost {formatUsd(usage.summary.total_cost_usd)}{usage.summary.total_cost_usd != null && usage.summary.unpriced_task_count > 0 ? ` (+${usage.summary.unpriced_task_count} unpriced)` : ""}</span>
+                    {usage.summary.wasted_input_tokens > 0 && <span className="pill warn">Failed {formatTokens(usage.summary.wasted_input_tokens)} in</span>}
+                  </div>
+                  <div className="stack" style={{ gap: 0 }}>
+                    {(usage.tasks || []).map((t: any) => (
+                      <div className="list-item between" key={t.id}>
+                        <span style={{ fontSize: 13 }}>{t.prompt_preview || "(empty)"}</span>
+                        <span className="subtle tabular" style={{ fontSize: 12 }}>
+                          {t.model_calls}c{t.usage_partial ? "*" : ""} · {formatTokens(t.input_tokens)} in{t.cache_hit_pct != null ? ` (${Math.round(t.cache_hit_pct)}%)` : ""} · {formatTokens(t.output_tokens)} out · {formatUsd(t.cost_usd)}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </>
+              ) : <p className="muted" style={{ margin: 0 }}>Loading…</p>}
+            </div>
           </div>
         )}
 

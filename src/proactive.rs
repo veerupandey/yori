@@ -407,17 +407,17 @@ fn local_verified_dest(channel_id: &str, peer_id: &str, thread_id: Option<&str>)
     }
 }
 
-struct ProactiveItem<'a> {
-    thread_id_override: Option<&'a str>,
-    category: MessageCategory,
-    dedupe_key: &'a str,
-    body: &'a str,
-    source_due_at: i64,
-    result_ref: &'a str,
-    notification_created_at: Option<i64>,
+pub(crate) struct ProactiveItem<'a> {
+    pub thread_id_override: Option<&'a str>,
+    pub category: MessageCategory,
+    pub dedupe_key: &'a str,
+    pub body: &'a str,
+    pub source_due_at: i64,
+    pub result_ref: &'a str,
+    pub notification_created_at: Option<i64>,
 }
 
-fn enqueue_for_dest(
+pub(crate) fn enqueue_for_dest(
     conn: &Connection,
     cfg: &Config,
     tenant: &Tenant,
@@ -597,8 +597,11 @@ pub fn ingest_kageha_notifications(
             continue;
         }
         let title = item["title"].as_str().or_else(|| item["job_name"].as_str()).unwrap_or("Scheduled check");
-        let category = if item["kind"].as_str().unwrap_or("schedule_run").eq_ignore_ascii_case("reminder") {
+        let kind = item["kind"].as_str().unwrap_or("schedule_run");
+        let category = if kind.eq_ignore_ascii_case("reminder") {
             MessageCategory::Reminder
+        } else if kind.eq_ignore_ascii_case("allowance_depleted") {
+            MessageCategory::Event
         } else {
             MessageCategory::Digest
         };

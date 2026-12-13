@@ -1,6 +1,7 @@
 pub mod desk;
 pub mod handoff;
 pub mod hub;
+pub mod voice_ws;
 
 use crate::auth;
 use crate::channels::{email, linq, telegram, twilio, whatsapp_qr};
@@ -69,6 +70,8 @@ pub fn build_router(state: AppState) -> Router {
         // Owner Desk API
         .route("/api/desk/overview", get(desk::overview))
         .route("/api/desk/usage", get(desk::usage_report))
+        .route("/api/desk/allowance", get(desk::get_allowance))
+        .route("/api/desk/allowance/consent", post(desk::set_allowance_consent))
         .route("/api/desk/stream", get(desk::event_stream))
         .route("/api/desk/send", post(desk::send_message))
         .route("/api/desk/approvals", post(desk::decide_approval))
@@ -96,6 +99,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/desk/voice/calls", post(desk::start_delegated_voice_call))
         .route("/api/desk/voice/calls/{id}/takeover", post(desk::takeover_voice_call))
         .route("/api/desk/voice/calls/{id}/hangup", post(desk::hangup_voice_call))
+        .route("/api/desk/voice/calls/{id}/offers/{offer_id}/decide", post(desk::decide_voice_offer))
+        .route("/api/desk/voice/calls/{id}/return-control", post(desk::return_voice_control))
         .route("/api/desk/preferences", put(desk::update_owner_preferences))
         .route("/api/desk/tunnel", get(desk::tunnel_status))
         .route("/api/desk/tunnel/start", post(desk::tunnel_start))
@@ -117,6 +122,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/hub/tenants", get(hub::list_tenants).post(hub::create_tenant))
         .route("/api/hub/tenants/{id}/suspend", post(hub::suspend_tenant))
         .route("/api/hub/tenants/{id}/teardown", post(hub::teardown_tenant))
+        .route("/api/hub/tenants/{id}/gateway-token", post(hub::issue_tenant_gateway_token))
+        .route("/api/hub/tenants/{id}/allowance", post(hub::configure_tenant_allowance))
         .route("/api/hub/workers", get(hub::list_workers))
         .route("/api/hub/invites", post(hub::create_invite))
         .route("/api/hub/provision/redeem", post(hub::provision_redeem))
@@ -136,6 +143,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/hooks/twilio/voice", post(hook_twilio_voice))
         .route("/hooks/twilio/voice/delegated/{call_id}", post(hook_twilio_delegated_voice))
         .route("/hooks/twilio/voice/status/{call_id}", post(hook_twilio_voice_status))
+        .route("/hooks/twilio/voice/owner-leg/{call_id}", post(hook_twilio_voice_owner_leg))
+        .route("/ws/twilio/media/{call_id}", get(voice_ws::twilio_media_ws))
         .route("/hooks/whatsapp-qr", post(hook_whatsapp_qr))
         .route("/hooks/email", post(hook_email))
         // Embedded Owner Desk PWA
@@ -300,7 +309,7 @@ async fn auth_local_login(
     if st.cfg.mode != crate::config::Mode::Local {
         return err_json(StatusCode::FORBIDDEN, "Local login disabled in hub mode");
     }
-    let token = body["token"].as_str().unwrap_or("");
+    let token = body["token"].as_str().unwrap_or("").trim();
     if !token.is_empty() {
         if !auth::ct_eq(token.as_bytes(), st.local_bootstrap_token.as_bytes()) {
             return err_json(StatusCode::UNAUTHORIZED, "Invalid local token");
@@ -331,14 +340,24 @@ async fn auth_magic_exchange(State(st): State<AppState>, headers: HeaderMap, Jso
 }
 
 async fn auth_invite_redeem(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
-    let code = body["code"].as_str().unwrap_or("");
-    let tenant_id = match st.db.lock() {
-        Ok(conn) => match auth::redeem_invite(&conn, code) {
-            Ok(Some(t)) => t,
-            Ok(None) => return err_json(StatusCode::UNAUTHORIZED, "Invalid or expired invite"),
-            Err(e) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-        },
-        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    let code = body["code"].as_str().unwrap_or("").trim();
+    if code.is_empty() { return err_json(StatusCode::BAD_REQUEST, "code is required"); }
+    let needs_managed = st.cfg.mode == crate::config::Mode::Hub || st.db.lock().ok().is_some_and(|c| {
+        c.query_row("SELECT t.status FROM invites i JOIN tenants t ON t.id=i.tenant_id WHERE i.code_hash=?1", [auth::sha256_hex(code)], |r| r.get::<_, String>(0))
+            .ok().is_some_and(|s| s == "provisioning")
+    });
+    let tenant_id = if needs_managed {
+        let redeemer = body["redeemer_id"].as_str().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("owner");
+        match hub::provision_redeem_for_auth(&st, code, redeemer).await { Ok(tid) => tid, Err(resp) => return resp }
+    } else {
+        match st.db.lock() {
+            Ok(conn) => match auth::redeem_invite(&conn, code) {
+                Ok(Some(t)) => t,
+                Ok(None) => return err_json(StatusCode::UNAUTHORIZED, "Invalid or expired invite"),
+                Err(e) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+            },
+            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        }
     };
     issue_session_response(&st, &headers, &tenant_id, false)
 }
@@ -596,8 +615,8 @@ fn verify_twilio_req(
         .lock()
         .ok()
         .and_then(|conn| db::get_tenant(&conn, tenant_id).ok().flatten())
-        .map(|t| db::effective_public_url(&t, &st.cfg.public_url))
-        .unwrap_or_else(|| st.cfg.public_url.clone());
+        .map(|t| desk::carrier_public_url(st, &t))
+        .unwrap_or_else(|| st.cfg.public_url.trim_end_matches('/').to_string());
     auth::verify_twilio_signature(token, &format!("{public_url}{}", req_path_and_query(uri)), &pairs, sig)
 }
 
@@ -747,6 +766,23 @@ async fn hook_twilio_delegated_voice(
         ).await;
     }
     let speech = form.get("SpeechResult").or_else(|| form.get("Digits")).map(|s| s.trim()).unwrap_or("");
+    #[cfg(test)]
+    let stream_mode = q.get("mode").is_some_and(|m| m.eq_ignore_ascii_case("stream"));
+    #[cfg(not(test))]
+    let stream_mode = false;
+    if stream_mode && speech.is_empty() {
+        let disc = call["assistant_disclosure"].as_str().filter(|s| !s.trim().is_empty()).unwrap_or("Hi, I am Yori, an AI assistant calling on behalf of my owner.");
+        let purpose = call["purpose"].as_str().unwrap_or("");
+        let greeting = if purpose.is_empty() { disc.to_string() } else { format!("{disc} I am calling regarding {purpose}.") };
+        if !matches!(kageha.proxy_raw(reqwest::Method::POST, &format!("voice/calls/{call_id}/speak"), None, serde_json::to_vec(&json!({"text": greeting})).unwrap_or_default(), Some("application/json")).await, Ok((200..=299, _, _, _))) {
+            return xml_ok(twilio::voice_twiml_silent());
+        }
+        let pb = desk::carrier_public_url(&st, &tenant);
+        let ws_base = pb.strip_prefix("https://").map(|r| format!("wss://{r}")).or_else(|| pb.strip_prefix("http://").map(|r| format!("ws://{r}"))).unwrap_or(pb);
+        let tok = auth::sign_voice_stream_token(&st.cfg.auth_secret, &tenant.id, &call_id, call_sid, 600_000);
+        st.notify(tenant_id, "update");
+        return xml_ok(twilio::voice_twiml_stream(&format!("{ws_base}/ws/twilio/media/{call_id}"), &tok, &tenant.id, &call_id, Some(&greeting)));
+    }
     let candidate_utterance = if speech.is_empty() {
         let disclosure = call["assistant_disclosure"]
             .as_str()
@@ -808,7 +844,7 @@ async fn hook_twilio_voice_status(
     };
     if let Some(kind) = mapped_kind {
         let kageha = KagehaClient::new(&tenant.kageha_url, &tenant.kageha_token);
-        let _ = desk::post_voice_event(
+        let ev_res = desk::post_voice_event(
             &kageha,
             &call_id,
             &json!({
@@ -818,6 +854,52 @@ async fn hook_twilio_voice_status(
                 "twilio_status": raw_status,
             }),
         ).await;
+        if matches!(kind, "audio_dropped" | "terminated") && matches!(ev_res, Ok((200..=299, _, _))) {
+            voice_ws::close_active_stream(&tenant.id, &call_id);
+            enqueue_voice_owner_notice(&st, &tenant, &format!("voice-summary:{}:{call_id}", tenant.id),
+                &format!("Voice call update ({call_id}): call ended ({raw_status}). Check Owner Desk for transcript, agreement status, and any follow-up receipt."));
+        }
+        st.notify(tenant_id, "update");
+    }
+    xml_ok("<Response></Response>")
+}
+
+fn enqueue_voice_owner_notice(st: &AppState, tenant: &db::Tenant, dedupe_key: &str, body: &str) {
+    let now = db::now_ms();
+    let Ok(conn) = st.db.lock() else { return; };
+    let Ok(dest) = crate::proactive::resolve_proactive_destination(&conn, tenant, None, now) else { return; };
+    let _ = crate::proactive::enqueue_for_dest(&conn, &st.cfg, tenant, &dest, now, crate::proactive::ProactiveItem {
+        thread_id_override: None, category: crate::outbound_gate::MessageCategory::Event,
+        dedupe_key, body, source_due_at: now, result_ref: dedupe_key, notification_created_at: Some(now),
+    });
+}
+
+async fn hook_twilio_voice_owner_leg(
+    State(st): State<AppState>, Path(call_id): Path<String>, headers: HeaderMap, uri: Uri, Query(q): Query<HashMap<String, String>>, body: Bytes,
+) -> Response {
+    let (form, tenant_id) = match verified_twilio_form(&st, &headers, &uri, &q, &body) { Ok(v) => v, Err(r) => return r };
+    let tenant = match load_tenant_or_404(&st, tenant_id) { Ok(t) => t, Err(r) => return r };
+    let (attempt_id, phase) = (q.get("attempt").map(String::as_str).unwrap_or(""), q.get("phase").map(String::as_str).unwrap_or("number"));
+    let parent_sid = if phase == "dial" { form.get("CallSid").or_else(|| form.get("ParentCallSid")) } else { form.get("ParentCallSid") }.map(String::as_str).unwrap_or("");
+    let child_sid = form.get("DialCallSid").or_else(|| (phase != "dial").then(|| form.get("CallSid")).flatten()).map(String::as_str).unwrap_or("");
+    let raw_status = form.get("DialCallStatus").or_else(|| form.get("CallStatus")).map(|s| s.to_ascii_lowercase()).unwrap_or_default();
+    let (is_ans, is_fail) = (matches!(raw_status.as_str(), "answered" | "in-progress"), matches!(raw_status.as_str(), "busy" | "no-answer" | "failed" | "canceled"));
+    let attempt = match voice_ws::validate_bridge_callback(attempt_id, &tenant.id, &call_id, parent_sid, child_sid, is_ans || is_fail) {
+        Ok(a) => a, Err((code, msg)) => return err_json(code, msg),
+    };
+    if is_ans || is_fail {
+        let kageha = KagehaClient::new(&tenant.kageha_url, &tenant.kageha_token);
+        let ev_id = format!("owner-leg:{attempt_id}:{child_sid}:{raw_status}:{}", twilio_seq(&form));
+        if is_ans { voice_ws::clear_active_stream(&tenant.id, &call_id); }
+        let ev = if is_ans { json!({"event_id": ev_id, "kind": "owner_leg_answered", "child_call_sid": child_sid, "owner_phone": attempt.owner_phone}) }
+                 else { json!({"event_id": ev_id, "kind": "owner_leg_failed", "child_call_sid": child_sid, "reason": raw_status}) };
+        let _ = desk::post_voice_event(&kageha, &call_id, &ev).await;
+        let payload = serde_json::to_vec(&if is_ans { json!({"owner_leg_verified": true, "child_call_sid": child_sid}) } else { json!({"owner_leg_verified": false, "reason": raw_status}) }).unwrap_or_default();
+        let take_res = kageha.proxy_raw(reqwest::Method::POST, &format!("voice/calls/{call_id}/takeover"), None, payload, Some("application/json")).await;
+        if is_fail && matches!(take_res, Ok((200..=299, _, _, _))) {
+            enqueue_voice_owner_notice(&st, &tenant, &format!("voice-takeover-fallback:{}:{call_id}:{attempt_id}", tenant.id),
+                &format!("Live call takeover to {} did not connect ({raw_status}). Any pending decision was preserved; review next steps in Owner Desk.", attempt.owner_phone));
+        }
         st.notify(tenant_id, "update");
     }
     xml_ok("<Response></Response>")

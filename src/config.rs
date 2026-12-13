@@ -243,6 +243,35 @@ fn load_dotenv_file(path: &std::path::Path) {
     }
 }
 
+pub fn load_or_create_bootstrap_token(data_dir: &std::path::Path) -> (String, Option<PathBuf>) {
+    if let Some(env_tok) = non_empty_env("YORI_BOOTSTRAP_TOKEN") { return (env_tok, None); }
+    let path = data_dir.join("bootstrap.token");
+    if let Ok(m) = std::fs::symlink_metadata(&path) {
+        if !m.file_type().is_symlink() && m.is_file() {
+            if let Ok(s) = std::fs::read_to_string(&path) {
+                let t = s.trim();
+                if t.len() >= 20 {
+                    #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)); }
+                    return (t.to_string(), Some(path));
+                }
+            }
+        }
+    }
+    let gen = format!("yori-boot-{}", crate::auth::random_token(20));
+    if std::fs::create_dir_all(data_dir).is_ok() {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create(true).write(true).truncate(true);
+        #[cfg(unix)] { use std::os::unix::fs::OpenOptionsExt; opts.mode(0o600); }
+        if let Ok(mut f) = opts.open(&path) {
+            use std::io::Write;
+            let _ = f.write_all(format!("{gen}\n").as_bytes());
+            #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)); }
+            return (gen, Some(path));
+        }
+    }
+    (gen, None)
+}
+
 fn load_or_create_auth_secret(data_dir: &std::path::Path) -> String {
     let secret_path = data_dir.join("auth.secret");
     if let Ok(existing) = std::fs::read_to_string(&secret_path) {
@@ -418,5 +447,21 @@ mod tests {
         let second = load_or_create_auth_secret(dir.path());
         assert_eq!(first, second);
         assert!(first.starts_with("yori-"));
+    }
+
+    #[test]
+    fn persists_local_bootstrap_token_across_restarts_with_0600() {
+        let dir = tempfile::tempdir().unwrap();
+        let (first, p1) = load_or_create_bootstrap_token(dir.path());
+        let (second, p2) = load_or_create_bootstrap_token(dir.path());
+        assert_eq!(first, second);
+        assert!(first.starts_with("yori-boot-"));
+        let path = p1.expect("bootstrap.token path");
+        assert_eq!(Some(path.clone()), p2);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o077, 0);
+        }
     }
 }
