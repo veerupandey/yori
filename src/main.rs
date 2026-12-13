@@ -3882,7 +3882,7 @@ mod integration_tests {
         let unverified_res = client
             .post(format!("{public_url}/api/desk/voice/calls/vcall_live_1/takeover"))
             .header(reqwest::header::COOKIE, &cookie)
-            .json(&serde_json::json!({ "owner_phone": "+12369780550", "owner_leg_verified": true }))
+            .json(&serde_json::json!({ "owner_phone": "+15550100550", "owner_leg_verified": true }))
             .send()
             .await
             .unwrap();
@@ -3898,19 +3898,19 @@ mod integration_tests {
             .unwrap();
         assert_eq!(proxy_bypass.status(), 403);
 
-        // Register an active, unexpired verified phone link for +12369780550.
+        // Register an active, unexpired verified phone link for +15550100550.
         {
             let now = db::now_ms();
             db.lock().unwrap().execute(
                 "INSERT INTO verified_channel_links(id, tenant_id, owner_id, channel_id, provider_account, peer_id, display_label, status, verified_at, updated_at)
-                 VALUES ('lnk_voice_owner', 'default', 'owner', 'linq', '', '+12369780550', 'Owner Phone', 'active', ?1, ?1)",
+                 VALUES ('lnk_voice_owner', 'default', 'owner', 'linq', '', '+15550100550', 'Owner Phone', 'active', ?1, ?1)",
                 rusqlite::params![now],
             ).unwrap();
         }
         let take: serde_json::Value = client
             .post(format!("{public_url}/api/desk/voice/calls/vcall_live_1/takeover"))
             .header(reqwest::header::COOKIE, &cookie)
-            .json(&serde_json::json!({ "owner_phone": "+12369780550", "owner_leg_verified": true }))
+            .json(&serde_json::json!({ "owner_phone": "+15550100550", "owner_leg_verified": true }))
             .send()
             .await
             .unwrap()
@@ -3924,7 +3924,7 @@ mod integration_tests {
             .lock()
             .unwrap()
             .iter()
-            .any(|l| l.contains("UPDATE:") && l.contains("Dial") && l.contains("12369780550")));
+            .any(|l| l.contains("UPDATE:") && l.contains("Dial") && l.contains("15550100550")));
 
         // 6. Once carrier confirms owner join and silences Yori, delegated webhook emits silent TwiML (NO <Say>)
         {

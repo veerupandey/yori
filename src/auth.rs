@@ -753,7 +753,7 @@ mod tests {
             "default",
             "linq",
             "",
-            "+1 (236) 978-0550",
+            "+1 (555) 010-0550",
             "private",
             "owner",
             LINK_CHALLENGE_TTL_MS,
@@ -765,7 +765,7 @@ mod tests {
             &mut conn,
             "sec",
             "linq",
-            "+12054015445",
+            "+15550100100",
             "6c1b1405-chat-uuid",
             Some("+19995550000"),
             "private",
@@ -779,19 +779,19 @@ mod tests {
             &mut conn,
             "sec",
             "linq",
-            "+12054015445",
+            "+15550100100",
             "6c1b1405-chat-uuid",
-            Some("+12369780550"),
+            Some("+15550100550"),
             "private",
             &code,
             "linq:6c1b1405-chat-uuid",
         )
         .unwrap();
         assert_eq!(link.channel_id, "linq");
-        assert_eq!(link.provider_account, "+12054015445");
+        assert_eq!(link.provider_account, "+15550100100");
         assert_eq!(link.peer_id, "6c1b1405-chat-uuid");
-        assert_eq!(link.sender_id, "+12369780550");
-        assert_eq!(link.display_label, "linq:+12369780550");
+        assert_eq!(link.sender_id, "+15550100550");
+        assert_eq!(link.display_label, "linq:+15550100550");
     }
 
     #[test]
