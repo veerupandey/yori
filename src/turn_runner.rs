@@ -612,22 +612,38 @@ fn update_request_admission(
 ) {
     if let Ok(conn) = db.lock() {
         let now = db::now_ms();
-        let _ = conn.execute(
-            "UPDATE inbound_requests
-             SET admission_state=COALESCE(?1, admission_state), result_status=COALESCE(?2, result_status),
-                 error_detail=?3, lease_owner=NULL, lease_expires_at=0,
-                 next_check_at=COALESCE(?4, next_check_at), updated_at=?5
-             WHERE id=?6 AND lease_generation=?7",
-            params![
-                admission_state,
-                result_status,
-                error_detail,
-                next_delay_ms.map(|d| now + d),
-                now,
-                lease.request_id,
-                lease.lease_generation
-            ],
-        );
+        let changed = conn
+            .execute(
+                "UPDATE inbound_requests
+                 SET admission_state=COALESCE(?1, admission_state), result_status=COALESCE(?2, result_status),
+                     error_detail=?3, lease_owner=NULL, lease_expires_at=0,
+                     next_check_at=COALESCE(?4, next_check_at), updated_at=?5
+                 WHERE id=?6 AND lease_generation=?7",
+                params![
+                    admission_state,
+                    result_status,
+                    error_detail,
+                    next_delay_ms.map(|d| now + d),
+                    now,
+                    lease.request_id,
+                    lease.lease_generation
+                ],
+            )
+            .unwrap_or(0);
+        // Never leave a thread stuck in `working` after its only in-flight request is rejected.
+        if changed == 1 && admission_state == Some("rejected") {
+            let _ = conn.execute(
+                "UPDATE threads SET state='active', waiting_for=NULL, updated_at=?1
+                 WHERE id=(SELECT thread_id FROM inbound_requests WHERE id=?2)
+                   AND state='working'
+                   AND NOT EXISTS (
+                       SELECT 1 FROM inbound_requests
+                       WHERE thread_id=threads.id
+                         AND admission_state IN ('received','routing','submitting','accepted','waiting','uncertain')
+                   )",
+                params![now, lease.request_id],
+            );
+        }
     }
 }
 

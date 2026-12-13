@@ -1,102 +1,240 @@
 #!/usr/bin/env node
-// Repeatable live end-to-end test suite for Yori + real kageha-loop engine.
+// Repeatable live end-to-end & paired contract/recovery test suite for Yori + real kageha-loop.
 // Usage:
 //   KAGEHA_BIN=/path/to/kageha-loop KAGEHA_RESOURCE_DIR=/path/to/resources node tests/live_e2e.mjs
 // Runs inside an isolated temp directory (never touches ~/.yori or ~/.kageha).
 
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
 const YORI_BIN =
   process.env.YORI_BIN ||
-  (fs.existsSync(path.join(ROOT, "target/release/yori"))
-    ? path.join(ROOT, "target/release/yori")
-    : path.join(ROOT, "target/debug/yori"));
-const KAGEHA_BIN = process.env.KAGEHA_BIN || "";
-const RESOURCE_DIR = process.env.KAGEHA_RESOURCE_DIR || "";
-const PORT = Number(process.env.YORI_TEST_PORT || 4219);
-const BASE = `http://127.0.0.1:${PORT}`;
+  (fs.existsSync(path.join(ROOT, "target/debug/yori"))
+    ? path.join(ROOT, "target/debug/yori")
+    : path.join(ROOT, "target/release/yori"));
+const KAGEHA_BIN =
+  process.env.KAGEHA_BIN ||
+  [
+    path.join(ROOT, "../kageha_rust/target/release/kageha-loop"),
+    path.join(ROOT, "../kageha_rust/target/debug/kageha-loop"),
+    path.join(os.homedir(), ".yori/kageha/bin/kageha-loop"),
+  ].find((p) => fs.existsSync(p)) ||
+  "";
+const RESOURCE_DIR =
+  process.env.KAGEHA_RESOURCE_DIR ||
+  [
+    path.join(ROOT, "../kageha_rust/resources"),
+    path.join(os.homedir(), ".yori/kageha/share/kageha"),
+  ].find((p) => fs.existsSync(p)) ||
+  "";
 
 if (!fs.existsSync(YORI_BIN)) {
   console.error(`Yori binary not found at ${YORI_BIN}. Run \`cargo build\` first.`);
   process.exit(1);
 }
-
-const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "yori-live-e2e-"));
-const dataDir = path.join(tmp, "data");
-const kagehaHome = path.join(tmp, "kageha-home");
-const workspace = path.join(dataDir, "workspace");
-fs.mkdirSync(workspace, { recursive: true });
-fs.mkdirSync(kagehaHome, { recursive: true });
-
-const logPath = path.join(tmp, "yori.log");
-const logStream = fs.createWriteStream(logPath);
-
-const env = {
-  ...process.env,
-  YORI_BIND: `127.0.0.1:${PORT}`,
-  YORI_DATA_DIR: dataDir,
-  YORI_PUBLIC_URL: BASE,
-  YORI_TIMEZONE: "America/Toronto",
-  YORI_QUIET_START_HOUR: "22",
-  YORI_QUIET_END_HOUR: "8",
-  KAGEHA_WORKSPACE: workspace,
-  KAGEHA_HOME: kagehaHome,
-};
-if (KAGEHA_BIN) env.KAGEHA_BIN = KAGEHA_BIN;
-if (RESOURCE_DIR) env.KAGEHA_RESOURCE_DIR = RESOURCE_DIR;
-
-const proc = spawn(YORI_BIN, ["serve"], { env, stdio: ["ignore", "pipe", "pipe"] });
-proc.stdout.pipe(logStream);
-proc.stderr.pipe(logStream);
-
-let cookie = "";
-async function api(p, opts = {}) {
-  const headers = { ...(opts.headers || {}) };
-  if (!(opts.body instanceof FormData) && !headers["content-type"]) {
-    headers["content-type"] = "application/json";
-  }
-  if (cookie) headers.cookie = cookie;
-  const res = await fetch(`${BASE}${p}`, { ...opts, headers });
-  const setCookie = res.headers.get("set-cookie");
-  if (setCookie) cookie = setCookie.split(";")[0];
-  const text = await res.text();
-  let json = null;
-  try {
-    json = JSON.parse(text);
-  } catch {}
-  return { status: res.status, json, text, headers: res.headers };
+if (!KAGEHA_BIN || !fs.existsSync(KAGEHA_BIN)) {
+  console.error("kageha-loop binary not found. Set KAGEHA_BIN=/path/to/kageha-loop.");
+  process.exit(1);
 }
 
-async function waitHealthy() {
+const PORT_A = Number(process.env.YORI_TEST_PORT || 4219);
+const PORT_B = PORT_A + 1;
+
+function sleep(ms) {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+function sqlExec(dbPath, sql) {
+  return execFileSync("sqlite3", [dbPath, sql], { encoding: "utf8" }).trim();
+}
+
+function makeClient(base) {
+  let cookie = "";
+  return {
+    resetCookie() {
+      cookie = "";
+    },
+    async api(p, opts = {}) {
+      const headers = { ...(opts.headers || {}) };
+      if (!(opts.body instanceof FormData) && !headers["content-type"]) {
+        headers["content-type"] = "application/json";
+      }
+      if (cookie) headers.cookie = cookie;
+      const res = await fetch(`${base}${p}`, { ...opts, headers });
+      const setCookie = res.headers.get("set-cookie");
+      if (setCookie) cookie = setCookie.split(";")[0];
+      const text = await res.text();
+      let json = null;
+      try {
+        json = JSON.parse(text);
+      } catch {}
+      return { status: res.status, json, text, headers: res.headers };
+    },
+  };
+}
+
+async function waitHealthy(client, logPath, requireKageha = true) {
   for (let i = 0; i < 80; i++) {
     try {
-      const r = await api("/health");
-      if (r.status === 200 && r.json?.ok && r.json?.kageha_reachable) return r.json;
+      const r = await client.api("/health");
+      if (r.status === 200 && r.json?.ok && (!requireKageha || r.json?.kageha_reachable)) {
+        return r.json;
+      }
     } catch {}
-    await new Promise((r) => setTimeout(r, 250));
+    await sleep(250);
   }
-  throw new Error(`Yori/Kageha did not become healthy.\nLogs:\n${fs.readFileSync(logPath, "utf8")}`);
+  const logs = fs.existsSync(logPath) ? fs.readFileSync(logPath, "utf8") : "(no logs)";
+  throw new Error(`Yori/Kageha did not become healthy.\nLogs:\n${logs}`);
 }
 
+async function waitExit(proc, signal = "SIGTERM") {
+  if (!proc || proc.exitCode !== null) return;
+  const done = new Promise((resolve) => proc.once("exit", resolve));
+  proc.kill(signal);
+  await Promise.race([done, sleep(3000)]);
+  if (proc.exitCode === null) {
+    proc.kill("SIGKILL");
+    await Promise.race([done, sleep(1500)]);
+  }
+}
+
+async function spawnStandaloneKageha(baseDir) {
+  const workspace = path.join(baseDir, "workspace");
+  const stateDir = path.join(baseDir, "kageha-state");
+  fs.mkdirSync(workspace, { recursive: true });
+  fs.mkdirSync(stateDir, { recursive: true });
+  const vaultKey = path.join(baseDir, "vault.key");
+  fs.writeFileSync(vaultKey, crypto.randomBytes(32), { mode: 0o600 });
+  const readyFile = path.join(baseDir, "kageha-ready.txt");
+  const token = crypto.randomBytes(24).toString("hex");
+  const logPath = path.join(baseDir, "kageha.log");
+  const logStream = fs.createWriteStream(logPath);
+
+  const env = {
+    ...process.env,
+    KAGEHA_SERVER_TOKEN: token,
+    KAGEHA_LOCAL_READY_FILE: readyFile,
+    KAGEHA_CREDENTIAL_KEY_FILE: vaultKey,
+    KAGEHA_HOME: path.join(baseDir, "kageha-home"),
+  };
+  if (RESOURCE_DIR) {
+    env.KAGEHA_RESOURCE_DIR = RESOURCE_DIR;
+    env.KAGEHA_RESOURCE_ROOT = RESOURCE_DIR;
+  }
+  const proc = spawn(KAGEHA_BIN, ["serve", workspace, stateDir, "127.0.0.1:0"], {
+    env,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  proc.stdout.pipe(logStream);
+  proc.stderr.pipe(logStream);
+
+  for (let i = 0; i < 120; i++) {
+    if (fs.existsSync(readyFile)) {
+      const raw = fs.readFileSync(readyFile, "utf8").trim();
+      if (raw) {
+        const url = raw.startsWith("http") ? raw : `http://${raw}`;
+        return { proc, url, token, workspace, stateDir, logPath };
+      }
+    }
+    if (proc.exitCode !== null) {
+      throw new Error(`kageha-loop exited early (${proc.exitCode}).\n${fs.readFileSync(logPath, "utf8")}`);
+    }
+    await sleep(125);
+  }
+  await waitExit(proc, "SIGKILL");
+  throw new Error(`kageha-loop did not write ready file.\n${fs.readFileSync(logPath, "utf8")}`);
+}
+
+async function startMockGateway() {
+  const sent = [];
+  const server = http.createServer((req, res) => {
+    let raw = "";
+    req.on("data", (chunk) => (raw += chunk));
+    req.on("end", () => {
+      let body = null;
+      try {
+        body = JSON.parse(raw);
+      } catch {}
+      sent.push({ method: req.method, url: req.url, body });
+      res.writeHead(200, { "content-type": "application/json" });
+      if (req.url?.includes("/sendMessage")) {
+        res.end(JSON.stringify({ ok: true, result: { message_id: 9000 + sent.length } }));
+      } else {
+        res.end(JSON.stringify({ id: `linq-msg-${sent.length}`, chat_id: "chat-e2e-linq" }));
+      }
+    });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  return { server, url: `http://127.0.0.1:${port}`, sent };
+}
+
+function signLinq(secret, ts, bodyStr) {
+  return crypto.createHmac("sha256", secret).update(`${ts}.${bodyStr}`).digest("hex");
+}
+
+function signHandoffToken(secret, tenantId, sessionId, threadId, ttlMs = 300_000) {
+  const exp = Date.now() + ttlMs;
+  const payloadHex = Buffer.from(`${tenantId}|${sessionId}|${threadId}|${exp}`, "utf8").toString("hex");
+  const sig = crypto.createHmac("sha256", secret).update(`handoff:${payloadHex}`).digest("hex");
+  return `${payloadHex}.${sig}`;
+}
+
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "yori-live-e2e-"));
+const procs = [];
+let mockGw = null;
+
 try {
-  const health = await waitHealthy();
-  console.log("PASS | Boot & auto-spawn kageha-loop:", JSON.stringify(health));
+  // =========================================================================
+  // PHASE A: Single-owner zero-ceremony auto-spawn & core Desk/Kageha checks
+  // =========================================================================
+  const dirA = path.join(tmp, "phase-a");
+  const dataA = path.join(dirA, "data");
+  const wsA = path.join(dataA, "workspace");
+  fs.mkdirSync(wsA, { recursive: true });
+  fs.mkdirSync(path.join(dirA, "kageha-home"), { recursive: true });
+  const logA = path.join(dirA, "yori.log");
+  const baseA = `http://127.0.0.1:${PORT_A}`;
+  const envA = {
+    ...process.env,
+    YORI_BIND: `127.0.0.1:${PORT_A}`,
+    YORI_DATA_DIR: dataA,
+    YORI_PUBLIC_URL: baseA,
+    YORI_TIMEZONE: "America/Toronto",
+    YORI_QUIET_START_HOUR: "22",
+    YORI_QUIET_END_HOUR: "8",
+    KAGEHA_WORKSPACE: wsA,
+    KAGEHA_HOME: path.join(dirA, "kageha-home"),
+    KAGEHA_BIN,
+  };
+  if (RESOURCE_DIR) envA.KAGEHA_RESOURCE_DIR = RESOURCE_DIR;
 
-  const login = await api("/api/auth/local", { method: "POST", body: "{}" });
-  assert.equal(login.status, 200);
+  const procA = spawn(YORI_BIN, ["serve"], { env: envA, stdio: ["ignore", "pipe", "pipe"] });
+  procs.push(procA);
+  const logStreamA = fs.createWriteStream(logA);
+  procA.stdout.pipe(logStreamA);
+  procA.stderr.pipe(logStreamA);
 
-  // 1. Owner Profile secret rejection + valid save
-  const bad = await api("/api/desk/profile", {
+  const clientA = makeClient(baseA);
+  const healthA = await waitHealthy(clientA, logA);
+  console.log("PASS | [A1] Boot & auto-spawn kageha-loop:", JSON.stringify(healthA));
+
+  const loginA = await clientA.api("/api/auth/local", { method: "POST", body: "{}" });
+  assert.equal(loginA.status, 200);
+
+  // A2. Owner Profile secret rejection + valid save + optimistic revision conflict
+  const badProf = await clientA.api("/api/desk/profile", {
     method: "PUT",
     body: JSON.stringify({ notes: "password = SECRET-E2E-CANARY-7711" }),
   });
-  assert.ok(bad.status >= 400 && !bad.text.includes("SECRET-E2E-CANARY-7711"));
-  const good = await api("/api/desk/profile", {
+  assert.ok(badProf.status >= 400 && !badProf.text.includes("SECRET-E2E-CANARY-7711"));
+  const goodProf = await clientA.api("/api/desk/profile", {
     method: "PUT",
     body: JSON.stringify({
       name: "Alex",
@@ -105,62 +243,64 @@ try {
       notes: "Vegetarian; prefers window seats",
     }),
   });
-  assert.equal(good.status, 200);
-  console.log("PASS | Owner Profile secret guard + save");
+  assert.equal(goodProf.status, 200);
+  const loadedProf = await clientA.api("/api/desk/profile");
+  assert.equal(loadedProf.status, 200);
+  assert.equal(loadedProf.json?.profile?.name, "Alex");
+  assert.match(loadedProf.json?.profile?.notes || "", /window seats/i);
+  const staleProf = await clientA.api("/api/desk/profile", {
+    method: "PUT",
+    body: JSON.stringify({ name: "StaleWrite", expected_revision: 0 }),
+  });
+  assert.equal(staleProf.status, 409, `expected 409 on stale revision, got ${staleProf.status}: ${staleProf.text}`);
+  console.log("PASS | [A2] Owner Profile secret guard, save & 409 optimistic concurrency");
 
-  // 2. Integrations & Models proxy + provider-setup
-  const intg = await api("/api/desk/integrations");
+  // A3. Capabilities & strict proxy allowlists (sessions / allowance mutation / voice mutation blocked)
+  const intg = await clientA.api("/api/desk/integrations");
   assert.equal(intg.status, 200);
   assert.ok(intg.json?.providers?.gmail !== undefined);
   assert.ok(intg.json?.models !== undefined);
-  const setup = await api("/api/desk/kageha/provider-setup");
+  const setup = await clientA.api("/api/desk/kageha/provider-setup");
   assert.equal(setup.status, 200);
   assert.equal(setup.json?.ok, true);
   assert.ok(Array.isArray(setup.json?.models));
-  const forbidden = await api("/api/desk/kageha/sessions");
-  assert.equal(forbidden.status, 403);
-  const meta = await api("/api/desk/kageha/meta");
+  assert.equal((await clientA.api("/api/desk/kageha/sessions")).status, 403);
+  assert.equal((await clientA.api("/api/desk/kageha/allowance", { method: "POST", body: "{}" })).status, 403);
+  assert.equal((await clientA.api("/api/desk/kageha/voice/calls", { method: "POST", body: "{}" })).status, 403);
+  const meta = await clientA.api("/api/desk/kageha/meta");
   assert.equal(meta.status, 200);
   assert.equal(meta.json?.capabilities?.request_lookup, true);
   assert.equal(meta.json?.capabilities?.replay_protection, true);
   assert.equal(meta.json?.capabilities?.saved_turns, true);
   assert.equal(meta.json?.capabilities?.schedule_time_unit, "seconds");
-  console.log("PASS | Kageha integrations, provider-setup, capabilities & allowlist");
+  console.log("PASS | [A3] Kageha capabilities & strict Desk proxy guardrails");
 
-  // 3. Real multipart File upload -> download -> delete
+  // A4. Multipart file upload -> download -> delete
   const form = new FormData();
   form.append("file", new Blob(["hello from yori e2e"], { type: "text/plain" }), "note.txt");
-  const up = await api("/api/desk/files", { method: "POST", body: form });
+  const up = await clientA.api("/api/desk/files", { method: "POST", body: form });
   assert.equal(up.status, 200);
-  const token = up.json.files[0].token;
-  const dl = await api(`/api/desk/files/${token}`);
+  const ftok = up.json.files[0].token;
+  const dl = await clientA.api(`/api/desk/files/${ftok}`);
   assert.equal(dl.status, 200);
   assert.equal(dl.text, "hello from yori e2e");
-  const del = await api(`/api/desk/files/${token}`, { method: "DELETE" });
-  assert.equal(del.status, 200);
-  console.log("PASS | Files upload / download / delete");
+  assert.equal((await clientA.api(`/api/desk/files/${ftok}`, { method: "DELETE" })).status, 200);
+  console.log("PASS | [A4] Files upload / download / delete");
 
-  // 4. Deterministic controls & Desk client_send_id idempotency (natural reminders flow to Kageha)
-  const ctrl1 = await api("/api/desk/send", {
+  // A5. Deterministic controls, Desk client_send_id dedupe, ICS, PWA & usage endpoint
+  const ctrl1 = await clientA.api("/api/desk/send", {
     method: "POST",
     body: JSON.stringify({ text: "status", client_send_id: "e2e-status-1" }),
   });
   assert.equal(ctrl1.status, 200);
   assert.match(ctrl1.json.reply, /All clear|Active topics/i);
-  const ctrl1Dup = await api("/api/desk/send", {
+  const ctrl1Dup = await clientA.api("/api/desk/send", {
     method: "POST",
     body: JSON.stringify({ text: "status", client_send_id: "e2e-status-1" }),
   });
   assert.equal(ctrl1Dup.status, 200);
   assert.equal(ctrl1Dup.json.reply, ctrl1.json.reply);
-  const remList = await api("/api/desk/send", {
-    method: "POST",
-    body: JSON.stringify({ text: "reminders" }),
-  });
-  assert.equal(remList.status, 200);
-  console.log("PASS | Deterministic controls & Desk client_send_id deduplication");
 
-  // 5. ICS timezone + EXDATE + CANCELLED
   const ics = [
     "BEGIN:VCALENDAR",
     "BEGIN:VEVENT",
@@ -176,35 +316,386 @@ try {
     "END:VEVENT",
     "END:VCALENDAR",
   ].join("\r\n");
-  const icsRes = await api("/api/desk/events/ics", { method: "POST", body: JSON.stringify({ ics }) });
-  assert.equal(icsRes.json.imported, 1);
-  console.log("PASS | ICS timezone & EXDATE handling");
+  assert.equal((await clientA.api("/api/desk/events/ics", { method: "POST", body: JSON.stringify({ ics }) })).json.imported, 1);
 
-  // 6. Embedded Owner Desk PWA served cleanly
-  const desk = await api("/desk/");
+  const desk = await clientA.api("/desk/");
   assert.equal(desk.status, 200);
   assert.match(desk.text, /Yori — (Owner|Personal) Desk/);
-  console.log("PASS | Embedded Owner Desk PWA");
+  const usage = await clientA.api("/api/desk/usage?days=7");
+  assert.equal(usage.status, 200);
+  console.log("PASS | [A5] Controls, dedupe, ICS TZ/EXDATE, embedded PWA & usage report");
 
-  // 7. Live LLM turn using injected Owner Profile (only if Kageha has a ready model)
-  if ((intg.json.models?.ready?.length || 0) > 0) {
-    const turn = await api("/api/desk/send", {
+  // A6. Optional live LLM recall (opt-in via YORI_E2E_LIVE_LLM=1 so CI/local runs stay deterministic & zero-token)
+  if (process.env.YORI_E2E_LIVE_LLM === "1" && (intg.json.models?.ready?.length || 0) > 0) {
+    const turn = await clientA.api("/api/desk/send", {
       method: "POST",
       body: JSON.stringify({
-        text: "Give me 2 ultra-short bullets for my flight seat and lunch preference based on my owner profile.",
+        text: "Do not ask questions. Reply in 2 short bullets stating my saved flight seat and lunch preference from my owner profile.",
       }),
     });
     assert.equal(turn.status, 200);
     assert.match(turn.json.reply, /window/i);
     assert.match(turn.json.reply, /vegetarian/i);
-    console.log("PASS | Live LLM Owner Profile recall:", turn.json.reply.replace(/\n/g, " | "));
+    console.log("PASS | [A6] Live LLM Owner Profile recall:", turn.json.reply.replace(/\n/g, " | "));
   } else {
-    console.log("SKIP | Live LLM turn (no ready model configured on Kageha host)");
+    console.log("SKIP | [A6] Live LLM turn (set YORI_E2E_LIVE_LLM=1 to include live model recall)");
   }
 
-  console.log("\nALL LIVE E2E CHECKS PASSED!");
+  await waitExit(procA, "SIGTERM");
+
+  // =========================================================================
+  // PHASE B: Paired Kageha contract, two-channel verification & SIGKILL crash recovery
+  // =========================================================================
+  const dirB = path.join(tmp, "phase-b");
+  const dataB = path.join(dirB, "data");
+  fs.mkdirSync(dataB, { recursive: true });
+  const dbPathB = path.join(dataB, "yori.sqlite");
+  const logB = path.join(dirB, "yori.log");
+  const baseB = `http://127.0.0.1:${PORT_B}`;
+
+  mockGw = await startMockGateway();
+  const kag = await spawnStandaloneKageha(path.join(dirB, "kageha"));
+  procs.push(kag.proc);
+
+  const kagApi = async (p, opts = {}) => {
+    const headers = {
+      authorization: `Bearer ${kag.token}`,
+      "content-type": "application/json",
+      ...(opts.headers || {}),
+    };
+    const res = await fetch(`${kag.url}${p}`, { ...opts, headers });
+    const text = await res.text();
+    let json = null;
+    try {
+      json = JSON.parse(text);
+    } catch {}
+    return { status: res.status, json, text };
+  };
+
+  const linqSecret = "e2e-linq-webhook-secret";
+  const tgSecret = "e2e-tg-webhook-secret";
+  const envB = {
+    ...process.env,
+    YORI_BIND: `127.0.0.1:${PORT_B}`,
+    YORI_DATA_DIR: dataB,
+    YORI_PUBLIC_URL: baseB,
+    YORI_TIMEZONE: "America/Toronto",
+    YORI_QUIET_START_HOUR: "22",
+    YORI_QUIET_END_HOUR: "8",
+    KAGEHA_URL: kag.url,
+    KAGEHA_TOKEN: kag.token,
+    LINQ_API_TOKEN: "e2e-linq-token",
+    LINQ_API_BASE: mockGw.url,
+    LINQ_FROM_NUMBER: "+12055550100",
+    LINQ_ALLOWED_SENDERS: "+15550001111",
+    LINQ_WEBHOOK_SECRET: linqSecret,
+    TELEGRAM_BOT_TOKEN: "123456:e2e-bot-token",
+    TELEGRAM_API_BASE: mockGw.url,
+    TELEGRAM_WEBHOOK_SECRET: tgSecret,
+  };
+
+  const spawnYoriB = () => {
+    const p = spawn(YORI_BIN, ["serve"], { env: envB, stdio: ["ignore", "pipe", "pipe"] });
+    procs.push(p);
+    const ls = fs.createWriteStream(logB, { flags: "a" });
+    p.stdout.pipe(ls);
+    p.stderr.pipe(ls);
+    return p;
+  };
+
+  let procB = spawnYoriB();
+  const clientB = makeClient(baseB);
+  await waitHealthy(clientB, logB);
+  assert.equal((await clientB.api("/api/auth/local", { method: "POST", body: "{}" })).status, 200);
+  console.log("PASS | [B1] Paired standalone kageha-loop + Yori boot");
+
+  // B2. Real Kageha rejected admission receipt + 409 payload_conflict + SIGKILL recovery (0 fake replies!)
+  const sessRej = await kagApi("/api/sessions", { method: "POST", body: JSON.stringify({ persona_id: "main" }) });
+  assert.equal(sessRej.status, 200);
+  const rejSid = sessRej.json.session_id || sessRej.json.id;
+  assert.ok(rejSid, `expected session_id from Kageha, got ${sessRej.text}`);
+  const rejReqId = "e2e-rej-req-1";
+  const chatRej = await kagApi("/api/chat/stream", {
+    method: "POST",
+    body: JSON.stringify({
+      session_id: rejSid,
+      client_request_id: rejReqId,
+      model: "nonexistent/e2e-rejected-model",
+      message: "Force deterministic Kageha admission rejection",
+      event_stream: "session",
+    }),
+  });
+  assert.ok(chatRej.status >= 400, `expected rejection for invalid model, got ${chatRej.status}: ${chatRej.text}`);
+  const realReceipt = await kagApi(`/api/sessions/${rejSid}/requests/${rejReqId}`);
+  assert.equal(realReceipt.status, 200, `expected persisted rejected receipt, got ${realReceipt.status}: ${realReceipt.text}`);
+  assert.equal(realReceipt.json?.receipt?.state, "rejected");
+
+  // Seed an `uncertain` inbound_request pointing at that real Kageha rejected receipt
+  const nowMs = Date.now();
+  sqlExec(
+    dbPathB,
+    `INSERT INTO threads(id, tenant_id, channel_id, peer_id, kageha_session_id, title, state, last_event_seq, updated_at)
+     VALUES ('thr_rej', 'default', 'desk', 'owner', '${rejSid}', 'Rejected Turn', 'working', 0, ${nowMs});
+     INSERT INTO inbound_requests(id, tenant_id, channel_id, provider_account, peer_id, client_request_id, thread_id, kageha_session_id, raw_text, admission_state, next_check_at, received_at, created_at, updated_at)
+     VALUES ('req_e2e_rej', 'default', 'desk', '', 'owner', '${rejReqId}', 'thr_rej', '${rejSid}', 'test', 'uncertain', 0, ${nowMs}, ${nowMs}, ${nowMs});`
+  );
+
+  // B3. Verify TWO real external channels (Channel 1 = Linq iMessage, Channel 2 = Telegram)
+  const chLinq = await clientB.api("/api/desk/links/challenge", {
+    method: "POST",
+    body: JSON.stringify({ channel_id: "linq", peer_id: "+15550001111" }),
+  });
+  assert.equal(chLinq.status, 200);
+  const linqCode = chLinq.json.code;
+  const linqHookBody = JSON.stringify({
+    event_type: "message.received",
+    event_id: "evt-linq-verify-1",
+    data: {
+      chat_id: "chat-uuid-linq-1",
+      sender_handle: { handle: "+15550001111" },
+      to: "+12055550100",
+      parts: [{ type: "text", value: `verify ${linqCode}` }],
+    },
+  });
+  const tsNow = String(Math.floor(Date.now() / 1000));
+  const linqVerifyRes = await fetch(`${baseB}/hooks/linq`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      "x-webhook-timestamp": tsNow,
+      "x-webhook-signature": signLinq(linqSecret, tsNow, linqHookBody),
+    },
+    body: linqHookBody,
+  });
+  assert.equal(linqVerifyRes.status, 200);
+
+  const chTg = await clientB.api("/api/desk/links/challenge", {
+    method: "POST",
+    body: JSON.stringify({ channel_id: "telegram", peer_id: "990011" }),
+  });
+  assert.equal(chTg.status, 200);
+  const tgCode = chTg.json.code;
+  const tgVerifyRes = await fetch(`${baseB}/hooks/telegram`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      "x-telegram-bot-api-secret-token": tgSecret,
+    },
+    body: JSON.stringify({
+      update_id: 7001,
+      message: {
+        message_id: 101,
+        chat: { id: 990011, type: "private" },
+        from: { id: 990011 },
+        text: `verify ${tgCode}`,
+      },
+    }),
+  });
+  assert.equal(tgVerifyRes.status, 200);
+
+  // Wait briefly for verified links to activate
+  let ovLinks = [];
+  for (let i = 0; i < 20; i++) {
+    const ov = await clientB.api("/api/desk/overview");
+    ovLinks = (ov.json?.links || []).filter((l) => l.status === "active");
+    if (ovLinks.length >= 2) break;
+    await sleep(150);
+  }
+  assert.ok(ovLinks.some((l) => l.channel_id === "linq"), "Linq verified link missing");
+  assert.ok(ovLinks.some((l) => l.channel_id === "telegram"), "Telegram verified link missing");
+  console.log("PASS | [B2] Two verified external channels linked (Linq iMessage + Telegram)");
+
+  // B4. Real Kageha Voice Contract (spending_ceiling_cents, fail-closed takeover & proxy guard)
+  const vc = await clientB.api("/api/desk/voice/calls", {
+    method: "POST",
+    body: JSON.stringify({
+      destination: "+15551230000",
+      counterparty: "Harbor Hotel",
+      purpose: "Confirm late checkout under $30",
+      spending_ceiling_cents: 3000,
+      currency: "USD",
+      dial: false,
+    }),
+  });
+  assert.equal(vc.status, 200, `voice call creation failed: ${vc.text}`);
+  const callId = vc.json?.call?.id;
+  assert.ok(callId, `expected voice call id: ${vc.text}`);
+  assert.equal(vc.json?.call?.spending_ceiling_cents, 3000, "Kageha must store spending_ceiling_cents=3000");
+
+  // Unverified phone + forged owner_leg_verified must be rejected with 403!
+  const badTakeover = await clientB.api(`/api/desk/voice/calls/${callId}/takeover`, {
+    method: "POST",
+    body: JSON.stringify({ owner_phone: "+19998887777", owner_leg_verified: true }),
+  });
+  assert.equal(badTakeover.status, 403, `expected 403 for unverified takeover phone, got ${badTakeover.status}`);
+  console.log("PASS | [B3] Real Kageha voice ceiling=3000 & fail-closed takeover verification");
+
+  // B5. Browser handoff honesty against real Kageha + burn persistence across SIGKILL!
+  const authSecret = fs.readFileSync(path.join(dataB, "auth.secret"), "utf8").trim();
+  const handoffTok = signHandoffToken(authSecret, "default", rejSid, "thr_rej");
+  const hPage = await fetch(`${baseB}/handoff/${handoffTok}`);
+  assert.equal(hPage.status, 200);
+  assert.match(await hPage.text(), /<canvas id="view"/);
+  // Real Kageha has no active browser lease on rejSid -> /done must return 502 and NOT burn token!
+  const hDoneFail = await fetch(`${baseB}/handoff/${handoffTok}/done`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: "{}",
+  });
+  assert.equal(hDoneFail.status, 502, `expected 502 when Kageha has no browser lease, got ${hDoneFail.status}`);
+  assert.equal((await fetch(`${baseB}/handoff/${handoffTok}`)).status, 200, "failed lease return must not burn token");
+
+  // Mark a separate handoff token completed in DB to verify burn persists across SIGKILL
+  const burnedTok = signHandoffToken(authSecret, "default", rejSid, "thr_rej");
+  const burnedHash = crypto.createHash("sha256").update(burnedTok).digest("hex");
+  sqlExec(
+    dbPathB,
+    `INSERT INTO burned_handoffs(token_hash, tenant_id, state, burned_at) VALUES ('${burnedHash}', 'default', 'completed', ${nowMs});`
+  );
+
+  // B6. Seed Application (2 simultaneous waiting approvals) + Product Video + Orphaned `sending` Outbox, then SIGKILL Yori!
+  const sessApp = (await kagApi("/api/sessions", { method: "POST", body: JSON.stringify({ persona_id: "main" }) })).json;
+  const sessVid = (await kagApi("/api/sessions", { method: "POST", body: JSON.stringify({ persona_id: "main" }) })).json;
+  const appSid = sessApp.session_id || sessApp.id;
+  const vidSid = sessVid.session_id || sessVid.id;
+
+  sqlExec(
+    dbPathB,
+    `INSERT INTO threads(id, tenant_id, channel_id, peer_id, kageha_session_id, title, state, waiting_for, last_turn_id, last_event_seq, updated_at)
+     VALUES
+       ('thr_app', 'default', 'linq', 'chat-uuid-linq-1', '${appSid}', 'Job Application — Senior Engineer', 'paused', NULL, 'turn_app_1', 12, ${nowMs}),
+       ('thr_vid', 'default', 'linq', 'chat-uuid-linq-1', '${vidSid}', 'Product Video — Matcha Launch', 'working', NULL, 'turn_vid_1', 4, ${nowMs});
+     INSERT INTO outbox(id, tenant_id, channel_id, peer_id, thread_id, category, dedupe_key, body, media_json, status, delivery_state, attempts, next_attempt_at, created_at)
+     VALUES ('out_orphan_1', 'default', 'linq', 'chat-uuid-linq-1', 'thr_app', 'reply', 'orphan-e2e-1', 'Application submitted — confirming', '[]', 'sending', 'sending', 1, ${nowMs}, ${nowMs});`
+  );
+
+  const gwCountBeforeCrash = mockGw.sent.length;
+
+  // HARD CRASH Yori with SIGKILL while Kageha remains alive!
+  await waitExit(procB, "SIGKILL");
+  procB = spawnYoriB();
+  clientB.resetCookie();
+  await waitHealthy(clientB, logB);
+  assert.equal((await clientB.api("/api/auth/local", { method: "POST", body: "{}" })).status, 200);
+
+  // Give startup recovery loop a moment to reconcile `req_e2e_rej` against real Kageha
+  let rejState = "";
+  for (let i = 0; i < 30; i++) {
+    rejState = sqlExec(dbPathB, "SELECT admission_state || '|' || COALESCE(result_status,'') FROM inbound_requests WHERE id='req_e2e_rej';");
+    if (rejState === "rejected|rejected") break;
+    await sleep(200);
+  }
+  assert.equal(rejState, "rejected|rejected", `expected real Kageha rejected receipt reconciliation, got '${rejState}'`);
+  assert.equal(
+    sqlExec(dbPathB, "SELECT state FROM threads WHERE id='thr_rej';"),
+    "active",
+    "rejected receipt must clear thread state from working back to active"
+  );
+  assert.equal(
+    sqlExec(dbPathB, "SELECT COUNT(*) FROM outbox WHERE thread_id='thr_rej';"),
+    "0",
+    "rejected receipt must produce 0 outbox messages"
+  );
+  console.log("PASS | [B4] SIGKILL recovery reconciled real Kageha rejected receipt, cleared thread state & emitted 0 fake replies");
+
+  // Verify orphaned `sending` outbox row was reconciled to `unconfirmed` and NEVER resent!
+  const orphanState = sqlExec(dbPathB, "SELECT status || '|' || delivery_state FROM outbox WHERE id='out_orphan_1';");
+  assert.equal(orphanState, "unconfirmed|unconfirmed", `expected unconfirmed orphan reconciliation, got '${orphanState}'`);
+  const resentOrphans = mockGw.sent.slice(gwCountBeforeCrash).filter((r) => JSON.stringify(r.body).includes("Application submitted"));
+  assert.equal(resentOrphans.length, 0, "orphaned sending outbox row must NEVER be resent automatically");
+  console.log("PASS | [B5] Crash-between-send-and-receipt reconciled to unconfirmed without duplicate send");
+
+  // Verify burned handoff token survived SIGKILL restart (410 Gone)
+  assert.equal((await fetch(`${baseB}/handoff/${burnedTok}`)).status, 410);
+  console.log("PASS | [B6] Burned browser handoff token persists across SIGKILL restart (410 Gone)");
+
+  // Cross-channel next-morning check from Channel 2 (Telegram): `status` must account for BOTH Application & Video tasks!
+  const tgStatusRes = await fetch(`${baseB}/hooks/telegram`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      "x-telegram-bot-api-secret-token": tgSecret,
+    },
+    body: JSON.stringify({
+      update_id: 7002,
+      message: {
+        message_id: 102,
+        chat: { id: 990011, type: "private" },
+        from: { id: 990011 },
+        text: "status",
+      },
+    }),
+  });
+  assert.equal(tgStatusRes.status, 200);
+  let statusReply = "";
+  for (let i = 0; i < 30; i++) {
+    const out = sqlExec(
+      dbPathB,
+      "SELECT body FROM outbox WHERE channel_id='telegram' AND peer_id='990011' AND body NOT LIKE '%verified%' ORDER BY created_at DESC LIMIT 1;"
+    );
+    if (out) {
+      statusReply = out;
+      break;
+    }
+    await sleep(150);
+  }
+  assert.match(statusReply, /Job Application/i, `Telegram status missed Application task: ${statusReply}`);
+  assert.match(statusReply, /Product Video/i, `Telegram status missed Product Video task: ${statusReply}`);
+  console.log("PASS | [B7] Cross-channel Telegram status after SIGKILL accounts for both Application & Video tasks");
+
+  // Two simultaneous approvals: stale duplicate decision ID wakes NEITHER; exact decision stays isolated
+  const nowB8 = Date.now();
+  sqlExec(
+    dbPathB,
+    `UPDATE threads SET state='waiting', waiting_for='approval:appr_job_1' WHERE id='thr_app';
+     INSERT INTO inbound_requests(id, tenant_id, channel_id, provider_account, peer_id, client_request_id, thread_id, kageha_session_id, turn_id, raw_text, admission_state, waiting_for, waiting_id, lease_generation, last_event_seq, next_check_at, received_at, created_at, updated_at)
+     VALUES
+       ('req_app_1', 'default', 'linq', '+12055550100', 'chat-uuid-linq-1', 'cr-app-1', 'thr_app', '${appSid}', 'turn_app_1', 'submit job application', 'waiting', 'approval:appr_job_1', 'appr_job_1', 2, 10, ${nowB8 + 3600000}, ${nowB8}, ${nowB8}, ${nowB8}),
+       ('req_app_2', 'default', 'linq', '+12055550100', 'chat-uuid-linq-1', 'cr-app-2', 'thr_app', '${appSid}', 'turn_app_2', 'send cover letter email', 'waiting', 'approval:appr_job_2', 'appr_job_2', 5, 12, ${nowB8 + 3600000}, ${nowB8}, ${nowB8}, ${nowB8});
+     INSERT INTO pending_decisions(id, tenant_id, request_id, thread_id, kageha_session_id, turn_id, kind, decision_id, detail, status, created_at, updated_at)
+     VALUES
+       ('pd_1', 'default', 'req_app_1', 'thr_app', '${appSid}', 'turn_app_1', 'approval', 'appr_job_1', 'Submit application once', 'pending', ${nowB8}, ${nowB8}),
+       ('pd_2', 'default', 'req_app_2', 'thr_app', '${appSid}', 'turn_app_2', 'approval', 'appr_job_2', 'Send follow-up email', 'pending', ${nowB8}, ${nowB8});`
+  );
+  const staleDec = await clientB.api("/api/desk/approve", {
+    method: "POST",
+    body: JSON.stringify({ approval_id: "appr_stale", decision: "approve", session_id: appSid, thread_id: "thr_app" }),
+  });
+  // Kageha rejects unknown approval_id (502/404), and BOTH waiting requests must remain untouched!
+  assert.ok(staleDec.status >= 400);
+  assert.equal(
+    sqlExec(dbPathB, "SELECT admission_state || '|' || lease_generation FROM inbound_requests WHERE id='req_app_1';"),
+    "waiting|2"
+  );
+  assert.equal(
+    sqlExec(dbPathB, "SELECT admission_state || '|' || lease_generation FROM inbound_requests WHERE id='req_app_2';"),
+    "waiting|5"
+  );
+  console.log("PASS | [B8] Two simultaneous waiting approvals resist stale/wrong decision IDs");
+
+  // Revoking Channel 1 (Linq) holds queued sends for Channel 1 immediately
+  const linqLink = ovLinks.find((l) => l.channel_id === "linq");
+  sqlExec(
+    dbPathB,
+    `INSERT INTO outbox(id, tenant_id, channel_id, peer_id, thread_id, category, body, media_json, status, delivery_state, destination_link_id, attempts, next_attempt_at, created_at)
+     VALUES ('out_linq_hold', 'default', 'linq', 'chat-uuid-linq-1', 'thr_app', 'reminder', 'Follow up tomorrow', '[]', 'queued', 'queued', '${linqLink.id}', 0, ${nowMs + 600000}, ${nowMs});`
+  );
+  const revRes = await clientB.api(`/api/desk/links/${linqLink.id}/revoke`, { method: "POST", body: "{}" });
+  assert.equal(revRes.status, 200);
+  assert.equal(
+    sqlExec(dbPathB, "SELECT delivery_state FROM outbox WHERE id='out_linq_hold';"),
+    "held",
+    "revoking verified channel must hold its queued sends immediately"
+  );
+  console.log("PASS | [B9] Revoking verified Linq link immediately holds queued outbound sends");
+
+  console.log("\nALL PAIRED YORI x KAGEHA LIVE E2E & CRASH-RECOVERY CHECKS PASSED!");
 } finally {
-  proc.kill("SIGTERM");
-  await new Promise((r) => setTimeout(r, 400));
+  for (const p of procs) {
+    await waitExit(p, "SIGTERM");
+  }
+  if (mockGw) {
+    mockGw.server.close();
+  }
   fs.rmSync(tmp, { recursive: true, force: true });
 }
