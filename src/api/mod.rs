@@ -78,9 +78,6 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/desk/questions", post(desk::answer_question))
         .route("/api/desk/threads/{id}/control", post(desk::thread_control))
         .route("/api/desk/profile", get(desk::get_profile).put(desk::put_profile).delete(desk::delete_profile))
-        .route("/api/desk/reminders", get(desk::list_reminders).post(desk::create_reminder))
-        .route("/api/desk/reminders/{id}", delete(desk::cancel_reminder))
-        .route("/api/desk/events/ics", post(desk::import_ics))
         .route("/api/desk/schedules", get(desk::list_schedules).post(desk::create_schedule))
         .route("/api/desk/schedules/{id}", delete(desk::delete_schedule))
         .route("/api/desk/channels", get(desk::channels_status))
@@ -326,7 +323,8 @@ async fn auth_local_login(
 
 async fn auth_magic_exchange(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
     let token = body["token"].as_str().unwrap_or("");
-    let Some(tenant_id) = auth::verify_magic_token(&st.cfg.auth_secret, token, db::now_ms()) else {
+    let now = db::now_ms();
+    let Some(tenant_id) = auth::verify_magic_token(&st.cfg.auth_secret, token, now) else {
         return err_json(StatusCode::UNAUTHORIZED, "Invalid or expired sign-in link");
     };
     let Ok(conn) = st.db.lock() else {
@@ -334,6 +332,11 @@ async fn auth_magic_exchange(State(st): State<AppState>, headers: HeaderMap, Jso
     };
     if !is_tenant_active(&conn, &tenant_id) {
         return err_json(StatusCode::FORBIDDEN, "Tenant is suspended or inactive");
+    }
+    match db::burn_kv_once(&conn, &tenant_id, "magic_burn", token, now + auth::MAGIC_LINK_TTL_MS, now) {
+        Ok(true) => {}
+        Ok(false) => return err_json(StatusCode::UNAUTHORIZED, "Sign-in link already used"),
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
     drop(conn);
     issue_session_response(&st, &headers, &tenant_id, false)
@@ -495,11 +498,6 @@ async fn hook_telegram(
         let orig_msg_id = msg.external_msg_id.clone();
         if let Some(uid) = payload["update_id"].as_i64() {
             msg.external_msg_id = Some(format!("upd:{uid}"));
-        }
-        if !msg.media.is_empty() {
-            if let Some(tok) = tg_cfg.bot_token.as_deref() {
-                telegram::resolve_media_urls(&st.http, tok, &mut msg.media).await;
-            }
         }
         let account = tg_cfg.bot_token.as_deref().and_then(|t| t.split(':').next()).unwrap_or("bot");
         if let Err(code) = persist_webhook_inbound_with_msg_id(&st, msg, account, orig_msg_id) {
@@ -1235,6 +1233,17 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(magic_res.status(), StatusCode::FORBIDDEN);
+
+        // Active magic link succeeds once and rejects replay (single-use via kv_state)
+        let ok_magic = auth::sign_magic_token(&secret, "default", db::now_ms());
+        assert_eq!(
+            client.post(format!("http://{addr}/api/auth/magic")).json(&json!({ "token": ok_magic })).send().await.unwrap().status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            client.post(format!("http://{addr}/api/auth/magic")).json(&json!({ "token": ok_magic })).send().await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
 
         // serve_signed_media rejects suspended tenant
         let sig = auth::sign_media_token(&secret, "tok_susp");

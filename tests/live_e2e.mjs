@@ -126,6 +126,11 @@ async function spawnStandaloneKageha(baseDir) {
     KAGEHA_CREDENTIAL_KEY_FILE: vaultKey,
     KAGEHA_HOME: path.join(baseDir, "kageha-home"),
   };
+  for (const k of Object.keys(env)) {
+    if (/^(OPENAI|ANTHROPIC|GOOGLE|GEMINI|OPENROUTER|POE|XAI|DEEPSEEK|MISTRAL|GROQ|COHERE|TOGETHER|FIREWORKS|PERPLEXITY)_/i.test(k)) {
+      delete env[k];
+    }
+  }
   if (RESOURCE_DIR) {
     env.KAGEHA_RESOURCE_DIR = RESOURCE_DIR;
     env.KAGEHA_RESOURCE_ROOT = RESOURCE_DIR;
@@ -294,7 +299,7 @@ try {
   assert.equal((await clientA.api(`/api/desk/files/${ftok}`, { method: "DELETE" })).status, 200);
   console.log("PASS | [A4] Files upload / download / delete");
 
-  // A5. Deterministic controls, Desk client_send_id dedupe, ICS, PWA & usage endpoint
+  // A5. Deterministic controls, Desk client_send_id dedupe, PWA & usage endpoint
   const ctrl1 = await clientA.api("/api/desk/send", {
     method: "POST",
     body: JSON.stringify({ text: "status", client_send_id: "e2e-status-1" }),
@@ -308,29 +313,12 @@ try {
   assert.equal(ctrl1Dup.status, 200);
   assert.equal(ctrl1Dup.json.reply, ctrl1.json.reply);
 
-  const ics = [
-    "BEGIN:VCALENDAR",
-    "BEGIN:VEVENT",
-    "UID:e2e-1",
-    "SUMMARY:Design Review",
-    "DTSTART;TZID=America/Vancouver:20261215T090000",
-    "END:VEVENT",
-    "BEGIN:VEVENT",
-    "UID:e2e-skip",
-    "SUMMARY:Skipped",
-    "DTSTART;TZID=America/Toronto:20261215T150000",
-    "EXDATE;TZID=America/Toronto:20261215T150000",
-    "END:VEVENT",
-    "END:VCALENDAR",
-  ].join("\r\n");
-  assert.equal((await clientA.api("/api/desk/events/ics", { method: "POST", body: JSON.stringify({ ics }) })).json.imported, 1);
-
   const desk = await clientA.api("/desk/");
   assert.equal(desk.status, 200);
   assert.match(desk.text, /Yori — (Owner|Personal) Desk/);
   const usage = await clientA.api("/api/desk/usage?days=7");
   assert.equal(usage.status, 200);
-  console.log("PASS | [A5] Controls, dedupe, ICS TZ/EXDATE, embedded PWA & usage report");
+  console.log("PASS | [A5] Controls, dedupe, embedded PWA & usage report");
 
   // A6. Optional live LLM recall (opt-in via YORI_E2E_LIVE_LLM=1 so CI/local runs stay deterministic & zero-token)
   if (process.env.YORI_E2E_LIVE_LLM === "1" && (intg.json.models?.ready?.length || 0) > 0) {
@@ -557,7 +545,7 @@ try {
   const burnedHash = crypto.createHash("sha256").update(burnedTok).digest("hex");
   sqlExec(
     dbPathB,
-    `INSERT INTO burned_handoffs(token_hash, tenant_id, state, burned_at) VALUES ('${burnedHash}', 'default', 'completed', ${nowMs});`
+    `INSERT INTO kv_state(tenant_id, ns, k, val_text, val_int, expires_at, updated_at) VALUES ('default', 'handoff_burn', '${burnedHash}', 'completed', 0, 0, ${nowMs});`
   );
 
   // B6. Seed Application (2 simultaneous waiting approvals) + Product Video + Orphaned `sending` Outbox, then SIGKILL Yori!
@@ -723,6 +711,12 @@ try {
     if (!voiceMedia) await sleep(100);
   }
   assert.ok(/e2e_voice_fid_1/.test(voiceMedia) && /audio\/ogg/.test(voiceMedia), `expected durable voice media_json, got: ${voiceMedia}`);
+  // Let upd:7003 settle before B11 attaches the mock provider so its background turn cannot race with B11 allowance metering.
+  for (let i = 0; i < 40; i++) {
+    const st = sqlExec(dbPathB, "SELECT admission_state FROM inbound_requests WHERE channel_id='telegram' AND provider_event_id='upd:7003' LIMIT 1;");
+    if (st && !["received", "routing", "submitting", "accepted"].includes(st)) break;
+    await sleep(100);
+  }
   console.log("PASS | [B10] Monitoring telemetry (run_now), Standing Rule activate/revoke & Telegram voice-note intake");
 
   // B11. Real M4 Managed Allowance: Mock Provider Turn -> Metering -> Depletion Notice -> Explicit Owner Consent

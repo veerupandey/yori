@@ -9,27 +9,16 @@ import { MarkdownText } from "../components/MarkdownText";
 import { YoriMark } from "../components/YoriMark";
 
 interface Props {
-  overview: Overview | null;
-  profile: OwnerProfile;
-  responsibilities: any[];
-  activeModel: string | null;
-  readyModelCount: number | null;
-  draft: string;
-  setDraft: (v: string) => void;
-  attachedFiles: FileItem[];
-  onRemoveAttachment: (token: string) => void;
-  onUploadAndAttach: (file: File) => Promise<void>;
-  uploading: boolean;
-  sending: boolean;
-  onSend: (e?: React.FormEvent) => Promise<void>;
+  overview: Overview | null; profile: OwnerProfile; responsibilities: any[];
+  activeModel: string | null; readyModelCount: number | null;
+  draft: string; setDraft: (v: string) => void; attachedFiles: FileItem[];
+  onRemoveAttachment: (token: string) => void; onUploadAndAttach: (file: File) => Promise<void>;
+  uploading: boolean; sending: boolean; onSend: (e?: React.FormEvent) => Promise<void>;
   onDecideApproval: (approvalId: string, decision: "approve" | "deny", sessionId: string, threadId: string) => Promise<void>;
   onAnswerQuestion: (questionId: string, sessionId: string, threadId: string, answer: string, skip?: boolean) => Promise<void>;
   onControlThread: (threadId: string, action: "pause" | "resume" | "stop") => Promise<void>;
-  onOpenModels: () => void;
-  onOpenUsage: () => void;
-  onGoConnections: () => void;
-  checklistDismissed: boolean;
-  onDismissChecklist: () => void;
+  onOpenModels: () => void; onOpenUsage: () => void; onGoConnections: () => void;
+  checklistDismissed: boolean; onDismissChecklist: () => void;
 }
 
 const STARTERS = [
@@ -46,14 +35,21 @@ function greetingForNow(name?: string): string {
 }
 
 function dayBucket(ts: number): string {
-  const d = new Date(toMs(ts));
-  const now = new Date();
-  const yest = new Date();
+  const [d, now, yest] = [new Date(toMs(ts)), new Date(), new Date()];
   yest.setDate(now.getDate() - 1);
   if (d.toDateString() === now.toDateString()) return "Today";
   if (d.toDateString() === yest.toDateString()) return "Yesterday";
   return d.toLocaleDateString([], { weekday: "short", month: "short", day: "numeric" });
 }
+
+const InspectorSection = ({ label, title, right, card = true, empty, children }: {
+  label: string; title: string; right: React.ReactNode; card?: boolean; empty?: string; children: React.ReactNode;
+}) => (
+  <section className="inspector-section" aria-label={label}>
+    <div className="inspector-title"><span>{title}</span>{right}</div>
+    {card ? <div className="inspector-card">{empty ? <div className="muted" style={{ fontSize: 12.5 }}>{empty}</div> : children}</div> : children}
+  </section>
+);
 
 export function DeskView({
   overview, profile, responsibilities, activeModel, readyModelCount, draft, setDraft, attachedFiles,
@@ -87,30 +83,25 @@ export function DeskView({
   const inspectorContent = (
     <div className="stack" style={{ gap: 16 }}>
       {pendingDecisions.length > 0 && (
-        <section className="inspector-section" aria-label="Needs your input">
-          <div className="inspector-title"><span>Needs Your Input</span><span className="pill warn tabular">{pendingDecisions.length}</span></div>
+        <InspectorSection label="Needs your input" title="Needs Your Input" card={false} right={<span className="pill warn tabular">{pendingDecisions.length}</span>}>
           {pendingDecisions.map((d: any) => {
             const exp = d.expires_at ? new Date(toMs(d.expires_at)).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }) : null;
-            const terms = [
-              d.action && `Action: ${d.action}`,
-              d.account && `Account: ${d.account}`,
-              d.recipient && `Recipient: ${d.recipient}`,
-              d.amount_cents ? `Amount: $${(d.amount_cents / 100).toFixed(2)} ${d.currency || ""}`.trim() : null,
-            ].filter(Boolean);
+            const terms = [d.action && `Action: ${d.action}`, d.account && `Account: ${d.account}`, d.recipient && `Recipient: ${d.recipient}`, d.amount_cents ? `Amount: $${(d.amount_cents / 100).toFixed(2)} ${d.currency || ""}`.trim() : null].filter(Boolean);
             return (
               <div className="inspector-card attention" key={d.id}>
                 <div className="between" style={{ marginBottom: 6 }}>
                   <strong style={{ fontSize: 13 }}>{d.kind === "approval" ? "Approval Requested" : d.kind === "browser_handoff" ? "Verification Handoff" : "Quick Question"}</strong>
                   {exp && <span className="pill warn">Until {exp}</span>}
                 </div>
-                {terms.length > 0 && (
-                  <div className="subtle" style={{ marginBottom: 6, fontSize: 12 }}>{terms.join(" · ")}</div>
-                )}
+                {terms.length > 0 && <div className="subtle" style={{ marginBottom: 6, fontSize: 12 }}>{terms.join(" · ")}</div>}
                 <p style={{ margin: "0 0 10px", fontSize: 13, color: "var(--ink-secondary)" }}>{d.detail || "Review details before continuing."}</p>
                 {d.kind === "approval" && (
                   <div className="row">
-                    <button type="button" className="btn primary sm" onClick={() => onDecideApproval(d.decision_id, "approve", d.kageha_session_id, d.thread_id)}><Check size={14} /> Approve</button>
-                    <button type="button" className="btn danger sm" onClick={() => onDecideApproval(d.decision_id, "deny", d.kageha_session_id, d.thread_id)}>Deny</button>
+                    {(["approve", "deny"] as const).map((dec) => (
+                      <button key={dec} type="button" className={`btn ${dec === "approve" ? "primary" : "danger"} sm`} onClick={() => onDecideApproval(d.decision_id, dec, d.kageha_session_id, d.thread_id)}>
+                        {dec === "approve" ? <><Check size={14} /> Approve</> : "Deny"}
+                      </button>
+                    ))}
                   </div>
                 )}
                 {d.kind === "browser_handoff" && overview && (
@@ -128,77 +119,56 @@ export function DeskView({
               </div>
             );
           })}
-        </section>
+        </InspectorSection>
       )}
 
-      <section className="inspector-section" aria-label="Active work and follow-ups">
-        <div className="inspector-title"><span>Active Work</span><span className="tabular">{threads.length + responsibilities.length}</span></div>
-        <div className="inspector-card">
-          {!threads.length && !responsibilities.length ? (
-            <div className="muted" style={{ fontSize: 12.5 }}>Quiet right now. Start a conversation to give Yori a task.</div>
-          ) : (
-            <div className="stack" style={{ gap: 0 }}>
-              {threads.map((t) => (
-                <div className="list-item" key={t.id}>
-                  <div className="between" style={{ marginBottom: 4 }}>
-                    <strong style={{ fontSize: 13 }}>{t.title || "Active Thread"}</strong>
-                    <span className={`pill ${t.state === "working" ? "accent" : t.state === "waiting" ? "warn" : ""}`}>{t.state}</span>
-                  </div>
-                  <div className="between">
-                    <span className="subtle tabular">{channelLabel(t.channel_id)}{t.last_context_tokens ? ` · ${formatTokens(t.last_context_tokens)} ctx` : ""}</span>
-                    <div className="row" style={{ gap: 4 }}>
-                      <button type="button" className="btn ghost icon-only" title={t.state === "paused" ? "Resume thread" : "Pause thread"} onClick={() => onControlThread(t.id, t.state === "paused" ? "resume" : "pause")}>
-                        {t.state === "paused" ? <Play size={13} /> : <Pause size={13} />}
-                      </button>
-                      <button type="button" className="btn ghost icon-only" title="Stop thread" onClick={() => onControlThread(t.id, "stop")}><Square size={12} /></button>
-                    </div>
-                  </div>
+      <InspectorSection label="Active work and follow-ups" title="Active Work" right={<span className="tabular">{threads.length + responsibilities.length}</span>} empty={!threads.length && !responsibilities.length ? "Quiet right now. Start a conversation to give Yori a task." : undefined}>
+        <div className="stack" style={{ gap: 0 }}>
+          {threads.map((t) => (
+            <div className="list-item" key={t.id}>
+              <div className="between" style={{ marginBottom: 4 }}>
+                <strong style={{ fontSize: 13 }}>{t.title || "Active Thread"}</strong>
+                <span className={`pill ${t.state === "working" ? "accent" : t.state === "waiting" ? "warn" : ""}`}>{t.state}</span>
+              </div>
+              <div className="between">
+                <span className="subtle tabular">{channelLabel(t.channel_id)}{t.last_context_tokens ? ` · ${formatTokens(t.last_context_tokens)} ctx` : ""}</span>
+                <div className="row" style={{ gap: 4 }}>
+                  <button type="button" className="btn ghost icon-only" title={t.state === "paused" ? "Resume thread" : "Pause thread"} onClick={() => onControlThread(t.id, t.state === "paused" ? "resume" : "pause")}>{t.state === "paused" ? <Play size={13} /> : <Pause size={13} />}</button>
+                  <button type="button" className="btn ghost icon-only" title="Stop thread" onClick={() => onControlThread(t.id, "stop")}><Square size={12} /></button>
                 </div>
-              ))}
-              {responsibilities.map((r: any) => (
-                <div className="list-item" key={r.id}>
-                  <div className="between"><strong style={{ fontSize: 13 }}>{r.title}</strong><span className="pill accent">{r.state}</span></div>
-                  <div className="subtle" style={{ marginTop: 3 }}>
-                    <Clock size={11} style={{ verticalAlign: "-1px", marginRight: 4 }} />
-                    {r.wakeup_at ? `Next check ${new Date(r.wakeup_at * 1000).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })}` : "Watching for events"}
-                  </div>
-                </div>
-              ))}
+              </div>
             </div>
-          )}
+          ))}
+          {responsibilities.map((r: any) => (
+            <div className="list-item" key={r.id}>
+              <div className="between"><strong style={{ fontSize: 13 }}>{r.title}</strong><span className="pill accent">{r.state}</span></div>
+              <div className="subtle" style={{ marginTop: 3 }}><Clock size={11} style={{ verticalAlign: "-1px", marginRight: 4 }} />{r.wakeup_at ? `Next check ${new Date(r.wakeup_at * 1000).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })}` : "Watching for events"}</div>
+            </div>
+          ))}
         </div>
-      </section>
+      </InspectorSection>
 
-      <section className="inspector-section" aria-label="Channel delivery receipts">
-        <div className="inspector-title"><span>Recent Deliveries</span><span className="tabular">{Math.min(deliveries.length, 6)}</span></div>
-        <div className="inspector-card">
-          {!deliveries.length ? (
-            <div className="muted" style={{ fontSize: 12.5 }}>Confirmed channel receipts appear here separately from task progress.</div>
-          ) : (
-            <div className="stack" style={{ gap: 0 }}>
-              {deliveries.slice(0, 6).map((d) => {
-                const st = friendlyDeliveryStatus(d.delivery_state);
-                const isOpen = expandedReceipt === d.id;
-                return (
-                  <div className="list-item" key={d.id} style={{ cursor: d.provider_receipt ? "pointer" : "default" }} onClick={() => d.provider_receipt && setExpandedReceipt(isOpen ? null : d.id)}>
-                    <div className="between"><span style={{ fontSize: 13, fontWeight: 600 }}>{channelLabel(d.channel_id)}</span><span className={`pill ${st.tone}`}>{st.label}</span></div>
-                    <div className="subtle tabular" style={{ marginTop: 2 }}>{formatRelativeTime(d.created_at)}{d.suppression_reason ? ` · ${d.suppression_reason}` : ""}</div>
-                    {isOpen && d.provider_receipt && <div className="subtle mono" style={{ marginTop: 4, fontSize: 11, wordBreak: "break-all" }}>Receipt: {d.provider_receipt}</div>}
-                  </div>
-                );
-              })}
-            </div>
-          )}
+      <InspectorSection label="Channel delivery receipts" title="Recent Deliveries" right={<span className="tabular">{Math.min(deliveries.length, 6)}</span>} empty={!deliveries.length ? "Confirmed channel receipts appear here separately from task progress." : undefined}>
+        <div className="stack" style={{ gap: 0 }}>
+          {deliveries.slice(0, 6).map((d) => {
+            const [st, isOpen] = [friendlyDeliveryStatus(d.delivery_state), expandedReceipt === d.id];
+            return (
+              <div className="list-item" key={d.id} style={{ cursor: d.provider_receipt ? "pointer" : "default" }} onClick={() => d.provider_receipt && setExpandedReceipt(isOpen ? null : d.id)}>
+                <div className="between"><span style={{ fontSize: 13, fontWeight: 600 }}>{channelLabel(d.channel_id)}</span><span className={`pill ${st.tone}`}>{st.label}</span></div>
+                <div className="subtle tabular" style={{ marginTop: 2 }}>{formatRelativeTime(d.created_at)}{d.suppression_reason ? ` · ${d.suppression_reason}` : ""}</div>
+                {isOpen && d.provider_receipt && <div className="subtle mono" style={{ marginTop: 4, fontSize: 11, wordBreak: "break-all" }}>Receipt: {d.provider_receipt}</div>}
+              </div>
+            );
+          })}
         </div>
-      </section>
+      </InspectorSection>
 
       {overview && overview.usage_today?.task_count > 0 && (
-        <section className="inspector-section" aria-label="24h usage">
-          <div className="inspector-title"><span>Usage (24h)</span><button type="button" className="btn ghost sm" onClick={onOpenUsage}>Details</button></div>
+        <InspectorSection label="24h usage" title="Usage (24h)" card={false} right={<button type="button" className="btn ghost sm" onClick={onOpenUsage}>Details</button>}>
           <div className="inspector-card subtle tabular" style={{ fontSize: 12.5 }}>
             {overview.usage_today.task_count} tasks · {formatTokens(overview.usage_today.total_input_tokens)} in · {overview.usage_today.cache_hit_rate_pct != null ? `${overview.usage_today.cache_hit_rate_pct.toFixed(0)}% cached` : "cache n/a"} · {formatUsd(overview.usage_today.total_cost_usd)}{overview.usage_today.total_cost_usd != null && overview.usage_today.unpriced_task_count > 0 ? ` (+${overview.usage_today.unpriced_task_count} unpriced)` : ""}
           </div>
-        </section>
+        </InspectorSection>
       )}
     </div>
   );
@@ -231,33 +201,29 @@ export function DeskView({
                   <button type="button" className="btn ghost sm" onClick={onDismissChecklist}>Dismiss</button>
                 </div>
                 <div className="stack" style={{ gap: 8 }}>
-                  <div className="between">
-                    <span className="row" style={{ fontSize: 13 }}><CheckCircle2 size={15} style={{ color: modelOk ? "var(--success)" : "var(--ink-tertiary)" }} /> Connect an AI model</span>
-                    {modelOk ? <span className="pill ok">Done</span> : <button type="button" className="btn primary sm" onClick={onOpenModels}>Set Up Model</button>}
-                  </div>
-                  <div className="between">
-                    <span className="row" style={{ fontSize: 13 }}><CheckCircle2 size={15} style={{ color: messages.length ? "var(--success)" : "var(--ink-tertiary)" }} /> Send your first message below</span>
-                    <span className={`pill ${messages.length ? "ok" : ""}`}>{messages.length ? "Done" : readyModelCount === 0 ? "Next" : "Ready"}</span>
-                  </div>
-                  <div className="between">
-                    <span className="row" style={{ fontSize: 13 }}><CheckCircle2 size={15} style={{ color: activeLinks.length ? "var(--success)" : "var(--ink-tertiary)" }} /> Verify a private messaging channel</span>
-                    <button type="button" className="btn sm" onClick={onGoConnections}>{activeLinks.length ? "Manage" : "Link Channel"}</button>
-                  </div>
+                  {[
+                    { ok: modelOk, text: "Connect an AI model", right: modelOk ? <span className="pill ok">Done</span> : <button type="button" className="btn primary sm" onClick={onOpenModels}>Set Up Model</button> },
+                    { ok: messages.length > 0, text: "Send your first message below", right: <span className={`pill ${messages.length ? "ok" : ""}`}>{messages.length ? "Done" : readyModelCount === 0 ? "Next" : "Ready"}</span> },
+                    { ok: activeLinks.length > 0, text: "Verify a private messaging channel", right: <button type="button" className="btn sm" onClick={onGoConnections}>{activeLinks.length ? "Manage" : "Link Channel"}</button> },
+                  ].map((step) => (
+                    <div className="between" key={step.text}>
+                      <span className="row" style={{ fontSize: 13 }}><CheckCircle2 size={15} style={{ color: step.ok ? "var(--success)" : "var(--ink-tertiary)" }} /> {step.text}</span>
+                      {step.right}
+                    </div>
+                  ))}
                 </div>
               </div>
             )}
 
             {!messages.length ? (
-              <div className="empty-studio">
-                <YoriMark size={44} />
-                <div>
-                  <h2 style={{ margin: "0 0 6px", fontFamily: "var(--font-editorial)", fontSize: 22, fontWeight: 500 }}>What can I take off your plate?</h2>
-                  <p className="muted" style={{ margin: 0 }}>Ask Yori to research, coordinate, draft messages, create files, or keep an eye on schedules.</p>
-                </div>
-                <div className="starter-grid">
-                  {STARTERS.map((s) => <button key={s} type="button" className="starter-chip" onClick={() => { setDraft(s); textareaRef.current?.focus(); }}>{s}</button>)}
-                </div>
+            <div className="empty-studio">
+              <YoriMark size={44} />
+              <div>
+                <h2 style={{ margin: "0 0 6px", fontFamily: "var(--font-editorial)", fontSize: 22, fontWeight: 500 }}>What can I take off your plate?</h2>
+                <p className="muted" style={{ margin: 0 }}>Ask Yori to research, coordinate, draft messages, create files, or keep an eye on schedules.</p>
               </div>
+              <div className="starter-grid">{STARTERS.map((s) => <button key={s} type="button" className="starter-chip" onClick={() => { setDraft(s); textareaRef.current?.focus(); }}>{s}</button>)}</div>
+            </div>
             ) : messages.map((m, idx) => {
               const bucket = dayBucket(m.created_at);
               const showDate = bucket !== (idx > 0 ? dayBucket(messages[idx - 1].created_at) : null);
@@ -310,19 +276,10 @@ export function DeskView({
           >
             {attachedFiles.length > 0 && (
               <div className="composer-chips">
-                {attachedFiles.map((f) => (
-                  <span className="attach-chip" key={f.token}>
-                    <Paperclip size={12} /><span>{f.filename}</span>
-                    <button type="button" aria-label={`Remove ${f.filename}`} onClick={() => onRemoveAttachment(f.token)}><X size={12} /></button>
-                  </span>
-                ))}
+                {attachedFiles.map((f) => <span className="attach-chip" key={f.token}><Paperclip size={12} /><span>{f.filename}</span><button type="button" aria-label={`Remove ${f.filename}`} onClick={() => onRemoveAttachment(f.token)}><X size={12} /></button></span>)}
               </div>
             )}
-            <textarea
-              ref={textareaRef} className="composer-textarea" rows={1} aria-label="Message Yori"
-              value={draft} onChange={(e) => setDraft(e.target.value)} placeholder="Message Yori…"
-              onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); void onSend(); } }}
-            />
+            <textarea ref={textareaRef} className="composer-textarea" rows={1} aria-label="Message Yori" value={draft} onChange={(e) => setDraft(e.target.value)} placeholder="Message Yori…" onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); void onSend(); } }} />
             <div className="composer-bar">
               <div className="row" style={{ gap: 10 }}>
                 <label className="btn ghost sm" style={{ cursor: uploading ? "wait" : "pointer" }}>
@@ -331,9 +288,7 @@ export function DeskView({
                 </label>
                 <span className="composer-hint">Shift + Enter for newline</span>
               </div>
-              <button type="submit" className="btn primary sm" style={{ borderRadius: "var(--radius-pill)", padding: "7px 14px" }} disabled={sending || (!draft.trim() && !attachedFiles.length)}>
-                {sending ? "Sending…" : "Send"} <ArrowUp size={14} />
-              </button>
+              <button type="submit" className="btn primary sm" style={{ borderRadius: "var(--radius-pill)", padding: "7px 14px" }} disabled={sending || (!draft.trim() && !attachedFiles.length)}>{sending ? "Sending…" : "Send"} <ArrowUp size={14} /></button>
             </div>
           </form>
         </div>

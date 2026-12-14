@@ -7,27 +7,14 @@ import { NavSpace, ThemeMode } from "../api";
 import { YoriMark } from "./YoriMark";
 
 interface Props {
-  space: NavSpace;
-  onSelectSpace: (space: NavSpace) => void;
-  mode: "local" | "hub";
-  liveConnected: boolean;
-  syncing: boolean;
-  onSync: () => void;
-  theme: ThemeMode;
-  onThemeChange: (mode: ThemeMode) => void;
-  onOpenPalette: () => void;
-  onOpenModels: () => void;
-  onOpenDiagnostics: () => void;
-  activeModel: string | null;
-  readyModelCount: number | null;
-  pendingCount: number;
-  scheduleCount: number;
-  fileCount: number;
-  staleScreen: boolean;
-  kagehaReachable: boolean;
-  vaultLocked: boolean;
-  onUnlockVault: () => void;
-  children: React.ReactNode;
+  space: NavSpace; onSelectSpace: (space: NavSpace) => void; mode: "local" | "hub";
+  liveConnected: boolean; syncing: boolean; onSync: () => void;
+  theme: ThemeMode; onThemeChange: (mode: ThemeMode) => void;
+  onOpenPalette: () => void; onOpenModels: () => void; onOpenDiagnostics: () => void;
+  activeModel: string | null; readyModelCount: number | null;
+  pendingCount: number; scheduleCount: number; fileCount: number;
+  staleScreen: boolean; kagehaReachable: boolean; vaultLocked: boolean;
+  onUnlockVault: () => void; children: React.ReactNode;
 }
 
 const THEMES = [
@@ -63,10 +50,7 @@ export function AppShell({
         <div className="rail-brand">
           <div className="rail-brand-left">
             <YoriMark size={30} />
-            <div>
-              <div className="rail-wordmark">Yori</div>
-              <div className="rail-mode">{mode === "hub" ? "Hosted Desk" : "Personal Desk"}</div>
-            </div>
+            <div><div className="rail-wordmark">Yori</div><div className="rail-mode">{mode === "hub" ? "Hosted Desk" : "Personal Desk"}</div></div>
           </div>
           <span className={`live-pill ${liveConnected ? "" : "offline"}`} title={liveConnected ? "Connected to live updates" : "Reconnecting…"}>
             <span className="live-dot" />{liveConnected ? "Live" : "Sync"}
@@ -94,9 +78,7 @@ export function AppShell({
           </button>
           <div className="rail-footer-row">
             <div className="theme-toggle" role="group" aria-label="Color theme">
-              {THEMES.map((t) => (
-                <button key={t.id} type="button" aria-label={t.label} title={t.label} className={theme === t.id ? "active" : ""} onClick={() => onThemeChange(t.id)}>{t.icon}</button>
-              ))}
+              {THEMES.map((t) => <button key={t.id} type="button" aria-label={t.label} title={t.label} className={theme === t.id ? "active" : ""} onClick={() => onThemeChange(t.id)}>{t.icon}</button>)}
             </div>
             <button type="button" className="btn ghost sm" onClick={onSync} disabled={syncing} aria-label="Sync state">
               <RefreshCw size={13} className={syncing ? "spin" : ""} /> Sync
@@ -109,10 +91,7 @@ export function AppShell({
         <header className="mobile-header">
           <div className="row" style={{ gap: 9 }}>
             <YoriMark size={26} />
-            <div>
-              <div style={{ fontWeight: 700, fontSize: 15, lineHeight: 1.1 }}>Yori</div>
-              <div className="subtle" style={{ fontSize: 11 }}>{navItems.find((n) => n.id === space)?.label}</div>
-            </div>
+            <div><div style={{ fontWeight: 700, fontSize: 15, lineHeight: 1.1 }}>Yori</div><div className="subtle" style={{ fontSize: 11 }}>{navItems.find((n) => n.id === space)?.label}</div></div>
           </div>
           <div className="row" style={{ gap: 6 }}>
             <span className={`live-pill ${liveConnected ? "" : "offline"}`}><span className="live-dot" />{liveConnected ? "Live" : "Offline"}</span>

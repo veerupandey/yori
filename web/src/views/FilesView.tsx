@@ -2,10 +2,10 @@ import { useMemo, useState } from "react";
 import { Download, FileText, Film, Image, Paperclip, Search, Trash2, Upload } from "lucide-react";
 import { FileItem } from "../api";
 import { Lightbox } from "../components/Drawer";
+import { Card, TabBar } from "../components/UiKit";
 
 interface Props {
-  files: FileItem[];
-  uploading: boolean;
+  files: FileItem[]; uploading: boolean;
   onUpload: (file: File) => Promise<FileItem | null>;
   onDelete: (token: string) => Promise<void>;
   onAttachToDesk: (file: FileItem) => void;
@@ -23,8 +23,7 @@ export function FilesView({ files, uploading, onUpload, onDelete, onAttachToDesk
 
   const { mediaFiles, docFiles } = useMemo(() => {
     const q = query.trim().toLowerCase();
-    const media: FileItem[] = [];
-    const docs: FileItem[] = [];
+    const media: FileItem[] = [], docs: FileItem[] = [];
     for (const f of files) {
       const m = isMedia(f);
       if ((filter === "media" && !m) || (filter === "docs" && m)) continue;
@@ -37,8 +36,7 @@ export function FilesView({ files, uploading, onUpload, onDelete, onAttachToDesk
   return (
     <div
       className="view-scroll"
-      onDragOver={(e) => { e.preventDefault(); setDragOver(true); }}
-      onDragLeave={() => setDragOver(false)}
+      onDragOver={(e) => { e.preventDefault(); setDragOver(true); }} onDragLeave={() => setDragOver(false)}
       onDrop={(e) => { e.preventDefault(); setDragOver(false); const f = e.dataTransfer.files?.[0]; if (f) void onUpload(f); }}
     >
       <div className="view-container">
@@ -54,11 +52,14 @@ export function FilesView({ files, uploading, onUpload, onDelete, onAttachToDesk
         </div>
 
         <div className="between" style={{ marginBottom: 16 }}>
-          <div className="segmented" style={{ marginBottom: 0 }}>
-            <button type="button" className={filter === "all" ? "active" : ""} onClick={() => setFilter("all")}>All ({files.length})</button>
-            <button type="button" className={filter === "media" ? "active" : ""} onClick={() => setFilter("media")}><Image size={14} /> Media</button>
-            <button type="button" className={filter === "docs" ? "active" : ""} onClick={() => setFilter("docs")}><FileText size={14} /> Documents</button>
-          </div>
+          <TabBar
+            label="Filter files" active={filter} onChange={setFilter}
+            items={[
+              { id: "all", label: `All (${files.length})` },
+              { id: "media", label: "Media", icon: <Image size={14} /> },
+              { id: "docs", label: "Documents", icon: <FileText size={14} /> },
+            ]}
+          />
           <div style={{ position: "relative", width: "min(280px, 100%)" }}>
             <Search size={14} style={{ position: "absolute", left: 10, top: "50%", transform: "translateY(-50%)", color: "var(--ink-tertiary)" }} />
             <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Filter files…" style={{ paddingLeft: 32 }} />
@@ -80,18 +81,14 @@ export function FilesView({ files, uploading, onUpload, onDelete, onAttachToDesk
             {mediaFiles.length > 0 && (
               <div className="files-grid">
                 {mediaFiles.map((f) => {
-                  const src = fileSrc(f);
-                  const isVid = /^video\//i.test(String(f.mime_type || ""));
+                  const src = fileSrc(f), isVid = /^video\//i.test(String(f.mime_type || ""));
                   return (
                     <div className="file-card" key={f.token}>
                       <div className="file-preview" onClick={() => setPreview({ src, name: f.filename, isVid })}>
                         {isVid ? <div className="stack" style={{ alignItems: "center", gap: 6, color: "var(--ink-secondary)" }}><Film size={28} /><span className="subtle">Play video</span></div> : <img src={src} alt={f.filename} loading="lazy" />}
                       </div>
                       <div className="file-card-body">
-                        <div>
-                          <div className="file-name" title={f.filename}>{f.filename}</div>
-                          <div className="subtle tabular">{formatSize(f.size_bytes)}</div>
-                        </div>
+                        <div><div className="file-name" title={f.filename}>{f.filename}</div><div className="subtle tabular">{formatSize(f.size_bytes)}</div></div>
                         <div className="between" style={{ gap: 4 }}>
                           <button type="button" className="btn sm" onClick={() => onAttachToDesk(f)} title="Attach to Desk composer"><Paperclip size={12} /> Desk</button>
                           <div className="row" style={{ gap: 4 }}>
@@ -107,8 +104,7 @@ export function FilesView({ files, uploading, onUpload, onDelete, onAttachToDesk
             )}
 
             {docFiles.length > 0 && (
-              <div className="card">
-                <div className="card-header"><h2 className="card-title"><FileText size={16} style={{ color: "var(--accent)" }} /> Documents</h2></div>
+              <Card title="Documents" icon={<FileText size={16} />}>
                 {docFiles.map((f) => {
                   const src = fileSrc(f);
                   return (
@@ -125,7 +121,7 @@ export function FilesView({ files, uploading, onUpload, onDelete, onAttachToDesk
                     </div>
                   );
                 })}
-              </div>
+              </Card>
             )}
           </>
         )}

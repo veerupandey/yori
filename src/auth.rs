@@ -11,7 +11,7 @@ type HmacSha1 = Hmac<Sha1>;
 
 pub const SESSION_COOKIE_NAME: &str = "yori_session";
 const SESSION_TTL_MS: i64 = 14 * 24 * 60 * 60 * 1000; // 14-day sliding cookie
-const MAGIC_LINK_TTL_MS: i64 = 15 * 60 * 1000; // 15 minutes
+pub const MAGIC_LINK_TTL_MS: i64 = 15 * 60 * 1000; // 15 minutes
 
 #[derive(Debug, Clone)]
 pub struct SessionAuth {
@@ -657,17 +657,33 @@ pub fn parse_cookie<'a>(cookie_header: &'a str, name: &str) -> Option<&'a str> {
     })
 }
 
-pub fn verify_linq_signature(secret: &str, timestamp: &str, body: &[u8], signature_hex: &str) -> bool {
-    let prefix = (!timestamp.is_empty()).then(|| format!("{timestamp}."));
-    let parts: &[&[u8]] = match prefix.as_deref() {
-        Some(p) => &[p.as_bytes(), body],
-        None => &[body],
+pub const LINQ_WEBHOOK_SKEW_SECS: i64 = 300;
+
+pub fn verify_linq_signature_at(
+    secret: &str,
+    timestamp: &str,
+    body: &[u8],
+    signature_hex: &str,
+    now_secs: i64,
+) -> bool {
+    let ts_trimmed = timestamp.trim();
+    let Ok(raw_ts) = ts_trimmed.parse::<i64>() else {
+        return false;
     };
-    let Some(expected) = hmac_sha256_hex(secret, parts) else {
+    let ts_secs = if raw_ts >= 100_000_000_000 { raw_ts / 1000 } else { raw_ts };
+    if (now_secs - ts_secs).abs() > LINQ_WEBHOOK_SKEW_SECS {
+        return false;
+    }
+    let prefix = format!("{ts_trimmed}.");
+    let Some(expected) = hmac_sha256_hex(secret, &[prefix.as_bytes(), body]) else {
         return false;
     };
     let cleaned = signature_hex.strip_prefix("sha256=").unwrap_or(signature_hex).trim();
     ct_eq(expected.as_bytes(), cleaned.as_bytes())
+}
+
+pub fn verify_linq_signature(secret: &str, timestamp: &str, body: &[u8], signature_hex: &str) -> bool {
+    verify_linq_signature_at(secret, timestamp, body, signature_hex, now_ms() / 1000)
 }
 
 pub fn verify_twilio_signature(
@@ -732,22 +748,18 @@ mod tests {
         );
         assert!(redeem_invite(&conn, &code).unwrap().is_none());
 
-        // Linq HMAC-SHA256
+        // Linq HMAC-SHA256 with ±5 min timestamp freshness window
+        let fresh_ts = (now_ms() / 1000).to_string();
         let mut mac = HmacSha256::new_from_slice(b"linq-sec").unwrap();
-        mac.update(b"1700000000.{\"hello\":1}");
+        mac.update(format!("{fresh_ts}.{{\"hello\":1}}").as_bytes());
         let sig = hex::encode(mac.finalize().into_bytes());
-        assert!(verify_linq_signature(
-            "linq-sec",
-            "1700000000",
-            br#"{"hello":1}"#,
-            &sig
-        ));
-        assert!(!verify_linq_signature(
-            "linq-sec",
-            "1700000000",
-            br#"{"hello":2}"#,
-            &sig
-        ));
+        assert!(verify_linq_signature("linq-sec", &fresh_ts, br#"{"hello":1}"#, &sig));
+        assert!(!verify_linq_signature("linq-sec", &fresh_ts, br#"{"hello":2}"#, &sig));
+        // Stale timestamp (>5m old) rejected even with valid HMAC
+        let mut stale_mac = HmacSha256::new_from_slice(b"linq-sec").unwrap();
+        stale_mac.update(b"1700000000.{\"hello\":1}");
+        let stale_sig = hex::encode(stale_mac.finalize().into_bytes());
+        assert!(!verify_linq_signature("linq-sec", "1700000000", br#"{"hello":1}"#, &stale_sig));
 
         // Twilio HMAC-SHA1
         let params = vec![

@@ -1,11 +1,14 @@
+use reqwest::{header, Method, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
+use tokio::sync::Mutex;
 
 #[derive(Debug, Clone)]
 pub struct KagehaClient {
@@ -154,15 +157,25 @@ impl DecideResponse {
     }
 }
 
-static SHARED_HTTP: OnceLock<reqwest::Client> = OnceLock::new();
-static SHARED_NO_REDIRECT_HTTP: OnceLock<reqwest::Client> = OnceLock::new();
+fn shared_http() -> &'static reqwest::Client {
+    static POOL: OnceLock<reqwest::Client> = OnceLock::new();
+    POOL.get_or_init(|| {
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(45))
+            .build()
+            .expect("reqwest client")
+    })
+}
 
-fn build_http_client(timeout_secs: u64, redirect: bool) -> reqwest::Client {
-    let mut b = reqwest::Client::builder().timeout(Duration::from_secs(timeout_secs));
-    if !redirect {
-        b = b.redirect(reqwest::redirect::Policy::none());
-    }
-    b.build().expect("reqwest client")
+fn shared_no_redirect_http() -> &'static reqwest::Client {
+    static POOL: OnceLock<reqwest::Client> = OnceLock::new();
+    POOL.get_or_init(|| {
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(50))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("reqwest client")
+    })
 }
 
 impl KagehaClient {
@@ -170,8 +183,8 @@ impl KagehaClient {
         Self {
             base_url: base_url.into().trim_end_matches('/').to_string(),
             token: token.into(),
-            http: SHARED_HTTP.get_or_init(|| build_http_client(45, true)).clone(),
-            no_redirect_http: SHARED_NO_REDIRECT_HTTP.get_or_init(|| build_http_client(50, false)).clone(),
+            http: shared_http().clone(),
+            no_redirect_http: shared_no_redirect_http().clone(),
         }
     }
 
@@ -185,15 +198,13 @@ impl KagehaClient {
         format!("{ws_base}/api/{}", subpath.trim_start_matches('/'))
     }
 
-    pub fn token(&self) -> &str {
-        &self.token
-    }
+    pub fn token(&self) -> &str { &self.token }
 
     fn auth(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         if self.token.is_empty() { req } else { req.bearer_auth(&self.token) }
     }
 
-    fn req(&self, method: reqwest::Method, path: &str, timeout_secs: Option<u64>) -> reqwest::RequestBuilder {
+    fn req(&self, method: Method, path: &str, timeout_secs: Option<u64>) -> reqwest::RequestBuilder {
         let r = self.auth(self.http.request(method, format!("{}{path}", self.base_url)));
         match timeout_secs {
             Some(secs) => r.timeout(Duration::from_secs(secs)),
@@ -201,11 +212,7 @@ impl KagehaClient {
         }
     }
 
-    async fn exec_json(
-        &self,
-        req: reqwest::RequestBuilder,
-        label: &str,
-    ) -> Result<(reqwest::StatusCode, String, Value), String> {
+    async fn exec_json(&self, req: reqwest::RequestBuilder, label: &str) -> Result<(StatusCode, String, Value), String> {
         let res = req.send().await.map_err(|e| format!("{label} failed: {e}"))?;
         let status = res.status();
         let text = res.text().await.unwrap_or_default();
@@ -215,7 +222,7 @@ impl KagehaClient {
 
     async fn send_json(
         &self,
-        method: reqwest::Method,
+        method: Method,
         path: &str,
         body: Option<&Value>,
         timeout_secs: Option<u64>,
@@ -233,12 +240,10 @@ impl KagehaClient {
     }
 
     async fn post_ok(&self, path: &str, body: &Value, label: &str) -> Result<(), String> {
-        self.send_json(reqwest::Method::POST, path, Some(body), None, label).await.map(|_| ())
+        self.send_json(Method::POST, path, Some(body), None, label).await.map(|_| ())
     }
 
-    pub async fn health_check(&self) -> Result<Value, String> {
-        self.get_json("/api/meta", 5).await
-    }
+    pub async fn health_check(&self) -> Result<Value, String> { self.get_json("/api/meta", 5).await }
 
     pub async fn capabilities(&self) -> Result<KagehaCapabilities, String> {
         let meta = self.health_check().await?;
@@ -246,9 +251,8 @@ impl KagehaClient {
     }
 
     pub async fn create_session(&self, persona_id: Option<&str>) -> Result<String, String> {
-        let v = self
-            .send_json(reqwest::Method::POST, "/api/sessions", Some(&json!({ "persona_id": persona_id.unwrap_or("main") })), None, "create_session")
-            .await?;
+        let body = json!({ "persona_id": persona_id.unwrap_or("main") });
+        let v = self.send_json(Method::POST, "/api/sessions", Some(&body), None, "create_session").await?;
         v["session_id"].as_str().map(str::to_string).ok_or_else(|| "Missing session_id in Kageha response".into())
     }
 
@@ -260,23 +264,25 @@ impl KagehaClient {
         self.post_ok("/api/permissions", &body, "set_session_permissions").await
     }
 
+    pub async fn set_global_permissions(&self, autonomy: &str) -> Result<(), String> {
+        let mode = match autonomy.trim().to_ascii_lowercase().as_str() {
+            "full" => "full",
+            "auto_review" | "session" | "auto" => "session",
+            _ => "ask",
+        };
+        self.post_ok("/api/permissions", &json!({ "mode": mode }), "set_global_permissions").await
+    }
+
     pub async fn connect_gemini_images(&self, api_key: &str) -> Result<Value, String> {
-        self.send_json(reqwest::Method::POST, "/api/provider-setup/gemini-images", Some(&json!({ "api_key": api_key.trim() })), None, "connect_gemini_images")
-            .await
+        self.send_json(Method::POST, "/api/provider-setup/gemini-images", Some(&json!({ "api_key": api_key.trim() })), None, "connect_gemini_images").await
     }
 
-    pub async fn media_providers(&self) -> Result<Value, String> {
-        self.get_json("/api/media-providers", 8).await
-    }
+    pub async fn media_providers(&self) -> Result<Value, String> { self.get_json("/api/media-providers", 8).await }
 
-    pub async fn download_session_file(
-        &self,
-        session_id: &str,
-        artifact_path: &str,
-    ) -> Result<(Vec<u8>, String), String> {
+    pub async fn download_session_file(&self, session_id: &str, artifact_path: &str) -> Result<(Vec<u8>, String), String> {
         let clean = artifact_path.trim_start_matches('/');
         let res = self
-            .req(reqwest::Method::GET, &format!("/api/sessions/{session_id}/files/{clean}"), Some(60))
+            .req(Method::GET, &format!("/api/sessions/{session_id}/files/{clean}"), Some(60))
             .send()
             .await
             .map_err(|e| format!("download_session_file failed: {e}"))?;
@@ -285,7 +291,7 @@ impl KagehaClient {
         }
         let mime = res
             .headers()
-            .get(reqwest::header::CONTENT_TYPE)
+            .get(header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .map(|s| s.split(';').next().unwrap_or(s).trim().to_string())
             .filter(|s| !s.is_empty())
@@ -333,7 +339,7 @@ impl KagehaClient {
 
     pub async fn send_chat_payload(&self, payload: &Value) -> SendChatOutcome {
         let (status, text, v) = match self
-            .exec_json(self.req(reqwest::Method::POST, "/api/chat/stream", None).json(payload), "send_chat")
+            .exec_json(self.req(Method::POST, "/api/chat/stream", None).json(payload), "send_chat")
             .await
         {
             Ok(res) => res,
@@ -369,11 +375,7 @@ impl KagehaClient {
                 .map_or("conflict", |(_, c)| c)
                 .into()
             });
-            return SendChatOutcome::Conflict {
-                code,
-                message,
-                pre_effect: v["pre_effect"].as_str().map(str::to_string),
-            };
+            return SendChatOutcome::Conflict { code, message, pre_effect: v["pre_effect"].as_str().map(str::to_string) };
         }
         SendChatOutcome::HttpError { status: code_u16, message }
     }
@@ -394,7 +396,7 @@ impl KagehaClient {
             payload["turn_id"] = json!(tid);
         }
         let (status, text, v) = self
-            .exec_json(self.req(reqwest::Method::POST, "/api/chat/steer", Some(10)).json(&payload), "steer_chat")
+            .exec_json(self.req(Method::POST, "/api/chat/steer", Some(10)).json(&payload), "steer_chat")
             .await?;
         if status.is_success() && v["queued"].as_bool() == Some(true) {
             return Ok(Some(v["turn_id"].as_str().unwrap_or(turn_id.unwrap_or("")).to_string()));
@@ -407,10 +409,7 @@ impl KagehaClient {
 
     pub async fn get_request_receipt(&self, session_id: &str, request_id: &str) -> RequestLookupOutcome {
         let path = format!("/api/sessions/{session_id}/requests/{request_id}");
-        let (status, text, v) = match self
-            .exec_json(self.req(reqwest::Method::GET, &path, Some(10)), "request lookup")
-            .await
-        {
+        let (status, text, v) = match self.exec_json(self.req(Method::GET, &path, Some(10)), "request lookup").await {
             Ok(res) => res,
             Err(e) => return RequestLookupOutcome::Unavailable(e),
         };
@@ -430,19 +429,12 @@ impl KagehaClient {
             }
             return RequestLookupOutcome::EndpointMissing;
         }
-        RequestLookupOutcome::Unavailable(format!(
-            "request lookup HTTP {}: {}",
-            status.as_u16(),
-            error_snippet(&v, &text, "unavailable")
-        ))
+        RequestLookupOutcome::Unavailable(format!("request lookup HTTP {}: {}", status.as_u16(), error_snippet(&v, &text, "unavailable")))
     }
 
     pub async fn get_saved_turn(&self, session_id: &str, turn_id: &str) -> SavedTurnOutcome {
         let path = format!("/api/sessions/{session_id}/turns/{turn_id}");
-        let (status, text, v) = match self
-            .exec_json(self.req(reqwest::Method::GET, &path, Some(15)), "saved turn lookup")
-            .await
-        {
+        let (status, text, v) = match self.exec_json(self.req(Method::GET, &path, Some(15)), "saved turn lookup").await {
             Ok(res) => res,
             Err(e) => return SavedTurnOutcome::Unavailable(e),
         };
@@ -461,49 +453,28 @@ impl KagehaClient {
         })
     }
 
-    pub async fn poll_events(
-        &self,
-        session_id: &str,
-        turn_id: Option<&str>,
-        after: i64,
-        limit: usize,
-    ) -> Result<Value, String> {
+    pub async fn poll_events(&self, session_id: &str, turn_id: Option<&str>, after: i64, limit: usize) -> Result<Value, String> {
         let mut path = format!("/api/sessions/{session_id}/events?after={after}&limit={limit}&include_live=decisions");
         if let Some(turn) = turn_id {
             path.push_str("&turn_id=");
             path.push_str(turn);
         }
-        self.send_json(reqwest::Method::GET, &path, None, None, "poll_events").await
+        self.send_json(Method::GET, &path, None, None, "poll_events").await
     }
 
     pub async fn cancel_chat(&self, session_id: &str) -> Result<(), String> {
         self.post_ok("/api/chat/cancel", &json!({ "session_id": session_id }), "cancel_chat").await
     }
 
-    pub async fn submit_approval(
-        &self,
-        approval_id: &str,
-        decision: &str,
-        session_id: Option<&str>,
-    ) -> Result<Value, String> {
-        let mut payload = json!({
-            "approval_id": approval_id,
-            "approved": decision == "approve",
-            "scope": "once",
-        });
+    pub async fn submit_approval(&self, approval_id: &str, decision: &str, session_id: Option<&str>) -> Result<Value, String> {
+        let mut payload = json!({ "approval_id": approval_id, "approved": decision == "approve", "scope": "once" });
         if let Some(sid) = session_id {
             payload["session_id"] = json!(sid);
         }
-        self.send_json(reqwest::Method::POST, "/api/approvals", Some(&payload), None, "submit_approval").await
+        self.send_json(Method::POST, "/api/approvals", Some(&payload), None, "submit_approval").await
     }
 
-    pub async fn answer_question(
-        &self,
-        session_id: &str,
-        question_id: &str,
-        answer: Option<&str>,
-        skip: bool,
-    ) -> Result<Value, String> {
+    pub async fn answer_question(&self, session_id: &str, question_id: &str, answer: Option<&str>, skip: bool) -> Result<Value, String> {
         self.answer_question_structured(session_id, question_id, answer, None, skip).await
     }
 
@@ -515,7 +486,7 @@ impl KagehaClient {
         answers: Option<&Value>,
         skip: bool,
     ) -> Result<Value, String> {
-        let mut payload = if skip {
+        let payload = if skip {
             json!({ "skip": true })
         } else if let Some(structured) = answers.filter(|v| v.is_object()) {
             json!({ "answer": answer.unwrap_or(""), "answers": structured })
@@ -524,28 +495,17 @@ impl KagehaClient {
             // so Kageha accepts them even when the `ask_human` prompt declared structured `fields`.
             json!({ "answer": answer.unwrap_or(""), "custom": true })
         };
-        if skip {
-            let _ = &mut payload;
-        }
-        self.send_json(reqwest::Method::POST, &format!("/api/sessions/{session_id}/questions/{question_id}"), Some(&payload), None, "answer_question")
-            .await
+        self.send_json(Method::POST, &format!("/api/sessions/{session_id}/questions/{question_id}"), Some(&payload), None, "answer_question").await
     }
 
-    pub async fn upload_session_file(
-        &self,
-        session_id: &str,
-        filename: &str,
-        mime: &str,
-        bytes: Vec<u8>,
-    ) -> Result<String, String> {
+    pub async fn upload_session_file(&self, session_id: &str, filename: &str, mime: &str, bytes: Vec<u8>) -> Result<String, String> {
         let part = reqwest::multipart::Part::bytes(bytes)
             .file_name(filename.to_string())
             .mime_str(mime)
             .unwrap_or_else(|_| reqwest::multipart::Part::bytes(Vec::new()).file_name(filename.to_string()));
-        let form = reqwest::multipart::Form::new().part("file", part);
         let req = self
-            .req(reqwest::Method::POST, &format!("/api/sessions/{session_id}/upload"), None)
-            .multipart(form);
+            .req(Method::POST, &format!("/api/sessions/{session_id}/upload"), None)
+            .multipart(reqwest::multipart::Form::new().part("file", part));
         let (status, text, body) = self.exec_json(req, "upload_session_file").await?;
         if !status.is_success() {
             return Err(http_error_message("upload_session_file", status, &body, &text));
@@ -567,18 +527,12 @@ impl KagehaClient {
         timeout_ms: u64,
     ) -> Result<DecideResponse, String> {
         let clamped = timeout_ms.clamp(200, 15_000);
-        let mut payload = json!({
-            "purpose": purpose,
-            "instructions": instructions,
-            "input": input,
-            "schema": schema,
-            "timeout_ms": clamped,
-        });
+        let mut payload = json!({ "purpose": purpose, "instructions": instructions, "input": input, "schema": schema, "timeout_ms": clamped });
         if !models.is_empty() {
             payload["models"] = json!(models);
         }
         let res = self
-            .req(reqwest::Method::POST, "/api/decide", None)
+            .req(Method::POST, "/api/decide", None)
             .timeout(Duration::from_millis(clamped + 2000))
             .json(&payload)
             .send()
@@ -591,67 +545,44 @@ impl KagehaClient {
     }
 
     pub async fn get_json(&self, path: &str, timeout_secs: u64) -> Result<Value, String> {
-        self.send_json(reqwest::Method::GET, path, None, Some(timeout_secs), path).await
+        self.send_json(Method::GET, path, None, Some(timeout_secs), path).await
     }
 
-    pub async fn get_owner_profile(&self) -> Result<Value, String> {
-        self.get_json("/api/owner-profile", 45).await
-    }
-
+    pub async fn get_owner_profile(&self) -> Result<Value, String> { self.get_json("/api/owner-profile", 45).await }
     pub async fn put_owner_profile(&self, profile: &Value) -> Result<Value, String> {
-        self.send_json(reqwest::Method::PUT, "/api/owner-profile", Some(profile), None, "put_owner_profile").await
+        self.send_json(Method::PUT, "/api/owner-profile", Some(profile), None, "put_owner_profile").await
     }
-
     pub async fn delete_owner_profile(&self) -> Result<(), String> {
-        self.send_json(reqwest::Method::DELETE, "/api/owner-profile", None, None, "delete_owner_profile")
-            .await
-            .map(|_| ())
+        self.send_json(Method::DELETE, "/api/owner-profile", None, None, "delete_owner_profile").await.map(|_| ())
     }
-
-    pub async fn list_schedules(&self) -> Result<Value, String> {
-        self.get_json("/api/schedules", 45).await
-    }
-
+    pub async fn list_schedules(&self) -> Result<Value, String> { self.get_json("/api/schedules", 45).await }
     pub async fn create_schedule(&self, spec: &Value) -> Result<Value, String> {
         let payload = if spec.get("op").is_some() { spec.clone() } else { json!({ "op": "create", "job": spec }) };
-        self.send_json(reqwest::Method::POST, "/api/schedules", Some(&payload), None, "create_schedule").await
+        self.send_json(Method::POST, "/api/schedules", Some(&payload), None, "create_schedule").await
     }
-
     pub async fn delete_schedule(&self, id: &str) -> Result<(), String> {
         self.post_ok("/api/schedules", &json!({ "op": "delete", "id": id }), "delete_schedule").await
     }
-
-    pub async fn list_notifications(&self) -> Result<Value, String> {
-        self.get_json("/api/notifications", 10).await
-    }
-
+    pub async fn list_notifications(&self) -> Result<Value, String> { self.get_json("/api/notifications", 10).await }
     pub async fn mark_notification_read(&self, id: &str) -> Result<(), String> {
         self.post_ok(&format!("/api/notifications/{id}/read"), &json!({}), "mark_notification_read").await
     }
-
-    pub async fn list_models(&self) -> Result<Value, String> {
-        self.get_json("/api/models", 8).await
-    }
-
-    pub async fn list_mcp(&self) -> Result<Value, String> {
-        self.get_json("/api/mcp", 8).await
-    }
-
+    pub async fn list_models(&self) -> Result<Value, String> { self.get_json("/api/models", 8).await }
+    pub async fn list_mcp(&self) -> Result<Value, String> { self.get_json("/api/mcp", 8).await }
     pub async fn integration_status(&self, provider: &str) -> Result<Value, String> {
         self.get_json(&format!("/api/integrations/{provider}"), 8).await
     }
-
     pub async fn allowance_status(&self) -> Result<Value, String> { self.get_json("/api/allowance", 10).await }
     pub async fn configure_allowance(&self, spec: &Value) -> Result<Value, String> {
-        self.send_json(reqwest::Method::POST, "/api/allowance", Some(spec), Some(15), "configure_allowance").await
+        self.send_json(Method::POST, "/api/allowance", Some(spec), Some(15), "configure_allowance").await
     }
     pub async fn set_allowance_consent(&self, consent: bool) -> Result<Value, String> {
-        self.send_json(reqwest::Method::POST, "/api/allowance/consent", Some(&json!({ "personal_fallback_consent": consent })), Some(15), "set_allowance_consent").await
+        self.send_json(Method::POST, "/api/allowance/consent", Some(&json!({ "personal_fallback_consent": consent })), Some(15), "set_allowance_consent").await
     }
 
     pub async fn proxy_raw(
         &self,
-        method: reqwest::Method,
+        method: Method,
         subpath: &str,
         query: Option<&str>,
         body: Vec<u8>,
@@ -662,7 +593,7 @@ impl KagehaClient {
 
     pub async fn proxy_raw_with_headers(
         &self,
-        method: reqwest::Method,
+        method: Method,
         subpath: &str,
         query: Option<&str>,
         body: Vec<u8>,
@@ -676,7 +607,7 @@ impl KagehaClient {
         }
         let mut req = self.auth(self.no_redirect_http.request(method, url));
         if let Some(ct) = content_type {
-            req = req.header(reqwest::header::CONTENT_TYPE, ct);
+            req = req.header(header::CONTENT_TYPE, ct);
         }
         for (k, v) in extra_headers {
             req = req.header(k.as_str(), v.as_str());
@@ -687,10 +618,9 @@ impl KagehaClient {
         let res = req.send().await.map_err(|e| format!("Kageha proxy failed: {e}"))?;
         let status = res.status().as_u16();
         let hdr = |name| res.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_string);
-        let ct = hdr(reqwest::header::CONTENT_TYPE);
-        let location = hdr(reqwest::header::LOCATION);
-        let bytes = res.bytes().await.map_err(|e| e.to_string())?.to_vec();
-        Ok((status, ct, location, bytes))
+        let ct = hdr(header::CONTENT_TYPE);
+        let location = hdr(header::LOCATION);
+        Ok((status, ct, location, res.bytes().await.map_err(|e| e.to_string())?.to_vec()))
     }
 }
 
@@ -703,27 +633,79 @@ pub struct KagehaSupervisor {
     pub token: String,
 }
 
-fn env_file(var: &str) -> Option<PathBuf> {
-    std::env::var(var)
+fn first_file(env_var: &str, candidates: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
+    std::env::var(env_var)
         .ok()
         .map(|s| PathBuf::from(s.trim()))
         .filter(|p| p.is_file())
+        .or_else(|| candidates.into_iter().find(|p| p.is_file()))
 }
 
-fn discover_sibling_browser_bin(loop_bin: &std::path::Path) -> Option<PathBuf> {
-    env_file("KAGEHA_BROWSER_BIN").or_else(|| {
-        let canon = std::fs::canonicalize(loop_bin).ok();
-        let found = [loop_bin.parent(), canon.as_deref().and_then(|p| p.parent())]
+fn ensure_dir(dir: &Path, restrict_0700: bool) -> Result<(), String> {
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    if restrict_0700 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("Failed to set 0700 on {}: {e}", dir.display()))?;
+    }
+    #[cfg(not(unix))]
+    let _ = restrict_0700;
+    Ok(())
+}
+
+fn non_empty_env(key: &str) -> Option<String> {
+    std::env::var(key).ok().filter(|v| !v.trim().is_empty())
+}
+
+fn copy_env_pairs(cmd: &mut Command, pairs: &[(&str, &str)]) {
+    for &(src, dst) in pairs {
+        if let Some(v) = non_empty_env(src) {
+            cmd.env(dst, v);
+        }
+    }
+}
+
+fn apply_managed_base_env(cmd: &mut Command, home: &Path, tmp: &Path) {
+    cmd.env_clear()
+        .env("PATH", std::env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".into()))
+        .env("HOME", home)
+        .env("TMPDIR", tmp);
+    copy_env_pairs(cmd, &[("LANG", "LANG"), ("LC_ALL", "LC_ALL"), ("SSL_CERT_FILE", "SSL_CERT_FILE"), ("SSL_CERT_DIR", "SSL_CERT_DIR"), ("TZ", "TZ")]);
+}
+
+async fn maybe_spawn_browser(loop_bin: &Path, data_dir: &Path, managed_isolated: bool) -> (Option<Child>, Option<PathBuf>) {
+    if !managed_isolated && std::env::var_os("KAGEHA_BROWSER_STATE_DIR").is_some() {
+        return (None, None);
+    }
+    let canon = std::fs::canonicalize(loop_bin).ok();
+    let Some(browser_bin) = first_file(
+        "KAGEHA_BROWSER_BIN",
+        [loop_bin.parent(), canon.as_deref().and_then(|p| p.parent())]
             .into_iter()
             .flatten()
-            .map(|dir| dir.join("kageha-browser"))
-            .find(|p| p.is_file());
-        found
-    })
-}
+            .map(|d| d.join("kageha-browser")),
+    ) else {
+        return (None, None);
+    };
+    let state_dir = data_dir.join("browser-standalone");
+    if ensure_dir(&state_dir, true).is_err() {
+        return (None, None);
+    }
+    let daemon_json = state_dir.join("daemon.json");
+    let _ = std::fs::remove_file(&daemon_json);
 
-fn discover_chromium_bin() -> Option<PathBuf> {
-    env_file("KAGEHA_CHROMIUM_BIN").or_else(|| {
+    let mut bcmd = Command::new(&browser_bin);
+    if managed_isolated {
+        apply_managed_base_env(&mut bcmd, &data_dir.join("home"), &data_dir.join("tmp"));
+    }
+    bcmd.arg("--state-dir")
+        .arg(&state_dir)
+        .args(["--instance-id", "yori", "--application-id", "yori", "--standalone", "on"])
+        .stdout(Stdio::null())
+        .kill_on_drop(true);
+    if let Some(chrome) = first_file(
+        "KAGEHA_CHROMIUM_BIN",
         [
             "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
             "/Applications/Chromium.app/Contents/MacOS/Chromium",
@@ -733,51 +715,15 @@ fn discover_chromium_bin() -> Option<PathBuf> {
             "/usr/bin/chromium-browser",
         ]
         .into_iter()
-        .map(PathBuf::from)
-        .find(|p| p.is_file())
-    })
-}
-
-fn apply_managed_base_env(cmd: &mut Command, home: &std::path::Path, tmp: &std::path::Path) {
-    cmd.env_clear()
-        .env("PATH", std::env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".into()))
-        .env("HOME", home)
-        .env("TMPDIR", tmp);
-    for k in ["LANG", "LC_ALL", "SSL_CERT_FILE", "SSL_CERT_DIR", "TZ"] {
-        if let Ok(v) = std::env::var(k) { if !v.trim().is_empty() { cmd.env(k, v); } }
-    }
-}
-
-async fn maybe_spawn_browser(
-    loop_bin: &std::path::Path,
-    data_dir: &std::path::Path,
-    managed_isolated: bool,
-) -> (Option<Child>, Option<PathBuf>) {
-    if !managed_isolated && std::env::var_os("KAGEHA_BROWSER_STATE_DIR").is_some() { return (None, None); }
-    let Some(browser_bin) = discover_sibling_browser_bin(loop_bin) else { return (None, None); };
-    let state_dir = data_dir.join("browser-standalone");
-    if std::fs::create_dir_all(&state_dir).is_err() { return (None, None); }
-    #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; let _ = std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700)); }
-    let daemon_json = state_dir.join("daemon.json");
-    let _ = std::fs::remove_file(&daemon_json);
-
-    let mut bcmd = Command::new(&browser_bin);
-    if managed_isolated { apply_managed_base_env(&mut bcmd, &data_dir.join("home"), &data_dir.join("tmp")); }
-    bcmd.arg("--state-dir")
-        .arg(&state_dir)
-        .args(["--instance-id", "yori", "--application-id", "yori", "--standalone", "on"])
-        .stdout(Stdio::null())
-        .kill_on_drop(true);
-    if let Some(chrome) = discover_chromium_bin() {
+        .map(PathBuf::from),
+    ) {
         bcmd.arg("--chromium").arg(chrome);
     }
-    if std::path::Path::new("/usr/bin/curl").is_file() {
+    if Path::new("/usr/bin/curl").is_file() {
         bcmd.args(["--curl", "/usr/bin/curl"]);
     }
 
-    let Ok(mut child) = bcmd.spawn() else {
-        return (None, None);
-    };
+    let Ok(mut child) = bcmd.spawn() else { return (None, None); };
     for _ in 0..40 {
         if daemon_json.is_file() {
             return (Some(child), Some(state_dir));
@@ -787,10 +733,7 @@ async fn maybe_spawn_browser(
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    eprintln!(
-        "Warning: kageha-browser ({}) did not write daemon.json in time; continuing without managed browser.",
-        browser_bin.display()
-    );
+    eprintln!("Warning: kageha-browser ({}) did not write daemon.json in time; continuing without managed browser.", browser_bin.display());
     let _ = child.kill().await;
     (None, None)
 }
@@ -799,18 +742,11 @@ async fn maybe_spawn_browser(
 /// (matching Kageha Personal) so macOS Keychain never locks across `kageha-loop` rebuilds.
 /// Preserves existing Keychain-backed vaults when `credentials/vault.sqlite` already exists without `vault.key`.
 #[cfg(test)]
-fn resolve_or_create_vault_key(
-    data_dir: &std::path::Path,
-    state_dir: &std::path::Path,
-) -> Result<Option<PathBuf>, String> {
+fn resolve_or_create_vault_key(data_dir: &Path, state_dir: &Path) -> Result<Option<PathBuf>, String> {
     resolve_or_create_vault_key_inner(data_dir, state_dir, false)
 }
 
-fn resolve_or_create_vault_key_inner(
-    data_dir: &std::path::Path,
-    state_dir: &std::path::Path,
-    managed_strict: bool,
-) -> Result<Option<PathBuf>, String> {
+fn resolve_or_create_vault_key_inner(data_dir: &Path, state_dir: &Path, managed_strict: bool) -> Result<Option<PathBuf>, String> {
     if !managed_strict
         && (std::env::var_os("KAGEHA_CREDENTIAL_KEY_FILE").is_some()
             || std::env::var_os("KAGEHA_CREDENTIAL_BACKENDS").is_some())
@@ -824,7 +760,13 @@ fn resolve_or_create_vault_key_inner(
             if meta.file_type().is_symlink() || !meta.is_file() || meta.len() != 32 {
                 return Err(format!("Refusing unsafe managed vault key {}", key_path.display()));
             }
-            #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; if meta.permissions().mode() & 0o077 != 0 { return Err(format!("Refusing overly permissive managed vault key {}", key_path.display())); } }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if meta.permissions().mode() & 0o077 != 0 {
+                    return Err(format!("Refusing overly permissive managed vault key {}", key_path.display()));
+                }
+            }
         }
         return Ok(Some(key_path));
     }
@@ -841,20 +783,13 @@ fn resolve_or_create_vault_key_inner(
         opts.mode(0o600);
     }
     use std::io::Write;
-    let mut f = opts
-        .open(&key_path)
-        .map_err(|e| format!("Failed to create {}: {e}", key_path.display()))?;
-    f.write_all(&raw)
-        .map_err(|e| format!("Failed to write {}: {e}", key_path.display()))?;
+    let mut f = opts.open(&key_path).map_err(|e| format!("Failed to create {}: {e}", key_path.display()))?;
+    f.write_all(&raw).map_err(|e| format!("Failed to write {}: {e}", key_path.display()))?;
     Ok(Some(key_path))
 }
 
 fn ensure_http_scheme(addr: &str) -> String {
-    if addr.starts_with("http://") || addr.starts_with("https://") {
-        addr.to_string()
-    } else {
-        format!("http://{addr}")
-    }
+    if addr.starts_with("http://") || addr.starts_with("https://") { addr.to_string() } else { format!("http://{addr}") }
 }
 
 pub(crate) fn parse_listening_addr(line: &str) -> Option<String> {
@@ -863,10 +798,7 @@ pub(crate) fn parse_listening_addr(line: &str) -> Option<String> {
         .split_whitespace()
         .next()?
         .trim_end_matches(&['.', ',', ';'][..]);
-    let host_port = token
-        .strip_prefix("http://")
-        .or_else(|| token.strip_prefix("https://"))
-        .unwrap_or(token);
+    let host_port = token.strip_prefix("http://").or_else(|| token.strip_prefix("https://")).unwrap_or(token);
     let (host, port) = host_port.rsplit_once(':')?;
     if host.is_empty() || port.parse::<u16>().is_err() {
         return None;
@@ -874,11 +806,8 @@ pub(crate) fn parse_listening_addr(line: &str) -> Option<String> {
     Some(ensure_http_scheme(token))
 }
 
-fn spawn_output_watcher<R>(
-    reader: R,
-    discovered: Arc<StdMutex<Option<String>>>,
-    last_err: Option<Arc<StdMutex<Option<String>>>>,
-) where
+fn spawn_output_watcher<R>(reader: R, discovered: Arc<StdMutex<Option<String>>>, last_err: Option<Arc<StdMutex<Option<String>>>>)
+where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
 {
     tokio::spawn(async move {
@@ -911,12 +840,7 @@ async fn kill_opt_child(child: &mut Option<Child>) {
 }
 
 impl KagehaSupervisor {
-    pub async fn spawn(
-        bin: PathBuf,
-        workspace: PathBuf,
-        data_dir: PathBuf,
-        resource_dir: Option<PathBuf>,
-    ) -> Result<Self, String> {
+    pub async fn spawn(bin: PathBuf, workspace: PathBuf, data_dir: PathBuf, resource_dir: Option<PathBuf>) -> Result<Self, String> {
         Self::spawn_inner(bin, workspace, data_dir, resource_dir, None, None, false).await
     }
 
@@ -945,19 +869,12 @@ impl KagehaSupervisor {
         let state_dir = data_dir.join("kageha-state");
         let home_dir = data_dir.join("home");
         let tmp_dir = data_dir.join("tmp");
-        let dirs: Vec<&PathBuf> = if managed_isolated {
-            vec![&workspace, &data_dir, &state_dir, &home_dir, &tmp_dir]
-        } else {
-            vec![&workspace, &data_dir, &state_dir]
-        };
-        for dir in dirs {
-            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-            #[cfg(unix)]
-            if managed_isolated {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
-                    .map_err(|e| format!("Failed to set 0700 on {}: {e}", dir.display()))?;
-            }
+        for dir in [workspace.as_path(), data_dir.as_path(), state_dir.as_path()] {
+            ensure_dir(dir, managed_isolated)?;
+        }
+        if managed_isolated {
+            ensure_dir(&home_dir, true)?;
+            ensure_dir(&tmp_dir, true)?;
         }
         let token = crate::auth::random_token(24);
         let ready_file = data_dir.join(format!("kageha-ready-{}.txt", crate::auth::random_token(6)));
@@ -969,11 +886,17 @@ impl KagehaSupervisor {
         if managed_isolated {
             apply_managed_base_env(&mut cmd, &home_dir, &tmp_dir);
             cmd.env("KAGEHA_HOME", &state_dir).env("KAGEHA_WORKSPACE", &workspace).env("KAGEHA_MANAGED_MODE", "1");
-            for (src, dst) in [("YORI_MANAGED_GEMINI_API_KEY", "GEMINI_API_KEY"), ("YORI_MANAGED_OPENAI_API_KEY", "OPENAI_API_KEY"), ("YORI_MANAGED_ANTHROPIC_API_KEY", "ANTHROPIC_API_KEY")] {
-                if let Ok(v) = std::env::var(src) { if !v.trim().is_empty() { cmd.env(dst, v); } }
-            }
+            copy_env_pairs(&mut cmd, &[
+                ("YORI_MANAGED_GEMINI_API_KEY", "GEMINI_API_KEY"),
+                ("YORI_MANAGED_OPENAI_API_KEY", "OPENAI_API_KEY"),
+                ("YORI_MANAGED_ANTHROPIC_API_KEY", "ANTHROPIC_API_KEY"),
+            ]);
             if let Some(u) = gateway_url.filter(|s| !s.trim().is_empty()) { cmd.env("YORI_GATEWAY_URL", u); }
             if let Some(t) = gateway_token.filter(|s| !s.trim().is_empty()) { cmd.env("YORI_GATEWAY_TOKEN", t); }
+        } else if non_empty_env("GEMINI_API_KEY").is_none() {
+            if let Some(gk) = non_empty_env("GOOGLE_API_KEY") {
+                cmd.env("GEMINI_API_KEY", gk.trim());
+            }
         }
         cmd.arg("serve")
             .arg(&workspace)
@@ -984,26 +907,12 @@ impl KagehaSupervisor {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        if let Some(key_path) = vault_key {
-            cmd.env("KAGEHA_CREDENTIAL_KEY_FILE", key_path);
-        }
-        if let Some(bdir) = browser_state_dir {
-            cmd.env("KAGEHA_BROWSER_STATE_DIR", bdir);
-        }
+        if let Some(key_path) = vault_key { cmd.env("KAGEHA_CREDENTIAL_KEY_FILE", key_path); }
+        if let Some(bdir) = browser_state_dir { cmd.env("KAGEHA_BROWSER_STATE_DIR", bdir); }
         if let Some(res_dir) = resource_dir {
             cmd.env("KAGEHA_RESOURCE_DIR", &res_dir).env("KAGEHA_RESOURCE_ROOT", &res_dir);
         }
-        if !managed_isolated {
-            let non_empty = |k| std::env::var(k).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
-            if non_empty("GEMINI_API_KEY").is_none() {
-                if let Some(gk) = non_empty("GOOGLE_API_KEY") {
-                    cmd.env("GEMINI_API_KEY", gk);
-                }
-            }
-        }
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("Failed to spawn kageha-loop ({}): {e}", bin.display()))?;
+        let mut child = cmd.spawn().map_err(|e| format!("Failed to spawn kageha-loop ({}): {e}", bin.display()))?;
 
         let discovered = Arc::new(StdMutex::new(None));
         let last_err = Arc::new(StdMutex::new(None));
@@ -1030,12 +939,7 @@ impl KagehaSupervisor {
             }
             if let Ok(Some(status)) = child.try_wait() {
                 kill_opt_child(&mut browser_child).await;
-                let detail = last_err
-                    .lock()
-                    .ok()
-                    .and_then(|g| g.clone())
-                    .map(|l| format!(": {l}"))
-                    .unwrap_or_default();
+                let detail = last_err.lock().ok().and_then(|g| g.clone()).map(|l| format!(": {l}")).unwrap_or_default();
                 return Err(format!("local kageha-loop exited early ({status}){detail}"));
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1044,9 +948,7 @@ impl KagehaSupervisor {
         Err("Timed out waiting for local kageha-loop to become ready".into())
     }
 
-    fn is_running(&mut self) -> bool {
-        self.child.try_wait().ok().flatten().is_none()
-    }
+    fn is_running(&mut self) -> bool { self.child.try_wait().ok().flatten().is_none() }
 
     pub async fn shutdown(mut self) {
         let _ = self.child.kill().await;
@@ -1054,35 +956,35 @@ impl KagehaSupervisor {
     }
 }
 
+type LockMap = Mutex<HashMap<String, Arc<Mutex<()>>>>;
+
 /// Manages isolated per-tenant `kageha-loop` worker processes in Hub mode.
 /// Each tenant gets its own `workspace/`, `kageha-state/`, private `0600` `vault.key`,
 /// unique `KAGEHA_SERVER_TOKEN`, and ephemeral localhost port.
 #[derive(Default)]
 pub struct WorkerPool {
-    inner: tokio::sync::Mutex<std::collections::HashMap<String, KagehaSupervisor>>,
-    start_locks: tokio::sync::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
-    lifecycle_locks: tokio::sync::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    inner: Mutex<HashMap<String, KagehaSupervisor>>,
+    start_locks: LockMap,
+    lifecycle_locks: LockMap,
 }
 
 impl WorkerPool {
-    pub fn new() -> Self {
-        Self::default()
+    pub fn new() -> Self { Self::default() }
+
+    async fn lock_from(map: &LockMap, id: &str) -> Arc<Mutex<()>> {
+        map.lock().await.entry(id.to_string()).or_insert_with(|| Arc::new(Mutex::new(()))).clone()
     }
 
-    async fn lock_from(map: &tokio::sync::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>, id: &str) -> Arc<tokio::sync::Mutex<()>> {
-        map.lock().await.entry(id.to_string()).or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))).clone()
-    }
-    pub async fn lifecycle_lock(&self, tenant_id: &str) -> Arc<tokio::sync::Mutex<()>> { Self::lock_from(&self.lifecycle_locks, tenant_id).await }
-    async fn tenant_lock(&self, tenant_id: &str) -> Arc<tokio::sync::Mutex<()>> { Self::lock_from(&self.start_locks, tenant_id).await }
+    pub async fn lifecycle_lock(&self, tenant_id: &str) -> Arc<Mutex<()>> { Self::lock_from(&self.lifecycle_locks, tenant_id).await }
 
     pub async fn ensure_worker(
         &self,
         tenant_id: &str,
-        worker_data_dir: &std::path::Path,
+        worker_data_dir: &Path,
         cfg: &crate::config::Config,
         gateway_token: Option<&str>,
     ) -> Result<(String, String), String> {
-        let tlock = self.tenant_lock(tenant_id).await;
+        let tlock = Self::lock_from(&self.start_locks, tenant_id).await;
         let _serial = tlock.lock().await;
         let dead = {
             let mut guard = self.inner.lock().await;
@@ -1098,10 +1000,7 @@ impl WorkerPool {
         if let Some(sup) = dead {
             sup.shutdown().await;
         }
-        let bin = cfg
-            .kageha_bin
-            .clone()
-            .ok_or_else(|| "KAGEHA_BIN is not configured for managed worker spawning".to_string())?;
+        let bin = cfg.kageha_bin.clone().ok_or_else(|| "KAGEHA_BIN is not configured for managed worker spawning".to_string())?;
         let sup = KagehaSupervisor::spawn_managed(
             bin,
             worker_data_dir.join("workspace"),
@@ -1119,7 +1018,7 @@ impl WorkerPool {
     }
 
     pub async fn stop_worker(&self, tenant_id: &str) -> bool {
-        let tlock = self.tenant_lock(tenant_id).await;
+        let tlock = Self::lock_from(&self.start_locks, tenant_id).await;
         let _serial = tlock.lock().await;
         if let Some(sup) = self.inner.lock().await.remove(tenant_id) {
             sup.shutdown().await;
@@ -1134,10 +1033,7 @@ impl WorkerPool {
             .lock()
             .await
             .iter_mut()
-            .map(|(tenant_id, sup)| {
-                let running = sup.is_running();
-                json!({ "tenant_id": tenant_id, "url": sup.url, "running": running })
-            })
+            .map(|(tenant_id, sup)| json!({ "tenant_id": tenant_id, "url": sup.url, "running": sup.is_running() }))
             .collect()
     }
 
@@ -1218,7 +1114,7 @@ fn is_media_model_attachment(attachment: &Value) -> bool {
     .any(|ext| lower.ends_with(ext))
 }
 
-fn http_error_message(label: &str, status: reqwest::StatusCode, parsed: &Value, text: &str) -> String {
+fn http_error_message(label: &str, status: StatusCode, parsed: &Value, text: &str) -> String {
     let snippet = error_snippet(parsed, text, "");
     if snippet.is_empty() {
         format!("{label} HTTP {status}")

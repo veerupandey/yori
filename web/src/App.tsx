@@ -62,10 +62,7 @@ export default function App() {
   const onNotice = useCallback((m: string) => pushToast("ok", m), [pushToast]);
   const onError = useCallback((m: string) => pushToast("error", m), [pushToast]);
 
-  useEffect(() => {
-    document.documentElement.setAttribute("data-theme", theme);
-    localStorage.setItem("yori_theme", theme);
-  }, [theme]);
+  useEffect(() => { document.documentElement.setAttribute("data-theme", theme); localStorage.setItem("yori_theme", theme); }, [theme]);
 
   useEffect(() => {
     const applyHash = () => {
@@ -88,9 +85,7 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") { e.preventDefault(); setPaletteOpen((v) => !v); }
-    };
+    const onKey = (e: KeyboardEvent) => { if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") { e.preventDefault(); setPaletteOpen((v) => !v); } };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, []);
@@ -98,37 +93,28 @@ export default function App() {
   const refreshAll = useCallback(async () => {
     setSyncing(true);
     try {
-      const [ov, health] = await Promise.all([
-        api<Overview>("/api/desk/overview"),
-        api<{ kageha_reachable?: boolean }>("/health").catch(() => ({ kageha_reachable: false })),
-      ]);
+      const [ov, health] = await Promise.all([api<Overview>("/api/desk/overview"), api<{ kageha_reachable?: boolean }>("/health").catch(() => ({ kageha_reachable: false }))]);
       setOverview((prev) => (dirtySettings.current && prev ? { ...ov, tenant: prev.tenant } : ov));
       setKagehaReachable(Boolean(health.kageha_reachable));
       setStaleScreen(false);
       if (ov.tenant?.public_url) setPublicUrl(ov.tenant.public_url);
-
-      const settled = await Promise.allSettled([
-        api<{ profile: OwnerProfile | null }>("/api/desk/profile").then((d) => { if (d.profile && !dirtyProfile.current) setProfile(d.profile); }),
-        api<{ channels: Record<string, any>; public_url?: string }>("/api/desk/channels").then((d) => { setChannels(d.channels || {}); if (d.public_url) setPublicUrl(d.public_url); }),
-        api<{ files: FileItem[] }>("/api/desk/files").then((d) => setFiles(d.files || [])),
-        api<any>("/api/desk/schedules").then((d) => setSchedules(Array.isArray(d) ? d : d.jobs || d.schedules || [])),
-        api<any>("/api/desk/integrations").then((d) => { setIntegrations(d || {}); if (d?.public_url) setPublicUrl(d.public_url); }),
-        api<{ responsibilities?: any[] }>("/api/desk/kageha/responsibilities").then((d) => setResponsibilities(d.responsibilities || [])),
-        api<{ monitors?: any[] }>("/api/desk/kageha/monitoring").then((d) => setMonitors(d.monitors || [])),
-        api<{ grants?: any[] }>("/api/desk/kageha/grants").then((d) => setGrants(d.grants || [])),
-        api<{ suggestions?: any[] }>("/api/desk/kageha/grants/suggestions").then((d) => setSuggestions(d.suggestions || [])),
-        api<{ skills?: any[] }>("/api/desk/kageha/extensions/skills").then((d) => setSkills(d.skills || [])),
-        api<any>("/api/desk/kageha/meta").then((d) => setKagehaMeta(d || null)),
-      ]);
-      const failedCount = settled.filter((r) => r.status === "rejected").length;
-      if (failedCount > 0 && health.kageha_reachable) {
-        setStaleScreen(true);
-      }
-    } catch (e: any) {
-      onError(e.message || "Failed to sync state");
-    } finally {
-      setSyncing(false);
-    }
+      const tasks: Array<[string, (d: any) => void]> = [
+        ["/api/desk/profile", (d) => { if (d.profile && !dirtyProfile.current) setProfile(d.profile); }],
+        ["/api/desk/channels", (d) => { setChannels(d.channels || {}); if (d.public_url) setPublicUrl(d.public_url); }],
+        ["/api/desk/files", (d) => setFiles(d.files || [])],
+        ["/api/desk/schedules", (d) => setSchedules(Array.isArray(d) ? d : d.jobs || d.schedules || [])],
+        ["/api/desk/integrations", (d) => { setIntegrations(d || {}); if (d?.public_url) setPublicUrl(d.public_url); }],
+        ["/api/desk/kageha/responsibilities", (d) => setResponsibilities(d.responsibilities || [])],
+        ["/api/desk/kageha/monitoring", (d) => setMonitors(d.monitors || [])],
+        ["/api/desk/kageha/grants", (d) => setGrants(d.grants || [])],
+        ["/api/desk/kageha/grants/suggestions", (d) => setSuggestions(d.suggestions || [])],
+        ["/api/desk/kageha/extensions/skills", (d) => setSkills(d.skills || [])],
+        ["/api/desk/kageha/meta", (d) => setKagehaMeta(d || null)],
+      ];
+      const settled = await Promise.allSettled(tasks.map(([path, apply]) => api<any>(path).then(apply)));
+      if (settled.some((r) => r.status === "rejected") && health.kageha_reachable) setStaleScreen(true);
+    } catch (e: any) { onError(e.message || "Failed to sync state"); }
+    finally { setSyncing(false); }
   }, [onError]);
 
   useEffect(() => {
@@ -136,8 +122,7 @@ export default function App() {
       setAuthError(null);
       const hash = new URLSearchParams(window.location.hash.replace(/^#/, ""));
       try {
-        const magic = hash.get("magic");
-        const invite = hash.get("invite");
+        const [magic, invite] = [hash.get("magic"), hash.get("invite")];
         if (magic || invite) {
           await apiSend(magic ? "/api/auth/magic" : "/api/auth/invite", "POST", magic ? { token: magic } : { code: invite });
           window.history.replaceState(null, "", window.location.pathname);
@@ -167,28 +152,16 @@ export default function App() {
   async function uploadFile(file: File): Promise<FileItem | null> {
     setUploading(true);
     try {
-      const form = new FormData();
-      form.append("file", file);
+      const form = new FormData(); form.append("file", file);
       const res = await fetch("/api/desk/files", { method: "POST", credentials: "include", body: form });
       const d = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(d.error || "Upload failed");
       const f = d.file || d;
-      const uploaded: FileItem = {
-        token: d.token || f.token,
-        filename: d.filename || f.filename || file.name,
-        mime_type: d.mime_type || f.mime_type || file.type || "application/octet-stream",
-        size_bytes: d.size_bytes || f.size_bytes || file.size,
-        url: d.url || f.url,
-      };
-      onNotice(`Uploaded ${uploaded.filename}.`);
-      await refreshAll();
+      const uploaded: FileItem = { token: d.token || f.token, filename: d.filename || f.filename || file.name, mime_type: d.mime_type || f.mime_type || file.type || "application/octet-stream", size_bytes: d.size_bytes || f.size_bytes || file.size, url: d.url || f.url };
+      onNotice(`Uploaded ${uploaded.filename}.`); await refreshAll();
       return uploaded.token ? uploaded : null;
-    } catch (err: any) {
-      onError(err.message);
-      return null;
-    } finally {
-      setUploading(false);
-    }
+    } catch (err: any) { onError(err.message); return null; }
+    finally { setUploading(false); }
   }
 
   async function sendDeskMessage(e?: React.FormEvent) {
@@ -196,19 +169,10 @@ export default function App() {
     if ((!draft.trim() && !attachedFiles.length) || sending) return;
     setSending(true);
     try {
-      await apiSend("/api/desk/send", "POST", {
-        text: draft.trim() || "(attached file)",
-        client_send_id: `desk-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-        media: attachedFiles.map((f) => ({ token: f.token })),
-      });
-      setDraft("");
-      setAttachedFiles([]);
-      await refreshAll();
-    } catch (err: any) {
-      onError(err.message);
-    } finally {
-      setSending(false);
-    }
+      await apiSend("/api/desk/send", "POST", { text: draft.trim() || "(attached file)", client_send_id: `desk-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`, media: attachedFiles.map((f) => ({ token: f.token })) });
+      setDraft(""); setAttachedFiles([]); await refreshAll();
+    } catch (err: any) { onError(err.message); }
+    finally { setSending(false); }
   }
 
   async function runAction(fn: () => Promise<unknown>, okMsg?: string) {
@@ -220,26 +184,27 @@ export default function App() {
   const openSettings = (tab: SettingsSubTab) => { setSpace("settings"); setSettingsSubTab(tab); };
   const openConn = (tab: ConnectionsSubTab, drawer?: string) => { setSpace("connections"); setConnSubTab(tab); if (drawer) setConnDrawer(drawer); };
 
-  const commandActions: CommandAction[] = useMemo(() => [
-    { id: "n-desk", label: "Go to Desk", group: "Navigate", icon: <MessageSquare size={15} />, run: () => setSpace("desk") },
-    { id: "n-sched", label: "Go to Schedule & Routines", group: "Navigate", icon: <CalendarClock size={15} />, run: () => setSpace("schedule") },
-    { id: "n-files", label: "Go to Files & Deliverables", group: "Navigate", icon: <FolderOpen size={15} />, run: () => setSpace("files") },
-    { id: "n-conn", label: "Go to Connections", group: "Navigate", icon: <Plug size={15} />, run: () => setSpace("connections") },
-    { id: "n-mem", label: "Go to Memory & Boundaries", group: "Navigate", icon: <Brain size={15} />, run: () => setSpace("memory") },
-    { id: "n-mod", label: "Configure AI Models & Providers", group: "Settings", icon: <Cpu size={15} />, run: () => openSettings("models") },
-    { id: "n-pref", label: "Quiet Hours & Autonomy Settings", group: "Settings", icon: <Settings size={15} />, run: () => openSettings("preferences") },
-    { id: "a-link", label: "Verify a New Messaging Channel", group: "Action", icon: <MessageCircle size={15} />, run: () => openConn("messaging", "verify_link") },
-    { id: "a-gm", label: "Connect or Manage Gmail", group: "Action", icon: <Mail size={15} />, run: () => openConn("apps", "gmail") },
-    { id: "a-vc", label: "Start a Delegated Voice Call", group: "Action", icon: <PhoneCall size={15} />, run: () => openConn("monitoring") },
-    { id: "a-tun", label: "Manage Public HTTPS Tunnel", group: "Action", icon: <Globe size={15} />, run: () => { setSpace("connections"); setConnDrawer("tunnel"); } },
-    { id: "a-sync", label: "Sync State Now", group: "Action", icon: <RefreshCw size={15} />, run: () => void refreshAll() },
-    { id: "t-dark", label: "Switch to Sumi Dark Theme", group: "Appearance", icon: <Moon size={15} />, run: () => setTheme("dark") },
-    { id: "t-light", label: "Switch to Washi Light Theme", group: "Appearance", icon: <Sun size={15} />, run: () => setTheme("light") },
-  ], [refreshAll]);
+  const commandActions: CommandAction[] = useMemo(() => ([
+    ["n-desk", "Go to Desk", "Navigate", <MessageSquare size={15} />, () => setSpace("desk")],
+    ["n-sched", "Go to Schedule & Routines", "Navigate", <CalendarClock size={15} />, () => setSpace("schedule")],
+    ["n-files", "Go to Files & Deliverables", "Navigate", <FolderOpen size={15} />, () => setSpace("files")],
+    ["n-conn", "Go to Connections", "Navigate", <Plug size={15} />, () => setSpace("connections")],
+    ["n-mem", "Go to Memory & Boundaries", "Navigate", <Brain size={15} />, () => setSpace("memory")],
+    ["n-mod", "Configure AI Models & Providers", "Settings", <Cpu size={15} />, () => openSettings("models")],
+    ["n-pref", "Quiet Hours & Autonomy Settings", "Settings", <Settings size={15} />, () => openSettings("preferences")],
+    ["a-link", "Verify a New Messaging Channel", "Action", <MessageCircle size={15} />, () => openConn("messaging", "verify_link")],
+    ["a-gm", "Connect or Manage Gmail", "Action", <Mail size={15} />, () => openConn("apps", "gmail")],
+    ["a-vc", "Start a Delegated Voice Call", "Action", <PhoneCall size={15} />, () => openConn("monitoring")],
+    ["a-tun", "Manage Public HTTPS Tunnel", "Action", <Globe size={15} />, () => { setSpace("connections"); setConnDrawer("tunnel"); }],
+    ["a-sync", "Sync State Now", "Action", <RefreshCw size={15} />, () => void refreshAll()],
+    ["t-dark", "Switch to Sumi Dark Theme", "Appearance", <Moon size={15} />, () => setTheme("dark")],
+    ["t-light", "Switch to Washi Light Theme", "Appearance", <Sun size={15} />, () => setTheme("light")],
+  ] as Array<[string, string, string, React.ReactNode, () => void]>).map(([id, label, group, icon, run]) => ({ id, label, group, icon, run })), [refreshAll]);
 
   const signIn = async (path: string, body: unknown, mode: "local" | "hub"): Promise<boolean> => {
     setAuthError(null);
-    try { await apiSend(path, "POST", body); setAuth({ authenticated: true, mode }); await refreshAll(); return true; } catch (e: any) { setAuthError(e.message); return false; }
+    try { await apiSend(path, "POST", body); setAuth({ authenticated: true, mode }); await refreshAll(); return true; }
+    catch (e: any) { setAuthError(e.message); return false; }
   };
 
   if (!auth) return <div className="auth-screen"><div className="muted" role="status">Connecting to Yori…</div></div>;
@@ -256,14 +221,11 @@ export default function App() {
   return (
     <>
       <AppShell
-        space={space} onSelectSpace={setSpace} mode={auth.mode} liveConnected={liveConnected}
-        syncing={syncing} onSync={() => void refreshAll()} theme={theme} onThemeChange={setTheme}
-        onOpenPalette={() => setPaletteOpen(true)}
-        onOpenModels={() => openSettings("models")}
-        onOpenDiagnostics={() => openSettings("runtime")}
+        space={space} onSelectSpace={setSpace} mode={auth.mode} liveConnected={liveConnected} syncing={syncing}
+        onSync={() => void refreshAll()} theme={theme} onThemeChange={setTheme} onOpenPalette={() => setPaletteOpen(true)}
+        onOpenModels={() => openSettings("models")} onOpenDiagnostics={() => openSettings("runtime")}
         activeModel={activeModel} readyModelCount={readyModelCount} pendingCount={overview?.pending_decisions?.length || 0}
-        scheduleCount={(overview?.reminders.length || 0) + schedules.length} fileCount={files.length}
-        staleScreen={staleScreen} kagehaReachable={kagehaReachable}
+        scheduleCount={schedules.length} fileCount={files.length} staleScreen={staleScreen} kagehaReachable={kagehaReachable}
         vaultLocked={Boolean(integrations?.models?.credentials_locked)}
         onUnlockVault={() => void runAction(() => apiSend("/api/desk/kageha/provider-setup/unlock", "POST"), "Kageha credential vault unlocked.")}
       >
@@ -277,14 +239,11 @@ export default function App() {
             onDecideApproval={(id, decision, sid, tid) => runAction(() => apiSend("/api/desk/approvals", "POST", { approval_id: id, decision, session_id: sid, thread_id: tid }), decision === "approve" ? "Approved." : "Denied.")}
             onAnswerQuestion={(id, sid, tid, answer, skip = false) => runAction(() => apiSend("/api/desk/questions", "POST", { question_id: id, session_id: sid, thread_id: tid, answer: skip ? undefined : answer, skip }), skip ? "Skipped question." : "Answer sent.")}
             onControlThread={(tid, action) => runAction(() => apiSend(`/api/desk/threads/${tid}/control`, "POST", { action }))}
-            onOpenModels={() => openSettings("models")}
-            onOpenUsage={() => openSettings("usage")}
-            onGoConnections={() => openConn("messaging", "verify_link")}
-            checklistDismissed={checklistDismissed}
-            onDismissChecklist={() => { localStorage.setItem("yori_checklist_dismissed", "1"); setChecklistDismissed(true); }}
+            onOpenModels={() => openSettings("models")} onOpenUsage={() => openSettings("usage")} onGoConnections={() => openConn("messaging", "verify_link")}
+            checklistDismissed={checklistDismissed} onDismissChecklist={() => { localStorage.setItem("yori_checklist_dismissed", "1"); setChecklistDismissed(true); }}
           />
         )}
-        {space === "schedule" && <ScheduleView overview={overview} schedules={schedules} onUpdated={refreshAll} onNotice={onNotice} onError={onError} />}
+        {space === "schedule" && <ScheduleView timezone={overview?.tenant.timezone} schedules={schedules} onUpdated={refreshAll} onNotice={onNotice} onError={onError} />}
         {space === "files" && (
           <FilesView
             files={files} uploading={uploading} onUpload={uploadFile}

@@ -31,8 +31,53 @@ pub struct InboundMessage {
     pub conversation_kind: String,
 }
 
-fn default_private_kind() -> String {
-    "private".into()
+impl InboundMessage {
+    pub(crate) fn new(
+        tenant_id: &str,
+        channel_id: &str,
+        peer_id: impl Into<String>,
+        text: impl Into<String>,
+    ) -> Self {
+        Self {
+            tenant_id: tenant_id.to_string(),
+            channel_id: channel_id.into(),
+            peer_id: peer_id.into(),
+            text: text.into(),
+            external_msg_id: None,
+            reply_to_external_id: None,
+            media: Vec::new(),
+            received_at: crate::db::now_ms(),
+            provider_account: String::new(),
+            sender_id: None,
+            conversation_kind: default_private_kind(),
+        }
+    }
+
+    pub(crate) fn with_ids(
+        mut self,
+        external_msg_id: Option<String>,
+        reply_to_external_id: Option<String>,
+        sender_id: Option<String>,
+    ) -> Self {
+        self.external_msg_id = external_msg_id;
+        self.reply_to_external_id = reply_to_external_id;
+        self.sender_id = sender_id;
+        self
+    }
+
+    pub(crate) fn with_context(
+        mut self,
+        provider_account: impl Into<String>,
+        media: Vec<Value>,
+        is_group: bool,
+    ) -> Self {
+        self.provider_account = provider_account.into();
+        self.media = media;
+        if is_group {
+            self.conversation_kind = "group".into();
+        }
+        self
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -60,9 +105,44 @@ impl ChannelSendError {
     }
 }
 
+fn default_private_kind() -> String {
+    "private".into()
+}
+
 pub(crate) fn pick_str<'a>(vals: &[&'a Value]) -> Option<&'a str> {
-    vals.iter()
-        .find_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
+    vals.iter().find_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
+}
+
+pub(crate) fn media_str<'a>(item: &'a Value, key: &str) -> Option<&'a str> {
+    item[key].as_str().filter(|s| !s.trim().is_empty())
+}
+
+pub(crate) fn media_url(item: &Value, allow_http: bool) -> Option<&str> {
+    media_str(item, "url").filter(|u| u.starts_with("https://") || (allow_http && u.starts_with("http://")))
+}
+
+pub(crate) fn media_name<'a>(item: &'a Value, fallback: &'a str) -> &'a str {
+    media_str(item, "name").unwrap_or(fallback)
+}
+
+pub(crate) fn media_mime<'a>(item: &'a Value, fallback: &'a str) -> &'a str {
+    media_str(item, "mime_type").unwrap_or(fallback)
+}
+
+pub(crate) fn check_media_size(item: &mut Value, size: Option<i64>, max_bytes: i64, label: &str) -> bool {
+    if size.is_some_and(|sz| sz > max_bytes) {
+        item["download_error"] = serde_json::json!(format!("{label} exceeds the {} MB upload limit", max_bytes / (1024 * 1024)));
+        return false;
+    }
+    true
+}
+
+pub(crate) async fn read_media_bytes(path: &str, err_prefix: &str) -> Result<Vec<u8>, String> {
+    tokio::fs::read(path).await.map_err(|e| format!("{err_prefix} '{path}': {e}"))
+}
+
+pub(crate) fn poller_http_client(timeout_secs: u64, label: &str) -> reqwest::Client {
+    reqwest::Client::builder().timeout(Duration::from_secs(timeout_secs)).build().expect(label)
 }
 
 pub(crate) async fn send_json_checked(
@@ -80,51 +160,51 @@ pub(crate) async fn send_json_checked(
 }
 
 pub(crate) fn get_cursor(db: &Db, channel: &str, account: &str) -> Option<i64> {
-    db.lock().ok().and_then(|conn| {
-        crate::db::get_channel_cursor(&conn, crate::db::DEFAULT_TENANT, channel, account)
-            .ok()
-            .flatten()
-    })
+    db.lock().ok().and_then(|c| crate::db::get_channel_cursor(&c, crate::db::DEFAULT_TENANT, channel, account).ok().flatten())
 }
 
 pub(crate) fn save_cursor(db: &Db, channel: &str, account: &str, cursor: i64) -> bool {
-    db.lock().ok().is_some_and(|conn| {
-        crate::db::set_channel_cursor(&conn, crate::db::DEFAULT_TENANT, channel, account, cursor)
-            .is_ok()
-    })
+    db.lock().ok().is_some_and(|c| crate::db::set_channel_cursor(&c, crate::db::DEFAULT_TENANT, channel, account, cursor).is_ok())
 }
 
-pub(crate) fn persist_poller_inbound(
+pub(crate) fn intake_poller_msg(
     db: &Db,
     msg: &mut InboundMessage,
     resolve_link: bool,
-) -> Option<rusqlite::Result<crate::db::IntakeOutcome>> {
-    let conn = db.lock().ok()?;
-    if resolve_link {
-        if let Ok(Some(link)) = crate::db::find_active_verified_link(
-            &conn,
-            &msg.channel_id,
-            &msg.provider_account,
-            &msg.peer_id,
-            crate::db::now_ms(),
-        ) {
-            msg.tenant_id = link.tenant_id;
+    cursor: Option<(&str, &str, &mut i64, i64)>,
+    label: &str,
+) -> Option<Option<crate::db::InboundRequestRow>> {
+    let outcome = db.lock().ok().and_then(|conn| {
+        if resolve_link {
+            if let Ok(Some(link)) = crate::db::find_active_verified_link(
+                &conn, &msg.channel_id, &msg.provider_account, &msg.peer_id, crate::db::now_ms(),
+            ) {
+                msg.tenant_id = link.tenant_id;
+            }
         }
+        crate::db::record_inbound_request_with_meta(
+            &conn, &msg.tenant_id, &msg.channel_id, &msg.provider_account, &msg.peer_id,
+            msg.sender_id.as_deref().unwrap_or(""), &msg.conversation_kind,
+            msg.external_msg_id.as_deref(), &msg.text, &msg.media,
+            msg.reply_to_external_id.as_deref(), msg.received_at,
+        )
+        .ok()
+    });
+    let Some(outcome) = outcome else {
+        eprintln!("{label} durable intake failed; halting cursor advance");
+        return None;
+    };
+    if let Some((ch, acct, cur, next)) = cursor {
+        let next = (*cur).max(next);
+        if !save_cursor(db, ch, acct, next) {
+            return None;
+        }
+        *cur = next;
     }
-    Some(crate::db::record_inbound_request_with_meta(
-        &conn,
-        &msg.tenant_id,
-        &msg.channel_id,
-        &msg.provider_account,
-        &msg.peer_id,
-        msg.sender_id.as_deref().unwrap_or(""),
-        &msg.conversation_kind,
-        msg.external_msg_id.as_deref(),
-        &msg.text,
-        &msg.media,
-        msg.reply_to_external_id.as_deref(),
-        msg.received_at,
-    ))
+    Some(match outcome {
+        crate::db::IntakeOutcome::Created(row) => Some(row),
+        _ => None,
+    })
 }
 
 pub(crate) fn spawn_poller_inbound(
@@ -180,20 +260,13 @@ impl From<Result<Option<String>, ChannelSendError>> for DispatchOutcome {
 /// Note: `mac_imessage` rows are left queued for `yori mac-bridge` (or sent directly on macOS if `YORI_MAC_LOCAL_SEND=1`).
 pub fn spawn_outbox_dispatcher(db: Db, cfg: Arc<Config>) {
     tokio::spawn(async move {
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(45))
-            .build()
-            .expect("outbox http client");
+        let http = poller_http_client(45, "outbox http client");
         let local_mac_send = cfg.mac_messages_local
             || std::env::var("YORI_MAC_LOCAL_SEND").is_ok_and(|v| matches!(v.as_str(), "1" | "true"));
-
-        // On startup, any outbox row left in `sending` belonged to a crashed process:
-        // re-queue local desk rows and mark external channel sends `unconfirmed` instead of blindly duplicating.
         if let Ok(conn) = db.lock() {
             let now = crate::db::now_ms();
             let _ = outbound_gate::reconcile_orphaned_sending(&conn, now, now);
         }
-
         loop {
             let batch = db
                 .lock()
@@ -202,24 +275,16 @@ pub fn spawn_outbox_dispatcher(db: Db, cfg: Arc<Config>) {
                         .unwrap_or_default()
                         .into_iter()
                         .filter(|row| {
-                            if row.channel_id == "mac_imessage" && !local_mac_send {
-                                let _ = conn.execute(
-                                    "UPDATE outbox SET delivery_state='queued', status='queued', attempts=MAX(0, attempts-1) WHERE id=?1",
-                                    [&row.id],
-                                );
-                                let _ = conn.execute(
-                                    "DELETE FROM delivery_attempts WHERE outbox_id=?1 AND outcome='sending'",
-                                    [&row.id],
-                                );
-                                false
-                            } else {
-                                true
+                            let defer = row.channel_id == "mac_imessage" && !local_mac_send;
+                            if defer {
+                                let _ = conn.execute("UPDATE outbox SET delivery_state='queued', status='queued', attempts=MAX(0, attempts-1) WHERE id=?1", [&row.id]);
+                                let _ = conn.execute("DELETE FROM delivery_attempts WHERE outbox_id=?1 AND outcome='sending'", [&row.id]);
                             }
+                            !defer
                         })
                         .collect::<Vec<_>>()
                 })
                 .unwrap_or_default();
-
             for row in batch {
                 dispatch_claimed_row(&http, &db, &cfg, &row).await;
             }
@@ -228,12 +293,7 @@ pub fn spawn_outbox_dispatcher(db: Db, cfg: Arc<Config>) {
     });
 }
 
-pub async fn dispatch_claimed_row(
-    http: &reqwest::Client,
-    db: &Db,
-    cfg: &Config,
-    row: &OutboxRow,
-) -> DispatchOutcome {
+pub async fn dispatch_claimed_row(http: &reqwest::Client, db: &Db, cfg: &Config, row: &OutboxRow) -> DispatchOutcome {
     let outcome = dispatch_one(http, db, cfg, row).await;
     if let Ok(conn) = db.lock() {
         match &outcome {
@@ -241,49 +301,37 @@ pub async fn dispatch_claimed_row(
                 let _ = outbound_gate::mark_accepted(&conn, row, ext_id.as_deref());
                 if let (Some(eid), Some(tid)) = (ext_id.as_deref(), row.thread_id.as_deref()) {
                     let _ = conn.execute(
-                        "UPDATE messages SET external_msg_id=?1
-                         WHERE id=(
-                             SELECT id FROM messages
-                             WHERE tenant_id=?2 AND thread_id=?3 AND channel_id=?4
-                               AND direction='out' AND external_msg_id IS NULL
-                             ORDER BY created_at DESC LIMIT 1
-                         )",
+                        "UPDATE messages SET external_msg_id=?1 WHERE id=(SELECT id FROM messages WHERE tenant_id=?2 AND thread_id=?3 AND channel_id=?4 AND direction='out' AND external_msg_id IS NULL ORDER BY created_at DESC LIMIT 1)",
                         rusqlite::params![eid, row.tenant_id, tid, row.channel_id],
                     );
                 }
             }
-            DispatchOutcome::Held(reason) => {
-                let _ = outbound_gate::hold_outbox_row(&conn, &row.id, reason);
+            DispatchOutcome::Held(reason) => { let _ = outbound_gate::hold_outbox_row(&conn, &row.id, reason); }
+            DispatchOutcome::Unconfirmed(r) => {
+                eprintln!("Outbox dispatch unconfirmed ({} / {}): {r}", row.channel_id, row.id);
+                let _ = outbound_gate::mark_unconfirmed(&conn, row, r);
             }
-            DispatchOutcome::Unconfirmed(reason) => {
-                eprintln!("Outbox dispatch unconfirmed ({} / {}): {}", row.channel_id, row.id, reason);
-                let _ = outbound_gate::mark_unconfirmed(&conn, row, reason);
+            DispatchOutcome::Retryable(e) => {
+                eprintln!("Outbox dispatch retryable failure ({} / {}): {e}", row.channel_id, row.id);
+                let _ = outbound_gate::mark_retry_or_fail(&conn, &row.id, row.attempts, e);
             }
-            DispatchOutcome::Retryable(err) => {
-                eprintln!("Outbox dispatch retryable failure ({} / {}): {}", row.channel_id, row.id, err);
-                let _ = outbound_gate::mark_retry_or_fail(&conn, &row.id, row.attempts, err);
-            }
-            DispatchOutcome::Permanent(err) => {
-                eprintln!("Outbox dispatch permanent failure ({} / {}): {}", row.channel_id, row.id, err);
-                let _ = outbound_gate::mark_retry_or_fail(&conn, &row.id, 5, err);
+            DispatchOutcome::Permanent(e) => {
+                eprintln!("Outbox dispatch permanent failure ({} / {}): {e}", row.channel_id, row.id);
+                let _ = outbound_gate::mark_retry_or_fail(&conn, &row.id, 5, e);
             }
         }
     }
     outcome
 }
 
-async fn dispatch_one(
-    http: &reqwest::Client,
-    db: &Db,
-    cfg: &Config,
-    row: &OutboxRow,
-) -> DispatchOutcome {
-    // Revalidate exact destination link immediately before each external send (fail-closed)
-    // so revoking a link after outbox claim stops every subsequent delivery.
+fn db_or<T>(db: &Db, f: impl FnOnce(&rusqlite::Connection) -> T, fallback: impl FnOnce() -> T) -> T {
+    db.lock().map(|c| f(&c)).unwrap_or_else(|_| fallback())
+}
+
+async fn dispatch_one(http: &reqwest::Client, db: &Db, cfg: &Config, row: &OutboxRow) -> DispatchOutcome {
+    // Revalidate exact destination link immediately before each external send (fail-closed).
     if !matches!(row.channel_id.as_str(), "desk" | "twilio_voice") && row.category != "verify_reply" {
-        let Ok(conn) = db.lock() else {
-            return DispatchOutcome::Retryable("db_unavailable_during_auth_check".into());
-        };
+        let Ok(conn) = db.lock() else { return DispatchOutcome::Retryable("db_unavailable_during_auth_check".into()); };
         match outbound_gate::is_destination_authorized(&conn, row, crate::db::now_ms()) {
             Ok(true) => {}
             Ok(false) => return DispatchOutcome::Held("link_revoked_or_expired"),
@@ -293,76 +341,41 @@ async fn dispatch_one(
     let media: Vec<Value> = serde_json::from_str(&row.media_json).unwrap_or_default();
     match row.channel_id.as_str() {
         "telegram" => {
-            let tg_cfg = db
-                .lock()
-                .map(|c| crate::db::resolve_telegram_config(&c, &row.tenant_id, &cfg.telegram).0)
-                .unwrap_or_else(|_| cfg.telegram.clone());
-            telegram::send(http, &tg_cfg, &row.peer_id, &row.body, &media).await.into()
+            let c = db_or(db, |c| crate::db::resolve_telegram_config(c, &row.tenant_id, &cfg.telegram).0, || cfg.telegram.clone());
+            telegram::send(http, &c, &row.peer_id, &row.body, &media).await.into()
         }
         "linq" => {
-            let linq_cfg = db
-                .lock()
-                .map(|c| crate::db::resolve_linq_config(&c, &row.tenant_id, &cfg.linq).0)
-                .unwrap_or_else(|_| cfg.linq.clone());
-            linq::send(http, &linq_cfg, &row.peer_id, &row.body, &media).await.into()
+            let c = db_or(db, |c| crate::db::resolve_linq_config(c, &row.tenant_id, &cfg.linq).0, || cfg.linq.clone());
+            linq::send(http, &c, &row.peer_id, &row.body, &media).await.into()
         }
         "twilio_sms" => twilio::send(http, &cfg.twilio, false, &row.peer_id, &row.body, &media).await.into(),
         "twilio_whatsapp" => twilio::send(http, &cfg.twilio, true, &row.peer_id, &row.body, &media).await.into(),
-        // Delayed voice outbox rows NEVER report success without a carrier receipt:
-        // route delayed replies cleanly to the owner's verified messaging destination through the gate!
         "twilio_voice" => reroute_voice_outbox(db, cfg, row),
         "whatsapp_qr" => {
-            let wa_cfg = db
-                .lock()
-                .map(|c| crate::db::resolve_whatsapp_qr_config(&c, &row.tenant_id, &cfg.whatsapp_qr).0)
-                .unwrap_or_else(|_| cfg.whatsapp_qr.clone());
-            whatsapp_qr::send(http, &wa_cfg, &row.peer_id, &row.body, &media).await.into()
+            let c = db_or(db, |c| crate::db::resolve_whatsapp_qr_config(c, &row.tenant_id, &cfg.whatsapp_qr).0, || cfg.whatsapp_qr.clone());
+            whatsapp_qr::send(http, &c, &row.peer_id, &row.body, &media).await.into()
         }
         "email" => {
-            let (email_cfg, subject, reply_to) = db
-                .lock()
-                .map(|conn| {
-                    let ecfg = crate::db::resolve_email_config(&conn, &row.tenant_id);
-                    let subj = row
-                        .thread_id
-                        .as_deref()
-                        .and_then(|tid| crate::db::get_thread(&conn, tid).ok().flatten())
-                        .map_or_else(|| "Yori".into(), |t| t.title);
-                    let last_in: Option<String> = row.thread_id.as_deref().and_then(|tid| {
-                        conn.query_row(
-                            "SELECT external_msg_id FROM messages
-                             WHERE tenant_id=?1 AND thread_id=?2 AND direction='in' AND external_msg_id IS NOT NULL
-                             ORDER BY created_at DESC LIMIT 1",
-                            rusqlite::params![row.tenant_id, tid],
-                            |r| r.get(0),
-                        )
-                        .ok()
-                    });
-                    (ecfg, subj, last_in)
-                })
-                .unwrap_or_else(|_| (email::EmailConfig::default(), "Yori".into(), None));
-            email::send(http, &email_cfg, &row.peer_id, &subject, reply_to.as_deref(), &row.body, &media)
-                .await
-                .into()
+            let (ecfg, subj, reply_to) = db_or(db, |c| {
+                let ecfg = crate::db::resolve_email_config(c, &row.tenant_id);
+                let subj = row.thread_id.as_deref().and_then(|t| crate::db::get_thread(c, t).ok().flatten()).map_or_else(|| "Yori".into(), |t| t.title);
+                let last_in = row.thread_id.as_deref().and_then(|t| {
+                    c.query_row("SELECT external_msg_id FROM messages WHERE tenant_id=?1 AND thread_id=?2 AND direction='in' AND external_msg_id IS NOT NULL ORDER BY created_at DESC LIMIT 1", rusqlite::params![row.tenant_id, t], |r| r.get::<_, String>(0)).ok()
+                });
+                (ecfg, subj, last_in)
+            }, || (email::EmailConfig::default(), "Yori".into(), None));
+            email::send(http, &ecfg, &row.peer_id, &subj, reply_to.as_deref(), &row.body, &media).await.into()
         }
         "mac_imessage" => match mac_messages::send_local_applescript(&row.peer_id, &row.body, &media).await {
             Ok(()) => DispatchOutcome::Accepted(None),
             Err(e) => DispatchOutcome::Unconfirmed(e),
         },
         "desk" => {
-            // Record proactive alerts (reminders, events, digests) into `messages` so Owner Desk displays them.
             if matches!(row.category.as_str(), "reminder" | "event" | "digest") {
                 if let Ok(conn) = db.lock() {
-                    let tid = row
-                        .thread_id
-                        .as_deref()
-                        .map(str::to_string)
-                        .or_else(|| crate::db::ensure_desk_system_thread(&conn, &row.tenant_id).ok())
-                        .unwrap_or_default();
+                    let tid = row.thread_id.clone().or_else(|| crate::db::ensure_desk_system_thread(&conn, &row.tenant_id).ok()).unwrap_or_default();
                     if !tid.is_empty() {
-                        let _ = crate::db::record_message(
-                            &conn, &row.tenant_id, &tid, "desk", None, "out", &row.body, &media, None,
-                        );
+                        let _ = crate::db::record_message(&conn, &row.tenant_id, &tid, "desk", None, "out", &row.body, &media, None);
                     }
                 }
             }
@@ -373,46 +386,25 @@ async fn dispatch_one(
 }
 
 fn reroute_voice_outbox(db: &Db, cfg: &Config, row: &OutboxRow) -> DispatchOutcome {
+    const HOLD: &str = "voice_outbox_requires_verified_messaging_or_carrier_receipt";
     let now = crate::db::now_ms();
-    let Ok(conn) = db.lock() else {
-        return DispatchOutcome::Held("voice_outbox_requires_verified_messaging_or_carrier_receipt");
-    };
-    let Ok(Some(tenant)) = crate::db::get_tenant(&conn, &row.tenant_id) else {
-        return DispatchOutcome::Held("voice_outbox_requires_verified_messaging_or_carrier_receipt");
-    };
-    let Ok(crate::proactive::ProactiveDest::Verified {
-        channel_id,
-        peer_id,
-        link_id,
-        provider_account,
-        ..
-    }) = crate::proactive::resolve_proactive_destination(&conn, &tenant, None, now) else {
-        return DispatchOutcome::Held("voice_outbox_requires_verified_messaging_or_carrier_receipt");
-    };
-    if channel_id == "twilio_voice" {
-        return DispatchOutcome::Held("voice_outbox_requires_verified_messaging_or_carrier_receipt");
-    }
+    let Ok(conn) = db.lock() else { return DispatchOutcome::Held(HOLD); };
+    let Ok(Some(tenant)) = crate::db::get_tenant(&conn, &row.tenant_id) else { return DispatchOutcome::Held(HOLD); };
+    let Ok(crate::proactive::ProactiveDest::Verified { channel_id, peer_id, link_id, provider_account, .. }) =
+        crate::proactive::resolve_proactive_destination(&conn, &tenant, None, now)
+    else { return DispatchOutcome::Held(HOLD); };
+    if channel_id == "twilio_voice" { return DispatchOutcome::Held(HOLD); }
     let fallback_key = format!("voice-fallback:{}:{}", tenant.id, row.id);
     let _ = outbound_gate::enqueue_gated_with_meta(
         &conn,
         &outbound_gate::OutboundRequest {
-            tenant: &tenant,
-            channel_id: &channel_id,
-            peer_id: &peer_id,
-            thread_id: row.thread_id.as_deref(),
-            category: outbound_gate::MessageCategory::Reply,
-            dedupe_key: Some(&fallback_key),
-            body: &row.body,
-            media: &[],
-            source_due_at: row.source_due_at,
-            proactive_cap_per_hour: cfg.proactive_cap_per_hour,
+            tenant: &tenant, channel_id: &channel_id, peer_id: &peer_id, thread_id: row.thread_id.as_deref(),
+            category: outbound_gate::MessageCategory::Reply, dedupe_key: Some(&fallback_key), body: &row.body,
+            media: &[], source_due_at: row.source_due_at, proactive_cap_per_hour: cfg.proactive_cap_per_hour,
         },
         &outbound_gate::DeliveryMeta {
-            result_ref: Some(&row.id),
-            part_index: 0,
-            notification_created_at: row.notification_created_at,
-            destination_link_id: link_id.as_deref(),
-            provider_account: &provider_account,
+            result_ref: Some(&row.id), part_index: 0, notification_created_at: row.notification_created_at,
+            destination_link_id: link_id.as_deref(), provider_account: &provider_account,
         },
         now,
     );

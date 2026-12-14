@@ -1,9 +1,10 @@
 use crate::channels::{
-    get_cursor, persist_poller_inbound, save_cursor, send_json_checked, ChannelSendError,
+    check_media_size, get_cursor, intake_poller_msg, media_mime, media_name, media_str, media_url,
+    poller_http_client, read_media_bytes, save_cursor, send_json_checked, ChannelSendError,
     InboundMessage,
 };
 use crate::config::{Config, TelegramConfig};
-use crate::db::{now_ms, Db, IntakeOutcome, DEFAULT_TENANT};
+use crate::db::{Db, DEFAULT_TENANT};
 use crate::router::ChannelQueues;
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -28,14 +29,7 @@ pub fn parse_update(update: &Value, tenant_id: &str, allowed: &[String]) -> Opti
     if !allowed.is_empty() && !allowed.iter().any(|id| id == &chat_id) {
         return None;
     }
-
-    let text = msg["text"]
-        .as_str()
-        .or_else(|| msg["caption"].as_str())
-        .unwrap_or("")
-        .trim()
-        .to_string();
-
+    let text = msg["text"].as_str().or_else(|| msg["caption"].as_str()).unwrap_or("").trim().to_string();
     let mut media = Vec::new();
     if let Some(fid) = msg["photo"].as_array().and_then(|p| p.last()).and_then(|b| b["file_id"].as_str()) {
         media.push(json!({"kind": "image", "telegram_file_id": fid}));
@@ -47,39 +41,31 @@ pub fn parse_update(update: &Value, tenant_id: &str, allowed: &[String]) -> Opti
         ("video", "video", "video.mp4", "video/mp4"),
         ("video_note", "video", "video-note.mp4", "video/mp4"),
     ] {
-        if let Some(obj) = msg.get(field).filter(|v| v.is_object()) {
-            if let Some(fid) = obj["file_id"].as_str() {
-                let mime = obj["mime_type"].as_str().unwrap_or(def_mime);
-                let fallback = if field == "audio" && mime.contains("ogg") { "audio.ogg" } else if field == "audio" && (mime.contains("mp4") || mime.contains("m4a")) { "audio.m4a" } else { def_name };
-                media.push(json!({
-                    "kind": kind, "telegram_file_id": fid, "mime_type": mime,
-                    "name": obj["file_name"].as_str().filter(|s| !s.is_empty()).unwrap_or(fallback),
-                    "duration_secs": obj["duration"].as_i64(), "file_size": obj["file_size"].as_i64(),
-                }));
-            }
+        if let Some(fid) = msg.get(field).filter(|v| v.is_object()).and_then(|o| o["file_id"].as_str()) {
+            let obj = &msg[field];
+            let mime = obj["mime_type"].as_str().unwrap_or(def_mime);
+            let fallback = if field == "audio" && mime.contains("ogg") { "audio.ogg" } else if field == "audio" && (mime.contains("mp4") || mime.contains("m4a")) { "audio.m4a" } else { def_name };
+            media.push(json!({
+                "kind": kind, "telegram_file_id": fid, "mime_type": mime,
+                "name": obj["file_name"].as_str().filter(|s| !s.is_empty()).unwrap_or(fallback),
+                "duration_secs": obj["duration"].as_i64(), "file_size": obj["file_size"].as_i64(),
+            }));
         }
     }
     if text.is_empty() && media.is_empty() {
         return None;
     }
-
     let chat_type = msg["chat"]["type"].as_str().unwrap_or("");
-    let is_group = matches!(chat_type, "group" | "supergroup" | "channel")
-        || (chat_type.is_empty() && chat_id.starts_with('-'));
-
-    Some(InboundMessage {
-        tenant_id: tenant_id.to_string(),
-        channel_id: "telegram".into(),
-        peer_id: chat_id,
-        text,
-        external_msg_id: msg["message_id"].as_i64().map(|n| n.to_string()),
-        reply_to_external_id: msg["reply_to_message"]["message_id"].as_i64().map(|n| n.to_string()),
-        media,
-        received_at: now_ms(),
-        provider_account: String::new(),
-        sender_id: id_str(&msg["from"]["id"]),
-        conversation_kind: if is_group { "group" } else { "private" }.into(),
-    })
+    let is_group = matches!(chat_type, "group" | "supergroup" | "channel") || (chat_type.is_empty() && chat_id.starts_with('-'));
+    Some(
+        InboundMessage::new(tenant_id, "telegram", chat_id, text)
+            .with_ids(
+                msg["message_id"].as_i64().map(|n| n.to_string()),
+                msg["reply_to_message"]["message_id"].as_i64().map(|n| n.to_string()),
+                id_str(&msg["from"]["id"]),
+            )
+            .with_context("", media, is_group),
+    )
 }
 
 pub async fn get_me(http: &reqwest::Client, token: &str) -> Result<(i64, Option<String>), String> {
@@ -91,11 +77,7 @@ pub async fn get_me(http: &reqwest::Client, token: &str) -> Result<(i64, Option<
         return Err(format!("Telegram getMe HTTP {}: {desc}", status.as_u16()));
     }
     let id = val["result"]["id"].as_i64().unwrap_or(0);
-    let username = val["result"]["username"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
+    let username = val["result"]["username"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
     Ok((id, username))
 }
 
@@ -110,13 +92,10 @@ pub async fn send_typing(http: &reqwest::Client, token: &str, chat_id: &str) {
 pub async fn resolve_media_urls(http: &reqwest::Client, token: &str, media: &mut [Value]) {
     const MAX_TG_BYTES: i64 = 16 * 1024 * 1024;
     for item in media.iter_mut() {
-        let Some(fid) = item["telegram_file_id"].as_str().filter(|s| !s.is_empty()).map(str::to_string) else { continue };
-        if item["url"].as_str().is_some_and(|u| !u.is_empty()) { continue; }
-        let label = item["name"].as_str().filter(|s| !s.is_empty()).unwrap_or("Telegram attachment").to_string();
-        if item["file_size"].as_i64().is_some_and(|sz| sz > MAX_TG_BYTES) {
-            item["download_error"] = json!(format!("{label} exceeds the 16 MB upload limit"));
-            continue;
-        }
+        let Some(fid) = media_str(item, "telegram_file_id").map(str::to_string) else { continue };
+        if media_str(item, "url").is_some() { continue; }
+        let label = media_name(item, "Telegram attachment").to_string();
+        if !check_media_size(item, item["file_size"].as_i64(), MAX_TG_BYTES, &label) { continue; }
         let v = match http.get(tg_url(token, &format!("getFile?file_id={fid}"))).send().await {
             Ok(r) => match r.json::<Value>().await {
                 Ok(v) => v,
@@ -126,15 +105,15 @@ pub async fn resolve_media_urls(http: &reqwest::Client, token: &str, media: &mut
         };
         if v["ok"].as_bool() != Some(true) {
             item["download_error"] = json!(format!("{label}: {}", v["description"].as_str().unwrap_or("Telegram rejected getFile")));
-        } else if v["result"]["file_size"].as_i64().is_some_and(|sz| sz > MAX_TG_BYTES) {
-            item["download_error"] = json!(format!("{label} exceeds the 16 MB upload limit"));
-        } else if let Some(fp) = v["result"]["file_path"].as_str().filter(|s| !s.is_empty()) {
-            item["url"] = json!(format!("https://api.telegram.org/file/bot{token}/{fp}"));
-            if item["name"].as_str().is_none_or(str::is_empty) {
-                if let Some(name) = fp.rsplit('/').next().filter(|s| !s.is_empty()) { item["name"] = json!(name); }
+        } else if check_media_size(item, v["result"]["file_size"].as_i64(), MAX_TG_BYTES, &label) {
+            if let Some(fp) = v["result"]["file_path"].as_str().filter(|s| !s.is_empty()) {
+                item["url"] = json!(format!("https://api.telegram.org/file/bot{token}/{fp}"));
+                if media_str(item, "name").is_none() {
+                    if let Some(name) = fp.rsplit('/').next().filter(|s| !s.is_empty()) { item["name"] = json!(name); }
+                }
+            } else {
+                item["download_error"] = json!(format!("{label}: Telegram returned no file_path"));
             }
-        } else {
-            item["download_error"] = json!(format!("{label}: Telegram returned no file_path"));
         }
     }
 }
@@ -152,19 +131,17 @@ async fn post_telegram_file(
     (method, field): (&str, &str),
     item: &Value,
 ) -> Result<Option<String>, ChannelSendError> {
-    let local_path = item["local_path"].as_str().unwrap_or("");
-    let filename = item["name"].as_str().filter(|s| !s.is_empty()).unwrap_or("file");
-    let mime = item["mime_type"].as_str().unwrap_or("");
-    let bytes = tokio::fs::read(local_path)
+    let local_path = media_str(item, "local_path").unwrap_or("");
+    let filename = media_name(item, "file");
+    let mime = media_mime(item, "");
+    let bytes = read_media_bytes(local_path, &format!("Telegram read {filename}"))
         .await
-        .map_err(|e| ChannelSendError::Permanent(format!("Telegram read {filename}: {e}")))?;
+        .map_err(ChannelSendError::Permanent)?;
     let part = (!mime.is_empty())
         .then(|| reqwest::multipart::Part::bytes(bytes.clone()).file_name(filename.to_string()).mime_str(mime).ok())
         .flatten()
         .unwrap_or_else(|| reqwest::multipart::Part::bytes(bytes).file_name(filename.to_string()));
-    let form = reqwest::multipart::Form::new()
-        .text("chat_id", chat_id.to_string())
-        .part(field.to_string(), part);
+    let form = reqwest::multipart::Form::new().text("chat_id", chat_id.to_string()).part(field.to_string(), part);
     post_tg_req(http.post(format!("{base}/{method}")).multipart(form), method).await
 }
 
@@ -175,10 +152,7 @@ pub async fn send(
     body: &str,
     media: &[Value],
 ) -> Result<Option<String>, ChannelSendError> {
-    let token = cfg
-        .bot_token
-        .as_deref()
-        .ok_or_else(|| ChannelSendError::Permanent("TELEGRAM_BOT_TOKEN is not configured".into()))?;
+    let token = cfg.bot_token.as_deref().ok_or_else(|| ChannelSendError::Permanent("TELEGRAM_BOT_TOKEN is not configured".into()))?;
     send_to_base(http, &format!("{}/bot{token}", tg_api_base()), chat_id, body, media).await
 }
 
@@ -189,19 +163,14 @@ async fn send_to_base(
     body: &str,
     media: &[Value],
 ) -> Result<Option<String>, ChannelSendError> {
-    let mut receipt = None;
-    let mut any_sent = false;
-
+    let (mut receipt, mut any_sent) = (None, false);
     if !body.trim().is_empty() {
-        let req = http
-            .post(format!("{base}/sendMessage"))
-            .json(&json!({ "chat_id": chat_id, "text": body, "disable_web_page_preview": true }));
+        let req = http.post(format!("{base}/sendMessage")).json(&json!({ "chat_id": chat_id, "text": body, "disable_web_page_preview": true }));
         receipt = post_tg_req(req, "sendMessage").await?;
         any_sent = true;
     }
-
     for item in media {
-        let mime = item["mime_type"].as_str().unwrap_or("");
+        let mime = media_mime(item, "");
         let (method, field) = if mime.starts_with("image/") {
             ("sendPhoto", "photo")
         } else if mime.starts_with("video/") {
@@ -209,22 +178,16 @@ async fn send_to_base(
         } else {
             ("sendDocument", "document")
         };
-        let res = if item["local_path"].as_str().is_some_and(|s| !s.is_empty()) {
+        let res = if media_str(item, "local_path").is_some() {
             post_telegram_file(http, base, chat_id, (method, field), item).await
-        } else if let Some(url) = item["url"].as_str().filter(|u| u.starts_with("https://")) {
-            let req = http.post(format!("{base}/{method}")).json(&json!({ "chat_id": chat_id, field: url }));
-            post_tg_req(req, method).await
+        } else if let Some(url) = media_url(item, false) {
+            post_tg_req(http.post(format!("{base}/{method}")).json(&json!({ "chat_id": chat_id, field: url })), method).await
         } else {
             continue;
         };
         match res {
-            Ok(mid) => {
-                any_sent = true;
-                receipt = receipt.or(mid);
-            }
+            Ok(mid) => { any_sent = true; receipt = receipt.or(mid); }
             Err(err) if any_sent => {
-                // Text or an earlier media part already succeeded: mark Uncertain so outbox
-                // never blindly retries and duplicates text.
                 return Err(ChannelSendError::Uncertain(format!(
                     "Telegram partial delivery (prior part already sent; trailing media failed: {})",
                     err.into_message()
@@ -238,21 +201,11 @@ async fn send_to_base(
 
 pub fn spawn_poller(db: Db, cfg: Arc<Config>, queues: Arc<ChannelQueues>) {
     tokio::spawn(async move {
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(35))
-            .build()
-            .expect("telegram poller http");
-        let mut active_account = String::new();
-        let mut offset: i64 = 0;
-
+        let http = poller_http_client(35, "telegram poller http");
+        let (mut active_account, mut offset) = (String::new(), 0_i64);
         loop {
-            let tg_cfg = db
-                .lock()
-                .ok()
-                .map(|conn| crate::db::resolve_telegram_config(&conn, DEFAULT_TENANT, &cfg.telegram).0)
-                .unwrap_or_else(|| cfg.telegram.clone());
-            let poll_enabled = tg_cfg.poll;
-            let Some(token) = tg_cfg.bot_token.filter(|s| poll_enabled && !s.is_empty()) else {
+            let tg_cfg = db.lock().ok().map(|c| crate::db::resolve_telegram_config(&c, DEFAULT_TENANT, &cfg.telegram).0).unwrap_or_else(|| cfg.telegram.clone());
+            let Some(token) = tg_cfg.bot_token.filter(|s| tg_cfg.poll && !s.is_empty()) else {
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 continue;
             };
@@ -261,15 +214,14 @@ pub fn spawn_poller(db: Db, cfg: Arc<Config>, queues: Arc<ChannelQueues>) {
                 active_account = account_key.clone();
                 offset = get_cursor(&db, "telegram", &account_key).unwrap_or(0);
             }
-
-            let url = tg_url(&token, &format!("getUpdates?timeout=25&offset={offset}"));
-            let resp = match http.get(&url).send().await {
-                Ok(r) if r.status().is_success() => r,
-                _ => {
-                    tokio::time::sleep(Duration::from_secs(3)).await;
-                    continue;
-                }
+            let Ok(resp) = http.get(tg_url(&token, &format!("getUpdates?timeout=25&offset={offset}"))).send().await else {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                continue;
             };
+            if !resp.status().is_success() {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                continue;
+            }
             let Ok(v) = resp.json::<Value>().await else { continue };
             for upd in v["result"].as_array().into_iter().flatten() {
                 let uid = upd["update_id"].as_i64();
@@ -281,28 +233,13 @@ pub fn spawn_poller(db: Db, cfg: Arc<Config>, queues: Arc<ChannelQueues>) {
                     continue;
                 };
                 let orig_msg_id = msg.external_msg_id.clone();
-                if let Some(u) = uid {
-                    msg.external_msg_id = Some(format!("upd:{u}"));
-                }
-                if !msg.media.is_empty() {
-                    resolve_media_urls(&http, &token, &mut msg.media).await;
-                }
+                if let Some(u) = uid { msg.external_msg_id = Some(format!("upd:{u}")); }
                 msg.provider_account = account_key.clone();
-                let Some(Ok(outcome)) = persist_poller_inbound(&db, &mut msg, true) else {
-                    eprintln!("Telegram durable intake failed; halting cursor advance");
+                let Some(created) = intake_poller_msg(&db, &mut msg, true, uid.map(|u| ("telegram", account_key.as_str(), &mut offset, u + 1)), "Telegram") else {
                     break;
                 };
-                if let Some(mid) = orig_msg_id {
-                    msg.external_msg_id = Some(mid);
-                }
-                if let Some(u) = uid {
-                    let next_offset = offset.max(u + 1);
-                    if !save_cursor(&db, "telegram", &account_key, next_offset) {
-                        break;
-                    }
-                    offset = next_offset;
-                }
-                if let IntakeOutcome::Created(req_row) = outcome {
+                if let Some(mid) = orig_msg_id { msg.external_msg_id = Some(mid); }
+                if let Some(req_row) = created {
                     let (http_c, tok_c, peer_c) = (http.clone(), token.clone(), msg.peer_id.clone());
                     let stop_typing = Arc::new(std::sync::atomic::AtomicBool::new(false));
                     let stop_c = stop_typing.clone();

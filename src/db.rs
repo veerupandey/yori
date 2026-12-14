@@ -2,8 +2,9 @@ use crate::config::LinqConfig;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub type Db = Arc<Mutex<Connection>>;
@@ -89,6 +90,7 @@ pub fn restore_and_reconcile(backup_path: &Path, target_path: &Path) -> Result<R
     let _ = std::fs::remove_file(format!("{}-shm", target_path.display()));
 
     let conn = Connection::open(target_path).map_err(|e| e.to_string())?;
+    invalidate_channel_config_cache_for_conn(&conn);
     init(&conn).map_err(|e| e.to_string())?;
     let now = now_ms();
     let reconciled_sending = crate::outbound_gate::reconcile_orphaned_sending(&conn, now, now)
@@ -129,425 +131,48 @@ pub fn open_memory() -> rusqlite::Result<Db> {
 }
 
 fn init(conn: &Connection) -> rusqlite::Result<()> {
-    conn.execute_batch(
-        "PRAGMA journal_mode = WAL;
-         PRAGMA foreign_keys = ON;
-         PRAGMA busy_timeout = 5000;
-
-         CREATE TABLE IF NOT EXISTS tenants (
-             id TEXT PRIMARY KEY,
-             slug TEXT NOT NULL UNIQUE,
-             kageha_url TEXT NOT NULL,
-             kageha_token TEXT NOT NULL DEFAULT '',
-             timezone TEXT NOT NULL DEFAULT 'UTC',
-             quiet_start INTEGER NOT NULL DEFAULT 22,
-             quiet_end INTEGER NOT NULL DEFAULT 8,
-             digest_hour INTEGER,
-             bridge_token_hash TEXT,
-             public_url TEXT,
-             autonomy TEXT NOT NULL DEFAULT 'full',
-             created_at INTEGER NOT NULL
-         );
-
-         CREATE TABLE IF NOT EXISTS auth_sessions (
-             token_hash TEXT PRIMARY KEY,
-             tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
-             role TEXT NOT NULL DEFAULT 'owner',
-             expires_at INTEGER NOT NULL,
-             last_seen_at INTEGER NOT NULL
-         );
-
-         CREATE TABLE IF NOT EXISTS invites (
-             code_hash TEXT PRIMARY KEY,
-             tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
-             expires_at INTEGER NOT NULL,
-             used_at INTEGER
-         );
-
-         CREATE TABLE IF NOT EXISTS threads (
-             id TEXT PRIMARY KEY,
-             tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
-             channel_id TEXT NOT NULL,
-             peer_id TEXT NOT NULL,
-             kageha_session_id TEXT NOT NULL,
-             title TEXT NOT NULL DEFAULT '',
-             state TEXT NOT NULL DEFAULT 'active',
-             waiting_for TEXT,
-             last_turn_id TEXT,
-             last_event_seq INTEGER NOT NULL DEFAULT 0,
-             pending_rest TEXT,
-             updated_at INTEGER NOT NULL,
-             last_owner_at INTEGER NOT NULL DEFAULT 0
-         );
-         CREATE INDEX IF NOT EXISTS idx_threads_lookup
-             ON threads(tenant_id, channel_id, peer_id, updated_at DESC);
-
-         CREATE TABLE IF NOT EXISTS messages (
-             id TEXT PRIMARY KEY,
-             tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
-             thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
-             channel_id TEXT NOT NULL,
-             external_msg_id TEXT,
-             direction TEXT NOT NULL,
-             body TEXT NOT NULL,
-             media_json TEXT NOT NULL DEFAULT '[]',
-             reply_to_external_id TEXT,
-             created_at INTEGER NOT NULL
-         );
-         CREATE INDEX IF NOT EXISTS idx_messages_ext
-             ON messages(tenant_id, channel_id, external_msg_id);
-         CREATE INDEX IF NOT EXISTS idx_messages_thread
-             ON messages(thread_id, created_at DESC);
-
-         CREATE TABLE IF NOT EXISTS outbox (
-             id TEXT PRIMARY KEY,
-             tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
-             channel_id TEXT NOT NULL,
-             peer_id TEXT NOT NULL,
-             thread_id TEXT,
-             category TEXT NOT NULL,
-             dedupe_key TEXT,
-             body TEXT NOT NULL,
-             media_json TEXT NOT NULL DEFAULT '[]',
-             status TEXT NOT NULL DEFAULT 'queued',
-             suppression_reason TEXT,
-             attempts INTEGER NOT NULL DEFAULT 0,
-             next_attempt_at INTEGER NOT NULL,
-             created_at INTEGER NOT NULL
-         );
-         CREATE UNIQUE INDEX IF NOT EXISTS idx_outbox_dedupe
-             ON outbox(tenant_id, dedupe_key) WHERE dedupe_key IS NOT NULL;
-         CREATE INDEX IF NOT EXISTS idx_outbox_dispatch
-             ON outbox(status, next_attempt_at);
-
-         CREATE TABLE IF NOT EXISTS outbound_policy_log (
-             id INTEGER PRIMARY KEY AUTOINCREMENT,
-             tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
-             channel_id TEXT NOT NULL,
-             category TEXT NOT NULL,
-             dispatched_at INTEGER NOT NULL
-         );
-         CREATE INDEX IF NOT EXISTS idx_policy_log_window
-             ON outbound_policy_log(tenant_id, channel_id, dispatched_at);
-
-         CREATE TABLE IF NOT EXISTS reminders (
-             id TEXT PRIMARY KEY,
-             tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
-             channel_id TEXT NOT NULL,
-             peer_id TEXT NOT NULL,
-             thread_id TEXT,
-             title TEXT NOT NULL,
-             due_at INTEGER NOT NULL,
-             status TEXT NOT NULL DEFAULT 'pending',
-             created_at INTEGER NOT NULL
-         );
-         CREATE INDEX IF NOT EXISTS idx_reminders_due
-             ON reminders(status, due_at);
-
-         CREATE TABLE IF NOT EXISTS event_follows (
-             id TEXT PRIMARY KEY,
-             tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
-             channel_id TEXT NOT NULL,
-             peer_id TEXT NOT NULL,
-             source_uid TEXT NOT NULL,
-             title TEXT NOT NULL,
-             start_at INTEGER NOT NULL,
-             timezone TEXT NOT NULL,
-             location TEXT,
-             status TEXT NOT NULL DEFAULT 'active',
-             reminded_at INTEGER,
-             updated_at INTEGER NOT NULL,
-             UNIQUE(tenant_id, source_uid)
-         );
-
-         CREATE TABLE IF NOT EXISTS schedule_deliveries (
-             tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
-             schedule_id TEXT NOT NULL,
-             due_at INTEGER NOT NULL,
-             delivered_at INTEGER NOT NULL,
-             PRIMARY KEY(tenant_id, schedule_id, due_at)
-         );
-
-         CREATE TABLE IF NOT EXISTS media_blobs (
-             token TEXT PRIMARY KEY,
-             tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
-             filename TEXT NOT NULL,
-             mime_type TEXT NOT NULL,
-             path TEXT NOT NULL,
-             size_bytes INTEGER NOT NULL,
-             expires_at INTEGER NOT NULL
-         );
-
-         CREATE TABLE IF NOT EXISTS channel_configs (
-             tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
-             channel_id TEXT NOT NULL,
-             config_json TEXT NOT NULL,
-             updated_at INTEGER NOT NULL,
-             PRIMARY KEY(tenant_id, channel_id)
-         );
-
-         CREATE TABLE IF NOT EXISTS inbound_requests (
-             id TEXT PRIMARY KEY,
-             tenant_id TEXT NOT NULL DEFAULT 'default' REFERENCES tenants(id) ON DELETE CASCADE,
-             channel_id TEXT NOT NULL,
-             provider_account TEXT NOT NULL DEFAULT '',
-             peer_id TEXT NOT NULL,
-             provider_event_id TEXT,
-             local_message_id TEXT,
-             client_request_id TEXT NOT NULL,
-             thread_id TEXT,
-             kageha_session_id TEXT,
-             turn_id TEXT,
-             raw_text TEXT NOT NULL DEFAULT '',
-             media_json TEXT NOT NULL DEFAULT '[]',
-             reply_to_external_id TEXT,
-             payload_json TEXT,
-             admission_state TEXT NOT NULL DEFAULT 'received',
-             waiting_for TEXT,
-             waiting_id TEXT,
-             last_event_seq INTEGER NOT NULL DEFAULT 0,
-             lease_owner TEXT,
-             lease_generation INTEGER NOT NULL DEFAULT 0,
-             lease_expires_at INTEGER NOT NULL DEFAULT 0,
-             next_check_at INTEGER NOT NULL DEFAULT 0,
-             attempts INTEGER NOT NULL DEFAULT 0,
-             result_status TEXT,
-             result_summary TEXT,
-             error_detail TEXT,
-             received_at INTEGER NOT NULL,
-             created_at INTEGER NOT NULL,
-             updated_at INTEGER NOT NULL
-         );
-         CREATE UNIQUE INDEX IF NOT EXISTS idx_inbound_provider_event
-             ON inbound_requests(tenant_id, channel_id, provider_account, peer_id, provider_event_id)
-             WHERE provider_event_id IS NOT NULL;
-         CREATE UNIQUE INDEX IF NOT EXISTS idx_inbound_client_req
-             ON inbound_requests(tenant_id, client_request_id);
-         CREATE INDEX IF NOT EXISTS idx_inbound_reconcile
-             ON inbound_requests(admission_state, next_check_at);
-
-         CREATE TABLE IF NOT EXISTS channel_cursors (
-             tenant_id TEXT NOT NULL DEFAULT 'default' REFERENCES tenants(id) ON DELETE CASCADE,
-             channel_id TEXT NOT NULL,
-             provider_account TEXT NOT NULL DEFAULT '',
-             cursor_value INTEGER NOT NULL DEFAULT 0,
-             updated_at INTEGER NOT NULL,
-             PRIMARY KEY(tenant_id, channel_id, provider_account)
-         );
-
-         CREATE TABLE IF NOT EXISTS pending_decisions (
-             id TEXT PRIMARY KEY,
-             tenant_id TEXT NOT NULL DEFAULT 'default' REFERENCES tenants(id) ON DELETE CASCADE,
-             request_id TEXT,
-             thread_id TEXT NOT NULL,
-             kageha_session_id TEXT NOT NULL,
-             turn_id TEXT,
-             kind TEXT NOT NULL,
-             decision_id TEXT NOT NULL,
-             detail TEXT NOT NULL DEFAULT '',
-             status TEXT NOT NULL DEFAULT 'pending',
-             expires_at INTEGER,
-             created_at INTEGER NOT NULL,
-             updated_at INTEGER NOT NULL,
-             UNIQUE(tenant_id, kageha_session_id, kind, decision_id)
-         );
-         CREATE INDEX IF NOT EXISTS idx_pending_decisions_lookup
-             ON pending_decisions(tenant_id, status, updated_at DESC);
-
-         CREATE TABLE IF NOT EXISTS delivery_attempts (
-             id TEXT PRIMARY KEY,
-             tenant_id TEXT NOT NULL DEFAULT 'default' REFERENCES tenants(id) ON DELETE CASCADE,
-             outbox_id TEXT NOT NULL REFERENCES outbox(id) ON DELETE CASCADE,
-             attempt_no INTEGER NOT NULL,
-             provider_request_key TEXT,
-             provider_receipt TEXT,
-             outcome TEXT NOT NULL,
-             error_detail TEXT,
-             started_at INTEGER NOT NULL,
-             finished_at INTEGER
-         );
-         CREATE INDEX IF NOT EXISTS idx_delivery_attempts_outbox
-             ON delivery_attempts(outbox_id, attempt_no DESC);
-
-         CREATE TABLE IF NOT EXISTS channel_link_challenges (
-             code_hash TEXT PRIMARY KEY,
-             tenant_id TEXT NOT NULL DEFAULT 'default' REFERENCES tenants(id) ON DELETE CASCADE,
-             channel_id TEXT NOT NULL,
-             provider_account TEXT NOT NULL DEFAULT '',
-             peer_id TEXT NOT NULL,
-             conversation_kind TEXT NOT NULL DEFAULT 'private',
-             issued_by TEXT NOT NULL DEFAULT 'owner',
-             attempts INTEGER NOT NULL DEFAULT 0,
-             max_attempts INTEGER NOT NULL DEFAULT 5,
-             expires_at INTEGER NOT NULL,
-             used_at INTEGER,
-             revoked_at INTEGER,
-             created_at INTEGER NOT NULL
-         );
-         CREATE INDEX IF NOT EXISTS idx_link_challenges_binding
-             ON channel_link_challenges(tenant_id, channel_id, provider_account, peer_id);
-
-         CREATE TABLE IF NOT EXISTS verified_channel_links (
-             id TEXT PRIMARY KEY,
-             tenant_id TEXT NOT NULL DEFAULT 'default' REFERENCES tenants(id) ON DELETE CASCADE,
-             owner_id TEXT NOT NULL DEFAULT 'owner',
-             channel_id TEXT NOT NULL,
-             provider_account TEXT NOT NULL DEFAULT '',
-             peer_id TEXT NOT NULL,
-             display_label TEXT NOT NULL DEFAULT '',
-             status TEXT NOT NULL DEFAULT 'active',
-             verified_at INTEGER NOT NULL,
-             revoked_at INTEGER,
-             expires_at INTEGER,
-             updated_at INTEGER NOT NULL
-         );
-         CREATE UNIQUE INDEX IF NOT EXISTS idx_verified_active_binding
-             ON verified_channel_links(channel_id, provider_account, peer_id)
-             WHERE status='active';
-         CREATE INDEX IF NOT EXISTS idx_verified_links_tenant
-             ON verified_channel_links(tenant_id, status, updated_at DESC);
-
-         CREATE TABLE IF NOT EXISTS owner_preferences (
-             tenant_id TEXT PRIMARY KEY REFERENCES tenants(id) ON DELETE CASCADE,
-             preferred_link_id TEXT REFERENCES verified_channel_links(id),
-             updated_at INTEGER NOT NULL
-         );
-
-         CREATE TABLE IF NOT EXISTS tenant_provisioning_ops (
-             id TEXT PRIMARY KEY,
-             tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
-             invite_code_hash TEXT NOT NULL UNIQUE,
-             redeemer_id TEXT NOT NULL,
-             state TEXT NOT NULL DEFAULT 'reserved',
-             runtime_version TEXT NOT NULL DEFAULT '',
-             worker_data_dir TEXT NOT NULL DEFAULT '',
-             assigned_email TEXT,
-             attempts INTEGER NOT NULL DEFAULT 1,
-             last_error TEXT,
-             session_issued_at INTEGER,
-             created_at INTEGER NOT NULL,
-             updated_at INTEGER NOT NULL
-         );
-         CREATE INDEX IF NOT EXISTS idx_provisioning_ops_tenant
-             ON tenant_provisioning_ops(tenant_id, state, updated_at DESC);
-
-         CREATE TABLE IF NOT EXISTS managed_gateway_tokens (
-             token_hash TEXT PRIMARY KEY,
-             tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
-             scope TEXT NOT NULL DEFAULT 'deliver',
-             revoked_at INTEGER,
-             created_at INTEGER NOT NULL
-         );
-         CREATE INDEX IF NOT EXISTS idx_gateway_tokens_tenant
-             ON managed_gateway_tokens(tenant_id, revoked_at);
-
-         CREATE TABLE IF NOT EXISTS burned_handoffs (
-             token_hash TEXT PRIMARY KEY,
-             tenant_id TEXT NOT NULL DEFAULT 'default' REFERENCES tenants(id) ON DELETE CASCADE,
-             state TEXT NOT NULL DEFAULT 'completed',
-             burned_at INTEGER NOT NULL
-         );
-
-         CREATE TABLE IF NOT EXISTS burned_voice_nonces (
-             nonce_hash TEXT PRIMARY KEY,
-             tenant_id TEXT NOT NULL DEFAULT 'default' REFERENCES tenants(id) ON DELETE CASCADE,
-             expires_at INTEGER NOT NULL
-         );",
-    )?;
-    ensure_columns(conn, "tenant_provisioning_ops", &[("session_issued_at", "INTEGER")])?;
-    // Idempotent migrations for existing databases.
-    ensure_columns(
-        conn,
-        "tenants",
-        &[
-            ("public_url", "TEXT"),
-            ("autonomy", "TEXT NOT NULL DEFAULT 'full'"),
-            ("status", "TEXT NOT NULL DEFAULT 'active'"),
-            ("assigned_email", "TEXT"),
-        ],
-    )?;
-    conn.execute_batch(
-        "CREATE UNIQUE INDEX IF NOT EXISTS idx_tenants_assigned_email
-         ON tenants(assigned_email) WHERE assigned_email IS NOT NULL;",
-    )?;
-
-    let outbox_cols = ensure_columns(
-        conn,
-        "outbox",
-        &[
-            ("result_ref", "TEXT"),
-            ("part_index", "INTEGER NOT NULL DEFAULT 0"),
-            ("provider_request_key", "TEXT"),
-            ("provider_receipt", "TEXT"),
-            ("delivery_state", "TEXT NOT NULL DEFAULT 'queued'"),
-            ("sent_at", "INTEGER"),
-            ("confirmed_at", "INTEGER"),
-            ("source_due_at", "INTEGER"),
-            ("notification_created_at", "INTEGER"),
-            ("destination_link_id", "TEXT"),
-            ("provider_account", "TEXT NOT NULL DEFAULT ''"),
-        ],
-    )?;
+    conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;")?;
+    if conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? >= 1 {
+        return Ok(());
+    }
+    invalidate_channel_config_cache_for_conn(conn);
+    conn.execute_batch(include_str!("schema.sql"))?;
+    let migrations: &[(&str, &[(&str, &str)])] = &[
+        ("tenant_provisioning_ops", &[("session_issued_at", "INTEGER")]),
+        ("tenants", &[("public_url", "TEXT"), ("autonomy", "TEXT NOT NULL DEFAULT 'full'"), ("status", "TEXT NOT NULL DEFAULT 'active'"), ("assigned_email", "TEXT")]),
+        ("inbound_requests", &[("sender_id", "TEXT NOT NULL DEFAULT ''"), ("conversation_kind", "TEXT NOT NULL DEFAULT 'private'"), ("origin_link_id", "TEXT"), ("usage_json", "TEXT"), ("reply_target_json", "TEXT")]),
+        ("verified_channel_links", &[("sender_id", "TEXT NOT NULL DEFAULT ''")]),
+        ("schedule_deliveries", &[("outbox_id", "TEXT"), ("delivery_state", "TEXT NOT NULL DEFAULT 'ingested'")]),
+    ];
+    for &(table, cols) in migrations {
+        ensure_columns(conn, table, cols)?;
+    }
+    let outbox_cols = ensure_columns(conn, "outbox", &[
+        ("result_ref", "TEXT"), ("part_index", "INTEGER NOT NULL DEFAULT 0"), ("provider_request_key", "TEXT"),
+        ("provider_receipt", "TEXT"), ("delivery_state", "TEXT NOT NULL DEFAULT 'queued'"), ("sent_at", "INTEGER"),
+        ("confirmed_at", "INTEGER"), ("source_due_at", "INTEGER"), ("notification_created_at", "INTEGER"),
+        ("destination_link_id", "TEXT"), ("provider_account", "TEXT NOT NULL DEFAULT ''"),
+    ])?;
     if !outbox_cols.iter().any(|c| c == "delivery_state") {
         conn.execute_batch(
             "UPDATE outbox SET delivery_state = CASE status
-                WHEN 'sent' THEN 'accepted'
-                WHEN 'claimed' THEN 'unconfirmed'
-                WHEN 'suppressed' THEN 'suppressed'
-                WHEN 'failed' THEN 'failed'
-                ELSE 'queued'
-             END;",
+                WHEN 'sent' THEN 'accepted' WHEN 'claimed' THEN 'unconfirmed'
+                WHEN 'suppressed' THEN 'suppressed' WHEN 'failed' THEN 'failed' ELSE 'queued' END;",
         )?;
     }
-
-    ensure_columns(
-        conn,
-        "inbound_requests",
-        &[
-            ("sender_id", "TEXT NOT NULL DEFAULT ''"),
-            ("conversation_kind", "TEXT NOT NULL DEFAULT 'private'"),
-            ("origin_link_id", "TEXT"),
-            ("usage_json", "TEXT"),
-            ("reply_target_json", "TEXT"),
-        ],
-    )?;
-    ensure_columns(
-        conn,
-        "verified_channel_links",
-        &[("sender_id", "TEXT NOT NULL DEFAULT ''")],
-    )?;
-    ensure_columns(
-        conn,
-        "schedule_deliveries",
-        &[
-            ("outbox_id", "TEXT"),
-            ("delivery_state", "TEXT NOT NULL DEFAULT 'ingested'"),
-        ],
-    )?;
-    let thread_cols = ensure_columns(
-        conn,
-        "threads",
-        &[
-            ("last_context_tokens", "INTEGER"),
-            ("last_owner_at", "INTEGER NOT NULL DEFAULT 0"),
-        ],
-    )?;
+    let thread_cols = ensure_columns(conn, "threads", &[("last_context_tokens", "INTEGER"), ("last_owner_at", "INTEGER NOT NULL DEFAULT 0")])?;
     if !thread_cols.iter().any(|c| c == "last_owner_at") {
         conn.execute_batch(
-            "UPDATE threads
-             SET last_owner_at = COALESCE(
-                 (SELECT MAX(m.created_at) FROM messages m
-                  WHERE m.thread_id = threads.id AND m.tenant_id = threads.tenant_id AND m.direction = 'in'),
-                 updated_at
-             )
-             WHERE last_owner_at = 0;",
+            "UPDATE threads SET last_owner_at = COALESCE(
+                 (SELECT MAX(m.created_at) FROM messages m WHERE m.thread_id = threads.id AND m.tenant_id = threads.tenant_id AND m.direction = 'in'),
+                 updated_at) WHERE last_owner_at = 0;",
         )?;
     }
     conn.execute_batch(
-        "CREATE INDEX IF NOT EXISTS idx_threads_owner_focus
-         ON threads(tenant_id, last_owner_at DESC, id DESC);",
-    )?;
-    Ok(())
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_tenants_assigned_email ON tenants(assigned_email) WHERE assigned_email IS NOT NULL;
+         CREATE INDEX IF NOT EXISTS idx_threads_owner_focus ON threads(tenant_id, last_owner_at DESC, id DESC);
+         PRAGMA user_version = 1;",
+    )
 }
 
 fn ensure_columns(
@@ -767,35 +392,6 @@ pub struct VerifiedChannelLink {
     pub sender_id: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ReminderRow {
-    pub id: String,
-    pub tenant_id: String,
-    pub channel_id: String,
-    pub peer_id: String,
-    pub thread_id: Option<String>,
-    pub title: String,
-    pub due_at: i64,
-    pub status: String,
-    pub created_at: i64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct EventFollowRow {
-    pub id: String,
-    pub tenant_id: String,
-    pub channel_id: String,
-    pub peer_id: String,
-    pub source_uid: String,
-    pub title: String,
-    pub start_at: i64,
-    pub timezone: String,
-    pub location: Option<String>,
-    pub status: String,
-    pub reminded_at: Option<i64>,
-    pub updated_at: i64,
-}
-
 pub fn ensure_default_tenant(
     conn: &Connection,
     kageha_url: &str,
@@ -939,6 +535,24 @@ pub fn get_provisioning_op(conn: &Connection, op_id: &str) -> rusqlite::Result<O
     .optional()
 }
 
+pub fn burn_kv_once(
+    conn: &Connection,
+    tenant_id: &str,
+    ns: &str,
+    raw_key: &str,
+    expires_at: i64,
+    now: i64,
+) -> rusqlite::Result<bool> {
+    let _ = conn.execute("DELETE FROM kv_state WHERE ns=?1 AND expires_at <= ?2", params![ns, now]);
+    let hash = crate::auth::sha256_hex(raw_key);
+    let inserted = conn.execute(
+        "INSERT OR IGNORE INTO kv_state(tenant_id, ns, k, expires_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![tenant_id, ns, hash, expires_at, now],
+    )?;
+    Ok(inserted == 1)
+}
+
 pub fn burn_voice_stream_nonce(
     conn: &Connection,
     tenant_id: &str,
@@ -946,13 +560,7 @@ pub fn burn_voice_stream_nonce(
     expires_at: i64,
     now: i64,
 ) -> rusqlite::Result<bool> {
-    let _ = conn.execute("DELETE FROM burned_voice_nonces WHERE expires_at <= ?1", [now]);
-    let hash = crate::auth::sha256_hex(nonce);
-    let inserted = conn.execute(
-        "INSERT OR IGNORE INTO burned_voice_nonces(nonce_hash, tenant_id, expires_at) VALUES (?1, ?2, ?3)",
-        params![hash, tenant_id, expires_at],
-    )?;
-    Ok(inserted == 1)
+    burn_kv_once(conn, tenant_id, "voice_nonce", nonce, expires_at, now)
 }
 
 pub fn effective_public_url(tenant: &Tenant, fallback: &str) -> String {
@@ -981,11 +589,42 @@ pub fn set_tenant_public_url(
     Ok(())
 }
 
+type ChannelConfigKey = (String, String, String);
+type ChannelConfigCache = Mutex<HashMap<ChannelConfigKey, Option<Value>>>;
+
+fn channel_config_cache() -> &'static ChannelConfigCache {
+    static CACHE: OnceLock<ChannelConfigCache> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn cacheable_db_path(conn: &Connection) -> Option<String> {
+    conn.path()
+        .filter(|p| !p.is_empty() && *p != ":memory:")
+        .map(str::to_string)
+}
+
+fn invalidate_channel_config_cache_for_conn(conn: &Connection) {
+    if let Some(db_path) = cacheable_db_path(conn) {
+        if let Ok(mut cache) = channel_config_cache().lock() {
+            cache.retain(|(p, _, _), _| p != &db_path);
+        }
+    }
+}
+
 pub fn get_channel_config(
     conn: &Connection,
     tenant_id: &str,
     channel_id: &str,
 ) -> rusqlite::Result<Option<Value>> {
+    let cache_key = cacheable_db_path(conn)
+        .map(|db_path| (db_path, tenant_id.to_string(), channel_id.to_string()));
+    if let Some(ref key) = cache_key {
+        if let Ok(cache) = channel_config_cache().lock() {
+            if let Some(cached) = cache.get(key) {
+                return Ok(cached.clone());
+            }
+        }
+    }
     let raw: Option<String> = conn
         .query_row(
             "SELECT config_json FROM channel_configs WHERE tenant_id=?1 AND channel_id=?2",
@@ -993,7 +632,13 @@ pub fn get_channel_config(
             |r| r.get(0),
         )
         .optional()?;
-    Ok(raw.and_then(|s| serde_json::from_str(&s).ok()))
+    let val = raw.and_then(|s| serde_json::from_str(&s).ok());
+    if let Some(key) = cache_key {
+        if let Ok(mut cache) = channel_config_cache().lock() {
+            cache.insert(key, val.clone());
+        }
+    }
+    Ok(val)
 }
 
 pub fn upsert_channel_config(
@@ -1009,6 +654,14 @@ pub fn upsert_channel_config(
          ON CONFLICT(tenant_id, channel_id) DO UPDATE SET config_json=excluded.config_json, updated_at=excluded.updated_at",
         params![tenant_id, channel_id, raw, now_ms()],
     )?;
+    if let Some(db_path) = cacheable_db_path(conn) {
+        if let Ok(mut cache) = channel_config_cache().lock() {
+            cache.insert(
+                (db_path, tenant_id.to_string(), channel_id.to_string()),
+                serde_json::from_str(&raw).ok(),
+            );
+        }
+    }
     Ok(())
 }
 
@@ -1709,69 +1362,35 @@ pub fn thread_has_inbound_requests(conn: &Connection, tenant_id: &str, thread_id
 }
 
 pub fn is_handoff_burned(conn: &Connection, token_hash: &str) -> rusqlite::Result<bool> {
-    Ok(conn
-        .query_row(
-            "SELECT 1 FROM burned_handoffs WHERE token_hash=?1 AND state='completed'",
-            [token_hash],
-            |_| Ok(true),
-        )
-        .optional()?
-        .unwrap_or(false))
+    Ok(conn.query_row("SELECT 1 FROM kv_state WHERE ns='handoff_burn' AND k=?1 AND val_text='completed' LIMIT 1", [token_hash], |_| Ok(true)).optional()?.unwrap_or(false))
 }
 
-/// Atomically claims in-progress handback ownership (`state='claiming'`).
-/// Returns `Ok(true)` for the single winning caller; stale in-progress claims (> 30s, e.g. crash
-/// before Kageha lease confirmation) can be recovered, while `'completed'` handoffs stay permanently burned.
+/// Atomically claims in-progress handback ownership; stale claims (>30s) can be reclaimed, `'completed'` stays burned.
 pub fn claim_handoff_completion(conn: &Connection, tenant_id: &str, token_hash: &str) -> rusqlite::Result<bool> {
     let now = now_ms();
-    let stale_before = now - 30_000;
-    let inserted = conn.execute(
-        "INSERT OR IGNORE INTO burned_handoffs(token_hash, tenant_id, state, burned_at) VALUES (?1, ?2, 'claiming', ?3)",
-        params![token_hash, tenant_id, now],
-    )?;
-    if inserted == 1 {
+    if conn.execute("INSERT OR IGNORE INTO kv_state(tenant_id, ns, k, val_text, updated_at) VALUES (?1, 'handoff_burn', ?2, 'claiming', ?3)", params![tenant_id, token_hash, now])? == 1 {
         return Ok(true);
     }
-    let reclaimed = conn.execute(
-        "UPDATE burned_handoffs SET burned_at=?1
-         WHERE token_hash=?2 AND state='claiming' AND burned_at <= ?3",
-        params![now, token_hash, stale_before],
-    )?;
-    Ok(reclaimed == 1)
+    Ok(conn.execute("UPDATE kv_state SET updated_at=?1 WHERE tenant_id=?2 AND ns='handoff_burn' AND k=?3 AND val_text='claiming' AND updated_at <= ?4", params![now, tenant_id, token_hash, now - 30_000])? == 1)
 }
 
 pub fn complete_handoff_burn(conn: &Connection, token_hash: &str) -> rusqlite::Result<()> {
-    conn.execute(
-        "UPDATE burned_handoffs SET state='completed', burned_at=?1 WHERE token_hash=?2",
-        params![now_ms(), token_hash],
-    )?;
+    conn.execute("UPDATE kv_state SET val_text='completed', updated_at=?1 WHERE ns='handoff_burn' AND k=?2", params![now_ms(), token_hash])?;
     Ok(())
 }
 
 pub fn unburn_handoff_token(conn: &Connection, token_hash: &str) -> rusqlite::Result<()> {
-    conn.execute("DELETE FROM burned_handoffs WHERE token_hash=?1 AND state='claiming'", [token_hash])?;
+    conn.execute("DELETE FROM kv_state WHERE ns='handoff_burn' AND k=?1 AND val_text='claiming'", [token_hash])?;
     Ok(())
 }
 
-pub fn release_inbound_request_lease(
-    conn: &Connection,
-    id: &str,
-    lease_generation: i64,
-    next_check_at: i64,
-) -> rusqlite::Result<bool> {
-    let changed = conn.execute(
-        "UPDATE inbound_requests
-         SET lease_owner=NULL, lease_expires_at=0, next_check_at=?1, updated_at=?2
-         WHERE id=?3 AND lease_generation=?4",
-        params![next_check_at, now_ms(), id, lease_generation],
-    )?;
-    Ok(changed == 1)
+pub fn release_inbound_request_lease(conn: &Connection, id: &str, lease_generation: i64, next_check_at: i64) -> rusqlite::Result<bool> {
+    Ok(conn.execute("UPDATE inbound_requests SET lease_owner=NULL, lease_expires_at=0, next_check_at=?1, updated_at=?2 WHERE id=?3 AND lease_generation=?4", params![next_check_at, now_ms(), id, lease_generation])? == 1)
 }
 
 pub fn recover_expired_inbound_leases(conn: &Connection, now: i64) -> rusqlite::Result<usize> {
     conn.execute(
-        "UPDATE inbound_requests
-         SET lease_owner=NULL, lease_expires_at=0, next_check_at=?1, updated_at=?1
+        "UPDATE inbound_requests SET lease_owner=NULL, lease_expires_at=0, next_check_at=?1, updated_at=?1
          WHERE (admission_state IN ('received','routing','submitting','accepted','waiting','uncertain')
                 OR (admission_state = 'interrupted' AND result_summary IS NULL))
            AND (lease_expires_at > 0 OR admission_state IN ('waiting','interrupted'))",
@@ -1779,35 +1398,15 @@ pub fn recover_expired_inbound_leases(conn: &Connection, now: i64) -> rusqlite::
     )
 }
 
-pub fn get_channel_cursor(
-    conn: &Connection,
-    tenant_id: &str,
-    channel_id: &str,
-    provider_account: &str,
-) -> rusqlite::Result<Option<i64>> {
-    conn.query_row(
-        "SELECT cursor_value FROM channel_cursors
-         WHERE tenant_id=?1 AND channel_id=?2 AND provider_account=?3",
-        params![tenant_id, channel_id, provider_account],
-        |r| r.get(0),
-    )
-    .optional()
+pub fn get_channel_cursor(conn: &Connection, tenant_id: &str, channel_id: &str, provider_account: &str) -> rusqlite::Result<Option<i64>> {
+    conn.query_row("SELECT val_int FROM kv_state WHERE tenant_id=?1 AND ns='cursor' AND k=?2", params![tenant_id, format!("{channel_id}:{provider_account}")], |r| r.get(0)).optional()
 }
 
-pub fn set_channel_cursor(
-    conn: &Connection,
-    tenant_id: &str,
-    channel_id: &str,
-    provider_account: &str,
-    cursor_value: i64,
-) -> rusqlite::Result<()> {
+pub fn set_channel_cursor(conn: &Connection, tenant_id: &str, channel_id: &str, provider_account: &str, cursor_value: i64) -> rusqlite::Result<()> {
     conn.execute(
-        "INSERT INTO channel_cursors(tenant_id, channel_id, provider_account, cursor_value, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5)
-         ON CONFLICT(tenant_id, channel_id, provider_account)
-         DO UPDATE SET cursor_value=MAX(channel_cursors.cursor_value, excluded.cursor_value),
-                       updated_at=excluded.updated_at",
-        params![tenant_id, channel_id, provider_account, cursor_value, now_ms()],
+        "INSERT INTO kv_state(tenant_id, ns, k, val_int, updated_at) VALUES (?1, 'cursor', ?2, ?3, ?4)
+         ON CONFLICT(tenant_id, ns, k) DO UPDATE SET val_int=MAX(kv_state.val_int, excluded.val_int), updated_at=excluded.updated_at",
+        params![tenant_id, format!("{channel_id}:{provider_account}"), cursor_value, now_ms()],
     )?;
     Ok(())
 }
@@ -2320,5 +1919,111 @@ mod tests {
         assert!((s["uncached_input_tokens_per_verified_task"].as_f64().unwrap() - 2050.0).abs() < 1e-6);
         assert_eq!(s["partial_usage_task_count"], 1);
         assert_eq!(s["unpriced_task_count"], 2);
+    }
+
+    #[test]
+    fn schema_user_version_and_kv_state_operations_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("yori.sqlite");
+        let db = open(&db_path).unwrap();
+        {
+            let conn = db.lock().unwrap();
+            let ver: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+            assert_eq!(ver, 1);
+            ensure_default_tenant(&conn, "http://127.0.0.1:8787", "tok", "UTC", 22, 8).unwrap();
+
+            // Handoff burn lifecycle in kv_state
+            let tok_hash = "hash_abc";
+            assert!(!is_handoff_burned(&conn, tok_hash).unwrap());
+            assert!(claim_handoff_completion(&conn, DEFAULT_TENANT, tok_hash).unwrap());
+            assert!(!claim_handoff_completion(&conn, DEFAULT_TENANT, tok_hash).unwrap());
+            unburn_handoff_token(&conn, tok_hash).unwrap();
+            assert!(claim_handoff_completion(&conn, DEFAULT_TENANT, tok_hash).unwrap());
+            // Simulate stale claim (> 30s old) takeover
+            conn.execute(
+                "UPDATE kv_state SET updated_at = updated_at - 35000 WHERE ns='handoff_burn' AND k=?1",
+                [tok_hash],
+            )
+            .unwrap();
+            assert!(claim_handoff_completion(&conn, DEFAULT_TENANT, tok_hash).unwrap());
+            complete_handoff_burn(&conn, tok_hash).unwrap();
+            assert!(is_handoff_burned(&conn, tok_hash).unwrap());
+            assert!(!claim_handoff_completion(&conn, DEFAULT_TENANT, tok_hash).unwrap());
+
+            // Voice nonce dedupe and expiry cleanup in kv_state
+            assert!(burn_voice_stream_nonce(&conn, DEFAULT_TENANT, "nonce-1", 2000, 1000).unwrap());
+            assert!(!burn_voice_stream_nonce(&conn, DEFAULT_TENANT, "nonce-1", 2000, 1500).unwrap());
+            assert!(burn_voice_stream_nonce(&conn, DEFAULT_TENANT, "nonce-1", 3000, 2000).unwrap());
+
+            // Monotonic channel cursor in kv_state
+            assert_eq!(get_channel_cursor(&conn, DEFAULT_TENANT, "telegram", "bot1").unwrap(), None);
+            set_channel_cursor(&conn, DEFAULT_TENANT, "telegram", "bot1", 42).unwrap();
+            set_channel_cursor(&conn, DEFAULT_TENANT, "telegram", "bot1", 10).unwrap();
+            assert_eq!(get_channel_cursor(&conn, DEFAULT_TENANT, "telegram", "bot1").unwrap(), Some(42));
+            set_channel_cursor(&conn, DEFAULT_TENANT, "telegram", "bot1", 99).unwrap();
+            assert_eq!(get_channel_cursor(&conn, DEFAULT_TENANT, "telegram", "bot1").unwrap(), Some(99));
+        }
+
+        // Reopen (warm boot skips DDL when user_version >= 1) and keep foreign_keys enabled
+        drop(db);
+        let db2 = open(&db_path).unwrap();
+        let conn2 = db2.lock().unwrap();
+        let fk: i64 = conn2.query_row("PRAGMA foreign_keys", [], |r| r.get(0)).unwrap();
+        assert_eq!(fk, 1);
+        assert!(is_handoff_burned(&conn2, "hash_abc").unwrap());
+    }
+
+    #[test]
+    fn channel_config_cache_hits_file_db_and_bypasses_memory_db() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(&dir.path().join("cfg-cache.sqlite")).unwrap();
+        {
+            let conn = db.lock().unwrap();
+            ensure_default_tenant(&conn, "http://127.0.0.1:8787", "tok", "UTC", 22, 8).unwrap();
+            assert_eq!(get_channel_config(&conn, DEFAULT_TENANT, "telegram").unwrap(), None);
+
+            upsert_channel_config(&conn, DEFAULT_TENANT, "telegram", &json!({"poll": true})).unwrap();
+            assert_eq!(
+                get_channel_config(&conn, DEFAULT_TENANT, "telegram").unwrap(),
+                Some(json!({"poll": true}))
+            );
+
+            // Mutate SQLite directly behind the cache to prove file-backed read-through cache is hit.
+            conn.execute(
+                "UPDATE channel_configs SET config_json='{\"poll\":false}' WHERE tenant_id=?1 AND channel_id='telegram'",
+                [DEFAULT_TENANT],
+            )
+            .unwrap();
+            assert_eq!(
+                get_channel_config(&conn, DEFAULT_TENANT, "telegram").unwrap(),
+                Some(json!({"poll": true}))
+            );
+
+            upsert_channel_config(&conn, DEFAULT_TENANT, "telegram", &json!({"poll": false, "v": 2})).unwrap();
+            assert_eq!(
+                get_channel_config(&conn, DEFAULT_TENANT, "telegram").unwrap(),
+                Some(json!({"poll": false, "v": 2}))
+            );
+        }
+
+        // In-memory DB must bypass the global cache completely.
+        let mem = open_memory().unwrap();
+        let mconn = mem.lock().unwrap();
+        ensure_default_tenant(&mconn, "http://127.0.0.1:8787", "tok", "UTC", 22, 8).unwrap();
+        upsert_channel_config(&mconn, DEFAULT_TENANT, "telegram", &json!({"poll": true})).unwrap();
+        assert_eq!(
+            get_channel_config(&mconn, DEFAULT_TENANT, "telegram").unwrap(),
+            Some(json!({"poll": true}))
+        );
+        mconn
+            .execute(
+                "UPDATE channel_configs SET config_json='{\"poll\":false}' WHERE tenant_id=?1 AND channel_id='telegram'",
+                [DEFAULT_TENANT],
+            )
+            .unwrap();
+        assert_eq!(
+            get_channel_config(&mconn, DEFAULT_TENANT, "telegram").unwrap(),
+            Some(json!({"poll": false}))
+        );
     }
 }

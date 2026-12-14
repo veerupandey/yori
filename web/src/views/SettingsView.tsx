@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { BarChart3, Check, Cpu, KeyRound, Lock, Moon, RefreshCw, Server, Shield, Sliders, Sparkles, Zap } from "lucide-react";
 import { api, apiSend, formatTokens, formatUsd, Overview, useFields, useRun } from "../api";
+import { Card, FieldList, TabBar } from "../components/UiKit";
 
 export type SettingsSubTab = "preferences" | "models" | "usage" | "runtime";
 
@@ -15,18 +16,11 @@ interface ProviderSetup {
 }
 
 interface Props {
-  subTab: SettingsSubTab;
-  onSubTabChange: (t: SettingsSubTab) => void;
-  overview: Overview | null;
-  setOverview: React.Dispatch<React.SetStateAction<Overview | null>>;
-  dirtySettings: React.MutableRefObject<boolean>;
-  mode: "local" | "hub";
-  kagehaReachable: boolean;
-  kagehaMeta: any;
-  integrations: Record<string, any>;
-  onUpdated: () => Promise<void>;
-  onNotice: (msg: string) => void;
-  onError: (msg: string) => void;
+  subTab: SettingsSubTab; onSubTabChange: (t: SettingsSubTab) => void;
+  overview: Overview | null; setOverview: React.Dispatch<React.SetStateAction<Overview | null>>;
+  dirtySettings: React.MutableRefObject<boolean>; mode: "local" | "hub";
+  kagehaReachable: boolean; kagehaMeta: any; integrations: Record<string, any>;
+  onUpdated: () => Promise<void>; onNotice: (msg: string) => void; onError: (msg: string) => void;
 }
 
 const AUTONOMY = [
@@ -73,9 +67,7 @@ export function SettingsView({
     setOverview((prev) => (prev ? { ...prev, tenant: { ...prev.tenant, ...patch } } : prev));
   };
 
-  useEffect(() => {
-    if (overview?.tenant.kageha_url) set("kagehaUrl", overview.tenant.kageha_url);
-  }, [overview?.tenant.kageha_url]);
+  useEffect(() => { if (overview?.tenant.kageha_url) set("kagehaUrl", overview.tenant.kageha_url); }, [overview?.tenant.kageha_url]);
 
   function applySetup(data: ProviderSetup) {
     setSetup(data);
@@ -105,12 +97,7 @@ export function SettingsView({
 
   const loadUsage = (sync = false) => run("usage", async () => {
     setUsage(await api(`/api/desk/usage?window=all&limit=40${sync ? "&sync=1" : ""}`));
-    try {
-      const alw = await api<any>("/api/desk/allowance");
-      setAllowance(alw?.allowance ?? null);
-    } catch {
-      setAllowance(null);
-    }
+    setAllowance(await api<any>("/api/desk/allowance").then((r) => r?.allowance ?? null).catch(() => null));
     if (sync) await onUpdated();
   });
 
@@ -135,6 +122,22 @@ export function SettingsView({
   const qEnd = overview?.tenant.quiet_end ?? 7;
   const dHour = overview?.tenant.digest_hour ?? null;
 
+  const pillRow = (items: Array<[string, string] | false | null | undefined>, mb = 12) => (
+    <div className="row tabular" style={{ gap: 8, flexWrap: "wrap", marginBottom: mb }}>
+      {items.filter((x): x is [string, string] => Boolean(x)).map(([lbl, tone]) => <span className={`pill ${tone}`} key={lbl}>{lbl}</span>)}
+    </div>
+  );
+
+  const roleSelect = (key: keyof typeof roles, label: string, emptyLabel: string) => (
+    <div className="field" key={key}>
+      <label>{label}</label>
+      <select value={roles[key]} onChange={(e) => setRoles({ ...roles, [key]: e.target.value })}>
+        <option value="">{emptyLabel}</option>
+        {readyModels.map((m) => <option key={m.id} value={m.id}>{modelLabel(m)}</option>)}
+      </select>
+    </div>
+  );
+
   return (
     <div className="view-scroll">
       <div className="view-container">
@@ -145,31 +148,25 @@ export function SettingsView({
           </div>
         </div>
 
-        <div className="segmented" role="tablist" aria-label="Settings sections">
-          {([
-            ["preferences", "Preferences", <Sliders size={14} key="p" />],
-            ["models", "AI Models", <Cpu size={14} key="m" />],
-            ["usage", "Usage & Cost", <BarChart3 size={14} key="u" />],
-            ["runtime", "Runtime", <Server size={14} key="r" />],
-          ] as const).map(([id, label, icon]) => (
-            <button key={id} type="button" role="tab" aria-selected={subTab === id} className={subTab === id ? "active" : ""} onClick={() => onSubTabChange(id)}>
-              {icon} {label}
-            </button>
-          ))}
-        </div>
+        <TabBar
+          label="Settings sections" active={subTab} onChange={onSubTabChange}
+          items={[
+            { id: "preferences", label: "Preferences", icon: <Sliders size={14} /> },
+            { id: "models", label: "AI Models", icon: <Cpu size={14} /> },
+            { id: "usage", label: "Usage & Cost", icon: <BarChart3 size={14} /> },
+            { id: "runtime", label: "Runtime", icon: <Server size={14} /> },
+          ]}
+        />
 
         {subTab === "preferences" && overview && (
           <form className="stack" style={{ gap: 16 }} onSubmit={(e) => {
             e.preventDefault();
             void run("prefs", async () => {
               await apiSend("/api/desk/settings", "PUT", { timezone: overview.tenant.timezone, quiet_start: overview.tenant.quiet_start, quiet_end: overview.tenant.quiet_end, digest_hour: overview.tenant.digest_hour, autonomy });
-              dirtySettings.current = false;
-              await onUpdated();
+              dirtySettings.current = false; await onUpdated();
             }, "Preferences & quiet hours saved.");
           }}>
-            <div className="card">
-              <div className="card-header"><h2 className="card-title"><Sparkles size={16} style={{ color: "var(--accent)" }} /> Assistant Autonomy</h2></div>
-              <p className="card-desc">Choose how independently Yori works. Real external-world safety gates stay enforced in every mode.</p>
+            <Card title="Assistant Autonomy" icon={<Sparkles size={16} />} desc="Choose how independently Yori works. Real external-world safety gates stay enforced in every mode.">
               <div className="autonomy-grid">
                 {AUTONOMY.map((opt) => (
                   <button key={opt.id} type="button" className={`autonomy-option ${autonomy === opt.id ? "selected" : ""}`} onClick={() => setTenant({ autonomy: opt.id })}>
@@ -181,32 +178,23 @@ export function SettingsView({
                   </button>
                 ))}
               </div>
-            </div>
+            </Card>
 
-            <div className="card">
-              <div className="card-header">
-                <h2 className="card-title"><Moon size={16} style={{ color: "var(--accent)" }} /> Quiet Hours &amp; Daily Brief</h2>
-                <span className="pill tabular">{qStart}:00 – {qEnd}:00</span>
-              </div>
-              <p className="card-desc">Proactive messages hold automatically during quiet hours and deliver once your day begins.</p>
+            <Card title="Quiet Hours & Daily Brief" icon={<Moon size={16} />} right={<span className="pill tabular">{qStart}:00 – {qEnd}:00</span>} desc="Proactive messages hold automatically during quiet hours and deliver once your day begins.">
               <div className="hours-bar" aria-label="24-hour quiet hours preview">
-                {Array.from({ length: 24 }, (_, h) => (
-                  <div key={h} className={`hours-cell ${dHour === h ? "digest" : isQuiet(h, qStart, qEnd) ? "quiet" : ""}`} title={`${h}:00 — ${dHour === h ? "Daily Brief" : isQuiet(h, qStart, qEnd) ? "Quiet Hours" : "Active"}`} />
-                ))}
+                {Array.from({ length: 24 }, (_, h) => <div key={h} className={`hours-cell ${dHour === h ? "digest" : isQuiet(h, qStart, qEnd) ? "quiet" : ""}`} title={`${h}:00 — ${dHour === h ? "Daily Brief" : isQuiet(h, qStart, qEnd) ? "Quiet Hours" : "Active"}`} />)}
               </div>
-              <div className="hours-legend" style={{ marginBottom: 16 }}>
-                <span>12 AM</span><span>6 AM</span><span>12 PM</span><span>6 PM</span><span>11 PM</span>
-              </div>
+              <div className="hours-legend" style={{ marginBottom: 16 }}>{["12 AM", "6 AM", "12 PM", "6 PM", "11 PM"].map((t) => <span key={t}>{t}</span>)}</div>
               <div className="grid-2">
                 <div className="field"><label htmlFor="s-tz">Timezone (IANA)</label><input id="s-tz" value={overview.tenant.timezone} onChange={(e) => setTenant({ timezone: e.target.value })} /></div>
                 <div className="grid-3">
-                  <div className="field"><label htmlFor="s-qs">Quiet Start</label><input id="s-qs" type="number" min={0} max={23} value={qStart} onChange={(e) => setTenant({ quiet_start: Number(e.target.value) })} /></div>
-                  <div className="field"><label htmlFor="s-qe">Quiet End</label><input id="s-qe" type="number" min={0} max={23} value={qEnd} onChange={(e) => setTenant({ quiet_end: Number(e.target.value) })} /></div>
-                  <div className="field"><label htmlFor="s-dh">Brief Hour</label><input id="s-dh" type="number" min={0} max={23} value={dHour ?? ""} placeholder="Off" onChange={(e) => setTenant({ digest_hour: e.target.value === "" ? null : Number(e.target.value) })} /></div>
+                  {([["s-qs", "Quiet Start", qStart, "", (v: string) => setTenant({ quiet_start: Number(v) })], ["s-qe", "Quiet End", qEnd, "", (v: string) => setTenant({ quiet_end: Number(v) })], ["s-dh", "Brief Hour", dHour ?? "", "Off", (v: string) => setTenant({ digest_hour: v === "" ? null : Number(v) })]] as const).map(([id, label, v, ph, onCh]) => (
+                    <div className="field" key={id}><label htmlFor={id}>{label}</label><input id={id} type="number" min={0} max={23} value={v} placeholder={ph} onChange={(e) => onCh(e.target.value)} /></div>
+                  ))}
                 </div>
               </div>
               <div style={{ marginTop: 16 }}><button type="submit" className="btn primary" disabled={busy !== null}>{busy === "prefs" ? "Saving…" : "Save Preferences"}</button></div>
-            </div>
+            </Card>
           </form>
         )}
 
@@ -224,36 +212,18 @@ export function SettingsView({
                 )}
                 {channelModels.length > 0 && <div className="banner"><span><code>YORI_CHANNEL_MODELS={channelModels.join(",")}</code> overrides the default model for channel turns.</span></div>}
 
-                <div className="card">
-                  <div className="card-header">
-                    <h2 className="card-title"><Cpu size={16} style={{ color: "var(--accent)" }} /> Active Model &amp; Roles</h2>
-                    <div className="row">
-                      <span className="pill ok tabular">{readyModels.length} ready</span>
-                      <button type="button" className="btn ghost sm" onClick={loadSetup} disabled={busy !== null}><RefreshCw size={13} className={busy === "load" ? "spin" : ""} /> Reload</button>
-                    </div>
+                <Card title="Active Model & Roles" icon={<Cpu size={16} />} right={(
+                  <div className="row">
+                    <span className="pill ok tabular">{readyModels.length} ready</span>
+                    <button type="button" className="btn ghost sm" onClick={loadSetup} disabled={busy !== null}><RefreshCw size={13} className={busy === "load" ? "spin" : ""} /> Reload</button>
                   </div>
+                )}>
                   {!readyModels.length ? (
                     <p className="muted" style={{ margin: 0 }}>No ready models yet. Connect an API key, Codex sign-in, or local endpoint below.</p>
                   ) : (
-                    <form onSubmit={(e) => { e.preventDefault(); void run("roles", async () => { await postSetup("roles", roles); await loadSetup(); await onUpdated(); }, "Saved model roles."); }}>
-                      <div className="field">
-                        <label>Default Model</label>
-                        <select value={roles.default} onChange={(e) => setRoles({ ...roles, default: e.target.value })}>
-                          <option value="">Auto (Kageha default ladder)</option>
-                          {readyModels.map((m) => <option key={m.id} value={m.id}>{modelLabel(m)}</option>)}
-                        </select>
-                      </div>
-                      <div className="grid-3" style={{ marginBottom: 14 }}>
-                        {(["planner", "worker", "route"] as const).map((r) => (
-                          <div className="field" key={r}>
-                            <label>{r === "route" ? "Router Role (cheap/fast)" : `${r[0].toUpperCase() + r.slice(1)} Role (optional)`}</label>
-                            <select value={roles[r]} onChange={(e) => setRoles({ ...roles, [r]: e.target.value })}>
-                              <option value="">Same as default</option>
-                              {readyModels.map((m) => <option key={m.id} value={m.id}>{modelLabel(m)}</option>)}
-                            </select>
-                          </div>
-                        ))}
-                      </div>
+                    <form className="stack" onSubmit={(e) => { e.preventDefault(); void run("roles", async () => { await postSetup("roles", roles); await loadSetup(); await onUpdated(); }, "Saved model roles."); }}>
+                      {roleSelect("default", "Default Model", "Auto (Kageha default ladder)")}
+                      <div className="grid-3">{roleSelect("planner", "Planner Role (optional)", "Same as default")}{roleSelect("worker", "Worker Role (optional)", "Same as default")}{roleSelect("route", "Router Role (cheap/fast)", "Same as default")}</div>
                       <div className="between">
                         <div className="row">
                           <button type="submit" className="btn primary" disabled={busy !== null}>{busy === "roles" ? "Saving…" : "Save Roles"}</button>
@@ -272,11 +242,10 @@ export function SettingsView({
                       </div>
                     </form>
                   )}
-                </div>
+                </Card>
 
                 <div className="grid-2" style={{ alignItems: "start" }}>
-                  <div className="card">
-                    <div className="card-header"><h2 className="card-title"><KeyRound size={16} style={{ color: "var(--accent)" }} /> Provider API Keys</h2></div>
+                  <Card title="Provider API Keys" icon={<KeyRound size={16} />}>
                     <div className="row" style={{ marginBottom: 12 }}>
                       {(Object.keys(PROVIDERS) as BuiltinProvider[]).map((id) => (
                         <button key={id} type="button" className={`btn sm ${provider === id ? "primary" : ""}`} onClick={() => setProvider(id)}>
@@ -294,8 +263,10 @@ export function SettingsView({
                         set("apiKey", ""); await loadSetup(); await onUpdated();
                       }, `Saved ${PROVIDERS[provider].label} key in vault.`);
                     }}>
-                      <input type="password" autoComplete="off" placeholder={PROVIDERS[provider].placeholder} {...inp("apiKey")} />
-                      {PROVIDERS[provider].verify && <label className="row subtle" style={{ cursor: "pointer" }}><input type="checkbox" checked={Boolean(f.verifyKey)} onChange={(e) => set("verifyKey", e.target.checked)} style={{ width: "auto" }} /> Verify key and auto-select default</label>}
+                      <FieldList f={f} set={set} specs={[
+                        { k: "apiKey", l: `${PROVIDERS[provider].label} API Key`, t: "password", ph: PROVIDERS[provider].placeholder },
+                        { k: "verifyKey", l: "Verify key and auto-select default", t: "checkbox", def: true, when: PROVIDERS[provider].verify },
+                      ]} />
                       <button type="submit" className="btn primary sm" disabled={busy !== null || !val("apiKey").trim()}>Save {PROVIDERS[provider].label} Key</button>
                     </form>
                     <div className="subcard between" style={{ marginTop: 14 }}>
@@ -309,10 +280,9 @@ export function SettingsView({
                       </div>
                     </div>
                     {codexUrl && <div className="subtle" style={{ marginTop: 6 }}><a href={codexUrl} target="_blank" rel="noreferrer">Open Codex Authorization</a></div>}
-                  </div>
+                  </Card>
 
-                  <div className="card">
-                    <div className="card-header"><h2 className="card-title"><Server size={16} style={{ color: "var(--accent)" }} /> Local / Custom Endpoint</h2></div>
+                  <Card title="Local / Custom Endpoint" icon={<Server size={16} />}>
                     <div className="row" style={{ marginBottom: 10 }}>
                       {PRESETS.map((p) => <button key={p.provider} type="button" className="btn sm" onClick={() => { set("cProv", p.provider); set("cUrl", p.url); set("cProto", p.protocol); setDiscovered([]); }}>{p.label}</button>)}
                     </div>
@@ -324,12 +294,14 @@ export function SettingsView({
                         set("cKey", ""); await loadSetup(); await onUpdated();
                       }, `Connected ${val("cProv")}/${val("cModel")}.`);
                     }}>
-                      <div className="row">
-                        <input style={{ flex: 1 }} placeholder="Provider" {...inp("cProv", "ollama")} />
-                        <select style={{ flex: 1 }} {...inp("cProto", "openai_compat")}><option value="openai_compat">OpenAI Chat</option><option value="openai_responses">OpenAI Responses</option><option value="anthropic_compat">Anthropic Messages</option></select>
+                      <div className="grid-2">
+                        <FieldList f={f} set={set} specs={[
+                          { k: "cProv", l: "Provider", def: "ollama", ph: "Provider" },
+                          { k: "cProto", l: "Protocol", t: "select", def: "openai_compat", opts: [["openai_compat", "OpenAI Chat"], ["openai_responses", "OpenAI Responses"], ["anthropic_compat", "Anthropic Messages"]] },
+                          { k: "cUrl", l: "Base URL", ph: "http://127.0.0.1:11434/v1" },
+                          { k: "cKey", l: "API Key (optional)", t: "password", ph: "Optional for local" },
+                        ]} />
                       </div>
-                      <input placeholder="http://127.0.0.1:11434/v1" {...inp("cUrl")} />
-                      <input type="password" placeholder="API Key (optional for local)" {...inp("cKey")} />
                       <div className="row">
                         <input style={{ flex: 1 }} placeholder="Model ID" {...inp("cModel")} />
                         <button type="button" className="btn sm" disabled={busy !== null || !val("cUrl").trim()} onClick={() => run("disc", async () => {
@@ -356,7 +328,7 @@ export function SettingsView({
                         </div>
                       </div>
                     )}
-                  </div>
+                  </Card>
                 </div>
               </>
             )}
@@ -366,89 +338,63 @@ export function SettingsView({
         {subTab === "usage" && (
           <div className="stack" style={{ gap: 16 }}>
             {allowance?.configured && (
-              <div className="card">
-                <div className="card-header">
-                  <h2 className="card-title"><Shield size={16} style={{ color: "var(--accent)" }} /> Managed Usage Allowance</h2>
-                  <span className={`pill ${allowance.depleted ? "danger" : "ok"}`}>
-                    {allowance.depleted ? "Allowance reached" : `$${(allowance.remaining_cents / 100).toFixed(2)} remaining`}
-                  </span>
-                </div>
-                <div className="row tabular" style={{ gap: 8, flexWrap: "wrap", marginBottom: 12 }}>
-                  <span className="pill">Limit ${(allowance.limit_cents / 100).toFixed(2)} {allowance.currency}</span>
-                  <span className="pill">Settled ${(allowance.settled_cents / 100).toFixed(2)}</span>
-                  <span className="pill">Reserved ${(allowance.reserved_cents / 100).toFixed(2)}</span>
-                  {allowance.blocked_count > 0 && <span className="pill warn">{allowance.blocked_count} paused waiting for capacity</span>}
-                  {allowance.missing_cost_count > 0 && <span className="pill warn">{allowance.missing_cost_count} call(s) missing provider cost</span>}
-                </div>
+              <Card title="Managed Usage Allowance" icon={<Shield size={16} />} right={<span className={`pill ${allowance.depleted ? "danger" : "ok"}`}>{allowance.depleted ? "Allowance reached" : `$${(allowance.remaining_cents / 100).toFixed(2)} remaining`}</span>}>
+                {pillRow([
+                  [`Limit $${(allowance.limit_cents / 100).toFixed(2)} ${allowance.currency}`, ""],
+                  [`Settled $${(allowance.settled_cents / 100).toFixed(2)}`, ""],
+                  [`Reserved $${(allowance.reserved_cents / 100).toFixed(2)}`, ""],
+                  allowance.blocked_count > 0 && [`${allowance.blocked_count} paused waiting for capacity`, "warn"],
+                  allowance.missing_cost_count > 0 && [`${allowance.missing_cost_count} call(s) missing provider cost`, "warn"],
+                ])}
                 <div className="subcard between" style={{ gap: 12 }}>
                   <div>
                     <strong style={{ fontSize: 13 }}>Personal-provider fallback</strong>
-                    <p className="muted" style={{ margin: "4px 0 0", fontSize: 12 }}>
-                      Yori never switches to your personal provider keys silently. Turn this on only if you want paused &amp; new work to continue on your own provider credentials when managed allowance is exhausted.
-                    </p>
+                    <p className="muted" style={{ margin: "4px 0 0", fontSize: 12 }}>Yori never switches to your personal provider keys silently. Turn this on only if you want paused &amp; new work to continue on your own provider credentials when managed allowance is exhausted.</p>
                   </div>
                   <button
-                    type="button"
-                    className={`btn sm ${allowance.personal_fallback_consent ? "primary" : ""}`}
-                    disabled={busy !== null}
+                    type="button" className={`btn sm ${allowance.personal_fallback_consent ? "primary" : ""}`} disabled={busy !== null}
                     onClick={() => void run("alw_consent", async () => {
                       const next = !allowance.personal_fallback_consent;
                       const res = await apiSend<any>("/api/desk/allowance/consent", "POST", { personal_fallback_consent: next });
                       setAllowance(res?.allowance ?? allowance);
                       onNotice(next ? "Personal-provider fallback enabled." : "Personal-provider fallback disabled.");
                     })}
-                  >
-                    {allowance.personal_fallback_consent ? "Enabled" : "Disabled"}
-                  </button>
+                  >{allowance.personal_fallback_consent ? "Enabled" : "Disabled"}</button>
                 </div>
-              </div>
+              </Card>
             )}
-            <div className="card">
-              <div className="card-header">
-                <h2 className="card-title"><BarChart3 size={16} style={{ color: "var(--accent)" }} /> Usage, Cache Hit &amp; Cost</h2>
-                <button type="button" className="btn sm" disabled={busy !== null} onClick={() => void loadUsage(true)}><RefreshCw size={13} /> Sync</button>
-              </div>
+            <Card title="Usage, Cache Hit & Cost" icon={<BarChart3 size={16} />} right={<button type="button" className="btn sm" disabled={busy !== null} onClick={() => void loadUsage(true)}><RefreshCw size={13} /> Sync</button>}>
               {usage?.summary ? (
                 <>
-                  <div className="row tabular" style={{ gap: 8, flexWrap: "wrap", marginBottom: 12 }}>
-                    <span className="pill">{usage.summary.task_count} tasks · {usage.summary.total_model_calls} calls</span>
-                    <span className="pill">Avg {formatTokens(usage.summary.avg_input_tokens_per_task)} in / {formatTokens(usage.summary.avg_output_tokens_per_task)} out</span>
-                    <span className="pill ok">Cache {usage.summary.cache_hit_rate_pct != null ? `${usage.summary.cache_hit_rate_pct.toFixed(1)}%` : "n/a"}</span>
-                    <span className="pill">Cost {formatUsd(usage.summary.total_cost_usd)}{usage.summary.total_cost_usd != null && usage.summary.unpriced_task_count > 0 ? ` (+${usage.summary.unpriced_task_count} unpriced)` : ""}</span>
-                    {usage.summary.wasted_input_tokens > 0 && <span className="pill warn">Failed {formatTokens(usage.summary.wasted_input_tokens)} in</span>}
-                  </div>
+                  {pillRow([
+                    [`${usage.summary.task_count} tasks · ${usage.summary.total_model_calls} calls`, ""],
+                    [`Avg ${formatTokens(usage.summary.avg_input_tokens_per_task)} in / ${formatTokens(usage.summary.avg_output_tokens_per_task)} out`, ""],
+                    [`Cache ${usage.summary.cache_hit_rate_pct != null ? `${usage.summary.cache_hit_rate_pct.toFixed(1)}%` : "n/a"}`, "ok"],
+                    [`Cost ${formatUsd(usage.summary.total_cost_usd)}${usage.summary.total_cost_usd != null && usage.summary.unpriced_task_count > 0 ? ` (+${usage.summary.unpriced_task_count} unpriced)` : ""}`, ""],
+                    usage.summary.wasted_input_tokens > 0 && [`Failed ${formatTokens(usage.summary.wasted_input_tokens)} in`, "warn"],
+                  ])}
                   <div className="stack" style={{ gap: 0 }}>
                     {(usage.tasks || []).map((t: any) => (
                       <div className="list-item between" key={t.id}>
                         <span style={{ fontSize: 13 }}>{t.prompt_preview || "(empty)"}</span>
-                        <span className="subtle tabular" style={{ fontSize: 12 }}>
-                          {t.model_calls}c{t.usage_partial ? "*" : ""} · {formatTokens(t.input_tokens)} in{t.cache_hit_pct != null ? ` (${Math.round(t.cache_hit_pct)}%)` : ""} · {formatTokens(t.output_tokens)} out · {formatUsd(t.cost_usd)}
-                        </span>
+                        <span className="subtle tabular" style={{ fontSize: 12 }}>{t.model_calls}c{t.usage_partial ? "*" : ""} · {formatTokens(t.input_tokens)} in{t.cache_hit_pct != null ? ` (${Math.round(t.cache_hit_pct)}%)` : ""} · {formatTokens(t.output_tokens)} out · {formatUsd(t.cost_usd)}</span>
                       </div>
                     ))}
                   </div>
                 </>
               ) : <p className="muted" style={{ margin: 0 }}>Loading…</p>}
-            </div>
+            </Card>
           </div>
         )}
 
         {subTab === "runtime" && (
-          <div className="card">
-            <div className="card-header">
-              <h2 className="card-title"><Server size={16} style={{ color: "var(--accent)" }} /> Kageha Runtime &amp; Diagnostics</h2>
-              <span className={`pill ${kagehaReachable ? "ok" : "danger"}`}>{kagehaReachable ? "Connected" : "Unreachable"}</span>
-            </div>
-            <div className="row" style={{ marginBottom: 16 }}>
-              <span className="pill">Mode: {mode}</span>
-              {kagehaMeta?.capabilities && (
-                <>
-                  <span className={`pill ${kagehaMeta.capabilities.replay_protection ? "ok" : "warn"}`}>Recovery API: {kagehaMeta.capabilities.replay_protection ? "Active" : "Legacy"}</span>
-                  {kagehaMeta.capabilities.voice_delegation && <span className="pill ok">Voice Delegation</span>}
-                  {kagehaMeta.capabilities.disclosure_scoping && <span className="pill ok">Disclosure Scoping</span>}
-                </>
-              )}
-            </div>
+          <Card title="Kageha Runtime & Diagnostics" icon={<Server size={16} />} right={<span className={`pill ${kagehaReachable ? "ok" : "danger"}`}>{kagehaReachable ? "Connected" : "Unreachable"}</span>}>
+            {pillRow([
+              [`Mode: ${mode}`, ""],
+              kagehaMeta?.capabilities && [`Recovery API: ${kagehaMeta.capabilities.replay_protection ? "Active" : "Legacy"}`, kagehaMeta.capabilities.replay_protection ? "ok" : "warn"],
+              kagehaMeta?.capabilities?.voice_delegation && ["Voice Delegation", "ok"],
+              kagehaMeta?.capabilities?.disclosure_scoping && ["Disclosure Scoping", "ok"],
+            ], 16)}
             <form className="stack" style={{ maxWidth: 520 }} onSubmit={(e) => {
               e.preventDefault();
               void run("k_conn", async () => {
@@ -458,11 +404,10 @@ export function SettingsView({
                 await onUpdated();
               });
             }}>
-              <div className="field"><label htmlFor="rt-url">Kageha URL</label><input id="rt-url" {...inp("kagehaUrl")} /></div>
-              <div className="field"><label htmlFor="rt-tok">Kageha Token (leave blank to keep current)</label><input id="rt-tok" type="password" {...inp("kagehaTok")} /></div>
+              <FieldList f={f} set={set} specs={[{ k: "kagehaUrl", id: "rt-url", l: "Kageha URL" }, { k: "kagehaTok", id: "rt-tok", l: "Kageha Token (leave blank to keep current)", t: "password" }]} />
               <div><button type="submit" className="btn primary" disabled={busy !== null}>Update Runtime Connection</button></div>
             </form>
-          </div>
+          </Card>
         )}
       </div>
     </div>

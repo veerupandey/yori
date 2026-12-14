@@ -82,15 +82,9 @@ pub fn parse_control(text: &str) -> Option<ControlCommand> {
             return Some(ControlCommand::Status)
         }
         "more" | "continue" | "rest" | "yes more" => return Some(ControlCommand::More),
-        "/new" | "new topic" | "fresh topic" | "start fresh" => {
-            return Some(ControlCommand::NewTopic(None))
-        }
-        "reminders" | "list reminders" | "/reminders" => {
-            return Some(ControlCommand::ListReminders)
-        }
-        "schedules" | "list schedules" | "/schedules" => {
-            return Some(ControlCommand::ListSchedules)
-        }
+        "/new" | "new topic" | "fresh topic" | "start fresh" => return Some(ControlCommand::NewTopic(None)),
+        "reminders" | "list reminders" | "/reminders" => return Some(ControlCommand::ListReminders),
+        "schedules" | "list schedules" | "/schedules" => return Some(ControlCommand::ListSchedules),
         "approve" | "yes approve" => return Some(ControlCommand::Approve(None)),
         "deny" | "reject" => return Some(ControlCommand::Deny(None)),
         "usage" | "/usage" | "cost" | "/cost" => return Some(ControlCommand::Usage),
@@ -104,11 +98,10 @@ pub fn parse_control(text: &str) -> Option<ControlCommand> {
     if let Some(rest) = strip_prefix_ci(trimmed, &lower, &["/new ", "new topic:", "new topic "]) {
         return Some(ControlCommand::NewTopic((!rest.is_empty()).then(|| rest.to_string())));
     }
-    if let Some(query) =
-        strip_prefix_ci(trimmed, &lower, &["cancel reminder ", "delete reminder ", "remove reminder "])
-            .filter(|q| !q.is_empty())
+    if let Some(q) = strip_prefix_ci(trimmed, &lower, &["cancel reminder ", "delete reminder ", "remove reminder "])
+        .filter(|q| !q.is_empty())
     {
-        return Some(ControlCommand::CancelReminder(query.to_string()));
+        return Some(ControlCommand::CancelReminder(q.to_string()));
     }
     if let Some(id) = single_arg_after(trimmed, &lower, &["approve "]) {
         return Some(ControlCommand::Approve(Some(id)));
@@ -116,10 +109,7 @@ pub fn parse_control(text: &str) -> Option<ControlCommand> {
     if let Some(id) = single_arg_after(trimmed, &lower, &["deny "]) {
         return Some(ControlCommand::Deny(Some(id)));
     }
-    if let Some(code) = single_arg_after(trimmed, &lower, &["verify ", "/verify ", "/start verify_"]) {
-        return Some(ControlCommand::VerifyLink(code));
-    }
-    None
+    single_arg_after(trimmed, &lower, &["verify ", "/verify ", "/start verify_"]).map(ControlCommand::VerifyLink)
 }
 
 #[derive(Debug, Clone)]
@@ -161,7 +151,6 @@ struct ControlCtx<'a> {
     kageha: &'a KagehaClient,
     msg: &'a InboundMessage,
     threads: &'a [ThreadRow],
-    is_verified_owner: bool,
     active_link_id: Option<&'a str>,
 }
 
@@ -171,45 +160,41 @@ pub async fn handle_inbound(
     queues: Arc<ChannelQueues>,
     mut msg: InboundMessage,
 ) -> Result<String, String> {
-    let intake = {
+    let (req, initial_gen) = {
         let conn = lock_db(&db)?;
         // Resolve authoritative tenant BEFORE durable intake so crash recovery loads the exact owner.
         if msg.channel_id != "desk" {
-            let now = db::now_ms();
             if let Ok(Some(link)) = db::find_active_verified_link(
-                &conn,
-                &msg.channel_id,
-                &msg.provider_account,
-                &msg.peer_id,
-                now,
+                &conn, &msg.channel_id, &msg.provider_account, &msg.peer_id, db::now_ms(),
             ) {
                 msg.tenant_id = link.tenant_id;
             }
         }
-        db::record_inbound_request_with_meta(
-            &conn,
-            &msg.tenant_id,
-            &msg.channel_id,
-            &msg.provider_account,
-            &msg.peer_id,
-            msg.sender_id.as_deref().unwrap_or(""),
-            &msg.conversation_kind,
-            msg.external_msg_id.as_deref(),
-            &msg.text,
-            &msg.media,
-            msg.reply_to_external_id.as_deref(),
-            msg.received_at,
+        match db::record_inbound_request_with_meta(
+            &conn, &msg.tenant_id, &msg.channel_id, &msg.provider_account, &msg.peer_id,
+            msg.sender_id.as_deref().unwrap_or(""), &msg.conversation_kind,
+            msg.external_msg_id.as_deref(), &msg.text, &msg.media,
+            msg.reply_to_external_id.as_deref(), msg.received_at,
         )
         .map_err(|e| e.to_string())?
+        {
+            db::IntakeOutcome::Duplicate(existing) => {
+                return Ok(existing.result_summary.filter(|s| !s.is_empty()).unwrap_or_default());
+            }
+            db::IntakeOutcome::Created(req) => {
+                match db::claim_inbound_request_lease(&conn, &req.id, "inline", 120_000, db::now_ms())
+                    .map_err(|e| e.to_string())?
+                {
+                    Some(leased) => {
+                        let lease_gen = leased.lease_generation;
+                        (leased, lease_gen)
+                    }
+                    None => return Ok(String::new()),
+                }
+            }
+        }
     };
-    match intake {
-        db::IntakeOutcome::Duplicate(existing) => {
-            Ok(existing.result_summary.filter(|s| !s.is_empty()).unwrap_or_default())
-        }
-        db::IntakeOutcome::Created(req) => {
-            handle_durable_inbound(db, cfg, queues, req, msg).await
-        }
-    }
+    run_leased_with_cleanup(db, cfg, queues, req, msg, initial_gen).await
 }
 
 fn finish_inbound(
@@ -237,13 +222,7 @@ fn reject_inbound(conn: &rusqlite::Connection, req_id: &str, reply: &str, now: i
     reply.to_string()
 }
 
-async fn open_new_thread(
-    db: &Db,
-    tenant: &Tenant,
-    kageha: &KagehaClient,
-    msg: &InboundMessage,
-    title: &str,
-) -> Result<ThreadRow, String> {
+async fn create_kageha_session(tenant: &Tenant, kageha: &KagehaClient) -> Result<String, String> {
     let session_id = kageha.create_session(None).await?;
     let autonomy = turn_runner::normalized_autonomy(&tenant.autonomy);
     if let Err(err) = kageha.set_session_permissions(&session_id, autonomy).await {
@@ -253,14 +232,20 @@ async fn open_new_thread(
             ));
         }
     }
+    Ok(session_id)
+}
+
+async fn open_new_thread(
+    db: &Db,
+    tenant: &Tenant,
+    kageha: &KagehaClient,
+    msg: &InboundMessage,
+    title: &str,
+) -> Result<ThreadRow, String> {
+    let session_id = create_kageha_session(tenant, kageha).await?;
     let conn = lock_db(db)?;
     let thread = db::create_thread(
-        &conn,
-        &tenant.id,
-        &msg.channel_id,
-        &msg.peer_id,
-        &session_id,
-        title,
+        &conn, &tenant.id, &msg.channel_id, &msg.peer_id, &session_id, title,
     )
     .map_err(|e| e.to_string())?;
     let _ = db::touch_thread_owner(&conn, &tenant.id, &thread.id, msg.received_at);
@@ -274,8 +259,7 @@ pub async fn handle_durable_inbound(
     req: db::InboundRequestRow,
     msg: InboundMessage,
 ) -> Result<String, String> {
-    // Claim the `"inline"` lease BEFORE thread routing so the background recovery loop never
-    // races against `choose_thread` while an inbound message is actively being routed.
+    // Claim the `"inline"` lease BEFORE thread routing so background recovery never races `choose_thread`.
     let initial_gen = {
         let conn = lock_db(&db)?;
         match db::claim_inbound_request_lease(&conn, &req.id, "inline", 120_000, db::now_ms())
@@ -285,19 +269,112 @@ pub async fn handle_durable_inbound(
             None => return Ok(String::new()),
         }
     };
+    run_leased_with_cleanup(db, cfg, queues, req, msg, initial_gen).await
+}
+
+async fn run_leased_with_cleanup(
+    db: Db,
+    cfg: Arc<Config>,
+    queues: Arc<ChannelQueues>,
+    req: db::InboundRequestRow,
+    msg: InboundMessage,
+    initial_gen: i64,
+) -> Result<String, String> {
     let req_id = req.id.clone();
     let res = handle_durable_inbound_leased(db.clone(), cfg, queues, req, msg, initial_gen).await;
     if res.is_err() {
         if let Ok(conn) = db.lock() {
-            let _ = db::release_inbound_request_lease(
-                &conn,
-                &req_id,
-                initial_gen,
-                db::now_ms() + 3_000,
-            );
+            let _ = db::release_inbound_request_lease(&conn, &req_id, initial_gen, db::now_ms() + 3_000);
         }
     }
     res
+}
+
+fn handle_verify_link(
+    conn: &mut rusqlite::Connection,
+    cfg: &Config,
+    req: &db::InboundRequestRow,
+    msg: &InboundMessage,
+    code: &str,
+) -> Result<String, String> {
+    let conv_kind = if is_group_peer(req, msg) { "group" } else { "private" };
+    let (reply, result_status, resolved_tid, link_id_opt) = match crate::auth::verify_channel_link_from_channel_with_sender(
+        conn, &cfg.auth_secret, &msg.channel_id, &req.provider_account, &msg.peer_id,
+        effective_sender(req, msg), conv_kind, code, &format!("{}:{}", msg.channel_id, msg.peer_id),
+    ) {
+        Ok(link) => (
+            format!("Verified! This {} conversation is now linked to your Yori assistant (link {}).", link.channel_id, link.id),
+            "verified",
+            link.tenant_id,
+            Some(link.id),
+        ),
+        Err(err) => (format!("Could not verify this channel: {err}"), "rejected", msg.tenant_id.clone(), None),
+    };
+    let tenant = db::get_tenant(conn, &resolved_tid)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("Unknown tenant {resolved_tid}"))?;
+    finish_inbound(conn, &req.id, Some(&tenant.id), "finished", result_status, &reply, db::now_ms());
+    let dedupe = format!("verify:{}:{}", tenant.id, req.id);
+    enqueue_gated_chunks(
+        conn, cfg, &tenant, msg,
+        (&req.provider_account, link_id_opt.as_deref(), Some(&dedupe)),
+        MessageCategory::VerifyReply,
+        std::slice::from_ref(&reply),
+    )?;
+    Ok(reply)
+}
+
+type InboundAdmission = Result<(Tenant, Vec<ThreadRow>, Option<String>), String>;
+
+fn admit_verified_inbound(
+    conn: &rusqlite::Connection,
+    req: &db::InboundRequestRow,
+    msg: &InboundMessage,
+    now: i64,
+) -> Result<InboundAdmission, String> {
+    let (effective_tenant_id, active_link_id) = if msg.channel_id == "desk" {
+        (msg.tenant_id.clone(), None)
+    } else if is_group_peer(req, msg) {
+        return Ok(Err(reject_inbound(
+            conn, &req.id,
+            "Group conversations cannot control your personal assistant. Message me directly in a verified private chat.",
+            now,
+        )));
+    } else if let Some(link) = db::find_active_verified_link(
+        conn, &msg.channel_id, &req.provider_account, &msg.peer_id, now,
+    )
+    .map_err(|e| e.to_string())?
+    {
+        if !link.sender_id.is_empty()
+            && effective_sender(req, msg).is_some_and(|s| !s.eq_ignore_ascii_case(&link.sender_id))
+        {
+            return Ok(Err(reject_inbound(conn, &req.id, "Sender identity does not match the verified owner for this conversation.", now)));
+        }
+        let _ = conn.execute(
+            "UPDATE inbound_requests SET tenant_id=?1, origin_link_id=COALESCE(origin_link_id, ?2), updated_at=?3 WHERE id=?4",
+            rusqlite::params![link.tenant_id, link.id, now, req.id],
+        );
+        (link.tenant_id, Some(link.id))
+    } else {
+        let revoked = db::is_channel_peer_revoked_or_expired(
+            conn, &msg.tenant_id, &msg.channel_id, &req.provider_account, &msg.peer_id, now,
+        )
+        .unwrap_or(false);
+        let reply = if revoked {
+            "This channel link was revoked or expired. Generate a fresh verification code in Owner Desk and reply `verify <code>` here to reconnect."
+        } else {
+            "This channel is not verified yet. Generate a verification code in Owner Desk and reply `verify <code>` here to link it."
+        };
+        return Ok(Err(reject_inbound(conn, &req.id, reply, now)));
+    };
+    let tenant = db::get_tenant(conn, &effective_tenant_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("Unknown tenant {effective_tenant_id}"))?;
+    if tenant.status != "active" {
+        return Ok(Err(reject_inbound(conn, &req.id, "This assistant environment is currently paused or torn down.", now)));
+    }
+    let threads = db::list_threads_for_tenant(conn, &tenant.id, 16).map_err(|e| e.to_string())?;
+    Ok(Ok((tenant, threads, active_link_id)))
 }
 
 async fn handle_durable_inbound_leased(
@@ -313,207 +390,106 @@ async fn handle_durable_inbound_leased(
     let (tenant, kageha, thread, prompt_text, answer_question_id, active_link_id) = {
         let peer_lock = queues.lock_for(&msg.tenant_id, &msg.channel_id, &msg.peer_id);
         let _guard = peer_lock.lock().await;
+        let parsed_cmd = parse_control(&msg.text);
 
-        // 0. Channel verification challenge (`verify <code>`) must run directly from the
-        //    private channel before any owner-scoped history or command access.
-        if let Some(ControlCommand::VerifyLink(code)) = parse_control(&msg.text) {
-            let conv_kind = if is_group_peer(&req, &msg) { "group" } else { "private" };
+        // 0. Channel verification challenge (`verify <code>`) runs before owner-scoped history/commands.
+        if let Some(ControlCommand::VerifyLink(code)) = &parsed_cmd {
             let mut conn = lock_db(&db)?;
-            let verify_res = crate::auth::verify_channel_link_from_channel_with_sender(
-                &mut conn,
-                &cfg.auth_secret,
-                &msg.channel_id,
-                &req.provider_account,
-                &msg.peer_id,
-                effective_sender(&req, &msg),
-                conv_kind,
-                &code,
-                &format!("{}:{}", msg.channel_id, msg.peer_id),
-            );
-            let (reply, result_status, resolved_tid, link_id_opt) = match verify_res {
-                Ok(link) => (
-                    format!(
-                        "Verified! This {} conversation is now linked to your Yori assistant (link {}).",
-                        link.channel_id, link.id
-                    ),
-                    "verified",
-                    link.tenant_id,
-                    Some(link.id),
-                ),
-                Err(err) => (
-                    format!("Could not verify this channel: {err}"),
-                    "rejected",
-                    msg.tenant_id.clone(),
-                    None,
-                ),
-            };
-            let tenant = db::get_tenant(&conn, &resolved_tid)
-                .map_err(|e| e.to_string())?
-                .ok_or_else(|| format!("Unknown tenant {resolved_tid}"))?;
-            finish_inbound(&conn, &req.id, Some(&tenant.id), "finished", result_status, &reply, db::now_ms());
-            let dedupe = format!("verify:{}:{}", tenant.id, req.id);
-            enqueue_gated_chunks(
-                &conn, &cfg, &tenant, &msg,
-                (&req.provider_account, link_id_opt.as_deref(), Some(&dedupe)),
-                (None, MessageCategory::VerifyReply),
-                std::slice::from_ref(&reply),
-            )?;
-            return Ok(reply);
+            return handle_verify_link(&mut conn, &cfg, &req, &msg, code);
         }
 
-        // Resolve verified owner binding BEFORE tenant/thread selection so unverified/revoked/group
-        // senders NEVER access owner commands, history, or Kageha.
-        let now = db::now_ms();
-        let (tenant, threads, is_verified_owner, active_link_id) = {
+        // Resolve verified owner binding BEFORE tenant/thread selection.
+        let (tenant, threads, active_link_id) = {
             let conn = lock_db(&db)?;
-            let (effective_tenant_id, is_verified_owner, active_link_id) = if msg.channel_id == "desk" {
-                (msg.tenant_id.clone(), true, None)
-            } else {
-                if is_group_peer(&req, &msg) {
-                    return Ok(reject_inbound(
-                        &conn,
-                        &req.id,
-                        "Group conversations cannot control your personal assistant. Message me directly in a verified private chat.",
-                        now,
-                    ));
-                }
-                if let Some(link) = db::find_active_verified_link(
-                    &conn, &msg.channel_id, &req.provider_account, &msg.peer_id, now,
-                )
-                .map_err(|e| e.to_string())?
-                {
-                    if !link.sender_id.is_empty()
-                        && effective_sender(&req, &msg).is_some_and(|s| !s.eq_ignore_ascii_case(&link.sender_id))
-                    {
-                        return Ok(reject_inbound(
-                            &conn,
-                            &req.id,
-                            "Sender identity does not match the verified owner for this conversation.",
-                            now,
-                        ));
-                    }
-                    // Pin `origin_link_id` & authoritative tenant so in-flight turns never transfer if revoked mid-turn.
-                    let _ = conn.execute(
-                        "UPDATE inbound_requests SET tenant_id=?1, origin_link_id=COALESCE(origin_link_id, ?2), updated_at=?3 WHERE id=?4",
-                        rusqlite::params![link.tenant_id, link.id, now, req.id],
-                    );
-                    (link.tenant_id, true, Some(link.id))
-                } else {
-                    let was_revoked = db::is_channel_peer_revoked_or_expired(
-                        &conn, &msg.tenant_id, &msg.channel_id, &req.provider_account, &msg.peer_id, now,
-                    )
-                    .unwrap_or(false);
-                    let reply = if was_revoked {
-                        "This channel link was revoked or expired. Generate a fresh verification code in Owner Desk and reply `verify <code>` here to reconnect."
-                    } else {
-                        "This channel is not verified yet. Generate a verification code in Owner Desk and reply `verify <code>` here to link it."
-                    };
-                    return Ok(reject_inbound(&conn, &req.id, reply, now));
-                }
-            };
-            let tenant = db::get_tenant(&conn, &effective_tenant_id)
-                .map_err(|e| e.to_string())?
-                .ok_or_else(|| format!("Unknown tenant {effective_tenant_id}"))?;
-            if tenant.status != "active" {
-                return Ok(reject_inbound(
-                    &conn,
-                    &req.id,
-                    "This assistant environment is currently paused or torn down.",
-                    now,
-                ));
+            match admit_verified_inbound(&conn, &req, &msg, db::now_ms())? {
+                Ok(admitted) => admitted,
+                Err(rejected) => return Ok(rejected),
             }
-            let threads = db::list_threads_for_tenant(&conn, &tenant.id, 16).map_err(|e| e.to_string())?;
-            (tenant, threads, is_verified_owner, active_link_id)
         };
-
         let kageha = KagehaClient::new(&tenant.kageha_url, &tenant.kageha_token);
 
         // 1. Deterministic controls (no model call needed)
-        if let Some(cmd) = parse_control(&msg.text) {
+        if let Some(cmd) = parsed_cmd {
             let cctx = ControlCtx {
-                db: &db,
-                cfg: &cfg,
-                tenant: &tenant,
-                kageha: &kageha,
-                msg: &msg,
-                threads: &threads,
-                is_verified_owner,
-                active_link_id: active_link_id.as_deref(),
+                db: &db, cfg: &cfg, tenant: &tenant, kageha: &kageha,
+                msg: &msg, threads: &threads, active_link_id: active_link_id.as_deref(),
             };
             if let Some(reply) = execute_control(&cctx, cmd).await? {
                 let dedupe = format!("ctrl:{}:{}", tenant.id, req.id);
                 let conn = lock_db(&db)?;
-                let desk_thread = db::list_threads_for_tenant(&conn, &tenant.id, 1)
-                    .ok()
-                    .and_then(|mut v| v.pop());
                 finish_inbound(&conn, &req.id, Some(&tenant.id), "finished", "verified", &reply, db::now_ms());
-                record_desk_exchange(&conn, &tenant, &msg, desk_thread.as_ref().or_else(|| threads.first()), &reply);
-                enqueue_reply_with_conn(&conn, &cfg, &tenant, &msg, None, Some(&dedupe), &reply)?;
+                if msg.channel_id == "desk" {
+                    let desk_thread = db::list_threads_for_tenant(&conn, &tenant.id, 1)
+                        .ok()
+                        .and_then(|mut v| v.pop());
+                    record_desk_exchange(&conn, &tenant, &msg, desk_thread.as_ref().or_else(|| threads.first()), &reply);
+                }
+                let rendered = renderer::render_for_phone(&reply);
+                enqueue_gated_chunks(
+                    &conn, &cfg, &tenant, &msg,
+                    (&msg.provider_account, active_link_id.as_deref(), Some(&dedupe)),
+                    MessageCategory::Reply,
+                    &rendered.chunks,
+                )?;
                 return Ok(reply);
             }
         }
 
         // 2. Choose thread: quoted reply -> active question -> warm burst or `/api/decide`
-        let (mut thread, raw_prompt_text) = match choose_thread(&db, &tenant, &kageha, &msg, &threads).await? {
-            RouteChoice::Existing(t) => (*t, msg.text.clone()),
+        let (new_topic_meta, existing_thread, raw_prompt_text) = match choose_thread(&db, &tenant, &kageha, &msg, &threads).await? {
+            RouteChoice::Existing(t) => (None, Some(*t), msg.text.clone()),
             RouteChoice::New { title, message } => {
-                (open_new_thread(&db, &tenant, &kageha, &msg, &title).await?, message)
+                let session_id = create_kageha_session(&tenant, &kageha).await?;
+                (Some((session_id, title)), None, message)
             }
         };
 
-        let answer_question_id = thread
-            .waiting_for
-            .as_deref()
-            .and_then(|w| w.strip_prefix("question:"))
-            .filter(|id| !id.is_empty() && *id != "pending")
-            .map(str::to_string);
-
-        // Never wrap OTP / numeric verification replies with quoted-snippet headers so OTP
-        // redaction and Kageha's first-line verification-code parser keep working cleanly.
-        let quoted_snippet = (!turn_runner::is_otp_like(&raw_prompt_text))
-            .then_some(msg.reply_to_external_id.as_deref())
-            .flatten()
-            .and_then(|rid| {
-                lock_db(&db).ok().and_then(|conn| {
-                    db::find_quoted_message_snippet(
-                        &conn, &tenant.id, &thread.id, &msg.channel_id, &msg.peer_id, rid,
-                    )
-                })
-            });
-        let prompt_text = match quoted_snippet {
-            Some(snip) => format!("[Replying to: \"{snip}\"]\n{raw_prompt_text}"),
-            None => raw_prompt_text.clone(),
-        };
-
-        {
+        let (thread, prompt_text, answer_question_id) = {
             let conn = lock_db(&db)?;
+            let mut thread = match existing_thread {
+                Some(t) => t,
+                None => {
+                    let (session_id, title) = new_topic_meta.expect("new_topic_meta");
+                    db::create_thread(&conn, &tenant.id, &msg.channel_id, &msg.peer_id, &session_id, &title)
+                        .map_err(|e| e.to_string())?
+                }
+            };
+            let answer_question_id = thread
+                .waiting_for
+                .as_deref()
+                .and_then(|w| w.strip_prefix("question:"))
+                .filter(|id| !id.is_empty() && *id != "pending")
+                .map(str::to_string);
+
+            // Never wrap OTP / numeric verification replies with quoted-snippet headers.
+            let quoted_snippet = (!turn_runner::is_otp_like(&raw_prompt_text))
+                .then_some(msg.reply_to_external_id.as_deref())
+                .flatten()
+                .and_then(|rid| {
+                    db::find_quoted_message_snippet(&conn, &tenant.id, &thread.id, &msg.channel_id, &msg.peer_id, rid)
+                });
+            let prompt_text = match quoted_snippet {
+                Some(snip) => format!("[Replying to: \"{snip}\"]\n{raw_prompt_text}"),
+                None => raw_prompt_text.clone(),
+            };
+
             let local_msg_id = match req.local_message_id.as_deref().filter(|s| !s.is_empty()) {
                 Some(existing) => existing.to_string(),
                 None => db::record_message(
-                    &conn,
-                    &tenant.id,
-                    &thread.id,
-                    &msg.channel_id,
-                    msg.external_msg_id.as_deref(),
-                    "in",
-                    &raw_prompt_text,
-                    &msg.media,
-                    msg.reply_to_external_id.as_deref(),
+                    &conn, &tenant.id, &thread.id, &msg.channel_id, msg.external_msg_id.as_deref(),
+                    "in", &raw_prompt_text, &msg.media, msg.reply_to_external_id.as_deref(),
                 )
                 .map_err(|e| e.to_string())?,
             };
             let bind_now = db::now_ms();
             let _ = conn.execute(
                 "UPDATE inbound_requests
-                 SET local_message_id=?1, thread_id=?2, kageha_session_id=?3,
-                     admission_state='routing', updated_at=?4
+                 SET local_message_id=?1, thread_id=?2, kageha_session_id=?3, admission_state='routing', updated_at=?4
                  WHERE id=?5",
                 rusqlite::params![local_msg_id, thread.id, thread.kageha_session_id, bind_now, req.id],
             );
-            // Only owner-originated inbound binding advances routing focus (`last_owner_at`).
             let _ = db::touch_thread_owner(&conn, &tenant.id, &thread.id, msg.received_at.max(bind_now));
-            // Replace placeholder `"New topic"` title on first substantive non-OTP prompt so
-            // Desk and `/api/decide` distinguish recent threads cleanly.
+
             let trimmed_prompt = raw_prompt_text.trim();
             if thread.title == "New topic"
                 && thread.last_turn_id.is_none()
@@ -536,101 +512,24 @@ async fn handle_durable_inbound_leased(
                 db::update_thread_state(&conn, &thread.id, "working", None, thread.last_turn_id.as_deref())
                     .map_err(|e| e.to_string())?;
             }
-        }
+            (thread, prompt_text, answer_question_id)
+        };
 
         (tenant, kageha, thread, prompt_text, answer_question_id, active_link_id)
     };
 
     // 2b. Answer pending `ask_human` question directly and resume polling; else dispatch durable turn.
-    //     Per-session lock is held ONLY during fast admission inside `run_durable_turn` (never across polling!).
-    let preclaimed_lease = turn_runner::RequestLease {
-        request_id: req.id.clone(),
-        lease_generation: initial_gen,
-    };
     let res = if let Some(ref qid) = answer_question_id {
-        let skip = matches!(prompt_text.trim().to_ascii_lowercase().as_str(), "skip" | "/skip");
-        let mut answer_text = prompt_text.clone();
-        if !skip && !msg.media.is_empty() {
-            let tctx = turn_runner::TurnCtx { db: &db, cfg: &cfg, tenant: &tenant, kageha: &kageha, thread: &thread };
-            let (uploaded, warnings) = turn_runner::ingest_inbound_media_for_thread(&tctx, &msg.media).await;
-            let paths: Vec<&str> = uploaded.iter().filter_map(|v| v.as_str()).collect();
-            if !paths.is_empty() {
-                answer_text.push_str(&format!("\n[Attached files uploaded to workspace: {}]", paths.join(", ")));
-            }
-            if !warnings.is_empty() {
-                answer_text.push_str(&format!("\n[Attachment notice: {}]", warnings.join("; ")));
-            }
-        }
-        match kageha
-            .answer_question(
-                &thread.kageha_session_id,
-                qid,
-                (!skip).then_some(answer_text.as_str()),
-                skip,
-            )
-            .await
-        {
-            Err(e) => Err(e),
-            Ok(_) => {
-                // Mark the inbound answer message itself finished and wake ONLY the original waiting
-                // request so there is a single authoritative leased worker & outbox dedupe key.
-                let woken_req = {
-                    let conn = lock_db(&db)?;
-                    let now = db::now_ms();
-                    let _ = db::resolve_pending_decision(
-                        &conn, &tenant.id, &thread.kageha_session_id, "question", qid, "resolved",
-                    );
-                    conn.execute(
-                        "UPDATE inbound_requests
-                         SET tenant_id=?1, admission_state='finished', result_status='verified',
-                             result_summary='Answer forwarded', lease_owner=NULL, lease_expires_at=0, updated_at=?2
-                         WHERE id=?3",
-                        rusqlite::params![tenant.id, now, req.id],
-                    )
-                    .map_err(|e| format!("Failed to mark question answer request finished: {e}"))?;
-                    let woken = db::wake_waiting_inbound_request(&conn, &tenant.id, &thread.id, "question", Some(qid), now)
-                        .ok()
-                        .flatten();
-                    if let Some(ref orig_rid) = woken {
-                        // Deliver the resumed turn's final answer to the verified channel where the
-                        // owner just answered the question without mutating the intake dedupe key.
-                        let _ = db::set_inbound_reply_target(
-                            &conn,
-                            &tenant.id,
-                            orig_rid,
-                            &msg.channel_id,
-                            &msg.provider_account,
-                            &msg.peer_id,
-                            active_link_id.as_deref(),
-                            now,
-                        );
-                    }
-                    let _ = db::update_thread_state(&conn, &thread.id, "working", None, thread.last_turn_id.as_deref());
-                    woken
-                };
-                if let Some(orig_rid) = woken_req {
-                    match turn_runner::reconcile_request_by_id_with_queues(&db, &cfg, &queues, &orig_rid).await {
-                        Ok(Some(reply)) => Ok(reply),
-                        Ok(None) => Ok("Got it — continuing now.".into()),
-                        Err(e) => Err(e),
-                    }
-                } else {
-                    Ok("Got it — sent your answer to Kageha.".into())
-                }
-            }
-        }
+        let tctx = turn_runner::TurnCtx { db: &db, cfg: &cfg, tenant: &tenant, kageha: &kageha, thread: &thread };
+        answer_pending_question(&tctx, &queues, &req, &msg, &prompt_text, qid, active_link_id.as_deref()).await
     } else {
+        let preclaimed_lease = turn_runner::RequestLease {
+            request_id: req.id.clone(),
+            lease_generation: initial_gen,
+        };
         turn_runner::run_durable_turn(
-            db.clone(),
-            cfg.clone(),
-            tenant.clone(),
-            kageha,
-            thread.clone(),
-            req,
-            prompt_text,
-            msg.media.clone(),
-            Some(preclaimed_lease),
-            Some(queues.clone()),
+            db.clone(), cfg.clone(), tenant.clone(), kageha, thread.clone(),
+            req, prompt_text, msg.media.clone(), Some(preclaimed_lease), Some(queues.clone()),
         )
         .await
     };
@@ -640,6 +539,65 @@ async fn handle_durable_inbound_leased(
         }
     }
     res
+}
+
+async fn answer_pending_question(
+    tctx: &turn_runner::TurnCtx<'_>,
+    queues: &Arc<ChannelQueues>,
+    req: &db::InboundRequestRow,
+    msg: &InboundMessage,
+    prompt_text: &str,
+    qid: &str,
+    active_link_id: Option<&str>,
+) -> Result<String, String> {
+    let skip = matches!(prompt_text.trim().to_ascii_lowercase().as_str(), "skip" | "/skip");
+    let mut answer_text = prompt_text.to_string();
+    if !skip && !msg.media.is_empty() {
+        let (uploaded, warnings) = turn_runner::ingest_inbound_media_for_thread(tctx, &msg.media).await;
+        let paths: Vec<&str> = uploaded.iter().filter_map(|v| v.as_str()).collect();
+        if !paths.is_empty() {
+            answer_text.push_str(&format!("\n[Attached files uploaded to workspace: {}]", paths.join(", ")));
+        }
+        if !warnings.is_empty() {
+            answer_text.push_str(&format!("\n[Attachment notice: {}]", warnings.join("; ")));
+        }
+    }
+    tctx.kageha
+        .answer_question(&tctx.thread.kageha_session_id, qid, (!skip).then_some(answer_text.as_str()), skip)
+        .await?;
+
+    // Mark the inbound answer message finished and wake ONLY the original waiting request.
+    let woken_req = {
+        let conn = lock_db(tctx.db)?;
+        let now = db::now_ms();
+        let _ = db::resolve_pending_decision(&conn, &tctx.tenant.id, &tctx.thread.kageha_session_id, "question", qid, "resolved");
+        conn.execute(
+            "UPDATE inbound_requests
+             SET tenant_id=?1, admission_state='finished', result_status='verified',
+                 result_summary='Answer forwarded', lease_owner=NULL, lease_expires_at=0, updated_at=?2
+             WHERE id=?3",
+            rusqlite::params![tctx.tenant.id, now, req.id],
+        )
+        .map_err(|e| format!("Failed to mark question answer request finished: {e}"))?;
+        let woken = db::wake_waiting_inbound_request(&conn, &tctx.tenant.id, &tctx.thread.id, "question", Some(qid), now)
+            .ok()
+            .flatten();
+        if let Some(ref orig_rid) = woken {
+            let _ = db::set_inbound_reply_target(
+                &conn, &tctx.tenant.id, orig_rid, &msg.channel_id, &msg.provider_account,
+                &msg.peer_id, active_link_id, now,
+            );
+        }
+        let _ = db::update_thread_state(&conn, &tctx.thread.id, "working", None, tctx.thread.last_turn_id.as_deref());
+        woken
+    };
+    if let Some(orig_rid) = woken_req {
+        Ok(turn_runner::reconcile_request_by_id_with_queues(tctx.db, tctx.cfg, queues, &orig_rid)
+            .await?
+            .unwrap_or_else(|| "Got it — continuing now.".into()))
+    } else {
+        Ok("Got it — sent your answer to Kageha.".into())
+    }
 }
 
 fn record_desk_exchange(
@@ -663,102 +621,84 @@ fn record_desk_exchange(
     }
 }
 
+fn kageha_schedule_label(s: &Value) -> (&str, &str) {
+    let id = s["id"].as_str().unwrap_or("");
+    let label = s["name"].as_str().or_else(|| s["instruction"].as_str()).unwrap_or(id);
+    (id, label)
+}
+
 async fn execute_control(ctx: &ControlCtx<'_>, cmd: ControlCommand) -> Result<Option<String>, String> {
     let ControlCtx { db, cfg, tenant, kageha, msg, threads, .. } = *ctx;
     let focused = threads.first();
     match cmd {
-        ControlCommand::Stop => {
+        ControlCommand::Stop | ControlCommand::Pause => {
+            let is_stop = matches!(cmd, ControlCommand::Stop);
             let Some(t) = focused else {
-                return Ok(Some("Nothing is running right now.".into()));
+                return Ok(Some(if is_stop { "Nothing is running right now." } else { "Nothing active to pause." }.into()));
             };
             let _ = kageha.cancel_chat(&t.kageha_session_id).await;
-            let conn = lock_db(db)?;
-            db::update_thread_state(&conn, &t.id, "done", None, None).map_err(|e| e.to_string())?;
-            let now = db::now_ms();
-            let _ = conn.execute(
-                "UPDATE inbound_requests
-                 SET admission_state='cancelled', result_status='cancelled',
-                     waiting_for=NULL, waiting_id=NULL,
-                     lease_owner=NULL, lease_expires_at=0, updated_at=?1
-                 WHERE tenant_id=?2 AND thread_id=?3
-                   AND admission_state IN ('received','routing','submitting','accepted','waiting','uncertain')",
-                rusqlite::params![now, tenant.id, t.id],
-            );
-            let _ = conn.execute(
-                "UPDATE pending_decisions SET status='cancelled', updated_at=?1
-                 WHERE tenant_id=?2 AND thread_id=?3 AND status='pending'",
-                rusqlite::params![now, tenant.id, t.id],
-            );
-            Ok(Some(format!("Stopped \"{}\".", display_title(t))))
-        }
-        ControlCommand::Pause => {
-            let Some(t) = focused else {
-                return Ok(Some("Nothing active to pause.".into()));
-            };
-            let _ = kageha.cancel_chat(&t.kageha_session_id).await;
-            let conn = lock_db(db)?;
-            db::update_thread_state(&conn, &t.id, "paused", None, None)
-                .map_err(|e| e.to_string())?;
-            Ok(Some(format!(
-                "Paused \"{}\". Say \"resume\" whenever you want to continue.",
-                display_title(t)
-            )))
+            {
+                let conn = lock_db(db)?;
+                db::update_thread_state(&conn, &t.id, if is_stop { "done" } else { "paused" }, None, None)
+                    .map_err(|e| e.to_string())?;
+                if is_stop {
+                    let now = db::now_ms();
+                    let _ = conn.execute(
+                        "UPDATE inbound_requests
+                         SET admission_state='cancelled', result_status='cancelled',
+                             waiting_for=NULL, waiting_id=NULL, lease_owner=NULL, lease_expires_at=0, updated_at=?1
+                         WHERE tenant_id=?2 AND thread_id=?3
+                           AND admission_state IN ('received','routing','submitting','accepted','waiting','uncertain')",
+                        rusqlite::params![now, tenant.id, t.id],
+                    );
+                    let _ = conn.execute(
+                        "UPDATE pending_decisions SET status='cancelled', updated_at=?1 WHERE tenant_id=?2 AND thread_id=?3 AND status='pending'",
+                        rusqlite::params![now, tenant.id, t.id],
+                    );
+                }
+            }
+            Ok(Some(if is_stop {
+                format!("Stopped \"{}\".", display_title(t))
+            } else {
+                format!("Paused \"{}\". Say \"resume\" whenever you want to continue.", display_title(t))
+            }))
         }
         ControlCommand::Resume => {
-            let target = threads.iter().find(|t| t.state == "paused").or(focused);
-            let Some(t) = target else {
+            let Some(t) = threads.iter().find(|t| t.state == "paused").or(focused) else {
                 return Ok(Some("No paused topic to resume.".into()));
             };
             {
                 let conn = lock_db(db)?;
-                db::update_thread_state(&conn, &t.id, "active", None, None)
-                    .map_err(|e| e.to_string())?;
+                db::update_thread_state(&conn, &t.id, "active", None, None).map_err(|e| e.to_string())?;
                 let _ = db::touch_thread_owner(&conn, &tenant.id, &t.id, msg.received_at.max(db::now_ms()));
             }
             Ok(Some(format!("Resumed \"{}\". Send your next instruction or ask me to pick up where we left off.", display_title(t))))
         }
         ControlCommand::Status => {
-            let active: Vec<&ThreadRow> = threads
+            let lines: Vec<String> = threads
                 .iter()
                 .filter(|t| matches!(t.state.as_str(), "working" | "waiting" | "paused"))
-                .collect();
-            if active.is_empty() {
-                return Ok(Some(
-                    "All clear — nothing is running or waiting right now.".into(),
-                ));
-            }
-            let lines: Vec<String> = active
-                .iter()
-                .map(|t| match t.waiting_for.as_deref() {
-                    Some(w) if !w.is_empty() => {
-                        format!("• {} ({}, waiting: {})", display_title(t), t.state, w)
-                    }
-                    _ => format!("• {} ({})", display_title(t), t.state),
+                .map(|t| match t.waiting_for.as_deref().filter(|w| !w.is_empty()) {
+                    Some(w) => format!("• {} ({}, waiting: {w})", display_title(t), t.state),
+                    None => format!("• {} ({})", display_title(t), t.state),
                 })
                 .collect();
-            Ok(Some(format!("Active topics:\n{}", lines.join("\n"))))
+            Ok(Some(if lines.is_empty() {
+                "All clear — nothing is running or waiting right now.".into()
+            } else {
+                format!("Active topics:\n{}", lines.join("\n"))
+            }))
         }
         ControlCommand::More => {
-            let is_continue = ctx.msg.text.trim().eq_ignore_ascii_case("continue");
-            let empty_msg = if focused.is_none() {
-                "No additional text queued."
-            } else {
-                "That was everything — no more text pending."
-            };
-            let Some((t, remainder)) = focused.and_then(|t| {
-                t.pending_rest
-                    .as_deref()
-                    .filter(|s| !s.is_empty())
-                    .map(|r| (t, r))
-            }) else {
-                return Ok((!is_continue).then(|| empty_msg.into()));
+            let is_continue = msg.text.trim().eq_ignore_ascii_case("continue");
+            let Some((t, remainder)) = focused.and_then(|t| t.pending_rest.as_deref().filter(|s| !s.is_empty()).map(|r| (t, r))) else {
+                return Ok((!is_continue).then(|| {
+                    if focused.is_none() { "No additional text queued." } else { "That was everything — no more text pending." }.into()
+                }));
             };
             let rendered = renderer::render_for_phone(remainder);
             lock_db(db)?
-                .execute(
-                    "UPDATE threads SET pending_rest=?1, updated_at=?2 WHERE id=?3",
-                    rusqlite::params![rendered.remainder, db::now_ms(), t.id],
-                )
+                .execute("UPDATE threads SET pending_rest=?1, updated_at=?2 WHERE id=?3", rusqlite::params![rendered.remainder, db::now_ms(), t.id])
                 .map_err(|e| e.to_string())?;
             Ok(Some(rendered.chunks.join("\n\n")))
         }
@@ -766,131 +706,62 @@ async fn execute_control(ctx: &ControlCtx<'_>, cmd: ControlCommand) -> Result<Op
             open_new_thread(db, tenant, kageha, msg, "New topic").await?;
             Ok(Some("Fresh thread ready — what's on your mind?".into()))
         }
-        ControlCommand::NewTopic(Some(_)) => {
-            // Let choose_thread create the fresh topic and forward the message to Kageha
-            Ok(None)
-        }
-        ControlCommand::ListReminders => {
-            let local_rows: Vec<(String, String, i64)> = {
-                let conn = lock_db(db)?;
-                let mut stmt = conn
-                    .prepare(
-                        "SELECT id, title, due_at FROM reminders
-                         WHERE tenant_id=?1 AND status='pending'
-                         ORDER BY due_at ASC LIMIT 20",
-                    )
-                    .map_err(|e| e.to_string())?;
-                let rows = stmt
-                    .query_map([&tenant.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-                    .map_err(|e| e.to_string())?
-                    .collect::<rusqlite::Result<Vec<_>>>()
-                    .map_err(|e| e.to_string())?;
-                rows
-            };
-
-            let mut lines: Vec<String> = local_rows
-                .iter()
-                .map(|(id, title, due)| {
-                    format!(
-                        "• [local {id}] {} — {}",
-                        title,
-                        format_local_time(*due, &tenant.timezone)
-                    )
-                })
-                .collect();
-
-            // Also include active Kageha-managed reminders (`kind == "reminder"`) so reminders created
-            // conversationally via Kageha `/api/schedules` never vanish from `reminders`.
-            if let Ok(v) = kageha.list_schedules().await {
-                for s in kageha_schedule_items(&v).iter().take(20) {
-                    let active = s["active"].as_bool().unwrap_or(true);
-                    let is_reminder = s["kind"]
-                        .as_str()
-                        .is_some_and(|k| k.eq_ignore_ascii_case("reminder"));
-                    if !active || !is_reminder {
-                        continue;
-                    }
-                    let sid = s["id"].as_str().unwrap_or("sched");
-                    let name = s["name"]
-                        .as_str()
-                        .or_else(|| s["instruction"].as_str())
-                        .or_else(|| s["id"].as_str())
-                        .unwrap_or("reminder");
-                    let when = s["next_run"]
-                        .as_str()
-                        .and_then(|raw| raw.parse::<jiff::Timestamp>().ok())
-                        .map(|ts| format_local_time(ts.as_millisecond(), &tenant.timezone))
-                        .or_else(|| s["next_run"].as_str().map(str::to_string));
-                    let entry = match when {
-                        Some(w) if !w.is_empty() => format!("• [kageha {sid}] {name} — {w}"),
-                        _ => format!("• [kageha {sid}] {name}"),
-                    };
-                    lines.push(entry);
-                }
+        ControlCommand::NewTopic(Some(_)) | ControlCommand::VerifyLink(_) => Ok(None),
+        ControlCommand::ListReminders => match kageha.list_schedules().await {
+            Ok(v) => {
+                let lines: Vec<String> = kageha_schedule_items(&v)
+                    .iter()
+                    .filter(|s| {
+                        s["active"].as_bool().unwrap_or(true)
+                            && s["kind"].as_str().is_some_and(|k| k.eq_ignore_ascii_case("reminder"))
+                    })
+                    .take(20)
+                    .map(|s| {
+                        let (sid, name) = kageha_schedule_label(s);
+                        let sid = if sid.is_empty() { "sched" } else { sid };
+                        let name = if name.is_empty() { "reminder" } else { name };
+                        let when = s["next_run"]
+                            .as_str()
+                            .and_then(|raw| raw.parse::<jiff::Timestamp>().ok())
+                            .map(|ts| format_local_time(ts.as_millisecond(), &tenant.timezone))
+                            .or_else(|| s["next_run"].as_str().map(str::to_string));
+                        match when.filter(|w| !w.is_empty()) {
+                            Some(w) => format!("• [{sid}] {name} — {w}"),
+                            None => format!("• [{sid}] {name}"),
+                        }
+                    })
+                    .collect();
+                Ok(Some(if lines.is_empty() {
+                    "You have no pending reminders.".into()
+                } else {
+                    format!("Pending reminders:\n{}", lines.join("\n"))
+                }))
             }
-
-            if lines.is_empty() {
-                return Ok(Some("You have no pending reminders.".into()));
-            }
-            Ok(Some(format!("Pending reminders:\n{}", lines.join("\n"))))
-        }
+            Err(e) => Ok(Some(format!("Couldn't fetch reminders from Kageha: {e}"))),
+        },
         ControlCommand::CancelReminder(query) => {
             let trimmed_q = query.trim();
             let lower_q = trimmed_q.to_lowercase();
-            let local_matches: Vec<(String, String)> = {
-                let conn = lock_db(db)?;
-                let mut stmt = conn
-                    .prepare(
-                        "SELECT id, title FROM reminders
-                         WHERE tenant_id=?1 AND status='pending'
-                           AND (id=?2 OR lower(title) LIKE ?3)
-                         ORDER BY due_at ASC",
-                    )
-                    .map_err(|e| e.to_string())?;
-                let pattern = format!("%{lower_q}%");
-                let rows = stmt
-                    .query_map(rusqlite::params![tenant.id, trimmed_q, pattern], |r| {
-                        Ok((r.get(0)?, r.get(1)?))
-                    })
-                    .map_err(|e| e.to_string())?
-                    .collect::<rusqlite::Result<Vec<_>>>()
-                    .map_err(|e| e.to_string())?;
-                rows
+            let v = match kageha.list_schedules().await {
+                Ok(v) => v,
+                Err(e) => return Ok(Some(format!("Couldn't fetch reminders from Kageha: {e}"))),
             };
-
-            let mut kageha_matches: Vec<(String, String)> = Vec::new();
-            if let Ok(v) = kageha.list_schedules().await {
-                for s in kageha_schedule_items(&v) {
-                    if !s["active"].as_bool().unwrap_or(true) {
-                        continue;
-                    }
-                    let id = s["id"].as_str().unwrap_or("");
-                    let name = s["name"].as_str().or_else(|| s["instruction"].as_str()).unwrap_or(id);
-                    if id == trimmed_q || name.to_lowercase().contains(&lower_q) {
-                        kageha_matches.push((id.to_string(), name.to_string()));
-                    }
-                }
-            }
-
-            let exact = local_matches
-                .iter()
-                .map(|(id, t)| (true, id, t))
-                .chain(kageha_matches.iter().map(|(id, n)| (false, id, n)))
-                .find(|(_, id, _)| *id == trimmed_q);
-            let (is_local, id, label) = match exact {
-                Some(m) => m,
-                None => match local_matches.len() + kageha_matches.len() {
-                    0 => return Ok(Some(format!("No pending reminder matched \"{query}\"."))),
-                    1 => local_matches.first().map_or_else(
-                        || (false, &kageha_matches[0].0, &kageha_matches[0].1),
-                        |(id, t)| (true, id, t),
-                    ),
-                    _ => {
-                        let opts: Vec<String> = local_matches
-                            .iter()
-                            .map(|(id, t)| format!("• [local] {id}: {t}"))
-                            .chain(kageha_matches.iter().map(|(id, n)| format!("• [kageha] {id}: {n}")))
-                            .collect();
+            let matches: Vec<(String, String)> = kageha_schedule_items(&v)
+                .into_iter()
+                .filter(|s| s["active"].as_bool().unwrap_or(true))
+                .filter_map(|s| {
+                    let (id, name) = kageha_schedule_label(&s);
+                    (!id.is_empty() && (id == trimmed_q || name.to_lowercase().contains(&lower_q)))
+                        .then(|| (id.to_string(), name.to_string()))
+                })
+                .collect();
+            let (id, label) = match matches.iter().find(|(id, _)| id == trimmed_q) {
+                Some((id, label)) => (id.as_str(), label.as_str()),
+                None => match matches.as_slice() {
+                    [] => return Ok(Some(format!("No pending reminder matched \"{query}\"."))),
+                    [(id, label)] => (id.as_str(), label.as_str()),
+                    many => {
+                        let opts: Vec<String> = many.iter().map(|(id, n)| format!("• {id}: {n}")).collect();
                         return Ok(Some(format!(
                             "Multiple reminders matched \"{query}\" — reply with `cancel reminder <id>` so I cancel the exact one:\n{}",
                             opts.join("\n")
@@ -898,45 +769,26 @@ async fn execute_control(ctx: &ControlCtx<'_>, cmd: ControlCommand) -> Result<Op
                     }
                 },
             };
-            if is_local {
-                lock_db(db)?
-                    .execute(
-                        "UPDATE reminders SET status='cancelled' WHERE tenant_id=?1 AND id=?2",
-                        rusqlite::params![tenant.id, id],
-                    )
-                    .map_err(|e| e.to_string())?;
-                Ok(Some(format!("Cancelled legacy local reminder \"{label}\" ({id}).")))
-            } else {
-                kageha.delete_schedule(id).await?;
-                Ok(Some(format!("Cancelled Kageha schedule \"{label}\" ({id}).")))
-            }
+            kageha.delete_schedule(id).await?;
+            Ok(Some(format!("Cancelled Kageha schedule \"{label}\" ({id}).")))
         }
         ControlCommand::ListSchedules => match kageha.list_schedules().await {
             Ok(v) => {
                 let items = kageha_schedule_items(&v);
                 if items.is_empty() {
-                    Ok(Some("No recurring Kageha schedules are active.".into()))
-                } else {
-                    let lines: Vec<String> = items
-                        .iter()
-                        .take(15)
-                        .map(|s| {
-                            let name = s["name"]
-                                .as_str()
-                                .or_else(|| s["id"].as_str())
-                                .unwrap_or("schedule");
-                            let active = s["active"].as_bool().unwrap_or(true);
-                            format!("• {} ({})", name, if active { "active" } else { "paused" })
-                        })
-                        .collect();
-                    Ok(Some(format!("Schedules:\n{}", lines.join("\n"))))
+                    return Ok(Some("No recurring Kageha schedules are active.".into()));
                 }
+                let lines: Vec<String> = items.iter().take(15).map(|s| {
+                    let name = s["name"].as_str().or_else(|| s["id"].as_str()).unwrap_or("schedule");
+                    let status = if s["active"].as_bool().unwrap_or(true) { "active" } else { "paused" };
+                    format!("• {name} ({status})")
+                }).collect();
+                Ok(Some(format!("Schedules:\n{}", lines.join("\n"))))
             }
             Err(e) => Ok(Some(format!("Couldn't fetch schedules from Kageha: {e}"))),
         },
         ControlCommand::Approve(explicit_id) => handle_approval_control(ctx, true, explicit_id).await,
         ControlCommand::Deny(explicit_id) => handle_approval_control(ctx, false, explicit_id).await,
-        ControlCommand::VerifyLink(_) => Ok(None),
         ControlCommand::Usage => {
             let conn = lock_db(db)?;
             let report = db::query_usage_report(&conn, &tenant.id, "all", None, 1).map_err(|e| e.to_string())?;
@@ -959,8 +811,10 @@ async fn execute_control(ctx: &ControlCtx<'_>, cmd: ControlCommand) -> Result<Op
             let Some(t) = threads.iter().find(|t| !t.kageha_session_id.is_empty()) else {
                 return Ok(Some("No active browser session yet — start a task first.".into()));
             };
-            let public_url = db::effective_public_url(tenant, &cfg.public_url);
-            let link = crate::auth::handoff_url(&public_url, &cfg.auth_secret, &tenant.id, &t.kageha_session_id, &t.id);
+            let link = crate::auth::handoff_url(
+                &db::effective_public_url(tenant, &cfg.public_url),
+                &cfg.auth_secret, &tenant.id, &t.kageha_session_id, &t.id,
+            );
             Ok(Some(format!("Open live browser (15m one-time link):\n{link}\n\nClick \"Done — Hand Back\" when finished.")))
         }
     }
@@ -971,129 +825,63 @@ async fn handle_approval_control(
     is_approve: bool,
     explicit_id: Option<String>,
 ) -> Result<Option<String>, String> {
-    let ControlCtx { db, cfg, tenant, msg, threads, is_verified_owner, active_link_id, kageha } = *ctx;
+    let ControlCtx { db, cfg, tenant, msg, threads, active_link_id, kageha } = *ctx;
     let now = db::now_ms();
-    let pending_list = {
+
+    let (approval_id, request_id, target_thread) = {
         let conn = lock_db(db)?;
-        if is_verified_owner {
-            db::list_pending_decisions(&conn, &tenant.id, Some("approval"))
+        let candidates = db::list_pending_decisions(&conn, &tenant.id, Some("approval"))
+            .map_err(|e| e.to_string())?;
+        let chosen = if let Some(ref eid) = explicit_id {
+            match candidates.into_iter().find(|c| c.decision_id == *eid) {
+                Some(c) => c,
+                None => return Ok(Some(format!("No pending approval matched ID \"{eid}\"."))),
+            }
+        } else if candidates.len() > 1 {
+            let lines: Vec<String> = candidates.iter().map(|c| format!("• {} — {}", c.decision_id, c.detail)).collect();
+            return Ok(Some(format!(
+                "You have {} pending approvals — reply with `approve <id>` or `deny <id>` so I apply it to the right one:\n{}",
+                candidates.len(), lines.join("\n")
+            )));
+        } else if let Some(c) = candidates.into_iter().next() {
+            c
         } else {
-            db::list_pending_decisions_for_peer(&conn, &tenant.id, &msg.channel_id, &msg.peer_id, Some("approval"))
+            return Ok(Some("There is no pending approval right now.".into()));
+        };
+        if chosen.decision_id.is_empty() {
+            return Ok(Some("No pending approval ID found on the current topic.".into()));
         }
-        .map_err(|e| e.to_string())?
-    };
-
-    struct ApprovalCandidate {
-        id: String,
-        label: String,
-        request_id: Option<String>,
-        expires_at: Option<i64>,
-        thread_id: String,
-        thread: Option<ThreadRow>,
-    }
-
-    let candidates: Vec<ApprovalCandidate> = if !pending_list.is_empty() {
-        pending_list
-            .into_iter()
-            .map(|d| ApprovalCandidate {
-                id: d.decision_id,
-                label: d.detail,
-                request_id: d.request_id,
-                expires_at: d.expires_at,
-                thread_id: d.thread_id,
-                thread: None,
-            })
-            .collect()
-    } else {
-        // Legacy fallback for threads created before `pending_decisions` existed.
-        threads
-            .iter()
-            .filter_map(|t| {
-                t.waiting_for
-                    .as_deref()
-                    .and_then(|w| w.strip_prefix("approval:"))
-                    .map(|id| ApprovalCandidate {
-                        id: id.to_string(),
-                        label: display_title(t).to_string(),
-                        request_id: None,
-                        expires_at: None,
-                        thread_id: t.id.clone(),
-                        thread: Some(t.clone()),
-                    })
-            })
-            .collect()
-    };
-
-    let chosen = if let Some(ref eid) = explicit_id {
-        match candidates.into_iter().find(|c| c.id == *eid) {
-            Some(c) => c,
-            None => return Ok(Some(format!("No pending approval matched ID \"{eid}\"."))),
-        }
-    } else if candidates.len() > 1 {
-        let lines: Vec<String> = candidates
-            .iter()
-            .map(|c| format!("• {} — {}", c.id, c.label))
-            .collect();
-        return Ok(Some(format!(
-            "You have {} pending approvals — reply with `approve <id>` or `deny <id>` so I apply it to the right one:\n{}",
-            candidates.len(),
-            lines.join("\n")
-        )));
-    } else if let Some(c) = candidates.into_iter().next() {
-        c
-    } else {
-        return Ok(Some("There is no pending approval right now.".into()));
-    };
-    if chosen.id.is_empty() {
-        return Ok(Some("No pending approval ID found on the current topic.".into()));
-    }
-    let target_thread = match chosen.thread {
-        Some(t) => t,
-        None => {
-            let conn = lock_db(db)?;
-            match db::get_thread(&conn, &chosen.thread_id).map_err(|e| e.to_string())? {
+        let target_thread = match threads.iter().find(|t| t.id == chosen.thread_id).cloned() {
+            Some(t) => t,
+            None => match db::get_thread(&conn, &chosen.thread_id).map_err(|e| e.to_string())? {
                 Some(t) => t,
                 None => return Ok(Some("The thread for that pending approval no longer exists.".into())),
-            }
-        }
-    };
-    let (approval_id, request_id, expires_at) = (chosen.id, chosen.request_id, chosen.expires_at);
-
-    if let Some(exp) = expires_at {
-        let exp_ms = proactive::normalize_epoch_ms(exp, None);
-        if exp_ms > 0 && now > exp_ms {
-            let conn = lock_db(db)?;
-            let _ = db::resolve_pending_decision(
-                &conn,
-                &tenant.id,
-                &target_thread.kageha_session_id,
-                "approval",
-                &approval_id,
-                "expired",
-            );
-            return Ok(Some(format!(
-                "Approval {approval_id} has expired and was not executed."
-            )));
-        }
-    }
-
-    // Revalidate the initiating external channel link IMMEDIATELY before submitting to Kageha.
-    if msg.channel_id != "desk" {
-        let still_active = {
-            let conn = lock_db(db)?;
-            match active_link_id {
-                Some(lid) => db::is_verified_link_active_by_id(&conn, &tenant.id, lid, db::now_ms())
-                    .map_err(|e| e.to_string())?,
-                None => false,
-            }
+            },
         };
-        if !still_active {
-            return Ok(Some(
-                "This channel link was revoked or expired before approval submission; the action was not approved."
-                    .into(),
-            ));
+        if let Some(exp) = chosen.expires_at {
+            let exp_ms = proactive::normalize_epoch_ms(exp, None);
+            if exp_ms > 0 && now > exp_ms {
+                let _ = db::resolve_pending_decision(
+                    &conn, &tenant.id, &target_thread.kageha_session_id, "approval", &chosen.decision_id, "expired",
+                );
+                return Ok(Some(format!("Approval {} has expired and was not executed.", chosen.decision_id)));
+            }
         }
-    }
+        // Revalidate the initiating external channel link IMMEDIATELY before submitting to Kageha.
+        if msg.channel_id != "desk" {
+            let still_active = active_link_id
+                .map(|lid| db::is_verified_link_active_by_id(&conn, &tenant.id, lid, db::now_ms()))
+                .transpose()
+                .map_err(|e| e.to_string())?
+                .unwrap_or(false);
+            if !still_active {
+                return Ok(Some(
+                    "This channel link was revoked or expired before approval submission; the action was not approved.".into(),
+                ));
+            }
+        }
+        (chosen.decision_id, chosen.request_id, target_thread)
+    };
 
     let decision = if is_approve { "approve" } else { "deny" };
     kageha
@@ -1101,25 +889,15 @@ async fn handle_approval_control(
         .await?;
     let woken_rid = {
         let conn = lock_db(db)?;
+        let now = db::now_ms();
         let _ = db::resolve_pending_decision(
-            &conn,
-            &tenant.id,
-            &target_thread.kageha_session_id,
-            "approval",
-            &approval_id,
+            &conn, &tenant.id, &target_thread.kageha_session_id, "approval", &approval_id,
             if is_approve { "approved" } else { "denied" },
         );
-        db::update_thread_state(
-            &conn,
-            &target_thread.id,
-            "working",
-            None,
-            target_thread.last_turn_id.as_deref(),
-        )
-        .map_err(|e| e.to_string())?;
-        let _ = db::touch_thread_owner(&conn, &tenant.id, &target_thread.id, msg.received_at.max(db::now_ms()));
+        db::update_thread_state(&conn, &target_thread.id, "working", None, target_thread.last_turn_id.as_deref())
+            .map_err(|e| e.to_string())?;
+        let _ = db::touch_thread_owner(&conn, &tenant.id, &target_thread.id, msg.received_at.max(now));
         let woken = if let Some(ref rid) = request_id {
-            let now = db::now_ms();
             let exact_wf = format!("approval:{approval_id}");
             let changed = conn.execute(
                 "UPDATE inbound_requests
@@ -1132,27 +910,19 @@ async fn handle_approval_control(
             ).unwrap_or(0);
             (changed == 1).then(|| rid.clone())
         } else {
-            db::wake_waiting_inbound_request(&conn, &tenant.id, &target_thread.id, "approval", Some(&approval_id), db::now_ms())
+            db::wake_waiting_inbound_request(&conn, &tenant.id, &target_thread.id, "approval", Some(&approval_id), now)
                 .ok()
                 .flatten()
         };
         if let Some(ref rid) = woken {
             let _ = db::set_inbound_reply_target(
-                &conn,
-                &tenant.id,
-                rid,
-                &msg.channel_id,
-                &msg.provider_account,
-                &msg.peer_id,
-                ctx.active_link_id,
-                db::now_ms(),
+                &conn, &tenant.id, rid, &msg.channel_id, &msg.provider_account, &msg.peer_id, active_link_id, now,
             );
         }
         woken
     };
     if let Some(rid) = woken_rid {
-        let db_c = db.clone();
-        let cfg_c = cfg.clone();
+        let (db_c, cfg_c) = (db.clone(), cfg.clone());
         tokio::spawn(async move {
             let _ = Box::pin(turn_runner::reconcile_request_by_id(&db_c, &cfg_c, &rid)).await;
         });
@@ -1175,110 +945,89 @@ async fn choose_thread(
         title: summarize_title(text),
         message: text.to_string(),
     };
-    // Explicit "new topic: ..." prefix
     if let Some(ControlCommand::NewTopic(Some(prompt))) = parse_control(&msg.text) {
         return Ok(new_topic(&prompt));
     }
 
-    // 1. Quoted reply always binds directly to the quoted message's thread (scoped to same peer)
-    if let Some(ref reply_to) = msg.reply_to_external_id {
-        let conn = lock_db(db)?;
-        if let Some(found) = db::find_thread_by_external_msg(
-            &conn,
-            &tenant.id,
-            &msg.channel_id,
-            &msg.peer_id,
-            reply_to,
-        )
-        .map_err(|e| e.to_string())?
-        {
-            return Ok(RouteChoice::Existing(Box::new(found)));
-        }
-    }
-
-    // 2. No prior threads -> open a new one cleanly
-    if threads.is_empty() {
-        return Ok(new_topic(&msg.text));
-    }
-
-    // 3. Collect active/waiting candidates. Do NOT blindly hijack a waiting question, approval,
-    //    or browser handoff with arbitrary subsequent text — let `/api/decide` disambiguate
-    //    whether the owner is answering the pending question or starting a new unrelated task.
     let candidates: Vec<&ThreadRow> = threads
         .iter()
         .filter(|t| matches!(t.state.as_str(), "active" | "working" | "waiting" | "paused"))
         .take(6)
         .collect();
-
-    if candidates.is_empty() {
+    if msg.reply_to_external_id.is_none() && candidates.is_empty() {
         return Ok(new_topic(&msg.text));
     }
 
-    // Warm-cache burst window: stay in the active or currently-working same-conversation thread
-    // with 0 `/api/decide` calls for recent replies ONLY when no competing recent in-flight/waiting
-    // thread exists across channels, and using owner-focus timestamp (`last_owner_at`) so background
-    // completions on an older thread never hijack focus. Freshly opened empty "New topic" binds immediately.
     const ACTIVE_BURST_MS: i64 = 10 * 60 * 1000;
     const WARM_CONTEXT_LIMIT: i64 = 120_000;
-    let head = candidates[0];
-    let recent = |t: &ThreadRow| msg.received_at - t.last_owner_at <= ACTIVE_BURST_MS;
-    let since_ms = msg.received_at.saturating_sub(ACTIVE_BURST_MS);
-    let competing = threads.iter().any(|t| {
-        t.id != head.id && matches!(t.state.as_str(), "working" | "waiting") && recent(t)
-    }) || lock_db(db)
-        .ok()
-        .and_then(|conn| db::has_competing_recent_thread(&conn, &tenant.id, &head.id, since_ms).ok())
-        .unwrap_or(false);
-    let fresh_new_topic = head.state == "active"
-        && head.last_turn_id.is_none()
-        && head.title == "New topic"
-        && recent(head);
-    if fresh_new_topic
-        || (!competing
-            && matches!(head.state.as_str(), "active" | "working")
+    let topic_rows: Vec<Value> = {
+        let conn = lock_db(db)?;
+        // 1. Quoted reply always binds directly to the quoted message's thread (scoped to same peer).
+        if let Some(ref reply_to) = msg.reply_to_external_id {
+            if let Some(found) = db::find_thread_by_external_msg(
+                &conn, &tenant.id, &msg.channel_id, &msg.peer_id, reply_to,
+            )
+            .map_err(|e| e.to_string())?
+            {
+                return Ok(RouteChoice::Existing(Box::new(found)));
+            }
+        }
+        if candidates.is_empty() {
+            return Ok(new_topic(&msg.text));
+        }
+
+        // 2. Warm-cache burst window: stay in recent same-channel active/working thread when no
+        //    competing in-flight/waiting sibling exists; freshly opened empty "New topic" binds immediately.
+        let head = candidates[0];
+        let recent = |t: &ThreadRow| msg.received_at - t.last_owner_at <= ACTIVE_BURST_MS;
+        let fresh_new_topic = head.state == "active"
+            && head.last_turn_id.is_none()
+            && head.title == "New topic"
+            && recent(head);
+        let burst_eligible = matches!(head.state.as_str(), "active" | "working")
             && head.channel_id == msg.channel_id
             && head.peer_id == msg.peer_id
             && recent(head)
-            && head.last_context_tokens.unwrap_or(0) < WARM_CONTEXT_LIMIT)
-    {
-        return Ok(RouteChoice::Existing(Box::new(head.clone())));
-    }
+            && head.last_context_tokens.unwrap_or(0) < WARM_CONTEXT_LIMIT;
+        let competing = if burst_eligible && !fresh_new_topic {
+            let since_ms = msg.received_at.saturating_sub(ACTIVE_BURST_MS);
+            threads.iter().any(|t| {
+                t.id != head.id && matches!(t.state.as_str(), "working" | "waiting") && recent(t)
+            }) || db::has_competing_recent_thread(&conn, &tenant.id, &head.id, since_ms).unwrap_or(false)
+        } else {
+            false
+        };
+        if fresh_new_topic || (burst_eligible && !competing) {
+            return Ok(RouteChoice::Existing(Box::new(head.clone())));
+        }
 
-    // 5. Model-assisted `/api/decide` topic routing with head+tail last-message context
-    //    (questions and calls-to-action live at the end of assistant messages).
-    let topic_rows: Vec<Value> = {
-        let conn = lock_db(db)?;
+        // 3. Model-assisted `/api/decide` topic previews (head+tail context).
         candidates
             .iter()
             .take(4)
             .enumerate()
             .map(|(idx, t)| {
-                let sanitize_preview = |s: String, h: usize, tail: usize| {
-                    if turn_runner::is_otp_like(&s) {
-                        "[verification code redacted]".into()
-                    } else {
-                        excerpt_head_tail(&s, h, tail)
-                    }
+                let query_preview = |sql: &str, h: usize, tail: usize| -> Option<String> {
+                    conn.query_row(sql, rusqlite::params![tenant.id, t.id], |r| r.get::<_, String>(0))
+                        .ok()
+                        .map(|s| {
+                            if turn_runner::is_otp_like(&s) {
+                                "[verification code redacted]".into()
+                            } else {
+                                excerpt_head_tail(&s, h, tail)
+                            }
+                        })
                 };
-                let last_msg: Option<String> = conn
-                    .query_row(
-                        "SELECT body FROM messages WHERE tenant_id=?1 AND thread_id=?2 ORDER BY created_at DESC LIMIT 1",
-                        rusqlite::params![tenant.id, t.id],
-                        |r| r.get(0),
-                    )
-                    .ok()
-                    .map(|s: String| sanitize_preview(s, 80, 240));
-                let last_user_msg: Option<String> = conn
-                    .query_row(
-                        "SELECT body FROM messages WHERE tenant_id=?1 AND thread_id=?2 AND direction='in' ORDER BY created_at DESC LIMIT 1",
-                        rusqlite::params![tenant.id, t.id],
-                        |r| r.get(0),
-                    )
-                    .ok()
-                    .map(|s: String| sanitize_preview(s, 60, 140))
-                    .filter(|u| last_msg.as_deref() != Some(u.as_str()));
+                let last_msg = query_preview(
+                    "SELECT body FROM messages WHERE tenant_id=?1 AND thread_id=?2 ORDER BY created_at DESC LIMIT 1",
+                    80, 240,
+                );
+                let last_user_msg = query_preview(
+                    "SELECT body FROM messages WHERE tenant_id=?1 AND thread_id=?2 AND direction='in' ORDER BY created_at DESC LIMIT 1",
+                    60, 140,
+                )
+                .filter(|u| last_msg.as_deref() != Some(u.as_str()));
                 let idle_secs = (msg.received_at - t.last_owner_at).max(0) / 1000;
-                let idle_mins = idle_secs / 60;
                 let mut row = json!({
                     "id": t.id,
                     "is_current_focus": idx == 0,
@@ -1286,7 +1035,7 @@ async fn choose_thread(
                     "state": t.state,
                     "waiting_for": t.waiting_for,
                     "idle_secs": idle_secs,
-                    "idle_mins": idle_mins,
+                    "idle_mins": idle_secs / 60,
                     "context_tokens": t.last_context_tokens,
                     "last_message": last_msg,
                 });
@@ -1330,10 +1079,7 @@ async fn choose_thread(
                     .filter(|s| !s.trim().is_empty())
                     .map(str::to_string)
                     .unwrap_or_else(|| summarize_title(&msg.text));
-                return Ok(RouteChoice::New {
-                    title,
-                    message: msg.text.clone(),
-                });
+                return Ok(RouteChoice::New { title, message: msg.text.clone() });
             }
             Some("continue") => {
                 if let Some(tid) = val["thread_id"].as_str() {
@@ -1346,14 +1092,9 @@ async fn choose_thread(
         }
     }
 
-    // Safe fallback if classifier is unavailable: never hijack paused threads or pending
-    // approval/browser-handoff waits; otherwise preserve continuity (including active heavy
-    // threads and pending `question:` waits) so replies never drop into an empty session.
+    // Safe fallback if classifier is unavailable: never hijack paused threads or pending approval/handoff waits.
     let waiting_non_question = candidates[0].state == "waiting"
-        && !candidates[0]
-            .waiting_for
-            .as_deref()
-            .is_some_and(|w| w.starts_with("question:"));
+        && !candidates[0].waiting_for.as_deref().is_some_and(|w| w.starts_with("question:"));
     if candidates[0].state == "paused" || waiting_non_question {
         return Ok(new_topic(&msg.text));
     }
@@ -1376,11 +1117,10 @@ fn enqueue_gated_chunks(
     tenant: &Tenant,
     msg: &InboundMessage,
     meta: (&str, Option<&str>, Option<&str>),
-    thread_and_cat: (Option<&str>, MessageCategory),
+    category: MessageCategory,
     chunks: &[String],
 ) -> Result<(), String> {
     let (provider_account, destination_link_id, dedupe_prefix) = meta;
-    let (thread_id, category) = thread_and_cat;
     let now = db::now_ms();
     for (idx, chunk) in chunks.iter().enumerate() {
         let dedupe_key = dedupe_prefix.map(|p| format!("{p}:part:{idx}"));
@@ -1390,7 +1130,7 @@ fn enqueue_gated_chunks(
                 tenant,
                 channel_id: &msg.channel_id,
                 peer_id: &msg.peer_id,
-                thread_id,
+                thread_id: None,
                 category,
                 dedupe_key: dedupe_key.as_deref(),
                 body: chunk,
@@ -1412,75 +1152,22 @@ fn enqueue_gated_chunks(
     Ok(())
 }
 
-fn enqueue_reply_with_conn(
-    conn: &rusqlite::Connection,
-    cfg: &Config,
-    tenant: &Tenant,
-    msg: &InboundMessage,
-    thread_id: Option<&str>,
-    dedupe_prefix: Option<&str>,
-    text: &str,
-) -> Result<(), String> {
-    let rendered = renderer::render_for_phone(text);
-    let now = db::now_ms();
-    if let Some(tid) = thread_id {
-        conn.execute(
-            "UPDATE threads SET pending_rest=?1, updated_at=?2 WHERE id=?3",
-            rusqlite::params![rendered.remainder, now, tid],
-        )
-        .map_err(|e| e.to_string())?;
-    }
-    let dest_link_id = (msg.channel_id != "desk")
-        .then(|| {
-            db::find_active_verified_link(conn, &msg.channel_id, &msg.provider_account, &msg.peer_id, now)
-                .ok()
-                .flatten()
-                .filter(|l| l.tenant_id == tenant.id)
-                .map(|l| l.id)
-        })
-        .flatten();
-    enqueue_gated_chunks(
-        conn,
-        cfg,
-        tenant,
-        msg,
-        (&msg.provider_account, dest_link_id.as_deref(), dedupe_prefix),
-        (thread_id, MessageCategory::Reply),
-        &rendered.chunks,
-    )
-}
-
 pub fn summarize_title(text: &str) -> String {
     let cleaned: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let title: String = cleaned.chars().take(48).collect();
-    if title.is_empty() {
-        "Conversation".into()
-    } else {
-        title
-    }
+    if title.is_empty() { "Conversation".into() } else { title }
 }
 
 fn display_title(t: &ThreadRow) -> &str {
-    if t.title.trim().is_empty() {
-        "current topic"
-    } else {
-        t.title.trim()
-    }
+    let trimmed = t.title.trim();
+    if trimmed.is_empty() { "current topic" } else { trimmed }
 }
 
 pub fn format_local_time(millis: i64, timezone: &str) -> String {
     let ts = jiff::Timestamp::from_millisecond(millis).unwrap_or_else(|_| jiff::Timestamp::now());
     let tz = jiff::tz::TimeZone::get(timezone).unwrap_or(jiff::tz::TimeZone::UTC);
     let z = tz.to_datetime(ts);
-    format!(
-        "{:04}-{:02}-{:02} {:02}:{:02} ({})",
-        z.year(),
-        z.month(),
-        z.day(),
-        z.hour(),
-        z.minute(),
-        timezone
-    )
+    format!("{:04}-{:02}-{:02} {:02}:{:02} ({timezone})", z.year(), z.month(), z.day(), z.hour(), z.minute())
 }
 
 #[cfg(test)]
@@ -1855,5 +1542,66 @@ mod tests {
             .query_row("SELECT channel_id FROM inbound_requests WHERE provider_event_id='desk_q1'", [], |r| r.get(0))
             .unwrap();
         assert_eq!(orig_ch, "desk", "Redirecting reply target must NEVER mutate original intake dedupe key");
+    }
+
+    #[tokio::test]
+    async fn list_and_cancel_reminders_use_kageha_schedules_only() {
+        use axum::{extract::State, routing::get, Json, Router};
+        let deleted: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let deleted_c = deleted.clone();
+        let mock = Router::new()
+            .route(
+                "/api/schedules",
+                get(|| async {
+                    Json(json!({
+                        "schedules": [
+                            {"id": "rem_1", "kind": "reminder", "name": "Dentist checkup", "active": true, "next_run": "2026-07-01T14:00:00Z"},
+                            {"id": "sched_2", "kind": "schedule_run", "name": "Daily brief", "active": true}
+                        ]
+                    }))
+                })
+                .post(|State(log): State<Arc<Mutex<Vec<String>>>>, Json(body): Json<Value>| async move {
+                    if body["op"] == "delete" {
+                        if let Some(id) = body["id"].as_str() {
+                            log.lock().unwrap().push(id.to_string());
+                        }
+                    }
+                    Json(json!({"ok": true}))
+                }),
+            )
+            .with_state(deleted_c);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = db::open(&dir.path().join("yori.sqlite")).unwrap();
+        let cfg = Arc::new(Config::from_env());
+        let tenant = {
+            let conn = db.lock().unwrap();
+            db::ensure_default_tenant(&conn, &format!("http://{addr}"), "tok", "UTC", 22, 8).unwrap()
+        };
+        let kageha = KagehaClient::new(&tenant.kageha_url, &tenant.kageha_token);
+        let msg = make_inbound("desk", "reminders", db::now_ms());
+        let ctx = ControlCtx {
+            db: &db,
+            cfg: &cfg,
+            tenant: &tenant,
+            kageha: &kageha,
+            msg: &msg,
+            threads: &[],
+            active_link_id: None,
+        };
+
+        let listed = execute_control(&ctx, ControlCommand::ListReminders).await.unwrap().unwrap();
+        assert!(listed.contains("[rem_1] Dentist checkup"));
+        assert!(!listed.contains("Daily brief"));
+
+        let cancelled = execute_control(&ctx, ControlCommand::CancelReminder("dentist".into()))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(cancelled.contains("Cancelled Kageha schedule \"Dentist checkup\" (rem_1)."));
+        assert_eq!(*deleted.lock().unwrap(), vec!["rem_1".to_string()]);
     }
 }

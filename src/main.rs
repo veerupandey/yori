@@ -292,6 +292,15 @@ async fn run_serve(open_browser: bool) -> Result<(), String> {
     let queues = Arc::new(ChannelQueues::default());
     let (local_bootstrap_token, bootstrap_token_path) = config::load_or_create_bootstrap_token(&cfg.data_dir);
 
+    // Sync active tenants' autonomy to Kageha's global /api/permissions on boot.
+    let db_sync = db.clone();
+    tokio::spawn(async move {
+        let tenants = db_sync.lock().ok().and_then(|c| db::list_tenants(&c).ok()).unwrap_or_default();
+        for t in tenants.into_iter().filter(|t| t.status == "active" && !t.kageha_url.is_empty()) {
+            let _ = KagehaClient::new(&t.kageha_url, &t.kageha_token).set_global_permissions(&t.autonomy).await;
+        }
+    });
+
     // Start background workers
     channels::spawn_outbox_dispatcher(db.clone(), cfg.clone());
     turn_runner::spawn_recovery_loop(db.clone(), cfg.clone(), queues.clone());
@@ -748,7 +757,43 @@ mod integration_tests {
         let mock_profile = Arc::new(std::sync::Mutex::new(json!({"name": "Alex"})));
         let mp_get = mock_profile.clone();
         let mp_put = mock_profile.clone();
+        let mock_schedules = Arc::new(std::sync::Mutex::new((0usize, Vec::<Value>::new())));
+        let ms_get = mock_schedules.clone();
+        let ms_post = mock_schedules.clone();
         let app = app
+            .route(
+                "/api/schedules",
+                get(move || {
+                    let ms = ms_get.clone();
+                    async move {
+                        let jobs = ms.lock().unwrap().1.clone();
+                        axum::Json(json!({"jobs": jobs}))
+                    }
+                })
+                .post(move |axum::Json(body): axum::Json<Value>| {
+                    let ms = ms_post.clone();
+                    async move {
+                        let mut guard = ms.lock().unwrap();
+                        if body["op"] == "delete" {
+                            let target = body["id"].as_str().unwrap_or("");
+                            guard.1.retain(|j| j["id"].as_str() != Some(target));
+                            return axum::Json(json!({"ok": true}));
+                        }
+                        guard.0 += 1;
+                        let id = format!("sched_{}", guard.0);
+                        let job = if body.get("job").is_some() { &body["job"] } else { &body };
+                        let created = json!({
+                            "id": id,
+                            "name": job["name"].as_str().unwrap_or("reminder"),
+                            "kind": job["kind"].as_str().unwrap_or("reminder"),
+                            "active": job["active"].as_bool().unwrap_or(true),
+                            "next_run": job["next_run"],
+                        });
+                        guard.1.push(created.clone());
+                        axum::Json(json!({"ok": true, "id": id, "job": created}))
+                    }
+                }),
+            )
             .route(
                 "/api/owner-profile",
                 get(move || {
@@ -1450,7 +1495,7 @@ mod integration_tests {
         assert_eq!(test_resp["message"], "OK");
 
         // 3. Natural & conditional reminder requests flow intact to Kageha (Yohaku-style autonomy),
-        //    while legacy local reminders remain listable and enforce unambiguous cancellation.
+        //    and Kageha /api/schedules reminders are listable and enforce unambiguous cancellation.
         let r1: Value = no_redir
             .post(format!("http://{addr}/api/desk/send"))
             .bearer_auth("desk-tok")
@@ -1466,30 +1511,30 @@ mod integration_tests {
             "conditional reminder should go to Kageha, not local regex: {r1}"
         );
 
-        let (rem_a, rem_b) = {
-            let conn = db.lock().unwrap();
-            let a = proactive::create_reminder(
-                &conn,
-                db::DEFAULT_TENANT,
-                "desk",
-                "owner",
-                None,
-                "Call dentist",
-                db::now_ms() + 3_600_000,
-            )
+        let sched_a: Value = no_redir
+            .post(format!("http://{addr}/api/desk/schedules"))
+            .bearer_auth("desk-tok")
+            .json(&json!({"name": "Call dentist", "kind": "reminder", "active": true}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
             .unwrap();
-            let b = proactive::create_reminder(
-                &conn,
-                db::DEFAULT_TENANT,
-                "desk",
-                "owner",
-                None,
-                "Call Mom",
-                db::now_ms() + 7_200_000,
-            )
+        let sched_b: Value = no_redir
+            .post(format!("http://{addr}/api/desk/schedules"))
+            .bearer_auth("desk-tok")
+            .json(&json!({"name": "Call Mom", "kind": "reminder", "active": true}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
             .unwrap();
-            (a.id, b.id)
-        };
+        let (sched_a_id, sched_b_id) = (
+            sched_a["id"].as_str().unwrap().to_string(),
+            sched_b["id"].as_str().unwrap().to_string(),
+        );
 
         let list_r: Value = no_redir
             .post(format!("http://{addr}/api/desk/send"))
@@ -1502,9 +1547,9 @@ mod integration_tests {
             .await
             .unwrap();
         let list_txt = list_r["reply"].as_str().unwrap();
-        assert!(list_txt.contains(&rem_a) && list_txt.contains(&rem_b));
+        assert!(list_txt.contains(&sched_a_id) && list_txt.contains(&sched_b_id));
 
-        // Ambiguous cancellation is rejected; exact ID cancels cleanly.
+        // Ambiguous cancellation is rejected; exact ID cancels cleanly via Kageha /api/schedules.
         let ambig: Value = no_redir
             .post(format!("http://{addr}/api/desk/send"))
             .bearer_auth("desk-tok")
@@ -1520,14 +1565,27 @@ mod integration_tests {
         let exact: Value = no_redir
             .post(format!("http://{addr}/api/desk/send"))
             .bearer_auth("desk-tok")
-            .json(&json!({"text": format!("cancel reminder {rem_a}")}))
+            .json(&json!({"text": format!("cancel reminder {sched_a_id}")}))
             .send()
             .await
             .unwrap()
             .json()
             .await
             .unwrap();
-        assert!(exact["reply"].as_str().unwrap().contains("Cancelled legacy local reminder"));
+        assert!(exact["reply"].as_str().unwrap().contains("Cancelled Kageha schedule"));
+
+        let scheds_after: Value = no_redir
+            .get(format!("http://{addr}/api/desk/schedules"))
+            .bearer_auth("desk-tok")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let remaining = scheds_after["jobs"].as_array().unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0]["id"], sched_b_id);
 
         // 4. PUT /api/desk/kageha validation + live check
         let bad_k = no_redir
@@ -1753,7 +1811,7 @@ mod integration_tests {
             }
         }))
         .unwrap();
-        let ts = "1700000000";
+        let ts = (db::now_ms() / 1000).to_string();
         let mut mac = Hmac::<Sha256>::new_from_slice(b"linq-wh-sec").unwrap();
         mac.update(ts.as_bytes());
         mac.update(b".");
@@ -1763,7 +1821,7 @@ mod integration_tests {
         assert_eq!(
             client
                 .post(format!("http://{addr}/hooks/linq"))
-                .header("x-webhook-timestamp", ts)
+                .header("x-webhook-timestamp", &ts)
                 .header("x-webhook-signature", sig)
                 .body(body)
                 .send()

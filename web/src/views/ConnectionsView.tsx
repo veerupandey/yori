@@ -1,221 +1,202 @@
 import React, { useEffect, useState } from "react";
 import {
-  Activity, Calendar, Check, CheckCircle2, Copy, Eye, Globe, HardDrive, Instagram,
+  Activity, Calendar, Check, CheckCircle2, Eye, Globe, HardDrive, Instagram,
   KeyRound, Link2, Mail, MessageCircle, MessageSquare, Phone, PhoneCall, PhoneOff,
   Plus, Send, Server, ShieldCheck, ShoppingBag, Smartphone, Star, Trash2, Unlink,
 } from "lucide-react";
-import { api, apiSend, channelLabel, copyText, useFields, useRun, VerifiedChannelLink } from "../api";
+import { api, apiSend, channelLabel, useFields, useRun, VerifiedChannelLink } from "../api";
 import { Drawer } from "../components/Drawer";
+import { Card, CopyRow, FieldList, FieldSpec, StatusBox, Switch, TabBar } from "../components/UiKit";
 
 export type ConnectionsSubTab = "messaging" | "apps" | "monitoring";
-
-interface TunnelInfo {
-  available?: { cloudflared?: boolean; tailscale?: boolean };
-  active?: boolean;
-  provider?: string | null;
-  url?: string | null;
-  stable?: boolean;
-}
-
+interface TunnelInfo { available?: { cloudflared?: boolean; tailscale?: boolean }; active?: boolean; url?: string | null; stable?: boolean; }
 interface Props {
-  mode: "local" | "hub";
-  subTab: ConnectionsSubTab;
-  onSubTabChange: (t: ConnectionsSubTab) => void;
-  externalDrawer?: string | null;
-  onClearExternalDrawer?: () => void;
-  links: VerifiedChannelLink[];
-  preferredLinkId: string | null;
-  monitors: any[];
-  channels: Record<string, any>;
-  integrations: Record<string, any>;
-  publicUrl: string;
-  kagehaReachable: boolean;
-  onUpdated: () => Promise<void>;
-  onNotice: (msg: string) => void;
-  onError: (msg: string) => void;
+  mode: "local" | "hub"; subTab: ConnectionsSubTab; onSubTabChange: (t: ConnectionsSubTab) => void;
+  externalDrawer?: string | null; onClearExternalDrawer?: () => void; links: VerifiedChannelLink[];
+  preferredLinkId: string | null; monitors: any[]; channels: Record<string, any>; integrations: Record<string, any>;
+  publicUrl: string; kagehaReachable: boolean; onUpdated: () => Promise<void>; onNotice: (msg: string) => void; onError: (msg: string) => void;
+}
+interface ChannelFormDef {
+  id: string; title: string; sub: string;
+  status?: (ch: any) => [string, string, string, string];
+  fields: (v: (k: string, d?: string) => string, ch: any, pub: string) => FieldSpec[];
+  save?: { tag: string; label: string; endpoint: string; clear?: string[]; disabled?: (v: (k: string, d?: string) => string) => boolean; body: (v: (k: string, d?: string) => string, f: Record<string, any>, defs: Record<string, any>) => Record<string, unknown>; okMsg: (res: any) => string };
+  ping?: { ph: string; ok: string; btn?: string; when?: (ch: any) => boolean };
+  verify?: { when: (ch: any) => boolean; label: string; channel: string; acct?: (ch: any) => string };
 }
 
 const IG_FEATURES = ["read", "publish", "comments", "messages", "insights"] as const;
 const SHOP_SCOPES = ["read_products", "read_inventory", "read_orders", "write_products"] as const;
 const OTHER_PROVIDERS = [
-  { id: "google-calendar", label: "Google Calendar", consoleUrl: "https://console.cloud.google.com/apis/credentials", note: "Reuses your Gmail Google OAuth client automatically once Gmail is set up.", token: false },
-  { id: "google-drive", label: "Google Drive", consoleUrl: "https://console.cloud.google.com/apis/credentials", note: "Reuses your Gmail Google OAuth client automatically once Gmail is set up.", token: false },
-  { id: "github", label: "GitHub", consoleUrl: "https://github.com/settings/developers", note: "Connect with an OAuth App or paste a Personal Access Token directly.", token: true },
-  { id: "linkedin", label: "LinkedIn", consoleUrl: "https://www.linkedin.com/developers/apps", note: "Create a LinkedIn Developer App with Sign In using OpenID Connect.", token: false },
-  { id: "twitter", label: "X (Twitter)", consoleUrl: "https://developer.x.com/en/portal/dashboard", note: "Enable OAuth 2.0 User Authentication in the X Developer Portal.", token: false },
+  { id: "google-calendar", label: "Google Calendar", sub: "OAuth setup and connection", consoleUrl: "https://console.cloud.google.com/apis/credentials", note: "Reuses your Gmail Google OAuth client automatically once Gmail is set up.", token: false },
+  { id: "google-drive", label: "Google Drive", sub: "OAuth setup and connection", consoleUrl: "https://console.cloud.google.com/apis/credentials", note: "Reuses your Gmail Google OAuth client automatically once Gmail is set up.", token: false },
+  { id: "github", label: "GitHub", sub: "OAuth App or Personal Access Token", consoleUrl: "https://github.com/settings/developers", note: "Connect with an OAuth App or paste a Personal Access Token directly.", token: true },
+  { id: "linkedin", label: "LinkedIn", sub: "OAuth App setup and connection", consoleUrl: "https://www.linkedin.com/developers/apps", note: "Create a LinkedIn Developer App with Sign In using OpenID Connect.", token: false },
+  { id: "twitter", label: "X (Twitter)", sub: "OAuth 2.0 setup and connection", consoleUrl: "https://developer.x.com/en/portal/dashboard", note: "Enable OAuth 2.0 User Authentication in the X Developer Portal.", token: false },
 ] as const;
-
 const DRAWER_META: Record<string, [string, string]> = {
   verify_link: ["Link a Private Channel", "One-time proof-of-possession verification"],
   tunnel: ["Public HTTPS & Tunnel", "Required for webhooks and non-localhost OAuth"],
-  linq: ["iMessage over Linq", "Live webhook, API token, and sender allowlist"],
-  telegram: ["Telegram", "Live BotFather token, polling, and 1-tap verification"],
-  twilio_sms: ["Twilio SMS & Voice", "Test SMS delivery and carrier settings"],
-  whatsapp_qr: ["WhatsApp", "Scan live QR code, self-chat toggle, and test ping"],
-  email: ["Dedicated Agent Email", "Email Yori to run tasks, schedules, and receive threaded replies"],
   mac_bridge: ["Mac Messages Bridge", "Relay macOS Messages.app to Yori"],
   gmail: ["Gmail & Email Commands", "Google OAuth accounts, labels, and inbox pairing"],
   social: ["Instagram & Meta", "Graph API setup and connected social accounts"],
   shopify: ["Shopify", "Store OAuth / client credentials and health checks"],
   mcp: ["Add MCP Server", "Connect external tools over HTTP, Stdio, or JSON"],
-  "google-calendar": ["Google Calendar", "OAuth setup and connection"],
-  "google-drive": ["Google Drive", "OAuth setup and connection"],
-  github: ["GitHub", "OAuth App or Personal Access Token"],
-  linkedin: ["LinkedIn", "OAuth App setup and connection"],
-  twitter: ["X (Twitter)", "OAuth 2.0 setup and connection"],
 };
 
+const submit = (fn: () => void) => (e: React.FormEvent) => { e.preventDefault(); fn(); };
 const kagehaInt = <T = any>(path: string, method: "POST" | "PUT" | "DELETE" = "POST", body?: unknown) =>
   apiSend<T>(`/api/desk/kageha/integrations/${path}`, method, body);
-const submit = (fn: () => void) => (e: React.FormEvent) => { e.preventDefault(); fn(); };
 
-export function ConnectionsView({
-  mode, subTab, onSubTabChange, externalDrawer, onClearExternalDrawer, links,
-  preferredLinkId, monitors, channels, integrations, publicUrl, kagehaReachable,
-  onUpdated, onNotice, onError,
-}: Props) {
+const CHANNEL_FORMS: ChannelFormDef[] = [
+  {
+    id: "linq", title: "iMessage over Linq", sub: "Live webhook, API token, and sender allowlist",
+    fields: (_v, ch, pub) => [
+      { k: "linqUrl", l: "Linq webhook URL", t: "copy", ph: ch.webhook_url || `${pub}/hooks/linq` },
+      { k: "linqTok", l: "Linq API Token", t: "password", ph: "LINQ_API_TOKEN", saved: Boolean(ch.has_api_token) },
+      { k: "linqSec", l: "Webhook Secret", t: "password", ph: "LINQ_WEBHOOK_SECRET", saved: Boolean(ch.has_webhook_secret) },
+      { k: "linqFrom", l: "From Number", ph: "+15551234567" },
+      { k: "linqAllowed", l: "Allowed Senders", ph: "+15559876543" },
+    ],
+    save: { tag: "linq_save", label: "Save Linq Settings", endpoint: "/api/desk/channels/linq", clear: ["linqTok", "linqSec"], body: (v) => ({ api_token: v("linqTok").trim() || undefined, webhook_secret: v("linqSec").trim() || undefined, from_number: v("linqFrom").trim(), allowed_senders: v("linqAllowed") }), okMsg: () => "Saved Linq settings live." },
+    ping: { ph: "Phone or chat ID", ok: "Test ping sent." },
+  },
+  {
+    id: "telegram", title: "Telegram", sub: "Live BotFather token, polling, and 1-tap verification",
+    status: (ch) => [ch.bot_username ? `@${ch.bot_username}` : "Telegram Bot", ch.polling ? "Long-polling active (no tunnel needed)" : "Polling paused", ch.configured ? "Connected" : "Not set up", ch.configured ? "ok" : ""],
+    fields: (_v, ch) => [
+      { k: "tgTok", l: "BotFather Token", t: "password", ph: "123456:ABC-DEF... from @BotFather", saved: Boolean(ch.has_bot_token) },
+      { k: "tgAllowed", l: "Allowed Chat IDs (optional, comma-separated)", ph: "e.g. 6747089457 (blank allows verification from any private chat)" },
+      { k: "tgPoll", l: "Enable instant long-polling (recommended — works on localhost with zero tunnel)", t: "checkbox" },
+    ],
+    save: { tag: "tg_save", label: "Save & Activate Telegram", endpoint: "/api/desk/channels/telegram", clear: ["tgTok"], body: (v, f, d) => ({ bot_token: v("tgTok").trim() || undefined, allowed_chat_ids: v("tgAllowed"), poll: Boolean(f.tgPoll ?? d.tgPoll ?? true) }), okMsg: (r) => (r.bot_username ? `Connected @${r.bot_username} live (no restart needed).` : "Saved Telegram settings live.") },
+    ping: { when: (ch) => Boolean(ch.configured), ph: "Telegram Chat ID (optional if set above)", ok: "Test ping sent via Telegram." },
+  },
+  {
+    id: "whatsapp_qr", title: "WhatsApp", sub: "Scan live QR code, self-chat toggle, and test ping",
+    status: (ch) => [ch.connected ? `Connected${ch.me ? ` · ${ch.me.split(":")[0]}` : ""}` : ch.managed_running ? "Waiting for QR scan…" : "Sidecar stopped", ch.lastError || "WhatsApp → Settings → Linked Devices → Link a Device", ch.connected ? "Connected" : ch.managed_running ? "QR Ready" : "Off", ch.connected ? "ok" : ch.managed_running ? "warn" : ""],
+    fields: () => [{ k: "waAllowSelf", l: 'Allow messaging yourself ("Message Yourself" self-chat, with echo-loop guard)', t: "checkbox" }],
+    ping: { when: (ch) => Boolean(ch.connected), ph: "Phone (+15551234567) or JID", ok: "Test ping sent via WhatsApp." },
+    verify: { when: (ch) => Boolean(ch.connected), label: "Link Verified WhatsApp Chat →", channel: "whatsapp_qr" },
+  },
+  {
+    id: "email", title: "Dedicated Agent Email", sub: "Email Yori to run tasks, schedules, and receive threaded replies",
+    status: (ch) => [ch.agent_email || "Dedicated Agent Email", ch.configured ? `${ch.provider} · ${ch.polling ? "live polling" : "webhook"}` : "Email Yori tasks, schedules, or questions and get threaded replies", ch.configured ? "Active" : "Not set up", ch.configured ? "ok" : ""],
+    fields: (v, ch, pub) => {
+      const am = v("emProvider", "agentmail") === "agentmail";
+      return [
+        { k: "emCopy", l: "agent email address", t: "copy", ph: ch.agent_email, strong: true, when: Boolean(ch.agent_email) },
+        { k: "emProvider", l: "Email Provider", t: "select", opts: [["agentmail", "AgentMail (instant inbox + localhost polling, zero DNS)"], ["resend", "Resend + Inbound Webhook (custom domain e.g. yori@yourdomain.com)"]] },
+        { k: "emAddr", l: "Agent Email Address", ph: am ? "yori@agentmail.to" : "yori@yourdomain.com" },
+        { k: "emKey", l: "Provider API Key", t: "password", ph: "Paste AgentMail or Resend API key", saved: Boolean(ch.has_api_key) },
+        { k: "emInbox", l: "Inbox ID (optional — defaults to email address)", ph: "Leave blank if same as email", when: am },
+        { k: "emPoll", l: "Poll inbox automatically every 6s (works on localhost)", t: "checkbox", when: am },
+        { k: "emHook", l: "email webhook URL", t: "copy", ph: ch.webhook_url || `${pub}/hooks/email`, when: !am },
+        { k: "emSec", l: "Webhook Secret", t: "password", ph: "Header: x-yori-email-secret", saved: Boolean(ch.has_webhook_secret), when: !am },
+      ];
+    },
+    save: { tag: "em_save", label: "Save & Activate Email", endpoint: "/api/desk/channels/email", clear: ["emKey", "emSec"], disabled: (v) => !v("emAddr").trim(), body: (v, f, d) => ({ enabled: true, provider: v("emProvider", "agentmail"), agent_email: v("emAddr").trim(), inbox_id: v("emInbox").trim(), api_key: v("emKey").trim() || undefined, webhook_secret: v("emSec").trim() || undefined, poll: v("emProvider", "agentmail") === "agentmail" ? Boolean(f.emPoll ?? d.emPoll ?? true) : false }), okMsg: () => "Saved dedicated agent email live." },
+    ping: { when: (ch) => Boolean(ch.configured), ph: "Your personal email for test ping", ok: "Test email sent.", btn: "Test Email" },
+    verify: { when: (ch) => Boolean(ch.configured), label: "Verify Your Sender Email →", channel: "email", acct: (ch) => ch.agent_email || "" },
+  },
+  { id: "twilio_sms", title: "Twilio SMS & Voice", sub: "Test SMS delivery and carrier settings", status: (ch) => ["Status", "Programmable SMS & delegated voice", ch.configured ? "Configured" : "Not configured", ch.configured ? "ok" : ""], fields: () => [], ping: { ph: "+15551234567", ok: "Test ping sent via SMS.", btn: "Send Test Ping" } },
+];
+
+function ChannelDrawer({ def, ch, publicUrl, f, set, defaults, v, busy, run, onNotice, onStartVerify, pendingSenders }: {
+  def: ChannelFormDef; ch: any; publicUrl: string; f: Record<string, any>; set: (k: string, val: any) => void;
+  defaults: Record<string, any>; v: (k: string, d?: string) => string; busy: string | null;
+  run: (tag: string, fn: () => Promise<void>, okMsg?: string) => Promise<void>;
+  onNotice: (m: string) => void; onStartVerify: (channel: string, acct: string) => void;
+  pendingSenders: Array<{ sender: string; preview: string }>;
+}) {
+  const st = def.status?.(ch);
+  const specs = def.fields(v, ch, publicUrl);
+  const pingBox = def.ping && (!def.ping.when || def.ping.when(ch)) && (
+    <div className="subcard row">
+      <input style={{ flex: 1 }} placeholder={def.ping.ph} value={v(`ping_${def.id}`)} onChange={(e) => set(`ping_${def.id}`, e.target.value)} />
+      <button type="button" className="btn sm" disabled={busy !== null} onClick={() => run(`p_${def.id}`, async () => { const r = await apiSend<any>("/api/desk/channels/test", "POST", { channel: def.id, to: v(`ping_${def.id}`) }); onNotice(r.message || def.ping!.ok); })}>{def.ping.btn || "Test Ping"}</button>
+    </div>
+  );
+  return (
+    <div className="stack">
+      {st && <StatusBox title={st[0]} sub={st[1]} pill={st[2]} tone={st[3]} />}
+      {def.id === "linq" && pendingSenders.length > 0 && (
+        <div className="subcard" style={{ borderColor: "var(--warn)" }}>
+          <strong style={{ fontSize: 13 }}>Pending Senders</strong>
+          {pendingSenders.map((p) => (
+            <div className="list-item between" key={p.sender}>
+              <div><strong>{p.sender}</strong><div className="subtle">“{p.preview}”</div></div>
+              <div className="row">
+                {(["approve", "dismiss"] as const).map((act) => <button key={act} type="button" className={`btn ${act === "approve" ? "primary" : "ghost"} sm`} onClick={() => run(`p${act[0]}:${p.sender}`, () => apiSend("/api/desk/channels/linq/pending", "POST", { sender: p.sender, action: act }), `${act === "approve" ? "Approved" : "Dismissed"} ${p.sender}.`)}>{act === "approve" ? "Approve" : "Dismiss"}</button>)}
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+      {def.save ? (
+        <form className="stack" onSubmit={submit(() => void run(def.save!.tag, async () => { const r = await apiSend<any>(def.save!.endpoint, "PUT", def.save!.body(v, f, defaults)); def.save!.clear?.forEach((k) => set(k, "")); onNotice(def.save!.okMsg(r)); }))}>
+          <FieldList specs={specs} f={f} set={set} defaults={defaults} onNotice={onNotice} />
+          <button type="submit" className="btn primary" disabled={busy !== null || def.save.disabled?.(v)}>{def.save.label}</button>
+        </form>
+      ) : <FieldList specs={specs} f={f} set={set} defaults={defaults} onNotice={onNotice} />}
+      {def.id === "whatsapp_qr" && (
+        <>
+          <div className="row">
+            <button type="button" className="btn primary" disabled={busy !== null} onClick={() => run("wa_start", () => apiSend("/api/desk/channels/whatsapp/start", "POST", { allow_self: Boolean(f.waAllowSelf ?? defaults.waAllowSelf ?? true), restart: Boolean(ch.managed_running && !ch.connected) }), "WhatsApp sidecar started — scan QR below.")}>{ch.managed_running ? "Refresh QR / Restart" : "Start & Show QR"}</button>
+            {(ch.managed_running || ch.enabled) && <button type="button" className="btn danger sm" disabled={busy !== null} onClick={() => run("wa_stop", () => apiSend("/api/desk/channels/whatsapp/stop", "POST"), "Stopped WhatsApp sidecar.")}>Stop</button>}
+          </div>
+          {ch.qrDataUrl && !ch.connected && (
+            <div className="subcard" style={{ textAlign: "center" }}>
+              <img src={ch.qrDataUrl} alt="WhatsApp QR" style={{ maxWidth: 230, borderRadius: 10, background: "#fff", padding: 8 }} />
+              <div className="subtle" style={{ marginTop: 8 }}>Auto-refreshing live… once scanned, link your number via <strong>Link Channel</strong>.</div>
+            </div>
+          )}
+        </>
+      )}
+      {def.verify?.when(ch) ? <div className="subcard stack">{pingBox}<button type="button" className="btn sm primary" onClick={() => onStartVerify(def.verify!.channel, def.verify!.acct?.(ch) || "")}>{def.verify.label}</button></div> : pingBox}
+    </div>
+  );
+}
+
+export function ConnectionsView({ mode, subTab, onSubTabChange, externalDrawer, onClearExternalDrawer, links, preferredLinkId, monitors, channels, integrations, publicUrl, kagehaReachable, onUpdated, onNotice, onError }: Props) {
   const [drawer, setDrawer] = useState<string | null>(null);
   const { busy, run } = useRun(onNotice, onError, onUpdated);
-  const { f, setF, val, set, inp } = useFields({
-    vChannel: "linq", monEmail: "primary", monCal: "primary",
-    gmailSend: true, igVer: "v25.0", igFeats: ["read", "publish", "comments", "messages"],
-    shopVer: "2026-07", shopMode: "oauth", shopScopes: ["read_products", "read_inventory", "read_orders"],
-    mcpTransport: "http",
-  });
+  const { f, set } = useFields({ vChannel: "linq", monEmail: "primary", monCal: "primary", gmailSend: true, igFeats: ["read", "publish", "comments", "messages"], shopScopes: ["read_products", "read_inventory", "read_orders"], mcpTransport: "http" });
   const [challenge, setChallenge] = useState<{ code: string; instruction: string; expires_at: number; deep_link?: string | null } | null>(null);
   const [pingResult, setPingResult] = useState<Record<string, any>>({});
   const [tunnel, setTunnel] = useState<TunnelInfo | null>(null);
   const [bridgeToken, setBridgeToken] = useState<string | null>(null);
   const [activeCall, setActiveCall] = useState<any | null>(null);
 
-  const toggleIn = (k: string, item: string) => {
-    const cur: string[] = f[k] || [];
-    set(k, cur.includes(item) ? (cur.length > 1 ? cur.filter((x) => x !== item) : cur) : [...cur, item]);
-  };
-
-  const copyRow = (text: string, label: string, strong = false) => (
-    <div className="copybox">
-      {strong ? <strong style={{ fontSize: 14 }}>{text}</strong> : <span>{text}</span>}
-      <button type="button" className="btn sm" onClick={() => copyText(text, label, onNotice)}><Copy size={13} /> Copy</button>
-    </div>
-  );
-  const field = (label: React.ReactNode, child: React.ReactNode, id?: string) => (
-    <div className="field"><label htmlFor={id}>{label}</label>{child}</div>
-  );
-  const secretField = (label: string, key: string, saved: boolean, placeholder: string) =>
-    field(<>{label} {saved && <span className="pill ok">Saved</span>}</>, <input type="password" placeholder={saved ? "Leave blank to keep saved" : placeholder} {...inp(key)} />);
-  const checkRow = (key: string, label: string, def = true, fontSize = 13) => (
-    <label className="row" style={{ fontSize, cursor: "pointer" }}>
-      <input type="checkbox" checked={Boolean(f[key] ?? def)} onChange={(e) => set(key, e.target.checked)} style={{ width: "auto" }} />
-      {label}
-    </label>
-  );
-  const statusBox = (title: React.ReactNode, sub: React.ReactNode, pill: string, tone = "") => (
-    <div className="subcard between"><div><strong>{title}</strong><div className="subtle">{sub}</div></div><span className={`pill ${tone}`}>{pill}</span></div>
-  );
-  const testPing = (channel: string, placeholder: string, defaultMsg: string, btnLabel = "Test Ping") => (
-    <div className="subcard row">
-      <input style={{ flex: 1 }} placeholder={placeholder} {...inp(`ping_${channel}`)} />
-      <button type="button" className="btn sm" disabled={busy !== null} onClick={() => run(`p_${channel}`, async () => {
-        const r = await apiSend<any>("/api/desk/channels/test", "POST", { channel, to: val(`ping_${channel}`) });
-        onNotice(r.message || defaultMsg);
-      })}>{btnLabel}</button>
-    </div>
-  );
-  const connectedList = (title: string, items: any[], keyFn: (x: any) => string, nameFn: (x: any) => string, subFn: ((x: any) => string) | null, checkPath: ((x: any) => string) | null, delPath: ((x: any) => string) | null) =>
-    items.length > 0 && (
-      <div className="subcard">
-        <strong style={{ fontSize: 13 }}>{title}</strong>
-        {items.map((x) => {
-          const k = keyFn(x);
-          return (
-            <div className="list-item between" key={k}>
-              <div><strong>{nameFn(x)}</strong>{subFn && <div className="subtle">{subFn(x)}</div>}</div>
-              {(checkPath || delPath) && (
-                <div className="row">
-                  {checkPath && <button type="button" className="btn sm" onClick={() => run(`chk:${k}`, () => kagehaInt(checkPath(x)), `Verified ${k}.`)}>Check</button>}
-                  {delPath && <button type="button" className="btn danger sm" onClick={() => run(`del:${k}`, () => kagehaInt(delPath(x), "DELETE", { expected_revision: x.revision || "" }), `Disconnected ${k}.`)}>Disconnect</button>}
-                </div>
-              )}
-            </div>
-          );
-        })}
-      </div>
-    );
-
-  const linq = channels.linq || {};
-  const tg = channels.telegram || {};
-  const wa = channels.whatsapp_qr || {};
-  const emailCh = channels.email || {};
-  const gmail = integrations.providers?.gmail || {};
-  const emailCmd = integrations.email_commands || {};
-  const igSetup = integrations.instagram_setup || {};
-  const metaSetup = integrations.meta_setup || {};
+  const [linq, tg, wa, emailCh] = [channels.linq || {}, channels.telegram || {}, channels.whatsapp_qr || {}, channels.email || {}];
+  const [gmail, emailCmd] = [integrations.providers?.gmail || {}, integrations.email_commands || {}];
+  const [igSetup, metaSetup, shopify, shopSetup] = [integrations.instagram_setup || {}, integrations.meta_setup || {}, integrations.shopify || {}, integrations.shopify_setup || {}];
   const socialAccounts: any[] = integrations.social?.accounts || [];
-  const shopify = integrations.shopify || {};
-  const shopSetup = integrations.shopify_setup || {};
   const defaultsAvail: Record<string, boolean> = integrations.oauth_defaults_available || {};
   const integrationBase: string = integrations.integration_callback_base || `${publicUrl}/api/integrations`;
 
-  useEffect(() => {
-    if (externalDrawer) { setDrawer(externalDrawer); onClearExternalDrawer?.(); }
-  }, [externalDrawer, onClearExternalDrawer]);
+  const defaults: Record<string, any> = {
+    publicUrl, linqFrom: linq.from_number || "", linqAllowed: Array.isArray(linq.allowed_senders) ? linq.allowed_senders.join(", ") : "",
+    tgAllowed: Array.isArray(tg.allowed_chat_ids) ? tg.allowed_chat_ids.join(", ") : "", tgPoll: tg.polling ?? true, waAllowSelf: wa.allow_self ?? true,
+    emProvider: emailCh.provider || "agentmail", emAddr: emailCh.agent_email || "", emInbox: emailCh.inbox_id || "", emPoll: emailCh.polling ?? true,
+    pairMailbox: emailCmd.mailbox || "", pairOwner: emailCmd.owner || "", igClientId: igSetup.client_id || "", igVer: igSetup.api_version || "v25.0",
+    metaClientId: metaSetup.client_id || "", metaConfigId: metaSetup.config_id || "", shopClientId: shopSetup.client_id || "", shopVer: shopSetup.api_version || "2026-07", shopMode: shopSetup.mode || "oauth",
+  };
+  const v = (k: string, d = "") => String(f[k] ?? defaults[k] ?? d);
+  const toggleIn = (k: string, item: string) => { const cur: string[] = f[k] || []; set(k, cur.includes(item) ? (cur.length > 1 ? cur.filter((x) => x !== item) : cur) : [...cur, item]); };
 
-  useEffect(() => {
-    setF((p) => ({
-      ...p, publicUrl,
-      linqFrom: linq.from_number || p.linqFrom || "",
-      linqAllowed: Array.isArray(linq.allowed_senders) ? linq.allowed_senders.join(", ") : p.linqAllowed || "",
-      tgAllowed: Array.isArray(tg.allowed_chat_ids) ? tg.allowed_chat_ids.join(", ") : p.tgAllowed || "",
-      tgPoll: tg.polling !== undefined ? Boolean(tg.polling) : p.tgPoll ?? true,
-      waAllowSelf: wa.allow_self !== undefined ? Boolean(wa.allow_self) : p.waAllowSelf ?? true,
-      emProvider: emailCh.provider || p.emProvider || "agentmail",
-      emAddr: emailCh.agent_email || p.emAddr || "",
-      emInbox: emailCh.inbox_id || p.emInbox || "",
-      emPoll: emailCh.polling !== undefined ? Boolean(emailCh.polling) : p.emPoll ?? true,
-      pairMailbox: p.pairMailbox || emailCmd.mailbox || "",
-      pairOwner: p.pairOwner || emailCmd.owner || "",
-      igClientId: p.igClientId || igSetup.client_id || "",
-      igVer: igSetup.api_version || p.igVer || "v25.0",
-      metaClientId: p.metaClientId || metaSetup.client_id || "",
-      metaConfigId: p.metaConfigId || metaSetup.config_id || "",
-      shopClientId: p.shopClientId || shopSetup.client_id || "",
-      shopVer: shopSetup.api_version || p.shopVer || "2026-07",
-      shopMode: shopSetup.mode || p.shopMode || "oauth",
-    }));
-  }, [publicUrl, linq.from_number, tg.bot_username, tg.polling, wa.allow_self, emailCh.agent_email, emailCh.provider, emailCmd.mailbox, igSetup.client_id, metaSetup.client_id, shopSetup.client_id]);
-
-  useEffect(() => {
-    if (drawer !== "whatsapp_qr" || wa.connected) return;
-    const id = window.setInterval(() => { void onUpdated(); }, 2500);
-    return () => window.clearInterval(id);
-  }, [drawer, wa.connected, onUpdated]);
-
-  useEffect(() => {
-    if (mode === "local") api<TunnelInfo>("/api/desk/tunnel").then(setTunnel).catch(() => {});
-  }, [mode, publicUrl]);
-
-  // Keep live delegated voice call card synchronized with carrier joins, incoming offers, and termination.
+  useEffect(() => { if (externalDrawer) { setDrawer(externalDrawer); onClearExternalDrawer?.(); } }, [externalDrawer, onClearExternalDrawer]);
+  useEffect(() => { if (drawer === "whatsapp_qr" && !wa.connected) { const id = window.setInterval(() => { void onUpdated(); }, 2500); return () => window.clearInterval(id); } }, [drawer, wa.connected, onUpdated]);
+  useEffect(() => { if (mode === "local") api<TunnelInfo>("/api/desk/tunnel").then(setTunnel).catch(() => {}); }, [mode, publicUrl]);
   useEffect(() => {
     if (subTab !== "monitoring" || !kagehaReachable) return;
     let alive = true;
-    const syncCalls = () => {
-      api<{ calls?: any[] }>("/api/desk/kageha/voice/calls")
-        .then((res) => {
-          if (!alive) return;
-          const calls = Array.isArray(res?.calls) ? res.calls : [];
-          const live = calls.find((c) => !["terminated", "disconnected"].includes(String(c?.call_status || "")));
-          setActiveCall((prev: any) => {
-            if (live) return live;
-            if (prev?.id) {
-              const updated = calls.find((c) => c.id === prev.id);
-              return updated || null;
-            }
-            return null;
-          });
-        })
-        .catch(() => {});
-    };
+    const syncCalls = () => api<{ calls?: any[] }>("/api/desk/kageha/voice/calls").then((res) => {
+      if (!alive) return;
+      const calls = Array.isArray(res?.calls) ? res.calls : [];
+      const live = calls.find((c) => !["terminated", "disconnected"].includes(String(c?.call_status || "")));
+      setActiveCall((prev: any) => live || (prev?.id && calls.find((c) => c.id === prev.id)) || null);
+    }).catch(() => {});
     syncCalls();
     const id = window.setInterval(syncCalls, 2500);
     return () => { alive = false; window.clearInterval(id); };
@@ -231,38 +212,14 @@ export function ConnectionsView({
   const activeLinks = links.filter((l) => l.status === "active");
   const isHttps = publicUrl.startsWith("https://");
   const pendingSenders: Array<{ sender: string; preview: string }> = Array.isArray(linq.pending_senders) ? linq.pending_senders : [];
-  const allGmail: any[] = [
-    ...(gmail.id ? [{ ...gmail, isPrimary: true }] : []),
-    ...(Array.isArray(gmail.accounts) ? gmail.accounts.map((a: any) => ({ ...a, isPrimary: false })) : []),
-  ];
+  const allGmail: any[] = [...(gmail.id ? [{ ...gmail, isPrimary: true }] : []), ...(Array.isArray(gmail.accounts) ? gmail.accounts.map((a: any) => ({ ...a, isPrimary: false })) : [])];
   const connectedGmail = allGmail.filter((a) => a.connected && a.email);
   const mcpServers: any[] = Array.isArray(integrations.mcp?.servers) ? integrations.mcp.servers : Array.isArray(integrations.mcp) ? integrations.mcp : [];
-  const emailMon = monitors.find((m) => m.source_kind === "email" && m.enabled);
-  const calMon = monitors.find((m) => m.source_kind === "calendar" && m.enabled);
-  const activeOther = OTHER_PROVIDERS.find((p) => p.id === drawer);
   const prov = (id: string) => integrations.providers?.[id] || {};
+  const activeChannelForm = CHANNEL_FORMS.find((c) => c.id === drawer);
+  const activeOther = OTHER_PROVIDERS.find((p) => p.id === drawer);
 
-  const channelTiles = [
-    { id: "linq", name: "iMessage (Linq)", desc: linq.from_number ? `From ${linq.from_number}` : "Native iMessage webhook & allowlist", ready: Boolean(linq.configured), foot: pendingSenders.length > 0 ? <span className="pill warn">{pendingSenders.length} pending sender</span> : undefined, icon: <MessageCircle size={18} /> },
-    { id: "telegram", name: "Telegram", desc: tg.bot_username ? `@${tg.bot_username} · ${tg.polling ? "live polling" : "webhook"}` : "Private bot chat & instant commands", ready: Boolean(tg.configured || tg.connected), icon: <Send size={18} /> },
-    { id: "twilio_sms", name: "SMS & Voice (Twilio)", desc: "Programmable SMS & delegated voice", ready: Boolean(channels.twilio_sms?.configured || channels.twilio_sms?.connected), icon: <Phone size={18} /> },
-    { id: "whatsapp_qr", name: "WhatsApp", desc: wa.connected ? `Connected${wa.me ? ` (${wa.me.split(":")[0]})` : ""}` : "Linked-device QR bridge (no tunnel needed)", ready: Boolean(wa.connected || wa.configured), icon: <MessageSquare size={18} /> },
-    { id: "email", name: "Agent Email", desc: emailCh.agent_email || "Email Yori to execute tasks & schedules", ready: Boolean(emailCh.configured), icon: <Mail size={18} /> },
-    { id: "mac_bridge", name: "Mac Messages Bridge", desc: "Relay Messages.app from macOS", ready: Boolean(channels.mac_imessage?.local_enabled || channels.mac_imessage?.configured), icon: <Smartphone size={18} /> },
-  ].map((t) => ({ ...t, badge: t.ready ? "Configured" : "Not set up", foot: t.foot || <span className="subtle">{t.ready ? "Ready" : "Optional"}</span>, btn: "Configure" }));
-
-  const appTiles = [
-    { id: "gmail", name: "Gmail", ready: connectedGmail.length > 0, desc: connectedGmail.length ? connectedGmail.map((a) => a.email).join(", ") : "Read, draft & send email via OAuth", icon: <Mail size={18} /> },
-    { id: "google-calendar", name: "Google Calendar", ready: Boolean(prov("google-calendar").connected), desc: prov("google-calendar").email || "Availability & event sync", icon: <Calendar size={18} /> },
-    { id: "google-drive", name: "Google Drive", ready: Boolean(prov("google-drive").connected), desc: prov("google-drive").email || "Search & reference cloud docs", icon: <HardDrive size={18} /> },
-    { id: "social", name: "Instagram & Meta", ready: socialAccounts.length > 0, desc: socialAccounts.length ? `${socialAccounts.length} account(s) linked` : "Comments, DMs, publishing & insights", icon: <Instagram size={18} /> },
-    { id: "shopify", name: "Shopify", ready: Boolean(shopify.stores?.length), desc: shopify.stores?.length ? shopify.stores.map((s: any) => s.shop).join(", ") : "Products, inventory & orders", icon: <ShoppingBag size={18} /> },
-    { id: "github", name: "GitHub", ready: Boolean(prov("github").connected), desc: prov("github").email || prov("github").handle || "Repos, issues & PRs (OAuth or PAT)", icon: <Link2 size={18} /> },
-    { id: "linkedin", name: "LinkedIn", ready: Boolean(prov("linkedin").connected), desc: prov("linkedin").email || "Profile & publishing via OAuth", icon: <Globe size={18} /> },
-    { id: "twitter", name: "X (Twitter)", ready: Boolean(prov("twitter").connected), desc: prov("twitter").handle || "Timeline & posting via OAuth 2.0", icon: <Globe size={18} /> },
-  ].map((t) => ({ ...t, badge: t.ready ? "Connected" : "Available", foot: <span className="subtle">Kageha vault</span>, btn: t.ready ? "Manage" : "Connect" }));
-
-  const renderTiles = (tiles: typeof channelTiles) => (
+  const renderTiles = (kind: "channel" | "app", tiles: Array<{ id: string; name: string; desc: string; ready: boolean; icon: React.ReactNode; foot?: React.ReactNode }>) => (
     <div className="grid-2">
       {tiles.map((t) => (
         <div className="service-tile" key={t.id}>
@@ -271,123 +228,109 @@ export function ConnectionsView({
               <div className={`service-icon ${t.ready ? "connected" : ""}`}>{t.icon}</div>
               <div style={{ minWidth: 0 }}><div className="service-name">{t.name}</div><div className="service-meta">{t.desc}</div></div>
             </div>
-            <span className={`pill ${t.ready ? "ok" : ""}`}>{t.badge}</span>
+            <span className={`pill ${t.ready ? "ok" : ""}`}>{kind === "channel" ? (t.ready ? "Configured" : "Not set up") : (t.ready ? "Connected" : "Available")}</span>
           </div>
-          <div className="between">{t.foot}<button type="button" className="btn sm" onClick={() => setDrawer(t.id)}>{t.btn}</button></div>
+          <div className="between">
+            {t.foot || <span className="subtle">{kind === "channel" ? (t.ready ? "Ready" : "Optional") : "Kageha vault"}</span>}
+            <button type="button" className="btn sm" onClick={() => setDrawer(t.id)}>{kind === "channel" ? "Configure" : t.ready ? "Manage" : "Connect"}</button>
+          </div>
         </div>
       ))}
     </div>
   );
 
-  const drawerTitle = drawer?.startsWith("mcp_keys:") ? `MCP Keys · ${drawer.slice(9)}` : drawer ? DRAWER_META[drawer]?.[0] || drawer : "";
-  const drawerSub = drawer?.startsWith("mcp_keys:")
-    ? "Saved masked directly into Kageha's encrypted vault and activated immediately"
-    : drawer ? DRAWER_META[drawer]?.[1] : undefined;
+  const oauthSetupCard = (title: string, tag: string, path: string, specs: FieldSpec[], secretKey: string, payload: () => Promise<Record<string, unknown>> | Record<string, unknown>, okMsg: string, btnLabel: string, primary = true, extra?: React.ReactNode, disabled = false) => (
+    <form className="subcard stack" onSubmit={submit(() => void run(tag, async () => { await kagehaInt(path, "PUT", await payload()); set(secretKey, ""); }, okMsg))}>
+      {title && <strong style={{ fontSize: 13 }}>{title}</strong>}
+      <FieldList specs={specs} f={f} set={set} defaults={defaults} />
+      {extra}
+      <button type="submit" className={`btn sm ${primary ? "primary" : ""}`} disabled={busy !== null || disabled}>{btnLabel}</button>
+    </form>
+  );
+
+  const checkGrid = (key: string, items: readonly string[]) => (
+    <div className="check-grid">{items.map((x) => <label key={x}><input type="checkbox" checked={(f[key] || []).includes(x)} onChange={() => toggleIn(key, x)} />{x}</label>)}</div>
+  );
+
+  const drawerTitle = drawer?.startsWith("mcp_keys:") ? `MCP Keys · ${drawer.slice(9)}` : activeChannelForm?.title || activeOther?.label || (drawer ? DRAWER_META[drawer]?.[0] || drawer : "");
+  const drawerSub = drawer?.startsWith("mcp_keys:") ? "Saved masked directly into Kageha's encrypted vault and activated immediately" : activeChannelForm?.sub || activeOther?.sub || (drawer ? DRAWER_META[drawer]?.[1] : undefined);
 
   return (
     <div className="view-scroll">
       <div className="view-container">
         <div className="view-header">
-          <div>
-            <h1 className="view-title">Connections</h1>
-            <p className="view-subtitle">Private messaging channels, connected accounts, background monitoring, and live voice delegation.</p>
-          </div>
+          <div><h1 className="view-title">Connections</h1><p className="view-subtitle">Private messaging channels, connected accounts, background monitoring, and live voice delegation.</p></div>
           <div className="row">
             <button type="button" className="btn sm" onClick={() => setDrawer("tunnel")}><Globe size={14} /> {isHttps ? "HTTPS Ready" : "Localhost Only"}</button>
             <button type="button" className="btn primary sm" onClick={() => setDrawer("verify_link")}><Plus size={14} /> Link Channel</button>
           </div>
         </div>
 
-        <div className="segmented" role="tablist" aria-label="Connections sections">
-          <button type="button" role="tab" aria-selected={subTab === "messaging"} className={subTab === "messaging" ? "active" : ""} onClick={() => onSubTabChange("messaging")}>
-            <MessageCircle size={14} /> Messaging {activeLinks.length > 0 && <span className="pill ok" style={{ padding: "1px 6px" }}>{activeLinks.length}</span>}
-          </button>
-          <button type="button" role="tab" aria-selected={subTab === "apps"} className={subTab === "apps" ? "active" : ""} onClick={() => onSubTabChange("apps")}>
-            <Link2 size={14} /> Apps &amp; MCP
-          </button>
-          <button type="button" role="tab" aria-selected={subTab === "monitoring"} className={subTab === "monitoring" ? "active" : ""} onClick={() => onSubTabChange("monitoring")}>
-            <Eye size={14} /> Monitoring &amp; Voice
-          </button>
-        </div>
+        <TabBar label="Connections sections" active={subTab} onChange={onSubTabChange} items={[
+          { id: "messaging", label: "Messaging", icon: <MessageCircle size={14} />, extra: activeLinks.length > 0 && <span className="pill ok" style={{ padding: "1px 6px" }}>{activeLinks.length}</span> },
+          { id: "apps", label: "Apps & MCP", icon: <Link2 size={14} /> },
+          { id: "monitoring", label: "Monitoring & Voice", icon: <Eye size={14} /> },
+        ]} />
 
         {subTab === "messaging" && (
           <div className="stack" style={{ gap: 18 }}>
-            <div className="card">
-              <div className="card-header">
-                <h2 className="card-title"><ShieldCheck size={17} style={{ color: "var(--accent)" }} /> Verified Private Channels</h2>
-                <button type="button" className="btn primary sm" onClick={() => setDrawer("verify_link")}><Plus size={14} /> Verify New</button>
-              </div>
-              <p className="card-desc">Proactive alerts only deliver to your verified preferred channel—never guessed from recent activity.</p>
+            <Card title="Verified Private Channels" icon={<ShieldCheck size={17} />} desc="Proactive alerts only deliver to your verified preferred channel—never guessed from recent activity." right={<button type="button" className="btn primary sm" onClick={() => setDrawer("verify_link")}><Plus size={14} /> Verify New</button>}>
               {!activeLinks.length ? (
-                <div className="subcard between">
-                  <span className="muted">No verified messaging channel yet.</span>
-                  <button type="button" className="btn sm primary" onClick={() => setDrawer("verify_link")}>Start Verification</button>
-                </div>
+                <div className="subcard between"><span className="muted">No verified messaging channel yet.</span><button type="button" className="btn sm primary" onClick={() => setDrawer("verify_link")}>Start Verification</button></div>
               ) : activeLinks.map((l) => {
-                const isPref = preferredLinkId === l.id;
-                const ping = pingResult[l.id];
-                const label = l.display_label ? l.display_label.replace(`${l.channel_id}:`, "") : l.peer_id;
+                const [isPref, ping] = [preferredLinkId === l.id, pingResult[l.id]];
                 return (
                   <div className="list-item between" key={l.id}>
                     <div>
                       <div className="row" style={{ gap: 7 }}>
-                        <strong>{channelLabel(l.channel_id)}</strong>
-                        <code style={{ fontSize: 12.5 }}>{label}</code>
-                        {isPref && <span className="pill accent"><Star size={11} /> Preferred</span>}
-                        <span className="pill ok">Verified</span>
+                        <strong>{channelLabel(l.channel_id)}</strong><code style={{ fontSize: 12.5 }}>{l.display_label ? l.display_label.replace(`${l.channel_id}:`, "") : l.peer_id}</code>
+                        {isPref && <span className="pill accent"><Star size={11} /> Preferred</span>}<span className="pill ok">Verified</span>
                       </div>
-                      {ping && (
-                        <div className="subtle" style={{ marginTop: 4 }}>
-                          Test ping: <strong>{ping.delivery_state}</strong>
-                          {ping.provider_receipt ? ` · receipt ${ping.provider_receipt}` : ""}
-                          {ping.suppression_reason ? ` · ${ping.suppression_reason}` : ""}
-                        </div>
-                      )}
+                      {ping && <div className="subtle" style={{ marginTop: 4 }}>Test ping: <strong>{ping.delivery_state}</strong>{ping.provider_receipt ? ` · receipt ${ping.provider_receipt}` : ""}{ping.suppression_reason ? ` · ${ping.suppression_reason}` : ""}</div>}
                     </div>
                     <div className="row">
                       {!isPref && <button type="button" className="btn sm" disabled={busy !== null} onClick={() => run(`pref:${l.id}`, () => apiSend("/api/desk/preferences", "PUT", { preferred_link_id: l.id }), "Updated preferred channel.")}>Set Preferred</button>}
                       <button type="button" className="btn sm" disabled={busy !== null} onClick={() => run(`ping:${l.id}`, async () => {
                         const res = await apiSend<any>(`/api/desk/links/${encodeURIComponent(l.id)}/test-ping`, "POST");
                         setPingResult((p) => ({ ...p, [l.id]: res }));
-                        res.ok ? onNotice(`Test ping ${res.delivery_state}${res.provider_receipt ? ` (${res.provider_receipt})` : ""}.`) : onError(`Test ping ${res.delivery_state}${res.suppression_reason ? ` (${res.suppression_reason})` : ""}.`);
-                      })}>
-                        {busy === `ping:${l.id}` ? "Sending…" : "Test Ping"}
-                      </button>
-                      <button type="button" className="btn danger sm" disabled={busy !== null} onClick={() => {
-                        if (window.confirm("Unlink this channel now? Queued sends for it will be held immediately.")) {
-                          void run(`rev:${l.id}`, () => apiSend(`/api/desk/links/${encodeURIComponent(l.id)}/revoke`, "POST"), "Channel unlinked and queued sends held.");
-                        }
-                      }}><Unlink size={13} /> Unlink</button>
+                        (res.ok ? onNotice : onError)(`Test ping ${res.delivery_state}${res.provider_receipt ? ` (${res.provider_receipt})` : res.suppression_reason ? ` (${res.suppression_reason})` : ""}.`);
+                      })}>{busy === `ping:${l.id}` ? "Sending…" : "Test Ping"}</button>
+                      <button type="button" className="btn danger sm" disabled={busy !== null} onClick={() => { if (window.confirm("Unlink this channel now? Queued sends for it will be held immediately.")) void run(`rev:${l.id}`, () => apiSend(`/api/desk/links/${encodeURIComponent(l.id)}/revoke`, "POST"), "Channel unlinked and queued sends held."); }}><Unlink size={13} /> Unlink</button>
                     </div>
                   </div>
                 );
               })}
-            </div>
-            {renderTiles(channelTiles)}
+            </Card>
+            {renderTiles("channel", [
+              { id: "linq", name: "iMessage (Linq)", desc: linq.from_number ? `From ${linq.from_number}` : "Native iMessage webhook & allowlist", ready: Boolean(linq.configured), foot: pendingSenders.length > 0 ? <span className="pill warn">{pendingSenders.length} pending sender</span> : undefined, icon: <MessageCircle size={18} /> },
+              { id: "telegram", name: "Telegram", desc: tg.bot_username ? `@${tg.bot_username} · ${tg.polling ? "live polling" : "webhook"}` : "Private bot chat & instant commands", ready: Boolean(tg.configured || tg.connected), icon: <Send size={18} /> },
+              { id: "twilio_sms", name: "SMS & Voice (Twilio)", desc: "Programmable SMS & delegated voice", ready: Boolean(channels.twilio_sms?.configured || channels.twilio_sms?.connected), icon: <Phone size={18} /> },
+              { id: "whatsapp_qr", name: "WhatsApp", desc: wa.connected ? `Connected${wa.me ? ` (${wa.me.split(":")[0]})` : ""}` : "Linked-device QR bridge (no tunnel needed)", ready: Boolean(wa.connected || wa.configured), icon: <MessageSquare size={18} /> },
+              { id: "email", name: "Agent Email", desc: emailCh.agent_email || "Email Yori to execute tasks & schedules", ready: Boolean(emailCh.configured), icon: <Mail size={18} /> },
+              { id: "mac_bridge", name: "Mac Messages Bridge", desc: "Relay Messages.app from macOS", ready: Boolean(channels.mac_imessage?.local_enabled || channels.mac_imessage?.configured), icon: <Smartphone size={18} /> },
+            ])}
           </div>
         )}
 
         {subTab === "apps" && (
           <div className="stack" style={{ gap: 18 }}>
-            {!kagehaReachable ? (
-              <div className="card"><p className="muted" style={{ margin: 0 }}>Connect Kageha runtime in Settings → Runtime to manage OAuth accounts and MCP servers.</p></div>
-            ) : (
+            {!kagehaReachable ? <div className="card"><p className="muted" style={{ margin: 0 }}>Connect Kageha runtime in Settings → Runtime to manage OAuth accounts and MCP servers.</p></div> : (
               <>
-                {renderTiles(appTiles)}
-                <div className="card">
-                  <div className="card-header">
-                    <h2 className="card-title"><Server size={16} style={{ color: "var(--accent)" }} /> MCP Tool Servers</h2>
-                    <button type="button" className="btn primary sm" onClick={() => setDrawer("mcp")}><Plus size={14} /> Add MCP Server</button>
-                  </div>
-                  {!mcpServers.length ? (
-                    <p className="muted" style={{ margin: 0 }}>No external MCP servers yet. Yori can build and register them automatically, or add one here.</p>
-                  ) : mcpServers.map((s: any) => (
+                {renderTiles("app", [
+                  { id: "gmail", name: "Gmail", ready: connectedGmail.length > 0, desc: connectedGmail.length ? connectedGmail.map((a) => a.email).join(", ") : "Read, draft & send email via OAuth", icon: <Mail size={18} /> },
+                  { id: "google-calendar", name: "Google Calendar", ready: Boolean(prov("google-calendar").connected), desc: prov("google-calendar").email || "Availability & event sync", icon: <Calendar size={18} /> },
+                  { id: "google-drive", name: "Google Drive", ready: Boolean(prov("google-drive").connected), desc: prov("google-drive").email || "Search & reference cloud docs", icon: <HardDrive size={18} /> },
+                  { id: "social", name: "Instagram & Meta", ready: socialAccounts.length > 0, desc: socialAccounts.length ? `${socialAccounts.length} account(s) linked` : "Comments, DMs, publishing & insights", icon: <Instagram size={18} /> },
+                  { id: "shopify", name: "Shopify", ready: Boolean(shopify.stores?.length), desc: shopify.stores?.length ? shopify.stores.map((s: any) => s.shop).join(", ") : "Products, inventory & orders", icon: <ShoppingBag size={18} /> },
+                  { id: "github", name: "GitHub", ready: Boolean(prov("github").connected), desc: prov("github").email || prov("github").handle || "Repos, issues & PRs (OAuth or PAT)", icon: <Link2 size={18} /> },
+                  { id: "linkedin", name: "LinkedIn", ready: Boolean(prov("linkedin").connected), desc: prov("linkedin").email || "Profile & publishing via OAuth", icon: <Globe size={18} /> },
+                  { id: "twitter", name: "X (Twitter)", ready: Boolean(prov("twitter").connected), desc: prov("twitter").handle || "Timeline & posting via OAuth 2.0", icon: <Globe size={18} /> },
+                ])}
+                <Card title="MCP Tool Servers" icon={<Server size={16} />} right={<button type="button" className="btn primary sm" onClick={() => setDrawer("mcp")}><Plus size={14} /> Add MCP Server</button>}>
+                  {!mcpServers.length ? <p className="muted" style={{ margin: 0 }}>No external MCP servers yet. Yori can build and register them automatically, or add one here.</p> : mcpServers.map((s: any) => (
                     <div className="list-item between" key={s.name}>
                       <div>
-                        <div className="row" style={{ gap: 6 }}>
-                          <strong>{s.name}</strong><span className="pill">{s.transport || "http"}</span>
-                          {s.enabled !== false && <span className="pill ok">Enabled</span>}
-                        </div>
+                        <div className="row" style={{ gap: 6 }}><strong>{s.name}</strong><span className="pill">{s.transport || "http"}</span>{s.enabled !== false && <span className="pill ok">Enabled</span>}</div>
                         <div className="subtle mono" style={{ marginTop: 2 }}>{s.url || [s.command, ...(s.args || [])].join(" ")}</div>
                       </div>
                       <div className="row" style={{ gap: 6 }}>
@@ -396,7 +339,7 @@ export function ConnectionsView({
                       </div>
                     </div>
                   ))}
-                </div>
+                </Card>
               </>
             )}
           </div>
@@ -404,148 +347,89 @@ export function ConnectionsView({
 
         {subTab === "monitoring" && (
           <div className="stack" style={{ gap: 16 }}>
-            <div className="card">
-              <div className="card-header"><h2 className="card-title"><Eye size={16} style={{ color: "var(--accent)" }} /> Background Monitoring (Explicit Opt-In)</h2></div>
-              <p className="card-desc">Toggle Email or Calendar monitoring explicitly below; disabling immediately cancels queued checks.</p>
+            <Card title="Background Monitoring (Explicit Opt-In)" icon={<Eye size={16} />} desc="Toggle Email or Calendar monitoring explicitly below; disabling immediately cancels queued checks.">
               {!kagehaReachable ? <p className="muted" style={{ margin: 0 }}>Connect Kageha runtime in Settings → Runtime.</p> : [
-                { kind: "email" as const, title: "Email Watch", desc: "Watch replies for open follow-ups; silent when nothing needs you.", key: "monEmail", cadKey: "cadEmail", active: emailMon },
-                { kind: "calendar" as const, title: "Calendar Watch", desc: "Watch schedule changes for commitments and availability.", key: "monCal", cadKey: "cadCal", active: calMon },
+                { kind: "email" as const, title: "Email Watch", desc: "Watch replies for open follow-ups; silent when nothing needs you.", key: "monEmail", cadKey: "cadEmail" },
+                { kind: "calendar" as const, title: "Calendar Watch", desc: "Watch schedule changes for commitments and availability.", key: "monCal", cadKey: "cadCal" },
               ].map((m) => {
+                const active = monitors.find((x) => x.source_kind === m.kind && x.enabled);
                 const fmtTs = (sec?: number | null) => sec ? new Date(sec * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }) : null;
-                const [lastChecked, nextCheck] = [fmtTs(m.active?.last_checked_at), fmtTs(m.active?.next_check_at)];
-                const cadenceMin = Math.round((m.active?.cadence_secs || Number(val(m.cadKey, "300"))) / 60);
+                const [lastChecked, nextCheck] = [fmtTs(active?.last_checked_at), fmtTs(active?.next_check_at)];
                 return (
-                  <div className="list-item" key={m.kind}>
-                    <div className="between">
-                      <div style={{ flex: 1, minWidth: 220 }}>
-                        <div className="row" style={{ gap: 8 }}>
-                          <strong>{m.title}</strong>
-                          <span className={`pill ${!m.active ? "" : m.active.last_error ? "warn" : "ok"}`}>{!m.active ? "Off" : `${m.active.last_error ? "Error" : "Active"} (${m.active.account_id})`}</span>
-                          {m.active && <span className="pill tabular">Every {cadenceMin}m</span>}
-                        </div>
-                        <div className="subtle" style={{ marginTop: 2 }}>{m.desc}</div>
-                        {m.active && <div className="subtle tabular" style={{ marginTop: 4 }}>Last check: {lastChecked ? `${lastChecked}${m.active.last_result ? ` (${m.active.last_result})` : ""}` : "Waiting for first check"}{nextCheck ? ` · Next: ${nextCheck}` : ""}</div>}
-                        {m.active?.last_error && <div className="subtle" role="alert" style={{ marginTop: 4, color: "var(--danger)" }}>Last error: {m.active.last_error}</div>}
+                  <div className="list-item between" key={m.kind}>
+                    <div style={{ flex: 1, minWidth: 220 }}>
+                      <div className="row" style={{ gap: 8 }}>
+                        <strong>{m.title}</strong>
+                        <span className={`pill ${!active ? "" : active.last_error ? "warn" : "ok"}`}>{!active ? "Off" : `${active.last_error ? "Error" : "Active"} (${active.account_id})`}</span>
+                        {active && <span className="pill tabular">Every {Math.round((active.cadence_secs || Number(v(m.cadKey, "300"))) / 60)}m</span>}
                       </div>
-                      <div className="row">
-                        {!m.active ? (
-                          <>
-                            <input style={{ width: 120 }} aria-label={`${m.title} account`} placeholder="primary" {...inp(m.key, "primary")} />
-                            <select aria-label={`${m.title} cadence`} style={{ width: 92 }} {...inp(m.cadKey, "300")}>
-                              <option value="300">5 min</option><option value="900">15 min</option><option value="1800">30 min</option><option value="3600">60 min</option>
-                            </select>
-                          </>
-                        ) : (
-                          <button type="button" className="btn sm" disabled={busy !== null} onClick={() => run(`mon_now:${m.kind}`, async () => {
-                            await apiSend("/api/desk/kageha/monitoring", "POST", { source_kind: m.kind, account_id: m.active.account_id, enabled: true, cadence_secs: m.active.cadence_secs || 300, run_now: true });
-                            onNotice(`Checked ${m.kind} watch for ${m.active.account_id}.`);
-                          })}>Check Now</button>
-                        )}
-                        <button type="button" role="switch" aria-checked={Boolean(m.active)} aria-label={`Toggle ${m.title}`} className={`switch ${m.active ? "on" : ""}`} disabled={busy !== null} onClick={() => run(`mon:${m.kind}`, async () => {
-                          const acct = (m.active ? m.active.account_id : val(m.key, "primary")).trim() || "primary";
-                          const cad = Number(val(m.cadKey, String(m.active?.cadence_secs || 300))) || 300;
-                          const res = await apiSend<any>("/api/desk/kageha/monitoring", "POST", { source_kind: m.kind, account_id: acct, enabled: !m.active, cadence_secs: cad });
-                          onNotice(!m.active ? `Enabled ${m.kind} watch (${acct}, every ${Math.round(cad / 60)}m).` : `Disabled ${m.kind} watch (${res.cancelled_wakeups || 0} wakeup(s) cancelled).`);
-                        })}><span className="switch-knob" /></button>
-                      </div>
+                      <div className="subtle" style={{ marginTop: 2 }}>{m.desc}</div>
+                      {active && <div className="subtle tabular" style={{ marginTop: 4 }}>{active.resolved_email ? `${active.resolved_email} · ` : ""}Last check: {lastChecked ? `${lastChecked}${active.last_result ? ` (${active.last_result})` : ""}` : "Waiting for first check"}{nextCheck ? ` · Next: ${nextCheck}` : ""}</div>}
+                      {active?.last_error && <div className="subtle" role="alert" style={{ marginTop: 4, color: "var(--danger)" }}>Last error: {active.last_error}</div>}
+                    </div>
+                    <div className="row">
+                      {!active ? (
+                        <>
+                          <input style={{ width: 120 }} aria-label={`${m.title} account`} placeholder="primary" value={v(m.key, "primary")} onChange={(e) => set(m.key, e.target.value)} />
+                          <select aria-label={`${m.title} cadence`} style={{ width: 92 }} value={v(m.cadKey, "300")} onChange={(e) => set(m.cadKey, e.target.value)}>{[["300", "5 min"], ["900", "15 min"], ["1800", "30 min"], ["3600", "60 min"]].map(([valOpt, lbl]) => <option key={valOpt} value={valOpt}>{lbl}</option>)}</select>
+                        </>
+                      ) : <button type="button" className="btn sm" disabled={busy !== null} onClick={() => run(`mon_now:${m.kind}`, async () => { const res = await apiSend<any>("/api/desk/kageha/monitoring", "POST", { source_kind: m.kind, account_id: active.account_id, enabled: true, cadence_secs: active.cadence_secs || 300, run_now: true }); onNotice(`Checked ${m.kind} (${active.resolved_email || active.account_id}): ${res?.checked_result || "ok"}.`); })}>Check Now</button>}
+                      <Switch checked={Boolean(active)} label={`Toggle ${m.title}`} disabled={busy !== null} onClick={() => run(`mon:${m.kind}`, async () => {
+                        const [acct, cad] = [(active ? active.account_id : v(m.key, "primary")).trim() || "primary", Number(v(m.cadKey, String(active?.cadence_secs || 300))) || 300];
+                        const res = await apiSend<any>("/api/desk/kageha/monitoring", "POST", { source_kind: m.kind, account_id: acct, enabled: !active, cadence_secs: cad });
+                        onNotice(!active ? `Enabled ${m.kind} watch (${acct}, every ${Math.round(cad / 60)}m).` : `Disabled ${m.kind} watch (${res.cancelled_wakeups || 0} wakeup(s) cancelled).`);
+                      })} />
                     </div>
                   </div>
                 );
               })}
-            </div>
+            </Card>
 
-            <div className="card">
-              <div className="card-header">
-                <h2 className="card-title"><PhoneCall size={16} style={{ color: "var(--accent)" }} /> Delegated Voice Calls</h2>
-                <span className={`pill ${channels.twilio_sms?.configured ? "ok" : ""}`}>{channels.twilio_sms?.configured ? "Twilio Ready" : "Configure Twilio"}</span>
-              </div>
-              <p className="card-desc">Place delegated calls with automatic private-fact guards, spending holds, and instant owner takeover.</p>
+            <Card title="Delegated Voice Calls" icon={<PhoneCall size={16} />} desc="Place delegated calls with automatic private-fact guards, spending holds, and instant owner takeover." right={<span className={`pill ${channels.twilio_sms?.configured ? "ok" : ""}`}>{channels.twilio_sms?.configured ? "Twilio Ready" : "Configure Twilio"}</span>}>
               {activeCall && (
                 <div className="subcard stack" style={{ borderColor: "var(--accent)", marginBottom: 14, gap: 10 }}>
                   <div className="between">
                     <div className="row" style={{ flexWrap: "wrap", gap: 6 }}>
-                      <Activity size={15} style={{ color: "var(--accent)" }} />
-                      <strong>Active: {activeCall.counterparty || activeCall.destination}</strong>
+                      <Activity size={15} style={{ color: "var(--accent)" }} /><strong>Active: {activeCall.counterparty || activeCall.destination}</strong>
                       <span className="pill accent">Call: {activeCall.call_status || activeCall.state || "active"}</span>
                       <span className="pill">Agreement: {activeCall.agreement_status || "none"}</span>
-                      <span className={`pill ${activeCall.external_action_status === "completed" ? "ok" : ""}`}>
-                        Action: {activeCall.external_action_status || "none"}{activeCall.external_receipt ? ` (${activeCall.external_receipt})` : ""}
-                      </span>
+                      <span className={`pill ${activeCall.external_action_status === "completed" ? "ok" : ""}`}>Action: {activeCall.external_action_status || "none"}{activeCall.external_receipt ? ` (${activeCall.external_receipt})` : ""}</span>
                     </div>
                     <span className="subtle mono">{activeCall.id}</span>
                   </div>
                   {activeCall.pending_offer && (
                     <div className="subcard between" style={{ borderColor: "var(--warn)", gap: 10 }}>
                       <div style={{ fontSize: 12.5 }}>
-                        <strong>Pending Offer: ${(activeCall.pending_offer.amount_cents / 100).toFixed(2)} {activeCall.pending_offer.currency}</strong>
-                        {activeCall.pending_offer.description ? ` — ${activeCall.pending_offer.description}` : ""}
+                        <strong>Pending Offer: ${(activeCall.pending_offer.amount_cents / 100).toFixed(2)} {activeCall.pending_offer.currency}</strong>{activeCall.pending_offer.description ? ` — ${activeCall.pending_offer.description}` : ""}
                         <div className="subtle mono" style={{ fontSize: 11 }}>Terms: {activeCall.pending_offer.terms_digest}</div>
                       </div>
-                      <div className="row">
-                        <button type="button" className="btn primary sm" disabled={busy !== null} onClick={() => run("v_off_ok", async () => {
-                          const res = await apiSend<any>(`/api/desk/voice/calls/${encodeURIComponent(activeCall.id)}/offers/${encodeURIComponent(activeCall.pending_offer.id)}/decide`, "POST", { approved: true, terms_digest: activeCall.pending_offer.terms_digest });
-                          if (res.call) setActiveCall(res.call);
-                          onNotice("Approved verbal offer terms.");
-                        })}>Approve</button>
-                        <button type="button" className="btn sm" disabled={busy !== null} onClick={() => run("v_off_no", async () => {
-                          const res = await apiSend<any>(`/api/desk/voice/calls/${encodeURIComponent(activeCall.id)}/offers/${encodeURIComponent(activeCall.pending_offer.id)}/decide`, "POST", { approved: false, terms_digest: activeCall.pending_offer.terms_digest });
-                          if (res.call) setActiveCall(res.call);
-                          onNotice("Declined offer terms.");
-                        })}>Decline</button>
-                      </div>
+                      <div className="row">{([true, false] as const).map((approved) => <button key={String(approved)} type="button" className={`btn sm ${approved ? "primary" : ""}`} disabled={busy !== null} onClick={() => run(`v_off_${approved}`, async () => { const res = await apiSend<any>(`/api/desk/voice/calls/${encodeURIComponent(activeCall.id)}/offers/${encodeURIComponent(activeCall.pending_offer.id)}/decide`, "POST", { approved, terms_digest: activeCall.pending_offer.terms_digest }); if (res.call) setActiveCall(res.call); onNotice(approved ? "Approved verbal offer terms." : "Declined offer terms."); })}>{approved ? "Approve" : "Decline"}</button>)}</div>
                     </div>
                   )}
                   <div className="row">
-                    <input style={{ flex: 1, minWidth: 170 }} placeholder="Your verified phone (+1...) to bridge live" {...inp("voiceOwner")} />
-                    <button type="button" className="btn primary sm" disabled={busy !== null} onClick={() => run("v_take", async () => {
-                      const res = await apiSend<any>(`/api/desk/voice/calls/${encodeURIComponent(activeCall.id)}/takeover`, "POST", { owner_phone: val("voiceOwner").trim() || undefined });
-                      if (res.call) setActiveCall(res.call);
-                      if (res.transfer_error) onError(`Takeover transfer failed: ${res.transfer_error}`);
-                      else if (res.takeover_completed) onNotice("Owner takeover active — Yori is silenced.");
-                      else onNotice("Takeover requested — Yori silenced while awaiting carrier join.");
-                    })}>Take Over</button>
-                    {activeCall.yori_silenced && (
-                      <button type="button" className="btn sm" disabled={busy !== null} onClick={() => run("v_ret", async () => {
-                        const res = await apiSend<any>(`/api/desk/voice/calls/${encodeURIComponent(activeCall.id)}/return-control`, "POST");
-                        if (res.call) setActiveCall(res.call);
-                        onNotice("Returned speaking control to Yori.");
-                      })}>Return Control</button>
-                    )}
-                    <button type="button" className="btn danger sm" disabled={busy !== null} onClick={() => run("v_hang", async () => {
-                      await apiSend(`/api/desk/voice/calls/${encodeURIComponent(activeCall.id)}/hangup`, "POST");
-                      setActiveCall(null);
-                    }, "Call ended.")}><PhoneOff size={14} /> Hang Up</button>
+                    <input style={{ flex: 1, minWidth: 170 }} placeholder="Your verified phone (+1...) to bridge live" value={v("voiceOwner")} onChange={(e) => set("voiceOwner", e.target.value)} />
+                    <button type="button" className="btn primary sm" disabled={busy !== null} onClick={() => run("v_take", async () => { const res = await apiSend<any>(`/api/desk/voice/calls/${encodeURIComponent(activeCall.id)}/takeover`, "POST", { owner_phone: v("voiceOwner").trim() || undefined }); if (res.call) setActiveCall(res.call); if (res.transfer_error) onError(`Takeover transfer failed: ${res.transfer_error}`); else onNotice(res.takeover_completed ? "Owner takeover active — Yori is silenced." : "Takeover requested — Yori silenced while awaiting carrier join."); })}>Take Over</button>
+                    {activeCall.yori_silenced && <button type="button" className="btn sm" disabled={busy !== null} onClick={() => run("v_ret", async () => { const res = await apiSend<any>(`/api/desk/voice/calls/${encodeURIComponent(activeCall.id)}/return-control`, "POST"); if (res.call) setActiveCall(res.call); onNotice("Returned speaking control to Yori."); })}>Return Control</button>}
+                    <button type="button" className="btn danger sm" disabled={busy !== null} onClick={() => run("v_hang", async () => { await apiSend(`/api/desk/voice/calls/${encodeURIComponent(activeCall.id)}/hangup`, "POST"); setActiveCall(null); }, "Call ended.")}><PhoneOff size={14} /> Hang Up</button>
                   </div>
                 </div>
               )}
-              <form className="stack" onSubmit={(e) => {
-                e.preventDefault();
-                if (!val("voiceDest").trim() || !val("voicePurpose").trim()) return;
+              <form className="stack" onSubmit={submit(() => {
+                if (!v("voiceDest").trim() || !v("voicePurpose").trim()) return;
                 void run("v_start", async () => {
-                  const rawCap = val("voiceCap").trim();
-                  const cap = rawCap !== "" ? Math.round(Number(rawCap) * 100) : undefined;
-                  const res = await apiSend<any>("/api/desk/voice/calls", "POST", { destination: val("voiceDest").trim(), counterparty: val("voiceParty").trim() || val("voiceDest").trim(), purpose: val("voicePurpose").trim(), ...(cap !== undefined && !Number.isNaN(cap) ? { spending_ceiling_cents: cap, currency: "USD" } : {}) });
+                  const rawCap = v("voiceCap").trim(), cap = rawCap !== "" ? Math.round(Number(rawCap) * 100) : undefined;
+                  const res = await apiSend<any>("/api/desk/voice/calls", "POST", { destination: v("voiceDest").trim(), counterparty: v("voiceParty").trim() || v("voiceDest").trim(), purpose: v("voicePurpose").trim(), ...(cap !== undefined && !Number.isNaN(cap) ? { spending_ceiling_cents: cap, currency: "USD" } : {}) });
                   setActiveCall(res.call || res);
-                  onNotice(res.dialed ? `Dialing ${val("voiceDest").trim()} via Twilio Voice.` : "Created delegated call session.");
+                  onNotice(res.dialed ? `Dialing ${v("voiceDest").trim()} via Twilio Voice.` : "Created delegated call session.");
                 });
-              }}>
-                <div className="grid-2">
-                  {field("Destination Phone", <input placeholder="+15551234567" {...inp("voiceDest")} />)}
-                  {field("Counterparty Name", <input placeholder="Harbor Dental / Front Desk" {...inp("voiceParty")} />)}
-                </div>
-                <div className="grid-2">
-                  {field("Call Objective", <input placeholder="Confirm Thursday 2 PM appointment" {...inp("voicePurpose")} />)}
-                  {field("Spending Cap (USD, optional)", <input type="number" min={0} placeholder="e.g. 30" {...inp("voiceCap")} />)}
-                </div>
-                <div><button type="submit" className="btn primary" disabled={busy !== null || !val("voiceDest").trim() || !val("voicePurpose").trim()}><PhoneCall size={14} /> Start Delegated Call</button></div>
+              })}>
+                <div className="grid-2"><FieldList f={f} set={set} specs={[{ k: "voiceDest", l: "Destination Phone", ph: "+15551234567" }, { k: "voiceParty", l: "Counterparty Name", ph: "Harbor Dental / Front Desk" }, { k: "voicePurpose", l: "Call Objective", ph: "Confirm Thursday 2 PM appointment" }, { k: "voiceCap", l: "Spending Cap (USD, optional)", t: "number", min: 0, ph: "e.g. 30" }]} /></div>
+                <div><button type="submit" className="btn primary" disabled={busy !== null || !v("voiceDest").trim() || !v("voicePurpose").trim()}><PhoneCall size={14} /> Start Delegated Call</button></div>
               </form>
-            </div>
+            </Card>
 
             <div className="card between">
-              <div>
-                <div className="card-title"><Globe size={16} style={{ color: "var(--accent)" }} /> Public HTTPS Ingress</div>
-                <div className="subtle mono" style={{ marginTop: 4 }}>{publicUrl}</div>
-              </div>
+              <div><div className="card-title"><Globe size={16} style={{ color: "var(--accent)" }} /> Public HTTPS Ingress</div><div className="subtle mono" style={{ marginTop: 4 }}>{publicUrl}</div></div>
               <div className="row">
                 <span className={`pill ${isHttps ? "ok" : "warn"}`}>{tunnel?.active ? (tunnel.stable ? "Tunnel · Stable" : "Tunnel · Ephemeral") : isHttps ? "HTTPS Ready" : "Localhost Only"}</span>
                 <button type="button" className="btn sm" onClick={() => setDrawer("tunnel")}>Manage Tunnel</button>
@@ -556,33 +440,19 @@ export function ConnectionsView({
       </div>
 
       <Drawer open={drawer !== null} title={drawerTitle} subtitle={drawerSub} onClose={() => setDrawer(null)}>
+        {activeChannelForm && <ChannelDrawer def={activeChannelForm} ch={channels[activeChannelForm.id] || {}} publicUrl={publicUrl} f={f} set={set} defaults={defaults} v={v} busy={busy} run={run} onNotice={onNotice} pendingSenders={pendingSenders} onStartVerify={(chId, acct) => { set("vChannel", chId); if (acct) set("vAcct", acct); setDrawer("verify_link"); }} />}
+
         {drawer === "verify_link" && (
           <div className="stack">
-            <form className="stack" onSubmit={(e) => {
-              e.preventDefault();
-              if (!val("vPeer").trim()) return onError("Enter your phone number or chat ID.");
-              void run("challenge", async () => {
-                const res = await apiSend<any>("/api/desk/links/challenge", "POST", { channel_id: val("vChannel", "linq"), provider_account: val("vAcct").trim(), peer_id: val("vPeer").trim(), conversation_kind: "private" });
-                setChallenge(res);
-                onNotice(res.instruction);
-              });
-            }}>
-              {field("Channel", (
-                <select {...inp("vChannel", "linq")}>
-                  <option value="linq">iMessage (Linq)</option><option value="telegram">Telegram</option>
-                  <option value="whatsapp_qr">WhatsApp</option><option value="email">Email (Dedicated Agent Address)</option>
-                  <option value="twilio_sms">SMS (Twilio)</option><option value="mac_imessage">Mac Messages Bridge</option>
-                </select>
-              ))}
-              {field("Phone Number or Chat ID", <input placeholder="+15551234567" {...inp("vPeer")} />)}
-              {field("Bot / Number Account (optional)", <input placeholder="Leave blank to match automatically" {...inp("vAcct")} />)}
+            <form className="stack" onSubmit={submit(() => { if (!v("vPeer").trim()) return onError("Enter your phone number or chat ID."); void run("challenge", async () => { const res = await apiSend<any>("/api/desk/links/challenge", "POST", { channel_id: v("vChannel", "linq"), provider_account: v("vAcct").trim(), peer_id: v("vPeer").trim(), conversation_kind: "private" }); setChallenge(res); onNotice(res.instruction); }); })}>
+              <FieldList f={f} set={set} specs={[{ k: "vChannel", l: "Channel", t: "select", def: "linq", opts: [["linq", "iMessage (Linq)"], ["telegram", "Telegram"], ["whatsapp_qr", "WhatsApp"], ["email", "Email (Dedicated Agent Address)"], ["twilio_sms", "SMS (Twilio)"], ["mac_imessage", "Mac Messages Bridge"]] }, { k: "vPeer", l: "Phone Number or Chat ID", ph: "+15551234567" }, { k: "vAcct", l: "Bot / Number Account (optional)", ph: "Leave blank to match automatically" }]} />
               <button type="submit" className="btn primary" disabled={busy !== null}>Generate Verification Code</button>
             </form>
             {challenge && (
               <div className="subcard stack" style={{ borderColor: "var(--accent)", gap: 8 }}>
                 {challenge.deep_link && <a className="btn primary" href={challenge.deep_link} target="_blank" rel="noreferrer" style={{ justifyContent: "center" }}><Send size={14} /> Open in Telegram (1-Tap Verify)</a>}
                 <div className="subtle">Or reply from your private chat:</div>
-                {copyRow(`verify ${challenge.code}`, "verification command", true)}
+                <CopyRow text={`verify ${challenge.code}`} label="verification command" strong onNotice={onNotice} />
                 <div className="subtle">Single-use · expires {new Date(challenge.expires_at).toLocaleTimeString()}</div>
               </div>
             )}
@@ -594,9 +464,7 @@ export function ConnectionsView({
             {mode === "local" && (
               <div className="subcard stack">
                 <div className="row">
-                  {tunnel?.active ? (
-                    <button type="button" className="btn danger" disabled={busy !== null} onClick={() => run("t_stop", async () => { setTunnel((await apiSend<any>("/api/desk/tunnel/stop", "POST")).tunnel); }, "Stopped HTTPS tunnel.")}>Stop Tunnel</button>
-                  ) : (
+                  {tunnel?.active ? <button type="button" className="btn danger" disabled={busy !== null} onClick={() => run("t_stop", async () => { setTunnel((await apiSend<any>("/api/desk/tunnel/stop", "POST")).tunnel); }, "Stopped HTTPS tunnel.")}>Stop Tunnel</button> : (
                     <>
                       {tunnel?.available?.tailscale && <button type="button" className="btn primary" disabled={busy !== null} onClick={() => run("t_ts", async () => { const r = await apiSend<any>("/api/desk/tunnel/start", "POST", { provider: "tailscale_funnel" }); setTunnel(r.tunnel); onNotice(`Tunnel active: ${r.url}`); })}>Tailscale Funnel</button>}
                       {tunnel?.available?.cloudflared && <button type="button" className="btn" disabled={busy !== null} onClick={() => run("t_cf", async () => { const r = await apiSend<any>("/api/desk/tunnel/start", "POST", { provider: "cloudflared_quick" }); setTunnel(r.tunnel); onNotice(`Tunnel active: ${r.url}`); })}>Cloudflare Quick</button>}
@@ -605,156 +473,16 @@ export function ConnectionsView({
                 </div>
                 {!tunnel?.active && tunnel?.available?.cloudflared && (
                   <div className="stack" style={{ paddingTop: 8, borderTop: "1px solid var(--border)" }}>
-                    <input type="password" placeholder="Named Cloudflare Tunnel Token" {...inp("cfToken")} />
-                    <input placeholder="Assigned HTTPS URL (https://yori.yourdomain.com)" {...inp("cfDomain")} />
-                    <button type="button" className="btn sm" disabled={busy !== null || !val("cfToken").trim() || !val("cfDomain").trim()} onClick={() => run("t_cfn", async () => { const r = await apiSend<any>("/api/desk/tunnel/start", "POST", { provider: "cloudflared_token", token: val("cfToken"), public_url: val("cfDomain") }); setTunnel(r.tunnel); onNotice(`Named tunnel active: ${r.url}`); })}>Start Named Tunnel</button>
+                    <FieldList f={f} set={set} specs={[{ k: "cfToken", l: "Cloudflare Tunnel Token", t: "password", ph: "Named Cloudflare Tunnel Token" }, { k: "cfDomain", l: "Assigned HTTPS URL", ph: "https://yori.yourdomain.com" }]} />
+                    <button type="button" className="btn sm" disabled={busy !== null || !v("cfToken").trim() || !v("cfDomain").trim()} onClick={() => run("t_cfn", async () => { const r = await apiSend<any>("/api/desk/tunnel/start", "POST", { provider: "cloudflared_token", token: v("cfToken"), public_url: v("cfDomain") }); setTunnel(r.tunnel); onNotice(`Named tunnel active: ${r.url}`); })}>Start Named Tunnel</button>
                   </div>
                 )}
               </div>
             )}
-            <form className="stack" onSubmit={(e) => { e.preventDefault(); void run("pub", () => apiSend("/api/desk/settings", "PUT", { public_url: val("publicUrl").trim() }), "Saved Public URL."); }}>
-              {field("Public Base URL", <input placeholder="https://yori.yourdomain.com" {...inp("publicUrl")} />)}
+            <form className="stack" onSubmit={submit(() => void run("pub", () => apiSend("/api/desk/settings", "PUT", { public_url: v("publicUrl").trim() }), "Saved Public URL."))}>
+              <FieldList f={f} set={set} defaults={defaults} specs={[{ k: "publicUrl", l: "Public Base URL", ph: "https://yori.yourdomain.com" }]} />
               <button type="submit" className="btn primary" disabled={busy !== null}>Save Public URL</button>
             </form>
-          </div>
-        )}
-
-        {drawer === "linq" && (
-          <div className="stack">
-            {copyRow(linq.webhook_url || `${publicUrl}/hooks/linq`, "Linq webhook URL")}
-            {pendingSenders.length > 0 && (
-              <div className="subcard" style={{ borderColor: "var(--warn)" }}>
-                <strong style={{ fontSize: 13 }}>Pending Senders</strong>
-                {pendingSenders.map((p) => (
-                  <div className="list-item between" key={p.sender}>
-                    <div><strong>{p.sender}</strong><div className="subtle">“{p.preview}”</div></div>
-                    <div className="row">
-                      <button type="button" className="btn primary sm" onClick={() => run(`pa:${p.sender}`, () => apiSend("/api/desk/channels/linq/pending", "POST", { sender: p.sender, action: "approve" }), `Approved ${p.sender}.`)}>Approve</button>
-                      <button type="button" className="btn ghost sm" onClick={() => run(`pd:${p.sender}`, () => apiSend("/api/desk/channels/linq/pending", "POST", { sender: p.sender, action: "dismiss" }), `Dismissed ${p.sender}.`)}>Dismiss</button>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
-            <form className="stack" onSubmit={(e) => {
-              e.preventDefault();
-              void run("linq_save", async () => {
-                await apiSend("/api/desk/channels/linq", "PUT", { api_token: val("linqTok").trim() || undefined, webhook_secret: val("linqSec").trim() || undefined, from_number: val("linqFrom").trim(), allowed_senders: val("linqAllowed") });
-                set("linqTok", ""); set("linqSec", "");
-              }, "Saved Linq settings live.");
-            }}>
-              {secretField("Linq API Token", "linqTok", Boolean(linq.has_api_token), "LINQ_API_TOKEN")}
-              {secretField("Webhook Secret", "linqSec", Boolean(linq.has_webhook_secret), "LINQ_WEBHOOK_SECRET")}
-              {field("From Number", <input placeholder="+15551234567" {...inp("linqFrom")} />)}
-              {field("Allowed Senders", <input placeholder="+15559876543" {...inp("linqAllowed")} />)}
-              <button type="submit" className="btn primary" disabled={busy !== null}>Save Linq Settings</button>
-            </form>
-            {testPing("linq", "Phone or chat ID", "Test ping sent.")}
-          </div>
-        )}
-
-        {drawer === "telegram" && (
-          <div className="stack">
-            {statusBox(tg.bot_username ? `@${tg.bot_username}` : "Telegram Bot", tg.polling ? "Long-polling active (no tunnel needed)" : "Polling paused", tg.configured ? "Connected" : "Not set up", tg.configured ? "ok" : "")}
-            <form className="stack" onSubmit={(e) => {
-              e.preventDefault();
-              void run("tg_save", async () => {
-                const r = await apiSend<any>("/api/desk/channels/telegram", "PUT", { bot_token: val("tgTok").trim() || undefined, allowed_chat_ids: val("tgAllowed"), poll: Boolean(f.tgPoll ?? true) });
-                set("tgTok", "");
-                onNotice(r.bot_username ? `Connected @${r.bot_username} live (no restart needed).` : "Saved Telegram settings live.");
-              });
-            }}>
-              {secretField("BotFather Token", "tgTok", Boolean(tg.has_bot_token), "123456:ABC-DEF... from @BotFather")}
-              {field("Allowed Chat IDs (optional, comma-separated)", <input placeholder="e.g. 6747089457 (blank allows verification from any private chat)" {...inp("tgAllowed")} />)}
-              {checkRow("tgPoll", "Enable instant long-polling (recommended — works on localhost with zero tunnel)")}
-              <button type="submit" className="btn primary" disabled={busy !== null}>Save &amp; Activate Telegram</button>
-            </form>
-            {tg.configured && testPing("telegram", "Telegram Chat ID (optional if set above)", "Test ping sent via Telegram.")}
-          </div>
-        )}
-
-        {drawer === "whatsapp_qr" && (
-          <div className="stack">
-            {statusBox(
-              wa.connected ? `Connected${wa.me ? ` · ${wa.me.split(":")[0]}` : ""}` : wa.managed_running ? "Waiting for QR scan…" : "Sidecar stopped",
-              wa.lastError || "WhatsApp → Settings → Linked Devices → Link a Device",
-              wa.connected ? "Connected" : wa.managed_running ? "QR Ready" : "Off",
-              wa.connected ? "ok" : wa.managed_running ? "warn" : ""
-            )}
-            {checkRow("waAllowSelf", 'Allow messaging yourself ("Message Yourself" self-chat, with echo-loop guard)')}
-            <div className="row">
-              <button type="button" className="btn primary" disabled={busy !== null} onClick={() => run("wa_start", () => apiSend("/api/desk/channels/whatsapp/start", "POST", { allow_self: Boolean(f.waAllowSelf ?? true), restart: Boolean(wa.managed_running && !wa.connected) }), "WhatsApp sidecar started — scan QR below.")}>
-                {wa.managed_running ? "Refresh QR / Restart" : "Start & Show QR"}
-              </button>
-              {(wa.managed_running || wa.enabled) && <button type="button" className="btn danger sm" disabled={busy !== null} onClick={() => run("wa_stop", () => apiSend("/api/desk/channels/whatsapp/stop", "POST"), "Stopped WhatsApp sidecar.")}>Stop</button>}
-            </div>
-            {wa.qrDataUrl && !wa.connected && (
-              <div className="subcard" style={{ textAlign: "center" }}>
-                <img src={wa.qrDataUrl} alt="WhatsApp QR" style={{ maxWidth: 230, borderRadius: 10, background: "#fff", padding: 8 }} />
-                <div className="subtle" style={{ marginTop: 8 }}>Auto-refreshing live… once scanned, link your number via <strong>Link Channel</strong>.</div>
-              </div>
-            )}
-            {wa.connected && (
-              <div className="subcard stack">
-                {testPing("whatsapp_qr", "Phone (+15551234567) or JID", "Test ping sent via WhatsApp.")}
-                <button type="button" className="btn sm primary" onClick={() => { set("vChannel", "whatsapp_qr"); setDrawer("verify_link"); }}>Link Verified WhatsApp Chat →</button>
-              </div>
-            )}
-          </div>
-        )}
-
-        {drawer === "email" && (
-          <div className="stack">
-            {statusBox(emailCh.agent_email || "Dedicated Agent Email", emailCh.configured ? `${emailCh.provider} · ${emailCh.polling ? "live polling" : "webhook"}` : "Email Yori tasks, schedules, or questions and get threaded replies", emailCh.configured ? "Active" : "Not set up", emailCh.configured ? "ok" : "")}
-            {emailCh.agent_email && copyRow(emailCh.agent_email, "agent email address", true)}
-            <form className="stack" onSubmit={(e) => {
-              e.preventDefault();
-              void run("em_save", async () => {
-                await apiSend("/api/desk/channels/email", "PUT", {
-                  enabled: true, provider: val("emProvider", "agentmail"), agent_email: val("emAddr").trim(),
-                  inbox_id: val("emInbox").trim(), api_key: val("emKey").trim() || undefined,
-                  webhook_secret: val("emSec").trim() || undefined, poll: val("emProvider", "agentmail") === "agentmail" ? Boolean(f.emPoll ?? true) : false,
-                });
-                set("emKey", ""); set("emSec", "");
-              }, "Saved dedicated agent email live.");
-            }}>
-              {field("Email Provider", (
-                <select {...inp("emProvider", "agentmail")}>
-                  <option value="agentmail">AgentMail (instant inbox + localhost polling, zero DNS)</option>
-                  <option value="resend">Resend + Inbound Webhook (custom domain e.g. yori@yourdomain.com)</option>
-                </select>
-              ))}
-              {field("Agent Email Address", <input placeholder={val("emProvider", "agentmail") === "agentmail" ? "yori@agentmail.to" : "yori@yourdomain.com"} {...inp("emAddr")} />)}
-              {secretField("Provider API Key", "emKey", Boolean(emailCh.has_api_key), "Paste AgentMail or Resend API key")}
-              {val("emProvider", "agentmail") === "agentmail" ? (
-                <>
-                  {field("Inbox ID (optional — defaults to email address)", <input placeholder="Leave blank if same as email" {...inp("emInbox")} />)}
-                  {checkRow("emPoll", "Poll inbox automatically every 6s (works on localhost)")}
-                </>
-              ) : (
-                <>
-                  {copyRow(emailCh.webhook_url || `${publicUrl}/hooks/email`, "email webhook URL")}
-                  {secretField("Webhook Secret", "emSec", Boolean(emailCh.has_webhook_secret), "Header: x-yori-email-secret")}
-                </>
-              )}
-              <button type="submit" className="btn primary" disabled={busy !== null || !val("emAddr").trim()}>Save &amp; Activate Email</button>
-            </form>
-            {emailCh.configured && (
-              <div className="subcard stack">
-                {testPing("email", "Your personal email for test ping", "Test email sent.", "Test Email")}
-                <button type="button" className="btn sm primary" onClick={() => { set("vChannel", "email"); set("vAcct", emailCh.agent_email || ""); setDrawer("verify_link"); }}>Verify Your Sender Email →</button>
-              </div>
-            )}
-          </div>
-        )}
-
-        {drawer === "twilio_sms" && (
-          <div className="stack">
-            <div className="subcard between">
-              <span>Status</span>
-              <span className={`pill ${channels.twilio_sms?.configured ? "ok" : ""}`}>{channels.twilio_sms?.configured ? "Configured" : "Not configured"}</span>
-            </div>
-            {testPing("twilio_sms", "+15551234567", "Test ping sent via SMS.", "Send Test Ping")}
           </div>
         )}
 
@@ -762,7 +490,7 @@ export function ConnectionsView({
           <div className="stack">
             <p className="muted" style={{ marginTop: 0 }}>Relay macOS Messages.app to a remote Yori Hub (for local Mac, set <code>YORI_MAC_MESSAGES=1</code>).</p>
             <button type="button" className="btn primary" disabled={busy !== null} onClick={() => run("bridge", async () => { const r = await apiSend<any>("/api/hub/bridge/token", "POST"); setBridgeToken(`YORI_HUB_URL=${r.hub_url} YORI_BRIDGE_TOKEN=${r.bridge_token} yori mac-bridge`); })}>Generate Bridge Command</button>
-            {bridgeToken && copyRow(bridgeToken, "bridge command")}
+            {bridgeToken && <CopyRow text={bridgeToken} label="bridge command" onNotice={onNotice} />}
           </div>
         )}
 
@@ -782,54 +510,35 @@ export function ConnectionsView({
                           {a.connected && <button type="button" className="btn danger sm" onClick={() => run(`gmd:${a.id}`, () => kagehaInt(base, "DELETE", { expected_revision: a.revision || 0 }), `Disconnected ${a.email || a.id}.`)}>Disconnect</button>}
                         </div>
                       </div>
-                      {a.connected && (
-                        <div className="row">
-                          <input style={{ flex: 1 }} placeholder="Label (e.g. personal)" value={f[`lbl_${a.id}`] ?? a.label ?? ""} onChange={(e) => set(`lbl_${a.id}`, e.target.value)} />
-                          <button type="button" className="btn sm" onClick={() => run(`gml:${a.id}`, () => kagehaInt(`${base}/label`, "PUT", { label: (f[`lbl_${a.id}`] ?? "").trim() }), "Updated Gmail label.")}>Save Label</button>
-                        </div>
-                      )}
+                      {a.connected && <div className="row"><input style={{ flex: 1 }} placeholder="Label (e.g. personal)" value={f[`lbl_${a.id}`] ?? a.label ?? ""} onChange={(e) => set(`lbl_${a.id}`, e.target.value)} /><button type="button" className="btn sm" onClick={() => run(`gml:${a.id}`, () => kagehaInt(`${base}/label`, "PUT", { label: (f[`lbl_${a.id}`] ?? "").trim() }), "Updated Gmail label.")}>Save Label</button></div>}
                     </div>
                   );
                 })}
                 <div className="between" style={{ marginTop: 10 }}>
-                  {checkRow("gmailSend", "Include send scope", true, 12.5)}
+                  <FieldList f={f} set={set} specs={[{ k: "gmailSend", l: "Include send scope", t: "checkbox", def: true, fontSize: 12.5 }]} />
                   <button type="button" className="btn sm" onClick={() => run("gm2", async () => { const r = await kagehaInt("gmail/accounts", "POST"); openOAuth(r, `/api/desk/kageha/integrations/gmail/accounts/${r.account}/sign-in`, "Gmail"); })}>+ Add Account</button>
                 </div>
               </div>
             )}
             <div className="subcard stack">
-              <div className="between">
-                <strong style={{ fontSize: 13 }}>Google OAuth Client</strong>
-                {defaultsAvail.gmail && <button type="button" className="btn sm" onClick={() => run("def_gm", () => apiSend("/api/desk/integrations/gmail/apply-defaults", "POST"), "Applied Google OAuth defaults.")}>Use Defaults</button>}
-              </div>
-              {copyRow(`${integrationBase}/gmail/callback`, "Redirect URI")}
-              <form className="stack" onSubmit={submit(() => void run("gm_s", async () => { await kagehaInt("gmail/setup", "PUT", { client_id: val("gmCid").trim(), client_secret: val("gmSec").trim(), redirect_uri: `${integrationBase}/gmail/callback` }); set("gmSec", ""); }, "Saved Google OAuth setup."))}>
-                <input placeholder="Google Client ID" {...inp("gmCid")} /><input type="password" placeholder="Google Client Secret" {...inp("gmSec")} />
-                <button type="submit" className="btn primary sm" disabled={busy !== null || !val("gmCid").trim()}>Save Google OAuth</button>
-              </form>
+              <div className="between"><strong style={{ fontSize: 13 }}>Google OAuth Client</strong>{defaultsAvail.gmail && <button type="button" className="btn sm" onClick={() => run("def_gm", () => apiSend("/api/desk/integrations/gmail/apply-defaults", "POST"), "Applied Google OAuth defaults.")}>Use Defaults</button>}</div>
+              <CopyRow text={`${integrationBase}/gmail/callback`} label="Redirect URI" onNotice={onNotice} />
+              {oauthSetupCard("", "gm_s", "gmail/setup", [{ k: "gmCid", l: "Google Client ID", ph: "Google Client ID" }, { k: "gmSec", l: "Google Client Secret", t: "password", ph: "Google Client Secret" }], "gmSec", () => ({ client_id: v("gmCid").trim(), client_secret: v("gmSec").trim(), redirect_uri: `${integrationBase}/gmail/callback` }), "Saved Google OAuth setup.", "Save Google OAuth", true, undefined, !v("gmCid").trim())}
             </div>
             <div className="subcard stack">
-              <div className="between">
-                <strong style={{ fontSize: 13 }}>Gmail Email-to-Assistant Pairing</strong>
-                <span className={`pill ${emailCmd.state === "enabled" ? "ok" : emailCmd.state === "reconnect" ? "warn" : ""}`}>{emailCmd.state || "unconfigured"}</span>
-              </div>
+              <div className="between"><strong style={{ fontSize: 13 }}>Gmail Email-to-Assistant Pairing</strong><span className={`pill ${emailCmd.state === "enabled" ? "ok" : emailCmd.state === "reconnect" ? "warn" : ""}`}>{emailCmd.state || "unconfigured"}</span></div>
               {emailCmd.mailbox_email && emailCmd.owner_email && <div className="subtle">Paired: <strong>{emailCmd.owner_email}</strong> → <strong>{emailCmd.mailbox_email}</strong>{emailCmd.held ? ` · ${emailCmd.held} held` : ""}</div>}
               {emailCmd.error && <div className="subtle" style={{ color: "var(--warn)" }}>{emailCmd.error}</div>}
               {Array.isArray(emailCmd.accounts) && emailCmd.accounts.length >= 2 ? (
-                <>
-                  {field("Dedicated Agent Gmail (with send scope)", <select {...inp("pairMailbox", emailCmd.mailbox || "")}><option value="">Choose agent mailbox…</option>{emailCmd.accounts.map((a: any) => <option key={a.id} value={a.id}>{a.email}{a.send_enabled ? "" : " (needs send scope)"}</option>)}</select>)}
-                  {field("Your Owner Gmail", <select {...inp("pairOwner", emailCmd.owner || "")}><option value="">Choose owner Gmail…</option>{emailCmd.accounts.map((a: any) => <option key={a.id} value={a.id}>{a.email}</option>)}</select>)}
-                </>
+                <FieldList f={f} set={set} defaults={defaults} specs={[
+                  { k: "pairMailbox", l: "Dedicated Agent Gmail (with send scope)", t: "select", opts: [["", "Choose agent mailbox…"], ...emailCmd.accounts.map((a: any) => [a.id, `${a.email}${a.send_enabled ? "" : " (needs send scope)"}`]) as [string, string][]] },
+                  { k: "pairOwner", l: "Your Owner Gmail", t: "select", opts: [["", "Choose owner Gmail…"], ...emailCmd.accounts.map((a: any) => [a.id, a.email]) as [string, string][]] },
+                ]} />
               ) : <p className="subtle" style={{ margin: 0 }}>Sign in to two Gmail accounts above (your personal Gmail + a dedicated agent Gmail with send scope) to enable native Gmail email commands.</p>}
               <div className="row">
                 {emailCmd.state !== "enabled" ? (
-                  <button type="button" className="btn sm primary" disabled={busy !== null} onClick={() => run("em_on", async () => {
-                    if (val("pairMailbox").trim() && val("pairOwner").trim()) await apiSend("/api/desk/kageha/email-commands", "POST", { op: "configure", mailbox: val("pairMailbox").trim(), owner: val("pairOwner").trim() });
-                    await apiSend("/api/desk/kageha/email-commands", "POST", { op: "enable" });
-                  }, "Enabled Gmail email-to-assistant commands.")}>Enable Email Commands</button>
-                ) : (
-                  <button type="button" className="btn sm" disabled={busy !== null} onClick={() => run("em_off", () => apiSend("/api/desk/kageha/email-commands", "POST", { op: "pause" }), "Paused Gmail email commands.")}>Pause</button>
-                )}
+                  <button type="button" className="btn sm primary" disabled={busy !== null} onClick={() => run("em_on", async () => { if (v("pairMailbox").trim() && v("pairOwner").trim()) await apiSend("/api/desk/kageha/email-commands", "POST", { op: "configure", mailbox: v("pairMailbox").trim(), owner: v("pairOwner").trim() }); await apiSend("/api/desk/kageha/email-commands", "POST", { op: "enable" }); }, "Enabled Gmail email-to-assistant commands.")}>Enable Email Commands</button>
+                ) : <button type="button" className="btn sm" disabled={busy !== null} onClick={() => run("em_off", () => apiSend("/api/desk/kageha/email-commands", "POST", { op: "pause" }), "Paused Gmail email commands.")}>Pause</button>}
               </div>
             </div>
           </div>
@@ -837,94 +546,59 @@ export function ConnectionsView({
 
         {drawer === "social" && (
           <div className="stack">
-            {connectedList("Connected Accounts", socialAccounts, (a) => a.key, (a) => a.username || a.name || a.key, (a) => a.provider, null, null)}
+            {socialAccounts.length > 0 && <div className="subcard"><strong style={{ fontSize: 13 }}>Connected Accounts</strong>{socialAccounts.map((a) => <div className="list-item" key={a.key}><strong>{a.username || a.name || a.key}</strong><div className="subtle">{a.provider}</div></div>)}</div>}
             <p className="subtle" style={{ margin: 0 }}>Account health-check and disconnect actions require Kageha native social lifecycle endpoints (currently setup/connect only).</p>
-            <div className="row">
-              {(["instagram", "meta"] as const).map((p) => (
-                <button key={p} type="button" className={`btn sm ${p === "instagram" ? "primary" : ""}`} onClick={() => run(`c_${p}`, async () => openOAuth(await kagehaInt(`${p}/connect`), `/api/desk/kageha/integrations/${p}/sign-in`, p))}>Connect {p === "instagram" ? "Instagram" : "Meta"}</button>
-              ))}
-            </div>
-            <form className="subcard stack" onSubmit={submit(() => void run("ig_s", async () => { await kagehaInt("instagram/setup", "PUT", { client_id: val("igClientId").trim(), client_secret: val("igSec").trim(), webhook_verify_token: val("igVerify").trim() || undefined, api_version: val("igVer", "v25.0"), redirect_uri: `${integrationBase}/instagram/callback`, features: f.igFeats }); set("igSec", ""); }, "Saved Instagram setup."))}>
-              <strong style={{ fontSize: 13 }}>Instagram App</strong>
-              <input placeholder="Instagram App ID" {...inp("igClientId")} /><input type="password" placeholder="App Secret" {...inp("igSec")} /><input placeholder="Webhook Verify Token (optional)" {...inp("igVerify")} />
-              <div className="check-grid">{IG_FEATURES.map((ft) => <label key={ft}><input type="checkbox" checked={(f.igFeats || []).includes(ft)} onChange={() => toggleIn("igFeats", ft)} />{ft}</label>)}</div>
-              <button type="submit" className="btn sm primary" disabled={busy !== null || !val("igClientId").trim()}>Save Instagram Setup</button>
-            </form>
-            <form className="subcard stack" onSubmit={submit(() => void run("meta_s", async () => { await kagehaInt("meta/setup", "PUT", { client_id: val("metaClientId").trim(), client_secret: val("metaSec").trim(), config_id: val("metaConfigId").trim(), webhook_verify_token: val("metaVerify").trim() || undefined, api_version: "v25.0", redirect_uri: `${integrationBase}/meta/callback` }); set("metaSec", ""); }, "Saved Meta setup."))}>
-              <strong style={{ fontSize: 13 }}>Meta / Facebook App</strong>
-              <input placeholder="Meta App ID" {...inp("metaClientId")} /><input type="password" placeholder="App Secret" {...inp("metaSec")} /><input placeholder="Login Config ID" {...inp("metaConfigId")} /><input placeholder="Webhook Verify Token (optional)" {...inp("metaVerify")} />
-              <button type="submit" className="btn sm" disabled={busy !== null || !val("metaClientId").trim()}>Save Meta Setup</button>
-            </form>
+            <div className="row">{(["instagram", "meta"] as const).map((p) => <button key={p} type="button" className={`btn sm ${p === "instagram" ? "primary" : ""}`} onClick={() => run(`c_${p}`, async () => openOAuth(await kagehaInt(`${p}/connect`), `/api/desk/kageha/integrations/${p}/sign-in`, p))}>Connect {p === "instagram" ? "Instagram" : "Meta"}</button>)}</div>
+            {oauthSetupCard("Instagram App", "ig_s", "instagram/setup", [{ k: "igClientId", l: "Instagram App ID", ph: "Instagram App ID" }, { k: "igSec", l: "App Secret", t: "password", ph: "App Secret" }, { k: "igVerify", l: "Webhook Verify Token (optional)", ph: "Webhook Verify Token (optional)" }], "igSec", () => ({ client_id: v("igClientId").trim(), client_secret: v("igSec").trim(), webhook_verify_token: v("igVerify").trim() || undefined, api_version: v("igVer", "v25.0"), redirect_uri: `${integrationBase}/instagram/callback`, features: f.igFeats }), "Saved Instagram setup.", "Save Instagram Setup", true, checkGrid("igFeats", IG_FEATURES), !v("igClientId").trim())}
+            {oauthSetupCard("Meta / Facebook App", "meta_s", "meta/setup", [{ k: "metaClientId", l: "Meta App ID", ph: "Meta App ID" }, { k: "metaSec", l: "App Secret", t: "password", ph: "App Secret" }, { k: "metaConfigId", l: "Login Config ID", ph: "Login Config ID" }, { k: "metaVerify", l: "Webhook Verify Token (optional)", ph: "Webhook Verify Token (optional)" }], "metaSec", () => ({ client_id: v("metaClientId").trim(), client_secret: v("metaSec").trim(), config_id: v("metaConfigId").trim(), webhook_verify_token: v("metaVerify").trim() || undefined, api_version: "v25.0", redirect_uri: `${integrationBase}/meta/callback` }), "Saved Meta setup.", "Save Meta Setup", false, undefined, !v("metaClientId").trim())}
           </div>
         )}
 
         {drawer === "shopify" && (
           <div className="stack">
-            {connectedList("Connected Stores", Array.isArray(shopify.stores) ? shopify.stores : [], (s) => s.shop, (s) => s.shop, null, null, null)}
+            {Array.isArray(shopify.stores) && shopify.stores.length > 0 && <div className="subcard"><strong style={{ fontSize: 13 }}>Connected Stores</strong>{shopify.stores.map((s: any) => <div className="list-item" key={s.shop}><strong>{s.shop}</strong></div>)}</div>}
             <p className="subtle" style={{ margin: 0 }}>Store health-check and disconnect actions require Kageha native Shopify lifecycle endpoints (currently setup/connect only).</p>
-            <form className="subcard row" onSubmit={submit(() => { if (!val("shopDomain").trim()) return; void run("sh_c", async () => { const r = await kagehaInt("shopify/connect", "POST", { shop: val("shopDomain").trim() }); if (r.connected) set("shopDomain", ""); openOAuth(r, "/api/desk/kageha/integrations/shopify/sign-in", val("shopDomain").trim()); }); })}>
-              <input style={{ flex: 1 }} placeholder="your-store.myshopify.com" {...inp("shopDomain")} />
-              <button type="submit" className="btn primary sm" disabled={busy !== null || !val("shopDomain").trim()}>Connect</button>
+            <form className="subcard row" onSubmit={submit(() => { if (!v("shopDomain").trim()) return; void run("sh_c", async () => { const r = await kagehaInt("shopify/connect", "POST", { shop: v("shopDomain").trim() }); if (r.connected) set("shopDomain", ""); openOAuth(r, "/api/desk/kageha/integrations/shopify/sign-in", v("shopDomain").trim()); }); })}>
+              <input style={{ flex: 1 }} placeholder="your-store.myshopify.com" value={v("shopDomain")} onChange={(e) => set("shopDomain", e.target.value)} />
+              <button type="submit" className="btn primary sm" disabled={busy !== null || !v("shopDomain").trim()}>Connect</button>
             </form>
-            <form className="subcard stack" onSubmit={submit(() => void run("sh_s", async () => { await kagehaInt("shopify/setup", "PUT", { client_id: val("shopClientId").trim(), client_secret: val("shopSec").trim(), api_version: val("shopVer", "2026-07"), mode: val("shopMode", "oauth"), scopes: f.shopScopes, redirect_uri: `${integrationBase}/shopify/callback` }); set("shopSec", ""); }, "Saved Shopify setup."))}>
-              <strong style={{ fontSize: 13 }}>Shopify App</strong>
-              <input placeholder="Client ID" {...inp("shopClientId")} /><input type="password" placeholder="Client Secret" {...inp("shopSec")} />
-              <div className="row"><select style={{ flex: 1 }} {...inp("shopMode", "oauth")}><option value="oauth">OAuth App</option><option value="client_credentials">Client Credentials</option></select><input style={{ width: 110 }} {...inp("shopVer", "2026-07")} /></div>
-              <div className="check-grid">{SHOP_SCOPES.map((sc) => <label key={sc}><input type="checkbox" checked={(f.shopScopes || []).includes(sc)} onChange={() => toggleIn("shopScopes", sc)} />{sc}</label>)}</div>
-              <button type="submit" className="btn sm primary" disabled={busy !== null || !val("shopClientId").trim()}>Save Shopify Setup</button>
-            </form>
+            {oauthSetupCard("Shopify App", "sh_s", "shopify/setup", [{ k: "shopClientId", l: "Client ID", ph: "Client ID" }, { k: "shopSec", l: "Client Secret", t: "password", ph: "Client Secret" }, { k: "shopMode", l: "Mode", t: "select", opts: [["oauth", "OAuth App"], ["client_credentials", "Client Credentials"]] }, { k: "shopVer", l: "API Version", ph: "2026-07" }], "shopSec", () => ({ client_id: v("shopClientId").trim(), client_secret: v("shopSec").trim(), api_version: v("shopVer", "2026-07"), mode: v("shopMode", "oauth"), scopes: f.shopScopes, redirect_uri: `${integrationBase}/shopify/callback` }), "Saved Shopify setup.", "Save Shopify Setup", true, checkGrid("shopScopes", SHOP_SCOPES), !v("shopClientId").trim())}
           </div>
         )}
 
         {activeOther && (
           <div className="stack">
             <p className="muted" style={{ marginTop: 0 }}>{activeOther.note}</p>
-            {copyRow(`${integrationBase}/${activeOther.id}/callback`, "Callback URL")}
-            {activeOther.token && <input type="password" placeholder="Personal Access Token (ghp_...)" {...inp(`tok_${activeOther.id}`)} />}
+            <CopyRow text={`${integrationBase}/${activeOther.id}/callback`} label="Callback URL" onNotice={onNotice} />
+            {activeOther.token && <FieldList f={f} set={set} specs={[{ k: `tok_${activeOther.id}`, l: "Personal Access Token", t: "password", ph: "ghp_..." }]} />}
             <div className="row">
-              <button type="button" className="btn primary" disabled={busy !== null} onClick={() => run(`conn:${activeOther.id}`, async () => {
-                const tok = val(`tok_${activeOther.id}`).trim();
-                openOAuth(await kagehaInt(`${activeOther.id}/connect`, "POST", tok ? { token: tok } : {}), `/api/desk/kageha/integrations/${activeOther.id}/sign-in`, activeOther.label);
-              })}><Check size={14} /> Connect {activeOther.label}</button>
+              <button type="button" className="btn primary" disabled={busy !== null} onClick={() => run(`conn:${activeOther.id}`, async () => { const tok = v(`tok_${activeOther.id}`).trim(); openOAuth(await kagehaInt(`${activeOther.id}/connect`, "POST", tok ? { token: tok } : {}), `/api/desk/kageha/integrations/${activeOther.id}/sign-in`, activeOther.label); })}><Check size={14} /> Connect {activeOther.label}</button>
               <a className="btn sm" href={activeOther.consoleUrl} target="_blank" rel="noreferrer">Developer Console</a>
             </div>
-            <div className="subcard stack">
-              <strong style={{ fontSize: 13 }}>Custom OAuth Credentials (optional)</strong>
-              <input placeholder="Client ID" {...inp(`cid_${activeOther.id}`)} />
-              <input type="password" placeholder="Client Secret" {...inp(`csec_${activeOther.id}`)} />
-              <button type="button" className="btn sm" disabled={busy !== null} onClick={() => run(`set:${activeOther.id}`, async () => {
-                const body: Record<string, unknown> = { client_id: val(`cid_${activeOther.id}`).trim(), client_secret: val(`csec_${activeOther.id}`).trim(), redirect_uri: `${integrationBase}/${activeOther.id}/callback` };
-                if (activeOther.id === "twitter") body.expected_revision = (await api<any>("/api/desk/kageha/integrations/twitter/setup").catch(() => ({ revision: 0 }))).revision || 0;
-                await kagehaInt(`${activeOther.id}/setup`, "PUT", body);
-                set(`csec_${activeOther.id}`, "");
-              }, `Saved ${activeOther.label} credentials.`)}>Save OAuth Credentials</button>
-            </div>
+            {oauthSetupCard("Custom OAuth Credentials (optional)", `set:${activeOther.id}`, `${activeOther.id}/setup`, [{ k: `cid_${activeOther.id}`, l: "Client ID", ph: "Client ID" }, { k: `csec_${activeOther.id}`, l: "Client Secret", t: "password", ph: "Client Secret" }], `csec_${activeOther.id}`, async () => ({ client_id: v(`cid_${activeOther.id}`).trim(), client_secret: v(`csec_${activeOther.id}`).trim(), redirect_uri: `${integrationBase}/${activeOther.id}/callback`, ...(activeOther.id === "twitter" ? { expected_revision: (await api<any>("/api/desk/kageha/integrations/twitter/setup").catch(() => ({ revision: 0 }))).revision || 0 } : {}) }), `Saved ${activeOther.label} credentials.`, "Save OAuth Credentials", false)}
           </div>
         )}
 
         {drawer === "mcp" && (
-          <form className="stack" onSubmit={(e) => {
-            e.preventDefault();
-            void run("mcp_add", async () => {
-              if (val("mcpJson").trim()) {
-                await apiSend("/api/desk/kageha/mcp", "POST", { json: val("mcpJson").trim() });
-                set("mcpJson", "");
-              } else {
-                const payload: Record<string, unknown> = { name: val("mcpName").trim(), transport: val("mcpTransport", "http"), enabled: true };
-                if (payload.transport === "http") payload.url = val("mcpUrl").trim();
-                else { payload.command = val("mcpCmd").trim(); payload.args = val("mcpArgs").split(" ").map((s: string) => s.trim()).filter(Boolean); }
-                await apiSend("/api/desk/kageha/mcp", "POST", payload);
-                set("mcpName", ""); set("mcpUrl", ""); set("mcpCmd", ""); set("mcpArgs", "");
-              }
-              setDrawer(null);
-            }, "Saved MCP server.");
-          }}>
-            <input placeholder="Server name (e.g. notion)" {...inp("mcpName")} />
-            <select {...inp("mcpTransport", "http")}><option value="http">HTTP / Streamable</option><option value="stdio">Local Stdio Command</option></select>
-            {val("mcpTransport", "http") === "http" ? <input placeholder="https://..." {...inp("mcpUrl")} /> : (
-              <><input placeholder="Command (e.g. python3 / npx)" {...inp("mcpCmd")} /><input placeholder="Arguments" {...inp("mcpArgs")} /></>
-            )}
-            <textarea placeholder='Or paste {"mcpServers": {...}} JSON' {...inp("mcpJson")} />
+          <form className="stack" onSubmit={submit(() => void run("mcp_add", async () => {
+            if (v("mcpJson").trim()) { await apiSend("/api/desk/kageha/mcp", "POST", { json: v("mcpJson").trim() }); set("mcpJson", ""); }
+            else {
+              const payload: Record<string, unknown> = { name: v("mcpName").trim(), transport: v("mcpTransport", "http"), enabled: true };
+              if (payload.transport === "http") payload.url = v("mcpUrl").trim();
+              else { payload.command = v("mcpCmd").trim(); payload.args = v("mcpArgs").split(" ").map((s: string) => s.trim()).filter(Boolean); }
+              await apiSend("/api/desk/kageha/mcp", "POST", payload);
+              ["mcpName", "mcpUrl", "mcpCmd", "mcpArgs"].forEach((k) => set(k, ""));
+            }
+            setDrawer(null);
+          }, "Saved MCP server."))}>
+            <FieldList f={f} set={set} specs={[
+              { k: "mcpName", l: "Server Name", ph: "e.g. notion" },
+              { k: "mcpTransport", l: "Transport", t: "select", def: "http", opts: [["http", "HTTP / Streamable"], ["stdio", "Local Stdio Command"]] },
+              { k: "mcpUrl", l: "Server URL", ph: "https://...", when: v("mcpTransport", "http") === "http" },
+              { k: "mcpCmd", l: "Command", ph: "python3 / npx", when: v("mcpTransport", "http") !== "http" },
+              { k: "mcpArgs", l: "Arguments", ph: "Arguments", when: v("mcpTransport", "http") !== "http" },
+              { k: "mcpJson", l: "Or Paste JSON Config", t: "textarea", ph: '{"mcpServers": {...}}' },
+            ]} />
             <button type="submit" className="btn primary" disabled={busy !== null}><CheckCircle2 size={14} /> Save MCP Server</button>
           </form>
         )}
@@ -932,20 +606,13 @@ export function ConnectionsView({
         {drawer?.startsWith("mcp_keys:") && (() => {
           const target = drawer.slice(9);
           return (
-            <form className="stack" onSubmit={(e) => {
-              e.preventDefault();
-              if (!val("mcpKeyName").trim() || !val("mcpKeyVal").trim()) return;
-              void run("mcp_k", async () => {
-                await apiSend("/api/desk/kageha/mcp", "POST", { name: target, env: { [val("mcpKeyName").trim()]: val("mcpKeyVal").trim() }, enabled: true });
-                set("mcpKeyName", ""); set("mcpKeyVal", ""); setDrawer(null);
-              }, `Saved encrypted secret for ${target} and activated MCP server.`);
-            }}>
+            <form className="stack" onSubmit={submit(() => {
+              if (!v("mcpKeyName").trim() || !v("mcpKeyVal").trim()) return;
+              void run("mcp_k", async () => { await apiSend("/api/desk/kageha/mcp", "POST", { name: target, env: { [v("mcpKeyName").trim()]: v("mcpKeyVal").trim() }, enabled: true }); set("mcpKeyName", ""); set("mcpKeyVal", ""); setDrawer(null); }, `Saved encrypted secret for ${target} and activated MCP server.`);
+            })}>
               <p className="muted" style={{ marginTop: 0 }}>Enter an API key or env variable for <code>{target}</code>. Encrypted into Kageha's <code>vault.key</code> store and never echoed in chat.</p>
-              {field("Environment Variable Name", <input id="mcp-env-key" placeholder="e.g. LINEAR_API_KEY or NOTION_TOKEN" autoComplete="off" {...inp("mcpKeyName")} />, "mcp-env-key")}
-              {field("Secret Value", <input id="mcp-env-val" type="password" placeholder="Paste secret key…" autoComplete="off" {...inp("mcpKeyVal")} />, "mcp-env-val")}
-              <button type="submit" className="btn primary" disabled={busy !== null || !val("mcpKeyName").trim() || !val("mcpKeyVal").trim()}>
-                <KeyRound size={14} /> {busy === "mcp_k" ? "Saving & Connecting…" : "Save Secret & Activate"}
-              </button>
+              <FieldList f={f} set={set} specs={[{ k: "mcpKeyName", id: "mcp-env-key", l: "Environment Variable Name", ph: "e.g. LINEAR_API_KEY or NOTION_TOKEN" }, { k: "mcpKeyVal", id: "mcp-env-val", l: "Secret Value", t: "password", ph: "Paste secret key…" }]} />
+              <button type="submit" className="btn primary" disabled={busy !== null || !v("mcpKeyName").trim() || !v("mcpKeyVal").trim()}><KeyRound size={14} /> {busy === "mcp_k" ? "Saving & Connecting…" : "Save Secret & Activate"}</button>
             </form>
           );
         })()}
