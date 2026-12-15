@@ -578,7 +578,7 @@ mod integration_tests {
     use axum::routing::{get, post};
     use serde_json::{json, Value};
 
-    trait TestRequest {
+    pub(crate) trait TestRequest {
         async fn response(self) -> reqwest::Response;
         async fn json_response(self) -> Value;
     }
@@ -593,31 +593,30 @@ mod integration_tests {
         }
     }
 
-    async fn spawn_router(app: axum::Router) -> std::net::SocketAddr {
-        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = l.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    pub(crate) async fn spawn_router(app: axum::Router) -> std::net::SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         addr
     }
 
     async fn spawn_yori(db: db::Db, cfg: Arc<Config>, queues: Arc<ChannelQueues>, boot: &str) -> std::net::SocketAddr {
-        let (events, _) = tokio::sync::broadcast::channel(32);
-        let state = AppState {
+        spawn_router(api::build_router(test_state(db, cfg, queues, boot, 32))).await
+    }
+
+    pub(crate) fn test_state(db: db::Db, cfg: Arc<Config>, queues: Arc<ChannelQueues>, boot: &str, capacity: usize) -> AppState {
+        let (events, _) = tokio::sync::broadcast::channel(capacity);
+        AppState {
             db, cfg, queues, http: reqwest::Client::new(), local_bootstrap_token: boot.into(), events,
             tunnel: Arc::new(tunnel::TunnelManager::new()),
             workers: Arc::new(kageha::WorkerPool::new()),
             whatsapp: Arc::new(channels::whatsapp_qr::WhatsappSidecarManager::new()),
-        };
-        spawn_router(api::build_router(state)).await
+        }
     }
 
     fn test_msg(ch: &str, peer: &str, text: impl Into<String>, ext_id: Option<&str>) -> channels::InboundMessage {
-        channels::InboundMessage {
-            tenant_id: db::DEFAULT_TENANT.into(), channel_id: ch.into(), peer_id: peer.into(),
-            text: text.into(), external_msg_id: ext_id.map(str::to_string), reply_to_external_id: None,
-            media: vec![], received_at: db::now_ms(), provider_account: String::new(),
-            sender_id: Some(peer.into()), conversation_kind: "private".into(),
-        }
+        channels::InboundMessage::new(db::DEFAULT_TENANT, ch, peer, text)
+            .with_ids(ext_id.map(str::to_string), None, Some(peer.into()))
     }
 
     fn link_peer(conn: &mut rusqlite::Connection, secret: &str, tenant_id: &str, ch: &str, peer: &str, label: &str) -> String {
@@ -1256,22 +1255,17 @@ mod integration_tests {
             .build()
             .unwrap();
 
+        use reqwest::Method;
+        let desk = |method, path: &str| no_redir.request(method, format!("http://{addr}/api/desk/{path}")).bearer_auth("desk-tok");
+
         // 1. Aggregated integrations + models summary
-        let intg: Value = no_redir
-            .get(format!("http://{addr}/api/desk/integrations"))
-            .bearer_auth("desk-tok")
-            .json_response().await;
+        let intg: Value = desk(Method::GET, "integrations").json_response().await;
         assert_eq!(intg["providers"]["gmail"]["connected"], true);
         assert_eq!(intg["models"]["default"], "provider/frontier-1");
         assert_eq!(intg["mcp"]["servers"][0]["name"], "github-mcp");
 
         // 2. Allowlisted OAuth 303 redirect preserved; non-allowlisted path blocked with 403
-        let oauth = no_redir
-            .get(format!(
-                "http://{addr}/api/desk/kageha/integrations/gmail/sign-in"
-            ))
-            .bearer_auth("desk-tok")
-            .response().await;
+        let oauth = desk(Method::GET, "kageha/integrations/gmail/sign-in").response().await;
         assert_eq!(oauth.status(), StatusCode::SEE_OTHER);
         assert!(oauth
             .headers()
@@ -1281,48 +1275,32 @@ mod integration_tests {
             .unwrap()
             .contains("accounts.google.com"));
 
-        let blocked = no_redir
-            .get(format!("http://{addr}/api/desk/kageha/sessions"))
-            .bearer_auth("desk-tok")
-            .response().await;
+        let blocked = desk(Method::GET, "kageha/sessions").response().await;
         assert_eq!(blocked.status(), StatusCode::FORBIDDEN);
 
         // 2b. LLM provider-setup proxy round-trips (GET setup, POST key, POST roles, POST test)
-        let setup_resp: Value = no_redir
-            .get(format!("http://{addr}/api/desk/kageha/provider-setup"))
-            .bearer_auth("desk-tok")
-            .json_response().await;
+        let setup_resp: Value = desk(Method::GET, "kageha/provider-setup").json_response().await;
         assert_eq!(setup_resp["default_model"], "provider/frontier-1");
 
-        let key_resp: Value = no_redir
-            .post(format!("http://{addr}/api/desk/kageha/provider-setup/key"))
-            .bearer_auth("desk-tok")
+        let key_resp: Value = desk(Method::POST, "kageha/provider-setup/key")
             .json(&json!({"provider": "openai", "api_key": "sk-test", "verify": true}))
             .json_response().await;
         assert_eq!(key_resp["ok"], true);
         assert_eq!(key_resp["provider"], "openai");
 
-        let roles_resp: Value = no_redir
-            .post(format!(
-                "http://{addr}/api/desk/kageha/provider-setup/roles"
-            ))
-            .bearer_auth("desk-tok")
+        let roles_resp: Value = desk(Method::POST, "kageha/provider-setup/roles")
             .json(&json!({"default": "provider/frontier-1"}))
             .json_response().await;
         assert_eq!(roles_resp["ok"], true);
 
-        let test_resp: Value = no_redir
-            .post(format!("http://{addr}/api/desk/kageha/provider-setup/test"))
-            .bearer_auth("desk-tok")
+        let test_resp: Value = desk(Method::POST, "kageha/provider-setup/test")
             .json(&json!({"model_id": "provider/frontier-1"}))
             .json_response().await;
         assert_eq!(test_resp["message"], "OK");
 
         // 3. Natural & conditional reminder requests flow intact to Kageha (Yohaku-style autonomy),
         //    and Kageha /api/schedules reminders are listable and enforce unambiguous cancellation.
-        let r1: Value = no_redir
-            .post(format!("http://{addr}/api/desk/send"))
-            .bearer_auth("desk-tok")
+        let r1: Value = desk(Method::POST, "send")
             .json(&json!({"text": "remind me if the supplier does not reply by Friday"}))
             .json_response().await;
         assert!(
@@ -1330,14 +1308,10 @@ mod integration_tests {
             "conditional reminder should go to Kageha, not local regex: {r1}"
         );
 
-        let sched_a: Value = no_redir
-            .post(format!("http://{addr}/api/desk/schedules"))
-            .bearer_auth("desk-tok")
+        let sched_a: Value = desk(Method::POST, "schedules")
             .json(&json!({"name": "Call dentist", "kind": "reminder", "active": true}))
             .json_response().await;
-        let sched_b: Value = no_redir
-            .post(format!("http://{addr}/api/desk/schedules"))
-            .bearer_auth("desk-tok")
+        let sched_b: Value = desk(Method::POST, "schedules")
             .json(&json!({"name": "Call Mom", "kind": "reminder", "active": true}))
             .json_response().await;
         let (sched_a_id, sched_b_id) = (
@@ -1345,57 +1319,41 @@ mod integration_tests {
             sched_b["id"].as_str().unwrap().to_string(),
         );
 
-        let list_r: Value = no_redir
-            .post(format!("http://{addr}/api/desk/send"))
-            .bearer_auth("desk-tok")
+        let list_r: Value = desk(Method::POST, "send")
             .json(&json!({"text": "reminders"}))
             .json_response().await;
         let list_txt = list_r["reply"].as_str().unwrap();
         assert!(list_txt.contains(&sched_a_id) && list_txt.contains(&sched_b_id));
 
         // Ambiguous cancellation is rejected; exact ID cancels cleanly via Kageha /api/schedules.
-        let ambig: Value = no_redir
-            .post(format!("http://{addr}/api/desk/send"))
-            .bearer_auth("desk-tok")
+        let ambig: Value = desk(Method::POST, "send")
             .json(&json!({"text": "cancel reminder call"}))
             .json_response().await;
         assert!(ambig["reply"].as_str().unwrap().contains("Multiple reminders matched"));
 
-        let exact: Value = no_redir
-            .post(format!("http://{addr}/api/desk/send"))
-            .bearer_auth("desk-tok")
+        let exact: Value = desk(Method::POST, "send")
             .json(&json!({"text": format!("cancel reminder {sched_a_id}")}))
             .json_response().await;
         assert!(exact["reply"].as_str().unwrap().contains("Cancelled Kageha schedule"));
 
-        let scheds_after: Value = no_redir
-            .get(format!("http://{addr}/api/desk/schedules"))
-            .bearer_auth("desk-tok")
-            .json_response().await;
+        let scheds_after: Value = desk(Method::GET, "schedules").json_response().await;
         let remaining = scheds_after["jobs"].as_array().unwrap();
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0]["id"], sched_b_id);
 
         // 4. PUT /api/desk/kageha validation + live check
-        let bad_k = no_redir
-            .put(format!("http://{addr}/api/desk/kageha"))
-            .bearer_auth("desk-tok")
+        let bad_k = desk(Method::PUT, "kageha")
             .json(&json!({"kageha_url": "ftp://bad.example"}))
             .response().await;
         assert_eq!(bad_k.status(), StatusCode::BAD_REQUEST);
 
-        let good_k: Value = no_redir
-            .put(format!("http://{addr}/api/desk/kageha"))
-            .bearer_auth("desk-tok")
+        let good_k: Value = desk(Method::PUT, "kageha")
             .json(&json!({"kageha_url": kageha_url}))
             .json_response().await;
         assert_eq!(good_k["kageha_reachable"], true);
 
         // 5. SSE stream emits `ready` and live `update`
-        let mut sse = no_redir
-            .get(format!("http://{addr}/api/desk/stream"))
-            .bearer_auth("desk-tok")
-            .response().await;
+        let mut sse = desk(Method::GET, "stream").response().await;
         assert_eq!(sse.status(), StatusCode::OK);
         let first_chunk = sse.chunk().await.unwrap().unwrap();
         let first_str = String::from_utf8_lossy(&first_chunk);
@@ -1439,9 +1397,7 @@ mod integration_tests {
                     axum::Json(json!({"sig": sig}))
                 }),
             );
-        let k_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let k_addr = k_listener.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(k_listener, mock_kageha).await.unwrap() });
+        let k_addr = spawn_router(mock_kageha).await;
         let kageha_url = format!("http://{k_addr}");
 
         let db = db::open_memory().unwrap();
@@ -1633,9 +1589,7 @@ mod integration_tests {
                 "/api/integrations/gmail/callback",
                 get(|| async { axum::Json(json!({"routed_tenant": "tenant_a"})) }),
             );
-            let tl = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let ta = tl.local_addr().unwrap();
-            tokio::spawn(async move { axum::serve(tl, mock_tenant_a).await.unwrap() });
+            let ta = spawn_router(mock_tenant_a).await;
             let conn = db.lock().unwrap();
             conn.execute(
                 "INSERT INTO tenants(id, slug, kageha_url, kageha_token, timezone, quiet_start, quiet_end, created_at)
@@ -3203,9 +3157,7 @@ mod integration_tests {
                     }
                 }),
             );
-        let tw_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let tw_addr = tw_listener.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(tw_listener, mock_twilio).await.unwrap() });
+        let tw_addr = spawn_router(mock_twilio).await;
 
         let call_state = Arc::new(Mutex::new(serde_json::json!({
             "id": "vcall_live_1",
@@ -3322,9 +3274,7 @@ mod integration_tests {
                     }
                 }),
             );
-        let kag_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let kag_addr = kag_listener.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(kag_listener, mock_kageha).await.unwrap() });
+        let kag_addr = spawn_router(mock_kageha).await;
 
         let yori_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let yori_addr = yori_listener.local_addr().unwrap();
@@ -3351,18 +3301,7 @@ mod integration_tests {
             voice_from: Some("+12055550199".into()),
             api_base: format!("http://{tw_addr}"),
         };
-        let (events_tx, _) = tokio::sync::broadcast::channel(16);
-        let state = api::AppState {
-            db: db.clone(),
-            cfg: Arc::new(cfg.clone()),
-            queues: Arc::new(router::ChannelQueues::default()),
-            http: reqwest::Client::new(),
-            local_bootstrap_token: "test-local-token".into(),
-            events: events_tx,
-            tunnel: Arc::new(tunnel::TunnelManager::new()),
-            workers: Arc::new(kageha::WorkerPool::new()),
-            whatsapp: Arc::new(channels::whatsapp_qr::WhatsappSidecarManager::new()),
-        };
+        let state = test_state(db.clone(), Arc::new(cfg), Default::default(), "test-local-token", 16);
         let app = api::build_router(state);
         tokio::spawn(async move { axum::serve(yori_listener, app).await.unwrap() });
 
@@ -3546,9 +3485,7 @@ mod integration_tests {
             let log = tw_log.clone();
             async move { log.lock().unwrap().push(body); axum::Json(json!({"sid": "CA_ws_777", "status": "in-progress"})) }
         }));
-        let tw_l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let tw_addr = tw_l.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(tw_l, mock_twilio).await.unwrap() });
+        let tw_addr = spawn_router(mock_twilio).await;
 
         let (events_log, takeover_log) = (Arc::new(Mutex::new(Vec::<String>::new())), Arc::new(Mutex::new(Vec::<Value>::new())));
         let call_state = Arc::new(Mutex::new(json!({
@@ -3584,9 +3521,7 @@ mod integration_tests {
                     axum::Json(json!({"ok": true, "takeover_completed": ver, "call": c.clone()}))
                 }
             }));
-        let kag_l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let kag_addr = kag_l.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(kag_l, mock_kageha).await.unwrap() });
+        let kag_addr = spawn_router(mock_kageha).await;
 
         let yori_l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let yori_addr = yori_l.local_addr().unwrap();
@@ -3606,13 +3541,7 @@ mod integration_tests {
             account_sid: Some("AC_WS".into()), auth_token: Some("ws-twilio-secret".into()),
             sms_from: Some("+12055550100".into()), whatsapp_from: None, voice_from: Some("+12055550199".into()), api_base: format!("http://{tw_addr}"),
         };
-        let (events_tx, _) = tokio::sync::broadcast::channel(16);
-        let state = api::AppState {
-            db: db.clone(), cfg: Arc::new(cfg), queues: Arc::new(router::ChannelQueues::default()),
-            http: reqwest::Client::new(), local_bootstrap_token: "tok".into(), events: events_tx,
-            tunnel: Arc::new(tunnel::TunnelManager::new()), workers: Arc::new(kageha::WorkerPool::new()),
-            whatsapp: Arc::new(channels::whatsapp_qr::WhatsappSidecarManager::new()),
-        };
+        let state = test_state(db.clone(), Arc::new(cfg), Default::default(), "tok", 16);
         tokio::spawn(async move { axum::serve(yori_l, api::build_router(state)).await.unwrap() });
 
         let sign_twilio = |full_url: &str, params: &[(&str, &str)]| -> String {
@@ -3714,12 +3643,7 @@ mod integration_tests {
         db::ensure_default_tenant(&db.lock().unwrap(), "http://127.0.0.1:1", "", "UTC", 22, 8).unwrap();
         let mut cfg = Config::from_env();
         (cfg.mode, cfg.data_dir) = (config::Mode::Local, tmp.path().to_path_buf());
-        let (events, _) = tokio::sync::broadcast::channel(16);
-        let state = api::AppState {
-            db, cfg: Arc::new(cfg), queues: Arc::new(router::ChannelQueues::default()), http: reqwest::Client::new(),
-            local_bootstrap_token: tok.clone(), events, tunnel: Arc::new(tunnel::TunnelManager::new()),
-            workers: Arc::new(kageha::WorkerPool::new()), whatsapp: Arc::new(channels::whatsapp_qr::WhatsappSidecarManager::new()),
-        };
+        let state = test_state(db, Arc::new(cfg), Default::default(), &tok, 16);
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/api/auth/local", l.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(l, api::build_router(state).into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap() });
@@ -3800,23 +3724,10 @@ httpd.serve_forever()
         cfg.kageha_bin = Some(mock_bin);
         cfg.kageha_resource_dir = None;
 
-        let workers = Arc::new(kageha::WorkerPool::new());
-        let (events_tx, _) = tokio::sync::broadcast::channel(16);
-        let state = api::AppState {
-            db: db.clone(),
-            cfg: Arc::new(cfg),
-            queues: Arc::new(router::ChannelQueues::default()),
-            http: reqwest::Client::new(),
-            local_bootstrap_token: "hub-tok".into(),
-            events: events_tx,
-            tunnel: Arc::new(tunnel::TunnelManager::new()),
-            workers: workers.clone(),
-            whatsapp: Arc::new(channels::whatsapp_qr::WhatsappSidecarManager::new()),
-        };
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
+        let state = test_state(db.clone(), Arc::new(cfg), Default::default(), "hub-tok", 16);
+        let workers = state.workers.clone();
+        let addr = spawn_router(api::build_router(state)).await;
         let base = format!("http://{addr}");
-        tokio::spawn(async move { axum::serve(listener, api::build_router(state)).await.unwrap() });
 
         let client = reqwest::Client::new();
         // 1. Provision both tenants -> each gets an isolated worker, distinct port, unique token, and 0600 vault.key

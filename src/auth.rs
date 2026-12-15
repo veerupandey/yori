@@ -86,7 +86,7 @@ pub fn verify_and_slide_session(
     Ok(Some(SessionAuth { tenant_id, role }))
 }
 
-fn hmac_sha256_hex(secret: &str, parts: &[&[u8]]) -> Option<String> {
+pub(crate) fn hmac_sha256_hex(secret: &str, parts: &[&[u8]]) -> Option<String> {
     let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).ok()?;
     for part in parts {
         mac.update(part);

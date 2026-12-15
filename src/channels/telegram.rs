@@ -4,7 +4,7 @@ use crate::channels::{
     InboundMessage,
 };
 use crate::config::{Config, TelegramConfig};
-use crate::db::{Db, DEFAULT_TENANT};
+use crate::db::{self, Db, OutboxRow, DEFAULT_TENANT};
 use crate::router::ChannelQueues;
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -121,6 +121,9 @@ pub async fn resolve_media_urls(http: &reqwest::Client, token: &str, media: &mut
 async fn post_tg_req(req: reqwest::RequestBuilder, method: &str) -> Result<Option<String>, ChannelSendError> {
     let label = format!("Telegram {method}");
     let v = send_json_checked(req, &label, &label).await?;
+    if v["ok"] != true {
+        return Err(ChannelSendError::Uncertain(format!("{label} did not confirm delivery")));
+    }
     Ok(v["result"]["message_id"].as_i64().map(|m| m.to_string()))
 }
 
@@ -145,15 +148,92 @@ async fn post_telegram_file(
     post_tg_req(http.post(format!("{base}/{method}")).multipart(form), method).await
 }
 
+// Telegram assigns message_id after send. Sign the unique outbox identity and
+// verify its recorded receipt before treating a tap as a quoted owner control.
+fn callback_data(secret: &str, row: &OutboxRow, action: &str) -> Option<String> {
+    let id = crate::outbound_gate::approval_id(row)?;
+    let binding = json!([action, row.id, row.tenant_id, row.provider_account, row.peer_id, row.destination_link_id, id]);
+    let mac = crate::auth::hmac_sha256_hex(secret, &[b"tg-approval:", binding.to_string().as_bytes()])?;
+    Some(format!("{action}:{}", &mac[..32]))
+}
+
+pub(crate) fn approval_markup(secret: &str, row: &OutboxRow) -> Option<Value> {
+    let approve = callback_data(secret, row, "a")?;
+    let deny = callback_data(secret, row, "d")?;
+    Some(json!({"inline_keyboard":[[
+        {"text":"Approve", "callback_data":approve}, {"text":"Deny", "callback_data":deny}
+    ]]}))
+}
+
+fn callback_target(
+    db: &Db, secret: &str, tg: &TelegramConfig, tenant: Option<&str>, q: &Value,
+) -> Option<(OutboxRow, bool)> {
+    let chat = &q["message"]["chat"];
+    let peer = chat["id"].as_i64().filter(|id| *id > 0)?.to_string();
+    if chat["type"] != "private" || q["from"]["id"] != chat["id"] || q["from"]["is_bot"] == true
+        || (!tg.allowed_chat_ids.is_empty() && !tg.allowed_chat_ids.contains(&peer)) { return None; }
+    let receipt = q["message"]["message_id"].as_i64().filter(|id| *id > 0)?.to_string();
+    let account = tg.bot_token.as_deref()?.split(':').next().filter(|s| !s.is_empty())?;
+    let data = q["data"].as_str()?;
+    let (action, _) = data.split_once(':')?;
+    if !matches!(action, "a" | "d") { return None; }
+    let conn = db.lock().ok()?;
+    let link = db::find_active_verified_link(&conn, "telegram", account, &peer, db::now_ms()).ok()??;
+    if link.owner_id != "owner" || tenant.is_some_and(|t| t != link.tenant_id)
+        || (!link.sender_id.is_empty() && link.sender_id != peer) {
+        return None;
+    }
+    let row = conn.query_row(&format!(
+        "SELECT {} FROM outbox WHERE tenant_id=?1 AND channel_id='telegram' AND provider_account=?2
+         AND peer_id=?3 AND provider_receipt=?4 AND destination_link_id=?5 AND delivery_state IN ('accepted','delivered')",
+        db::OUTBOX_SELECT_COLS), rusqlite::params![link.tenant_id, account, peer, receipt, link.id], db::map_outbox).ok()?;
+    let expected = callback_data(secret, &row, action)?;
+    crate::auth::ct_eq(expected.as_bytes(), data.as_bytes()).then_some((row, action == "a"))
+}
+
+async fn callback_response(
+    db: &Db, cfg: &Arc<Config>, queues: &Arc<ChannelQueues>, tg: &TelegramConfig, tenant: Option<&str>, q: &Value,
+) -> (&'static str, bool) {
+    match callback_target(db, &cfg.auth_secret, tg, tenant, q) {
+        None => ("Invalid or unavailable approval.", false),
+        Some((row, approve)) => match crate::router::handle_inline_approval(db, cfg, queues, &row, approve).await {
+            Ok(true) => (if approve { "Approval recorded." } else { "Denial recorded." }, true),
+            Ok(false) => ("This approval is no longer available.", true),
+            Err(_) => ("Decision unconfirmed. Check Owner Desk.", false),
+        },
+    }
+}
+
+pub(crate) async fn handle_callback(
+    db: &Db, cfg: &Arc<Config>, queues: &Arc<ChannelQueues>, http: &reqwest::Client,
+    tg: &TelegramConfig, tenant: Option<&str>, q: &Value,
+) {
+    let (Some(token), Some(id)) = (tg.bot_token.as_deref(), media_str(q, "id")) else { return };
+    let (text, clear) = callback_response(db, cfg, queues, tg, tenant, q).await;
+    send_feedback(http, &format!("{}/bot{token}", tg_api_base()), q, id, text, clear).await;
+}
+
+async fn send_feedback(http: &reqwest::Client, base: &str, q: &Value, id: &str, text: &str, clear: bool) {
+    let _ = http.post(format!("{base}/answerCallbackQuery"))
+        .json(&json!({"callback_query_id":id, "text":text})).send().await;
+    if clear {
+        let _ = http.post(format!("{base}/editMessageReplyMarkup")).json(&json!({
+            "chat_id":q["message"]["chat"]["id"], "message_id":q["message"]["message_id"],
+            "reply_markup":{"inline_keyboard":[]}
+        })).send().await;
+    }
+}
+
 pub async fn send(
     http: &reqwest::Client,
     cfg: &TelegramConfig,
     chat_id: &str,
     body: &str,
     media: &[Value],
+    markup: Option<Value>,
 ) -> Result<Option<String>, ChannelSendError> {
     let token = cfg.bot_token.as_deref().ok_or_else(|| ChannelSendError::Permanent("TELEGRAM_BOT_TOKEN is not configured".into()))?;
-    send_to_base(http, &format!("{}/bot{token}", tg_api_base()), chat_id, body, media).await
+    send_to_base(http, &format!("{}/bot{token}", tg_api_base()), chat_id, body, media, markup).await
 }
 
 async fn send_to_base(
@@ -162,11 +242,18 @@ async fn send_to_base(
     chat_id: &str,
     body: &str,
     media: &[Value],
+    markup: Option<Value>,
 ) -> Result<Option<String>, ChannelSendError> {
     let (mut receipt, mut any_sent) = (None, false);
     if !body.trim().is_empty() {
-        let req = http.post(format!("{base}/sendMessage")).json(&json!({ "chat_id": chat_id, "text": body, "disable_web_page_preview": true }));
+        let mut payload = json!({"chat_id":chat_id, "text":body, "disable_web_page_preview":true});
+        let needs_receipt = markup.is_some();
+        if let Some(keyboard) = markup { payload["reply_markup"] = keyboard; }
+        let req = http.post(format!("{base}/sendMessage")).json(&payload);
         receipt = post_tg_req(req, "sendMessage").await?;
+        if needs_receipt && receipt.is_none() {
+            return Err(ChannelSendError::Uncertain("Missing Telegram approval message ID".into()));
+        }
         any_sent = true;
     }
     for item in media {
@@ -205,7 +292,7 @@ pub fn spawn_poller(db: Db, cfg: Arc<Config>, queues: Arc<ChannelQueues>) {
         let (mut active_account, mut offset) = (String::new(), 0_i64);
         loop {
             let tg_cfg = db.lock().ok().map(|c| crate::db::resolve_telegram_config(&c, DEFAULT_TENANT, &cfg.telegram).0).unwrap_or_else(|| cfg.telegram.clone());
-            let Some(token) = tg_cfg.bot_token.filter(|s| tg_cfg.poll && !s.is_empty()) else {
+            let Some(token) = tg_cfg.bot_token.as_deref().filter(|s| tg_cfg.poll && !s.is_empty()) else {
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 continue;
             };
@@ -214,18 +301,25 @@ pub fn spawn_poller(db: Db, cfg: Arc<Config>, queues: Arc<ChannelQueues>) {
                 active_account = account_key.clone();
                 offset = get_cursor(&db, "telegram", &account_key).unwrap_or(0);
             }
-            let Ok(resp) = http.get(tg_url(&token, &format!("getUpdates?timeout=25&offset={offset}"))).send().await else {
+            let cursor = offset.to_string();
+            let updates = http.get(tg_url(token, "getUpdates")).query(&[
+                ("timeout", "25"), ("offset", cursor.as_str()),
+                ("allowed_updates", r#"["message","edited_message","callback_query"]"#),
+            ]);
+            let Ok(resp) = updates.send().await.and_then(reqwest::Response::error_for_status) else {
                 tokio::time::sleep(Duration::from_secs(3)).await;
                 continue;
             };
-            if !resp.status().is_success() {
-                tokio::time::sleep(Duration::from_secs(3)).await;
-                continue;
-            }
             let Ok(v) = resp.json::<Value>().await else { continue };
             for upd in v["result"].as_array().into_iter().flatten() {
                 let uid = upd["update_id"].as_i64();
-                let Some(mut msg) = parse_update(upd, DEFAULT_TENANT, &tg_cfg.allowed_chat_ids) else {
+                let parsed = if let Some(q) = upd.get("callback_query") {
+                    handle_callback(&db, &cfg, &queues, &http, &tg_cfg, None, q).await;
+                    None
+                } else {
+                    parse_update(upd, DEFAULT_TENANT, &tg_cfg.allowed_chat_ids)
+                };
+                let Some(mut msg) = parsed else {
                     if let Some(u) = uid {
                         offset = offset.max(u + 1);
                         save_cursor(&db, "telegram", &account_key, offset);
@@ -307,6 +401,90 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn approval_buttons_require_the_verified_sender_and_exact_live_receipt() {
+        use crate::outbound_gate::{self as gate, DeliveryMeta, MessageCategory};
+        use axum::{routing::post, Json, Router};
+        let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let addr = crate::integration_tests::spawn_router(Router::new().route("/{*path}", post(
+            move |axum::extract::Path(path): axum::extract::Path<String>, Json(body): Json<Value>| {
+                sent.send((path, body)).unwrap();
+                async { Json(json!({"ok":true, "result":{"message_id":101}})) }
+            }))).await;
+        let base = format!("http://{addr}");
+        let db = db::open_memory().unwrap();
+        let cfg = Arc::new(Config::from_env());
+        let tg = TelegramConfig { bot_token: Some("7:test".into()), ..Default::default() };
+        let queues = Arc::new(ChannelQueues::default());
+        let long_id = "a:".repeat(80);
+        let (tenant, thread) = {
+            let conn = db.lock().unwrap();
+            let tenant = db::ensure_default_tenant(&conn, &base, "", "UTC", 0, 0).unwrap();
+            let t = db::create_thread(&conn, "default", "telegram", "42", "s", "Choices").unwrap();
+            conn.execute("INSERT INTO verified_channel_links(id,channel_id,provider_account,peer_id,sender_id,verified_at,updated_at)
+                          VALUES ('tg','telegram','7','42','42',1,1)", []).unwrap();
+            (tenant, t)
+        };
+        let enqueue = |id: &str| {
+            let conn = db.lock().unwrap();
+            db::upsert_pending_decision(&conn, "default", None, &thread.id, "s", None, "approval", id, "Send?", None).unwrap();
+            let mid = db::record_message(&conn, "default", &thread.id, "telegram", None, "out", "Send?", &[], None).unwrap();
+            let meta = DeliveryMeta { destination_link_id: Some("tg"), provider_account: "7", message_id: Some(&mid), ..Default::default() };
+            gate::enqueue_parts(&conn, &cfg, &tenant, ("telegram", "42", Some(&thread.id)), meta,
+                MessageCategory::Approval, &[(Some(format!("approval:default:{id}")), "Send?", &[])]).unwrap();
+            gate::claim_batch(&conn, None, None, 1, 3, Some(false)).unwrap().pop().unwrap()
+        };
+        let first = enqueue(&long_id);
+        let mut ordinary = first.clone();
+        ordinary.category = "reply".into();
+        assert!(approval_markup(&cfg.auth_secret, &ordinary).is_none());
+        ordinary.category = "approval".into();
+        ordinary.dedupe_key = Some("approval:default:pending".into());
+        assert!(approval_markup(&cfg.auth_secret, &ordinary).is_none());
+        let markup = approval_markup(&cfg.auth_secret, &first);
+        let http = reqwest::Client::new();
+        let receipt = send_to_base(&http, &base, "42", &first.body, &[], markup).await.unwrap();
+        assert_eq!(receipt.as_deref(), Some("101"));
+        gate::mark_accepted(&db.lock().unwrap(), &first, receipt.as_deref()).unwrap();
+        let second = enqueue("new");
+        gate::mark_accepted(&db.lock().unwrap(), &second, Some("102")).unwrap();
+        let (path, payload) = received.try_recv().unwrap();
+        assert_eq!(path, "sendMessage");
+        let buttons = &payload["reply_markup"]["inline_keyboard"][0];
+        for (i, label) in ["Approve", "Deny"].iter().enumerate() {
+            assert_eq!(buttons[i]["text"], *label);
+            assert!(buttons[i]["callback_data"].as_str().unwrap().len() <= 64);
+        }
+        let tap = |sender, kind: &str, mid| json!({"id":"tap", "from":{"id":sender}, "data":buttons[0]["callback_data"],
+            "message":{"chat":{"type":kind,"id":42}, "message_id":mid}});
+        for q in [tap(1, "private", 101), tap(42, "group", 101), tap(42, "private", 102)] {
+            assert!(!callback_response(&db, &cfg, &queues, &tg, None, &q).await.1);
+        }
+        let mut forged = tap(42, "private", 101);
+        forged["data"] = json!(forged["data"].as_str().unwrap().replacen("a:", "d:", 1));
+        assert!(callback_target(&db, &cfg.auth_secret, &tg, None, &forged).is_none());
+        let mut q = tap(42, "private", 101);
+        assert!(callback_target(&db, &cfg.auth_secret, &tg, Some("other"), &q).is_none());
+        db.lock().unwrap().execute("UPDATE verified_channel_links SET status='revoked'", []).unwrap();
+        assert!(callback_target(&db, &cfg.auth_secret, &tg, None, &q).is_none());
+        db.lock().unwrap().execute("UPDATE verified_channel_links SET status='active'", []).unwrap();
+        let run = || callback_response(&db, &cfg, &queues, &tg, Some("default"), &q);
+        let (one, replay) = tokio::join!(run(), run());
+        assert!(one.1 && replay.1 && one.0 != replay.0);
+        assert!([one.0, replay.0].contains(&"Approval recorded."));
+        assert_eq!(received.try_recv().unwrap(), ("api/approvals".into(),
+            json!({"approval_id":long_id,"approved":true,"scope":"once","session_id":"s"})));
+        send_feedback(&http, &base, &q, "tap", one.0, one.1).await;
+        assert_eq!(received.try_recv().unwrap(), ("answerCallbackQuery".into(), json!({"callback_query_id":"tap","text":one.0})));
+        assert_eq!(received.try_recv().unwrap(), ("editMessageReplyMarkup".into(),
+            json!({"chat_id":42,"message_id":101,"reply_markup":{"inline_keyboard":[]}})));
+        q["message"]["message_id"] = json!(102);
+        q["data"] = approval_markup(&cfg.auth_secret, &second).unwrap()["inline_keyboard"][0][1]["callback_data"].clone();
+        db.lock().unwrap().execute("UPDATE pending_decisions SET expires_at=1 WHERE decision_id='new'", []).unwrap();
+        assert_eq!(callback_response(&db, &cfg, &queues, &tg, None, &q).await.0, "This approval is no longer available.");
+        assert!(received.try_recv().is_err());
+    }
+
+    #[tokio::test]
     async fn send_returns_uncertain_partial_failure_after_text_succeeds() {
         use axum::routing::post;
         let app = axum::Router::new()
@@ -323,11 +501,7 @@ mod tests {
                     )
                 }),
             );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
-        });
+        let addr = crate::integration_tests::spawn_router(app).await;
 
         let tmp = tempfile::tempdir().unwrap();
         let file_path = tmp.path().join("report.pdf");
@@ -340,7 +514,7 @@ mod tests {
             "name": "report.pdf",
             "mime_type": "application/pdf",
         })];
-        let res = send_to_base(&http, &base, "123456", "Report attached", &media).await;
+        let res = send_to_base(&http, &base, "123456", "Report attached", &media, None).await;
         match res {
             Err(crate::channels::ChannelSendError::Uncertain(msg)) => {
                 assert!(msg.contains("partial delivery"), "unexpected message: {msg}");

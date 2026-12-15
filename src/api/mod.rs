@@ -498,7 +498,11 @@ async fn hook_telegram(
     ) {
         return code;
     }
-    if let Some(msg) = telegram::parse_update(&payload, tenant_id, &tg_cfg.allowed_chat_ids) {
+    if let Some(callback) = payload.get("callback_query") {
+        // Sender metadata must come from Telegram even on the local webhook.
+        if tg_cfg.webhook_secret.as_deref().is_none_or(|s| s.trim().is_empty()) { return StatusCode::UNAUTHORIZED; }
+        telegram::handle_callback(&st.db, &st.cfg, &st.queues, &st.http, &tg_cfg, Some(tenant_id), callback).await;
+    } else if let Some(msg) = telegram::parse_update(&payload, tenant_id, &tg_cfg.allowed_chat_ids) {
         let event = payload["update_id"].as_i64().map(|uid| format!("upd:{uid}"));
         let account = tg_cfg.bot_token.as_deref().and_then(|t| t.split(':').next()).unwrap_or("bot");
         if let Err(code) = persist_webhook_event(&st, msg, account, event.as_deref()) {
@@ -1063,6 +1067,7 @@ async fn serve_root_asset(Path(path): Path<String>) -> Response {
 mod tests {
     use super::*;
     use crate::config::Mode;
+    use crate::integration_tests::{spawn_router, TestRequest};
 
     fn test_state(mode: Mode) -> AppState {
         let db = db::open_memory().unwrap();
@@ -1078,27 +1083,29 @@ mod tests {
         cfg.whatsapp_qr.shared_secret = None;
         cfg.linq.webhook_secret = None;
         cfg.linq.allowed_senders.clear();
-        let (events, _) = broadcast::channel(16);
-        AppState {
-            db,
-            cfg: Arc::new(cfg),
-            queues: Arc::new(ChannelQueues::default()),
-            http: reqwest::Client::new(),
-            local_bootstrap_token: "test-bootstrap".into(),
-            events,
-            tunnel: Arc::new(crate::tunnel::TunnelManager::new()),
-            workers: Arc::new(crate::kageha::WorkerPool::new()),
-            whatsapp: Arc::new(whatsapp_qr::WhatsappSidecarManager::new()),
-        }
+        crate::integration_tests::test_state(db, Arc::new(cfg), Default::default(), "test-bootstrap", 16)
     }
 
     async fn spawn_test_server(state: AppState) -> SocketAddr {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            axum::serve(listener, build_router(state)).await.unwrap();
-        });
-        addr
+        spawn_router(build_router(state)).await
+    }
+
+    #[tokio::test]
+    async fn desk_proxy_limits_work_and_eval_routes_and_protects_mutations() {
+        let upstream = spawn_router(Router::new().fallback(|| async { StatusCode::OK })).await;
+        let state = test_state(Mode::Local);
+        db::ensure_default_tenant(&state.db.lock().unwrap(), &format!("http://{upstream}"), "", "UTC", 22, 8).unwrap();
+        let addr = spawn_test_server(state).await;
+        let client = reqwest::Client::new();
+        let request = |method, path: &str| client.request(method, format!("http://{addr}/api/desk/kageha/{path}"))
+            .bearer_auth("test-bootstrap").response();
+        for path in ["work-inbox", "continuity/memory", "eval/summary", "eval/insights"] {
+            assert_eq!(request(reqwest::Method::GET, path).await.status(), 200, "{path}");
+        }
+        assert_eq!(request(reqwest::Method::POST, "continuity/consolidate").await.status(), 200);
+        for path in ["sessions", "allowance", "allowance/consent", "voice/calls", "eval/other"] {
+            assert_eq!(request(reqwest::Method::POST, path).await.status(), 403, "{path}");
+        }
     }
 
     #[test]
@@ -1115,27 +1122,17 @@ mod tests {
 
     #[tokio::test]
     async fn hub_webhooks_reject_missing_secret_while_local_default_allows() {
-        let hub_addr = spawn_test_server(test_state(Mode::Hub)).await;
         let client = reqwest::Client::new();
-
-        for path in ["/hooks/telegram", "/hooks/whatsapp-qr", "/hooks/email"] {
-            let res = client
-                .post(format!("http://{hub_addr}{path}"))
-                .json(&json!({}))
-                .send()
-                .await
-                .unwrap();
+        let post_empty = |addr, path: &str| client.post(format!("http://{addr}{path}")).json(&json!({})).response();
+        let paths = ["/hooks/telegram", "/hooks/whatsapp-qr", "/hooks/email"];
+        let hub_addr = spawn_test_server(test_state(Mode::Hub)).await;
+        for path in paths {
+            let res = post_empty(hub_addr, path).await;
             assert_eq!(res.status(), StatusCode::UNAUTHORIZED, "{path} in hub mode");
         }
-
         let local_addr = spawn_test_server(test_state(Mode::Local)).await;
-        for path in ["/hooks/telegram", "/hooks/whatsapp-qr", "/hooks/email"] {
-            let res = client
-                .post(format!("http://{local_addr}{path}"))
-                .json(&json!({}))
-                .send()
-                .await
-                .unwrap();
+        for path in paths {
+            let res = post_empty(local_addr, path).await;
             assert_eq!(res.status(), StatusCode::OK, "{path} in local mode");
         }
     }
@@ -1151,27 +1148,13 @@ mod tests {
                 [],
             )
             .unwrap();
-            db::upsert_channel_config(
-                &conn,
-                "ten_susp",
-                "telegram",
-                &json!({ "webhook_secret": "tg-sec" }),
-            )
-            .unwrap();
-            db::upsert_channel_config(
-                &conn,
-                "ten_susp",
-                "whatsapp_qr",
-                &json!({ "shared_secret": "wa-sec" }),
-            )
-            .unwrap();
-            db::upsert_channel_config(
-                &conn,
-                "ten_susp",
-                "email",
-                &json!({ "webhook_secret": "em-sec", "agent_email": "yori@susp.test" }),
-            )
-            .unwrap();
+            for (channel, settings) in [
+                ("telegram", json!({"webhook_secret": "tg-sec"})),
+                ("whatsapp_qr", json!({"shared_secret": "wa-sec"})),
+                ("email", json!({"webhook_secret": "em-sec", "agent_email": "yori@susp.test"})),
+            ] {
+                db::upsert_channel_config(&conn, "ten_susp", channel, &settings).unwrap();
+            }
         }
         let secret = state.cfg.auth_secret.clone();
         let tmp = tempfile::tempdir().unwrap();
@@ -1193,9 +1176,7 @@ mod tests {
         let missing_res = client
             .post(format!("http://{addr}/hooks/telegram?tenant=no_such_tenant"))
             .json(&json!({ "message": { "message_id": 1, "chat": { "id": 42 }, "text": "hi" } }))
-            .send()
-            .await
-            .unwrap();
+            .response().await;
         assert_eq!(missing_res.status(), StatusCode::UNAUTHORIZED);
 
         // Suspended tenant with valid secret -> 403 from persist_webhook_inbound
@@ -1203,27 +1184,21 @@ mod tests {
             .post(format!("http://{addr}/hooks/telegram?tenant=ten_susp"))
             .header("x-telegram-bot-api-secret-token", "tg-sec")
             .json(&json!({ "message": { "message_id": 1, "chat": { "id": 42 }, "text": "hi" } }))
-            .send()
-            .await
-            .unwrap();
+            .response().await;
         assert_eq!(tg_susp.status(), StatusCode::FORBIDDEN);
 
         let wa_susp = client
             .post(format!("http://{addr}/hooks/whatsapp-qr?tenant=ten_susp"))
             .header("x-yori-sidecar-secret", "wa-sec")
             .json(&json!({ "id": "w1", "from": "15551234567@s.whatsapp.net", "text": "hi" }))
-            .send()
-            .await
-            .unwrap();
+            .response().await;
         assert_eq!(wa_susp.status(), StatusCode::FORBIDDEN);
 
         let em_susp = client
             .post(format!("http://{addr}/hooks/email?tenant=ten_susp"))
             .header("x-yori-email-secret", "em-sec")
             .json(&json!({ "from": "alice@example.com", "to": "yori@susp.test", "text": "hi" }))
-            .send()
-            .await
-            .unwrap();
+            .response().await;
         assert_eq!(em_susp.status(), StatusCode::FORBIDDEN);
 
         // auth_magic_exchange rejects suspended tenant
@@ -1231,19 +1206,17 @@ mod tests {
         let magic_res = client
             .post(format!("http://{addr}/api/auth/magic"))
             .json(&json!({ "token": magic }))
-            .send()
-            .await
-            .unwrap();
+            .response().await;
         assert_eq!(magic_res.status(), StatusCode::FORBIDDEN);
 
         // Active magic link succeeds once and rejects replay (single-use via kv_state)
         let ok_magic = auth::sign_magic_token(&secret, "default", db::now_ms());
         assert_eq!(
-            client.post(format!("http://{addr}/api/auth/magic")).json(&json!({ "token": ok_magic })).send().await.unwrap().status(),
+            client.post(format!("http://{addr}/api/auth/magic")).json(&json!({ "token": ok_magic })).response().await.status(),
             StatusCode::OK
         );
         assert_eq!(
-            client.post(format!("http://{addr}/api/auth/magic")).json(&json!({ "token": ok_magic })).send().await.unwrap().status(),
+            client.post(format!("http://{addr}/api/auth/magic")).json(&json!({ "token": ok_magic })).response().await.status(),
             StatusCode::UNAUTHORIZED
         );
 
@@ -1251,9 +1224,7 @@ mod tests {
         let sig = auth::sign_media_token(&secret, "tok_susp");
         let media_res = client
             .get(format!("http://{addr}/api/media/tok_susp/{sig}/hello.txt"))
-            .send()
-            .await
-            .unwrap();
+            .response().await;
         assert_eq!(media_res.status(), StatusCode::FORBIDDEN);
     }
 }

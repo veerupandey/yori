@@ -23,6 +23,12 @@ pub fn legacy_status_for(delivery_state: &str) -> &'static str {
     }
 }
 
+pub(crate) fn approval_id(row: &OutboxRow) -> Option<&str> {
+    if row.category != "approval" { return None; }
+    row.dedupe_key.as_deref()?.strip_prefix(&format!("approval:{}:", row.tenant_id))
+        .filter(|id| !matches!(id.trim(), "" | "pending"))
+}
+
 /// Shared dedupe + insert helper for both held and gated outbox rows.
 fn insert_outbox_row(
     conn: &Connection,
@@ -605,28 +611,39 @@ mod tests {
         iso.parse::<Timestamp>().unwrap().as_millisecond()
     }
 
+    fn gate_fixture(zone: &str, start: u8, end: u8) -> (db::Db, Tenant) {
+        let db = db::open_memory().unwrap();
+        let tenant = db::ensure_default_tenant(&db.lock().unwrap(), "http://127.0.0.1:8787", "", zone, start, end).unwrap();
+        (db, tenant)
+    }
+
+    fn policy_at<'a>(conn: &'a Connection, tenant: &'a Tenant, now: i64, cap: usize)
+        -> impl Fn(&str, MessageCategory, Option<i64>) -> GateDecision + 'a
+    {
+        move |ch, category, due| evaluate_policy(conn, tenant, ch, category, due, cap, now).unwrap()
+    }
+
+    fn test_request<'a>(
+        tenant: &'a Tenant, (channel_id, peer_id): (&'a str, &'a str), category: MessageCategory,
+        key: &'a str, body: &'a str, source_due_at: Option<i64>,
+    ) -> OutboundRequest<'a> {
+        OutboundRequest {
+            tenant, channel_id, peer_id, thread_id: None, category, dedupe_key: Some(key),
+            body, media: &[], source_due_at, proactive_cap_per_hour: 3,
+        }
+    }
+
     #[test]
     fn quiet_hours_respect_owner_timezone_and_allow_interactive_replies() {
-        let db = db::open_memory().unwrap();
+        let (db, tenant) = gate_fixture("America/Toronto", 22, 8);
         let conn = db.lock().unwrap();
-        let tenant =
-            db::ensure_default_tenant(&conn, "http://127.0.0.1:8787", "", "America/Toronto", 22, 8)
-                .unwrap();
 
         // 2026-07-01T03:30:00Z is 23:30 EDT in Toronto (inside 22..08 quiet hours)
         let night_ms = utc_ms("2026-07-01T03:30:00Z");
         assert!(in_quiet_hours(night_ms, "America/Toronto", 22, 8));
 
-        let proactive = evaluate_policy(
-            &conn,
-            &tenant,
-            "imessage",
-            MessageCategory::Reminder,
-            Some(night_ms),
-            3,
-            night_ms,
-        )
-        .unwrap();
+        let policy = policy_at(&conn, &tenant, night_ms, 3);
+        let proactive = policy("imessage", MessageCategory::Reminder, Some(night_ms));
         assert!(matches!(
             proactive,
             GateDecision::Defer {
@@ -635,41 +652,22 @@ mod tests {
             }
         ));
 
-        let reply = evaluate_policy(
-            &conn,
-            &tenant,
-            "imessage",
-            MessageCategory::Reply,
-            None,
-            3,
-            night_ms,
-        )
-        .unwrap();
+        let reply = policy("imessage", MessageCategory::Reply, None);
         assert_eq!(reply, GateDecision::Allow);
     }
 
     #[test]
     fn enforces_rolling_hourly_proactive_cap_and_24h_expiry() {
-        let db = db::open_memory().unwrap();
+        let (db, tenant) = gate_fixture("UTC", 22, 8);
         let conn = db.lock().unwrap();
-        let tenant =
-            db::ensure_default_tenant(&conn, "http://127.0.0.1:8787", "", "UTC", 22, 8).unwrap();
         let noon = utc_ms("2026-07-01T12:00:00Z");
 
         for i in 0..3 {
             record_proactive_dispatch(&conn, &tenant.id, "telegram", "reminder", noon - i * 60_000)
                 .unwrap();
         }
-        let fourth = evaluate_policy(
-            &conn,
-            &tenant,
-            "telegram",
-            MessageCategory::Event,
-            Some(noon),
-            3,
-            noon,
-        )
-        .unwrap();
+        let policy = policy_at(&conn, &tenant, noon, 3);
+        let fourth = policy("telegram", MessageCategory::Event, Some(noon));
         assert!(matches!(
             fourth,
             GateDecision::Defer {
@@ -679,29 +677,11 @@ mod tests {
         ));
 
         // Different channel is independent
-        let other = evaluate_policy(
-            &conn,
-            &tenant,
-            "imessage",
-            MessageCategory::Event,
-            Some(noon),
-            3,
-            noon,
-        )
-        .unwrap();
+        let other = policy("imessage", MessageCategory::Event, Some(noon));
         assert_eq!(other, GateDecision::Allow);
 
         // Over 24h stale is suppressed
-        let stale = evaluate_policy(
-            &conn,
-            &tenant,
-            "imessage",
-            MessageCategory::Reminder,
-            Some(noon - EXPIRED_PROACTIVE_MS - 1000),
-            3,
-            noon,
-        )
-        .unwrap();
+        let stale = policy("imessage", MessageCategory::Reminder, Some(noon - EXPIRED_PROACTIVE_MS - 1000));
         assert_eq!(
             stale,
             GateDecision::Suppress {
@@ -712,24 +692,12 @@ mod tests {
 
     #[test]
     fn deduplicates_and_backs_off_retries_then_fails_at_5() {
-        let db = db::open_memory().unwrap();
+        let (db, tenant) = gate_fixture("UTC", 22, 8);
         let conn = db.lock().unwrap();
-        let tenant =
-            db::ensure_default_tenant(&conn, "http://127.0.0.1:8787", "", "UTC", 22, 8).unwrap();
         let now = utc_ms("2026-07-01T12:00:00Z");
 
-        let req = OutboundRequest {
-            tenant: &tenant,
-            channel_id: "telegram",
-            peer_id: "99",
-            thread_id: None,
-            category: MessageCategory::Reminder,
-            dedupe_key: Some("rem:1:due"),
-            body: "Call Alex",
-            media: &[],
-            source_due_at: Some(now),
-            proactive_cap_per_hour: 3,
-        };
+        let req = test_request(&tenant, ("telegram", "99"), MessageCategory::Reminder,
+            "rem:1:due", "Call Alex", Some(now));
         let first = enqueue_gated(&conn, &req, now).unwrap();
         assert!(first.is_some());
         let dup = enqueue_gated(&conn, &req, now).unwrap();
@@ -751,10 +719,8 @@ mod tests {
 
     #[test]
     fn voice_call_counted_in_hourly_cap_and_claim_cap() {
-        let db = db::open_memory().unwrap();
+        let (db, tenant) = gate_fixture("UTC", 22, 8);
         let conn = db.lock().unwrap();
-        let tenant =
-            db::ensure_default_tenant(&conn, "http://127.0.0.1:8787", "", "UTC", 22, 8).unwrap();
         let noon = utc_ms("2026-07-01T12:00:00Z");
 
         for i in 0..3 {
@@ -767,16 +733,8 @@ mod tests {
             )
             .unwrap();
         }
-        let capped = evaluate_policy(
-            &conn,
-            &tenant,
-            "twilio_voice",
-            MessageCategory::VoiceCall,
-            Some(noon),
-            3,
-            noon,
-        )
-        .unwrap();
+        let policy = policy_at(&conn, &tenant, noon, 3);
+        let capped = policy("twilio_voice", MessageCategory::VoiceCall, Some(noon));
         assert!(matches!(
             capped,
             GateDecision::Defer {
@@ -798,16 +756,8 @@ mod tests {
         for idx in 0..3 {
             let dedupe = format!("vc:{idx}");
             let req = OutboundRequest {
-                tenant: &cap_tenant,
-                channel_id: "desk",
-                peer_id: "owner",
-                thread_id: None,
-                category: MessageCategory::VoiceCall,
-                dedupe_key: Some(&dedupe),
-                body: "Call status",
-                media: &[],
-                source_due_at: Some(cap_now),
                 proactive_cap_per_hour: 10,
+                ..test_request(&cap_tenant, ("desk", "owner"), MessageCategory::VoiceCall, &dedupe, "Call status", Some(cap_now))
             };
             enqueue_gated(&conn, &req, cap_now).unwrap();
         }
@@ -831,39 +781,15 @@ mod tests {
 
     #[test]
     fn suspended_tenant_blocked_even_for_desk_and_verify_reply() {
-        let db = db::open_memory().unwrap();
+        let (db, tenant) = gate_fixture("UTC", 22, 8);
         let conn = db.lock().unwrap();
-        let tenant =
-            db::ensure_default_tenant(&conn, "http://127.0.0.1:8787", "", "UTC", 22, 8).unwrap();
         let now = utc_ms("2026-07-01T12:00:00Z");
 
-        let desk_req = OutboundRequest {
-            tenant: &tenant,
-            channel_id: "desk",
-            peer_id: "owner",
-            thread_id: None,
-            category: MessageCategory::Reply,
-            dedupe_key: Some("desk-1"),
-            body: "Hi",
-            media: &[],
-            source_due_at: None,
-            proactive_cap_per_hour: 3,
-        };
+        let desk_req = test_request(&tenant, ("desk", "owner"), MessageCategory::Reply, "desk-1", "Hi", None);
         let desk_row = enqueue_gated(&conn, &desk_req, now).unwrap().unwrap();
         assert!(is_destination_authorized(&conn, &desk_row, now).unwrap());
 
-        let verify_req = OutboundRequest {
-            tenant: &tenant,
-            channel_id: "telegram",
-            peer_id: "peer_1",
-            thread_id: None,
-            category: MessageCategory::VerifyReply,
-            dedupe_key: Some("ver-1"),
-            body: "Verified!",
-            media: &[],
-            source_due_at: None,
-            proactive_cap_per_hour: 3,
-        };
+        let verify_req = test_request(&tenant, ("telegram", "peer_1"), MessageCategory::VerifyReply, "ver-1", "Verified!", None);
         let verify_row = enqueue_gated(&conn, &verify_req, now).unwrap().unwrap();
         assert!(is_destination_authorized(&conn, &verify_row, now).unwrap());
 
@@ -919,21 +845,11 @@ mod tests {
         ));
 
         // proactive_cap_per_hour == 0 defers immediately even with 0 prior dispatches
-        let db = db::open_memory().unwrap();
+        let (db, tenant) = gate_fixture("UTC", 22, 8);
         let conn = db.lock().unwrap();
-        let tenant =
-            db::ensure_default_tenant(&conn, "http://127.0.0.1:8787", "", "UTC", 22, 8).unwrap();
         let noon = utc_ms("2026-07-01T12:00:00Z");
-        let decision = evaluate_policy(
-            &conn,
-            &tenant,
-            "telegram",
-            MessageCategory::Reminder,
-            Some(noon),
-            0,
-            noon,
-        )
-        .unwrap();
+        let policy = policy_at(&conn, &tenant, noon, 0);
+        let decision = policy("telegram", MessageCategory::Reminder, Some(noon));
         assert!(matches!(
             decision,
             GateDecision::Defer {
@@ -945,10 +861,8 @@ mod tests {
 
     #[test]
     fn reconcile_orphaned_sending_marks_schedule_deliveries_unconfirmed_and_negative_attempts_safe() {
-        let db = db::open_memory().unwrap();
+        let (db, tenant) = gate_fixture("UTC", 0, 0);
         let conn = db.lock().unwrap();
-        let tenant =
-            db::ensure_default_tenant(&conn, "http://127.0.0.1:8787", "", "UTC", 0, 0).unwrap();
         let now = now_ms();
         conn.execute(
             "INSERT INTO verified_channel_links(
@@ -959,18 +873,8 @@ mod tests {
         )
         .unwrap();
 
-        let req = OutboundRequest {
-            tenant: &tenant,
-            channel_id: "telegram",
-            peer_id: "99",
-            thread_id: None,
-            category: MessageCategory::Digest,
-            dedupe_key: Some("sched-orphan-1"),
-            body: "Scheduled run",
-            media: &[],
-            source_due_at: Some(now),
-            proactive_cap_per_hour: 3,
-        };
+        let req = test_request(&tenant, ("telegram", "99"), MessageCategory::Digest,
+            "sched-orphan-1", "Scheduled run", Some(now));
         let row = enqueue_gated(&conn, &req, now).unwrap().unwrap();
         conn.execute(
             "INSERT INTO schedule_deliveries(tenant_id, schedule_id, due_at, delivered_at, outbox_id, delivery_state)
@@ -997,18 +901,8 @@ mod tests {
         assert_eq!(sd_state, "unconfirmed");
 
         // mark_retry_or_fail with negative attempts does not panic and leaves suppression_reason NULL
-        let req2 = OutboundRequest {
-            tenant: &tenant,
-            channel_id: "telegram",
-            peer_id: "99",
-            thread_id: None,
-            category: MessageCategory::Reminder,
-            dedupe_key: Some("neg-attempt-1"),
-            body: "Retry me",
-            media: &[],
-            source_due_at: Some(now),
-            proactive_cap_per_hour: 3,
-        };
+        let req2 = test_request(&tenant, ("telegram", "99"), MessageCategory::Reminder,
+            "neg-attempt-1", "Retry me", Some(now));
         let row2 = enqueue_gated(&conn, &req2, now).unwrap().unwrap();
         mark_retry_or_fail(&conn, &row2.id, -3, "transient network hiccup").unwrap();
         let (st2, reason2): (String, Option<String>) = conn
@@ -1038,18 +932,8 @@ mod tests {
 
         // 1. Enqueue a reminder whose original due time is 3h ago (>2h STALE_REMINDER_MS, <24h).
         let three_hours_ago = now - STALE_REMINDER_MS - 3_600_000;
-        let stale_req = OutboundRequest {
-            tenant: &tenant,
-            channel_id: "telegram",
-            peer_id: "99",
-            thread_id: None,
-            category: MessageCategory::Reminder,
-            dedupe_key: Some("stale-rem-1"),
-            body: "Reminder: Take vitamins",
-            media: &[],
-            source_due_at: Some(three_hours_ago),
-            proactive_cap_per_hour: 3,
-        };
+        let stale_req = test_request(&tenant, ("telegram", "99"), MessageCategory::Reminder,
+            "stale-rem-1", "Reminder: Take vitamins", Some(three_hours_ago));
         let meta = DeliveryMeta {
             destination_link_id: Some("lnk_stale"),
             provider_account: "bot",
@@ -1068,17 +952,11 @@ mod tests {
         // 2. While first_batch[0] is still in `delivery_state='sending'` (1 in-flight),
         //    enqueue 2 more proactive reminders and claim with cap=2 -> only 1 more may claim!
         for i in 2..=3 {
+            let key = format!("cap-rem-{i}");
             let r = OutboundRequest {
-                tenant: &tenant,
-                channel_id: "telegram",
-                peer_id: "99",
-                thread_id: None,
-                category: MessageCategory::Reminder,
-                dedupe_key: Some(&format!("cap-rem-{i}")),
-                body: "Reminder: Check status",
-                media: &[],
-                source_due_at: Some(now),
                 proactive_cap_per_hour: 2,
+                ..test_request(&tenant, ("telegram", "99"), MessageCategory::Reminder,
+                    &key, "Reminder: Check status", Some(now))
             };
             enqueue_gated_with_meta(&conn, &r, &meta, now).unwrap().unwrap();
         }

@@ -103,6 +103,10 @@ fn mark_request_accepted(
         params![turn_id, after, db::now_ms(), lease.request_id, lease.lease_generation],
     ).map_err(|e| e.to_string())?;
     if changed != 1 { return Ok(false); }
+    // A continued turn can change the request's turn_id. Keep the original message binding.
+    tx.execute("UPDATE messages SET turn_id=?1 WHERE turn_id IS NULL AND thread_id=?2
+                AND id=(SELECT local_message_id FROM inbound_requests WHERE id=?3)",
+        params![turn_id, thread_id, lease.request_id]).map_err(|e| e.to_string())?;
     db::update_thread_state(&tx, thread_id, "working", None, turn_id).map_err(|e| e.to_string())?;
     tx.commit().map_err(|e| e.to_string())?;
     Ok(true)
@@ -372,7 +376,8 @@ async fn try_steer_active_turn(
         }
         id
     };
-    match ctx.kageha.steer_chat(&ctx.thread.kageha_session_id, Some(&target), prompt, &req.client_request_id).await {
+    let quote = payload["personal_context"].get("quoted_ref").filter(|v| v.is_object());
+    match ctx.kageha.steer_chat(&ctx.thread.kageha_session_id, Some(&target), prompt, &req.client_request_id, quote).await {
         Ok(Some(id)) => {
             let changed = lock_db(ctx.db)?.execute(
                 "UPDATE inbound_requests SET turn_id=?1, admission_state='finished', result_status='accepted',
@@ -391,7 +396,7 @@ async fn try_steer_active_turn(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub async fn run_durable_turn(
+pub(crate) async fn run_durable_turn(
     db: Db,
     cfg: Arc<Config>,
     tenant: Tenant,
@@ -399,6 +404,7 @@ pub async fn run_durable_turn(
     thread: ThreadRow,
     req: InboundRequestRow,
     prompt: String,
+    quote: Option<db::QuotedMessage>,
     media: Vec<Value>,
     preclaimed_lease: Option<RequestLease>,
     queues: Option<Arc<crate::router::ChannelQueues>>,
@@ -440,7 +446,8 @@ pub async fn run_durable_turn(
         format!("[Attachment ingestion notice: {}]\n\n{}", inbound_warnings.join("; "), base_prompt)
     };
 
-    let personal_context = build_personal_context(&cfg, &tenant, &thread, &req.channel_id, &req.peer_id, autonomy);
+    let mut personal_context = build_personal_context(&cfg, &tenant, &thread, &req.channel_id, &req.peer_id, autonomy);
+    if let Some(m) = quote { personal_context["quoted_ref"] = json!(m); }
     let payload = KagehaClient::build_chat_payload(
         &thread.kageha_session_id,
         &req.client_request_id,
@@ -1427,6 +1434,10 @@ fn record_and_enqueue_reply(
         tx, &ctx.tenant.id, &ctx.thread.id, &origin.channel_id, None, "out", reply.recorded_body, reply.recorded_media, None,
     )
     .map_err(|e| e.to_string())?;
+    if let Some(l) = lease {
+        tx.execute("UPDATE messages SET turn_id=(SELECT turn_id FROM inbound_requests WHERE id=?1 AND tenant_id=?2)
+                    WHERE tenant_id=?2 AND id=?3", params![l.request_id, ctx.tenant.id, message_id]).map_err(|e| e.to_string())?;
+    }
     let meta = DeliveryMeta {
         hold_reason: link_revoked.then_some("origin_link_revoked_in_flight"),
         message_id: Some(&message_id),
@@ -2051,12 +2062,7 @@ pub fn desk_link(public_url: &str, session_id: &str, turn_id: Option<&str>, focu
 mod tests {
     use super::*;
 
-    async fn spawn_mock(app: axum::Router) -> std::net::SocketAddr {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        addr
-    }
+    use crate::integration_tests::spawn_router as spawn_mock;
 
     fn test_env(kageha_url: &str, channel: &str, peer: &str, sess: &str, title: &str) -> (tempfile::TempDir, Db, Config, Tenant, ThreadRow) {
         let dir = tempfile::tempdir().unwrap();
@@ -2290,6 +2296,48 @@ mod tests {
         assert!(db::list_pending_decisions(&conn, "default", None).unwrap().is_empty());
         assert_eq!(db::get_thread(&conn, &thread.id).unwrap().unwrap().state, "done");
         assert_eq!(conn.query_row::<i64, _, _>("SELECT COUNT(*) FROM outbox", [], |r| r.get(0)).unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn quoted_reply_keeps_original_message_and_turn_on_stream_and_steer() {
+        use axum::{routing::post, Json, Router};
+        let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let addr = spawn_mock(Router::new().route("/api/chat/{method}", post(
+            move |axum::extract::Path(method): axum::extract::Path<String>, Json(body): Json<Value>| {
+                sent.send((method, body)).unwrap();
+                async { Json(json!({"turn_id":"current","answer":"done","queued":true})) }
+            }))).await;
+        let (_dir, db, cfg, tenant, thread) = test_env(&format!("http://{addr}"), "desk", "owner", "s", "Quotes");
+        let cfg = Arc::new(cfg);
+        let id = {
+            let conn = db.lock().unwrap();
+            seed_req(&conn, "source", &thread, "original", "finished", Some("old"), None, None, 1);
+            let id = db::record_message(&conn, &tenant.id, &thread.id, "desk", Some("42"), "in", "original", &[], None).unwrap();
+            conn.execute("UPDATE inbound_requests SET local_message_id=?1 WHERE id='source'", [&id]).unwrap();
+            db::update_thread_state(&conn, &thread.id, "active", None, Some("current")).unwrap();
+            id
+        };
+        let expected = json!({"message_id":id,"thread_id":thread.id,"turn_id":"old"});
+        for method in ["stream", "steer"] {
+            if method == "steer" {
+                seed_req(&db.lock().unwrap(), "active", &thread, "ongoing", "accepted", Some("current"), None, None, 1);
+            }
+            let msg = crate::channels::InboundMessage::new("default", "desk", "owner", "adjust")
+                .with_ids(Some(method.into()), Some("42".into()), None);
+            crate::router::handle_inbound(db.clone(), cfg.clone(), Default::default(), msg).await.unwrap();
+            let (path, body) = received.try_recv().unwrap();
+            assert_eq!(path, method);
+            assert_eq!(body["message"], "[Replying to: \"original\"]\nadjust");
+            if method == "stream" {
+                assert_eq!(body["personal_context"]["quoted_ref"], expected);
+                let frozen: String = db.lock().unwrap().query_row(
+                    "SELECT payload_json FROM inbound_requests WHERE provider_event_id='stream'", [], |r| r.get(0)).unwrap();
+                assert_eq!(serde_json::from_str::<Value>(&frozen).unwrap(), body);
+            } else {
+                assert_eq!(body["turn_id"], "current");
+                assert_eq!(body["quoted_ref"], expected);
+            }
+        }
     }
 
     #[tokio::test]
@@ -2599,7 +2647,7 @@ mod tests {
 
         let err = run_durable_turn(
             db.clone(), cfg.clone(), tenant, KagehaClient::new(format!("http://{addr}"), "tok"),
-            thr, req, "send email".into(), vec![], None, None,
+            thr, req, "send email".into(), None, vec![], None, None,
         ).await.unwrap_err();
         assert!(err.contains("refusing to run with broader permissions"), "got {err}");
         assert_eq!(chat_hits.load(Ordering::SeqCst), 0, "must fail closed without submitting chat");
@@ -2787,13 +2835,15 @@ mod tests {
     fn find_thread_by_external_msg_matches_cross_channel_quoted_reply() {
         let (_dir, db, _cfg, _t, t) = test_env("http://127.0.0.1:9", "desk", "owner", "sess_q", "Quoted");
         let conn = db.lock().unwrap();
-        db::record_message(&conn, "default", &t.id, "telegram", Some("9005"), "out", "Recommended: Option A", &[], None).unwrap();
+        let mid = db::record_message(&conn, "default", &t.id, "telegram", Some("9005"), "out", "Recommended: Option A", &[], None).unwrap();
         let now = db::now_ms();
         conn.execute(
             "INSERT INTO outbox(id, tenant_id, channel_id, peer_id, thread_id, category, body, media_json, status, provider_receipt, next_attempt_at, created_at)
              VALUES ('ob_1', 'default', 'telegram', '991001', ?1, 'reply', 'Recommended: Option A', '[]', 'sent', '9005', ?2, ?2)",
             params![t.id, now],
         ).unwrap();
+        let quote = db::quoted_message(&conn, "default", "telegram", "", "991001", "9005").unwrap().unwrap();
+        assert_eq!(json!(quote), json!({"message_id":mid,"thread_id":t.id}));
         assert_eq!(db::find_thread_by_external_msg(&conn, "default", "telegram", "", "991001", "9005").unwrap().map(|r| r.id), Some(t.id.clone()));
         assert!(db::find_thread_by_external_msg(&conn, "default", "telegram", "", "999999", "9005").unwrap().is_none());
         assert_eq!(db::find_quoted_message_snippet(&conn, "default", &t.id, "telegram", "", "991001", "9005").as_deref(), Some("Recommended: Option A"));

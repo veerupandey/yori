@@ -179,7 +179,7 @@ fn init(conn: &Connection) -> rusqlite::Result<()> {
 // Version 1 databases also need these additive migrations on warm startup.
 fn ensure_delivery_columns(conn: &Connection) -> rusqlite::Result<()> {
     ensure_columns(conn, "outbox", &[("message_id", "TEXT")])?;
-    ensure_columns(conn, "messages", &[("pending_rest", "TEXT")])?;
+    ensure_columns(conn, "messages", &[("pending_rest", "TEXT"), ("turn_id", "TEXT")])?;
     ensure_columns(conn, "threads", &[("pending_message_id", "TEXT")])?;
     ensure_columns(conn, "inbound_requests", &[("provider_message_id", "TEXT")])?;
     conn.execute_batch(
@@ -875,10 +875,15 @@ pub fn redact_otp_for_storage(text: &str) -> String {
     }
 }
 
+#[derive(Serialize)]
 pub(crate) struct QuotedMessage {
     pub thread_id: String,
     pub message_id: String,
-    snippet: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    turn_id: Option<String>,
+    #[serde(skip)]
+    pub snippet: String,
+    #[serde(skip)]
     unique_outbound: bool,
 }
 
@@ -888,7 +893,15 @@ pub(crate) fn quoted_message(
     // Each multipart receipt points to the same canonical message. Only legacy rows
     // without a durable association may fall back to the message's own external ID.
     conn.query_row(
-        "SELECT m.thread_id, substr(m.body, 1, 240), m.id, m.direction='out' AND count(*) OVER ()=1
+        "SELECT m.thread_id, substr(m.body, 1, 240), m.id, m.direction='out' AND count(*) OVER ()=1,
+           COALESCE(m.turn_id, CASE m.direction WHEN 'in' THEN (
+             SELECT i.turn_id FROM inbound_requests i WHERE i.tenant_id=m.tenant_id AND i.thread_id=m.thread_id
+               AND i.channel_id=?2 AND i.local_message_id=m.id AND i.provider_account=?3 AND i.peer_id=?4)
+           ELSE (
+             SELECT i.turn_id FROM outbox o JOIN inbound_requests i ON i.id=o.result_ref
+             WHERE o.message_id=m.id AND o.tenant_id=m.tenant_id AND i.tenant_id=m.tenant_id AND i.thread_id=m.thread_id
+               AND o.thread_id=m.thread_id AND o.channel_id=?2 AND o.provider_account=?3 AND o.peer_id=?4 LIMIT 1)
+           END)
          FROM messages m
          JOIN threads t ON t.id=m.thread_id AND t.tenant_id=m.tenant_id
          WHERE m.tenant_id=?1 AND m.channel_id=?2 AND (
@@ -906,12 +919,14 @@ pub(crate) fn quoted_message(
         params![tenant, channel, account, peer, external],
         |r| Ok(QuotedMessage {
             thread_id: r.get(0)?, snippet: r.get(1)?, message_id: r.get(2)?, unique_outbound: r.get(3)?,
+            turn_id: r.get::<_, Option<String>>(4)?.filter(|id| !id.trim().is_empty()),
         }),
     ).optional()
 }
 
 pub(crate) fn quoted_approval(
     conn: &Connection, tenant: &str, msg: &crate::channels::InboundMessage, external: &str, link: Option<&str>,
+    outbox_id: Option<&str>,
 ) -> rusqlite::Result<Option<PendingDecisionRow>> {
     let quote = quoted_message(conn, tenant, &msg.channel_id, &msg.provider_account, &msg.peer_id, external)?;
     let Some(m) = quote.filter(|m| m.unique_outbound) else { return Ok(None) };
@@ -926,17 +941,20 @@ pub(crate) fn quoted_approval(
          WHERE (SELECT count(*) FROM receipt)=1 AND o.message_id=?6 AND o.thread_id=?7
            AND o.category='approval' AND o.delivery_state IN ('accepted','delivered')
            AND (o.destination_link_id IS NULL OR o.destination_link_id=?8)
+           AND (?9 IS NULL OR (o.id=?9 AND o.destination_link_id=?8
+                AND (pd.turn_id IS NULL OR ?10 IS NULL OR pd.turn_id=?10)))
            AND pd.kind='approval' AND pd.status='pending' AND trim(pd.decision_id) NOT IN ('','pending')
            AND (o.result_ref IS NULL OR EXISTS (
              SELECT 1 FROM inbound_requests i WHERE i.id=o.result_ref AND i.tenant_id=o.tenant_id
                AND i.thread_id=o.thread_id AND i.kageha_session_id=pd.kageha_session_id
                AND i.admission_state='waiting' AND i.waiting_id=pd.decision_id AND i.waiting_for='approval:' || pd.decision_id))
          HAVING count(*)=1"),
-        params![tenant, msg.channel_id, msg.provider_account, msg.peer_id, external, m.message_id, m.thread_id, link],
+        params![tenant, msg.channel_id, msg.provider_account, msg.peer_id, external, m.message_id, m.thread_id, link, outbox_id, m.turn_id],
         map_pending_decision,
     ).optional()
 }
 
+#[cfg(test)]
 pub fn find_thread_by_external_msg(
     conn: &Connection, tenant: &str, channel: &str, account: &str, peer: &str, external: &str,
 ) -> rusqlite::Result<Option<ThreadRow>> {
@@ -946,6 +964,7 @@ pub fn find_thread_by_external_msg(
     }
 }
 
+#[cfg(test)]
 pub fn find_quoted_message_snippet(
     conn: &Connection, tenant: &str, thread: &str, channel: &str, account: &str, peer: &str, external: &str,
 ) -> Option<String> {

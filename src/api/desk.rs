@@ -973,7 +973,9 @@ fn has_unsafe_path_chars(clean: &str) -> bool {
 pub fn allowed_kageha_proxy_path(subpath: &str) -> bool {
     let clean = subpath.trim_start_matches('/');
     if has_unsafe_path_chars(clean) { return false; }
-    const EXACT: &[&str] = &["meta", "email-commands", "permissions", "extensions/skills"];
+    const EXACT: &[&str] = &["meta", "email-commands", "permissions", "extensions/skills",
+        "work-inbox", "eval/summary", "eval/insights"];
+    // Existing continuity routes include memory and the consolidate action.
     const PREFIXES: &[&str] = &["mcp", "models", "provider-setup", "integrations", "grants", "responsibilities", "monitoring", "continuity", "allowance", "voice", "media-providers"];
     EXACT.contains(&clean) || PREFIXES.iter().any(|p| clean == *p || clean.strip_prefix(p).is_some_and(|r| r.starts_with('/')))
 }
@@ -1051,7 +1053,7 @@ pub async fn test_channel(State(st): State<AppState>, headers: HeaderMap, Json(b
         "telegram" => {
             let tg_cfg = db_read_or(&st, st.cfg.telegram.clone(), |c| db::resolve_telegram_config(c, &tenant.id, &st.cfg.telegram).0);
             let chat = if !target.is_empty() { target.to_string() } else { tg_cfg.allowed_chat_ids.first().cloned().unwrap_or_default() };
-            if chat.is_empty() { Err("Specify a Telegram chat ID or configure Allowed Chat IDs".into()) } else { telegram::send(&st.http, &tg_cfg, &chat, ping, &[]).await.map_err(|e| e.into_message()) }
+            if chat.is_empty() { Err("Specify a Telegram chat ID or configure Allowed Chat IDs".into()) } else { telegram::send(&st.http, &tg_cfg, &chat, ping, &[], None).await.map_err(|e| e.into_message()) }
         }
         "linq" if target.is_empty() => Err("Specify a phone number or Linq chat_id in `to`".into()),
         "linq" => {

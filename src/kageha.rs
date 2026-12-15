@@ -400,12 +400,14 @@ impl KagehaClient {
         turn_id: Option<&str>,
         message: &str,
         message_id: &str,
+        quoted_ref: Option<&Value>,
     ) -> Result<Option<String>, String> {
         let mut payload = json!({
             "session_id": session_id,
             "message": message,
             "message_id": message_id.chars().take(128).collect::<String>(),
         });
+        if let Some(q) = quoted_ref { payload["quoted_ref"] = q.clone(); }
         if let Some(tid) = turn_id.filter(|s| !s.is_empty()) {
             payload["turn_id"] = json!(tid);
         }
@@ -1229,9 +1231,7 @@ mod tests {
                 )
             }),
         );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let addr = crate::integration_tests::spawn_router(app).await;
 
         let client = KagehaClient::new(format!("http://{addr}"), "tok");
         let outcome = client.send_chat_payload(&json!({"session_id": "s1"})).await;

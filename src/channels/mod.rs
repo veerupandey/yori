@@ -317,7 +317,8 @@ async fn dispatch_one(http: &reqwest::Client, db: &Db, cfg: &Config, row: &Outbo
     match row.channel_id.as_str() {
         "telegram" => {
             let c = db_or(db, |c| crate::db::resolve_telegram_config(c, &row.tenant_id, &cfg.telegram).0, || cfg.telegram.clone());
-            telegram::send(http, &c, &row.peer_id, &row.body, &media).await.into()
+            let markup = telegram::approval_markup(&cfg.auth_secret, row);
+            telegram::send(http, &c, &row.peer_id, &row.body, &media, markup).await.into()
         }
         "linq" => {
             let c = db_or(db, |c| crate::db::resolve_linq_config(c, &row.tenant_id, &cfg.linq).0, || cfg.linq.clone());
