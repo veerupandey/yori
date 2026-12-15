@@ -32,15 +32,6 @@ impl futures_core::Stream for SseStream {
     }
 }
 
-macro_rules! try_res {
-    ($e:expr) => {
-        match $e {
-            Ok(v) => v,
-            Err(r) => return r,
-        }
-    };
-}
-
 macro_rules! require_tenant {
     ($st:expr, $headers:expr) => {
         try_res!(authed_tenant(&$st, &$headers))
@@ -243,7 +234,7 @@ where
     }
 }
 
-async fn kageha_proxy_json(kageha: &KagehaClient, method: reqwest::Method, path: &str, body: &Value) -> Result<(u16, Option<String>, Vec<u8>), String> {
+pub(super) async fn kageha_proxy_json(kageha: &KagehaClient, method: reqwest::Method, path: &str, body: &Value) -> Result<(u16, Option<String>, Vec<u8>), String> {
     kageha
         .proxy_raw(method, path, None, serde_json::to_vec(body).unwrap_or_default(), Some("application/json"))
         .await
@@ -340,10 +331,18 @@ pub async fn overview(State(st): State<AppState>, headers: HeaderMap) -> Respons
         );
         let pending_decisions: Vec<Value> = db::list_pending_decisions(conn, &tenant.id, None).unwrap_or_default().into_iter().map(|d| {
             let mut v = json!(d);
-            if v["kind"] == "browser_handoff" {
-                if let Some(sid) = trimmed_str(&v, "kageha_session_id") {
-                    v["handoff_url"] = json!(auth::handoff_url(&public_url, &st.cfg.auth_secret, &tenant.id, sid, v["thread_id"].as_str().unwrap_or("")));
+            let sid = d.kageha_session_id.trim();
+            if !sid.is_empty() {
+                let url = match d.kind.as_str() {
+                    "browser_handoff" => auth::handoff_url(&public_url, &st.cfg.auth_secret, &tenant.id, sid, &d.thread_id),
+                    "secret_handoff" => auth::secret_handoff_url(&public_url, &st.cfg.auth_secret, &tenant.id, sid, &d.thread_id, &d.decision_id),
+                    _ => return v,
+                };
+                // The current Desk renders detail for every decision, and a button only for browser handoffs.
+                if d.kind == "secret_handoff" {
+                    v["detail"] = format!("{} Open this address in your browser within 15 minutes. {url}", d.detail).into();
                 }
+                v["handoff_url"] = url.into();
             }
             v
         }).collect();
@@ -998,10 +997,6 @@ pub fn allowed_public_integration_path(method: &Method, subpath: &str) -> bool {
     )
 }
 
-fn reqwest_method(m: &Method) -> Result<reqwest::Method, Response> {
-    reqwest::Method::from_bytes(m.as_str().as_bytes()).map_err(|_| StatusCode::METHOD_NOT_ALLOWED.into_response())
-}
-
 pub async fn public_integration_proxy(State(st): State<AppState>, headers: HeaderMap, method: Method, uri: Uri, Path(subpath): Path<String>, body: Bytes) -> Response {
     let tenant_id = uri.query().and_then(|q| q.split('&').filter_map(|p| p.split_once('=')).find(|(k, _)| *k == "tenant").map(|(_, v)| v.to_string())).filter(|s| !s.is_empty()).unwrap_or_else(|| db::DEFAULT_TENANT.to_string());
     forward_public_integration(st, headers, method, uri, tenant_id, subpath, body).await
@@ -1017,11 +1012,10 @@ async fn forward_public_integration(st: AppState, headers: HeaderMap, method: Me
         let conn = lock_db!(st);
         match db::get_tenant(&conn, &tenant_id) { Ok(Some(t)) => t, _ => return StatusCode::NOT_FOUND.into_response() }
     };
-    let req_method = try_res!(reqwest_method(&method));
     let ct = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok());
     let forwarded_headers: Vec<(String, String)> = ["x-hub-signature-256", "x-shopify-hmac-sha256", "x-shopify-topic", "x-shopify-shop-domain", "x-shopify-api-version", "x-shopify-webhook-id"]
         .into_iter().filter_map(|name| headers.get(name).and_then(|v| v.to_str().ok()).map(|v| (name.into(), v.into()))).collect();
-    let res = kageha_for(&tenant).proxy_raw_with_headers(req_method, &format!("integrations/{}", subpath.trim_start_matches('/')), uri.query(), body.to_vec(), ct, &forwarded_headers).await;
+    let res = kageha_for(&tenant).proxy_raw_with_headers(method, &format!("integrations/{}", subpath.trim_start_matches('/')), uri.query(), body.to_vec(), ct, &forwarded_headers).await;
     forward_kageha_res(&st, Some(&tenant.id), 400, res)
 }
 
@@ -1037,9 +1031,8 @@ pub async fn proxy_kageha(State(st): State<AppState>, headers: HeaderMap, method
     if (clean_sub == "voice" || clean_sub.starts_with("voice/")) && method != Method::GET {
         return err_json(StatusCode::FORBIDDEN, "Voice call mutations must go through Yori's gated /api/desk/voice/* endpoints");
     }
-    let req_method = try_res!(reqwest_method(&method));
     let ct = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok());
-    let res = kageha_for(&tenant).proxy_raw(req_method, &subpath, uri.query(), body.to_vec(), ct).await;
+    let res = kageha_for(&tenant).proxy_raw(method, &subpath, uri.query(), body.to_vec(), ct).await;
     forward_kageha_res(&st, None, 0, res)
 }
 
@@ -1161,9 +1154,9 @@ pub async fn test_verified_link(State(st): State<AppState>, headers: HeaderMap, 
                 source_due_at: None, proactive_cap_per_hour: st.cfg.proactive_cap_per_hour,
             },
             &outbound_gate::DeliveryMeta {
-                hold_reason: None, message_id: None,
-                result_ref: Some(&dedupe), part_index: 0, notification_created_at: None,
+                result_ref: Some(&dedupe),
                 destination_link_id: Some(&link.id), provider_account: &link.provider_account,
+                ..Default::default()
             },
             now,
         ) {

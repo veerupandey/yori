@@ -24,34 +24,13 @@ async fn main() {
     let args: Vec<String> = std::env::args().collect();
     let cmd = args.get(1).map(String::as_str).unwrap_or("serve");
 
-    match cmd {
-        "serve" => {
-            let open_browser = args.iter().any(|a| a == "--open" || a == "-o");
-            if let Err(e) = run_serve(open_browser).await {
-                eprintln!("yori serve error: {e}");
-                std::process::exit(1);
-            }
-        }
-        "init" => {
-            let advanced = args.iter().any(|a| a == "--advanced" || a == "-a");
-            if let Err(e) = cli::run_init(advanced) {
-                eprintln!("yori init error: {e}");
-                std::process::exit(1);
-            }
-        }
-        "service" => {
-            let sub = args.get(2).map(String::as_str).unwrap_or("status");
-            if let Err(e) = cli::run_service(sub) {
-                eprintln!("yori service error: {e}");
-                std::process::exit(1);
-            }
-        }
-        "upgrade" => {
-            if let Err(e) = cli::run_upgrade() {
-                eprintln!("yori upgrade error: {e}");
-                std::process::exit(1);
-            }
-        }
+    let rest = args.get(2..).unwrap_or_default();
+    let flag = |long: &str, short: &str| args.iter().any(|a| a == long || a == short);
+    let result = match cmd {
+        "serve" => run_serve(flag("--open", "-o")).await,
+        "init" => cli::run_init(flag("--advanced", "-a")),
+        "service" => cli::run_service(args.get(2).map(String::as_str).unwrap_or("status")),
+        "upgrade" => cli::run_upgrade(),
         "mac-bridge" => {
             config::load_dotenv_defaults();
             let hub_url =
@@ -65,45 +44,19 @@ async fn main() {
                     std::process::exit(1);
                 }
             };
-            let allowed = std::env::var("YORI_MAC_ALLOWED_HANDLE")
-                .ok()
-                .filter(|s| !s.trim().is_empty());
-            if let Err(e) = channels::mac_messages::run_mac_bridge(hub_url, token, allowed).await {
-                eprintln!("yori mac-bridge error: {e}");
-                std::process::exit(1);
-            }
+            let allowed = std::env::var("YORI_MAC_ALLOWED_HANDLE").ok().filter(|s| !s.trim().is_empty());
+            channels::mac_messages::run_mac_bridge(hub_url, token, allowed).await
         }
-        "models" | "llm" => {
-            let rest = if args.len() > 2 { &args[2..] } else { &[] };
-            if let Err(e) = cli::run_models(rest).await {
-                eprintln!("yori models error: {e}");
-                std::process::exit(1);
-            }
-        }
-        "usage" | "cost" => {
-            if let Err(e) = cli::run_usage(args.get(2..).unwrap_or(&[])).await {
-                eprintln!("yori usage error: {e}");
-                std::process::exit(1);
-            }
-        }
-        "doctor" => run_doctor().await,
+        "models" | "llm" => cli::run_models(rest).await,
+        "usage" | "cost" => cli::run_usage(rest).await,
+        "doctor" => return run_doctor().await,
         "backup" => {
             let cfg = Config::from_env();
-            let dest = args
-                .get(2)
-                .map(std::path::PathBuf::from)
-                .unwrap_or_else(|| {
-                    cfg.data_dir
-                        .join("backups")
-                        .join(format!("yori-backup-{}.sqlite", db::now_ms()))
-                });
-            match db::backup_database(&cfg.db_path(), &dest) {
-                Ok(()) => println!("Backed up Yori state to {}", dest.display()),
-                Err(e) => {
-                    eprintln!("yori backup error: {e}");
-                    std::process::exit(1);
-                }
-            }
+            let dest = args.get(2).map(std::path::PathBuf::from).unwrap_or_else(|| {
+                cfg.data_dir.join("backups").join(format!("yori-backup-{}.sqlite", db::now_ms()))
+            });
+            db::backup_database(&cfg.db_path(), &dest)
+                .map(|()| println!("Backed up Yori state to {}", dest.display()))
         }
         "restore" => {
             let cfg = Config::from_env();
@@ -111,25 +64,14 @@ async fn main() {
                 eprintln!("Usage: yori restore <backup.sqlite>");
                 std::process::exit(2);
             };
-            match db::restore_and_reconcile(&src, &cfg.db_path()) {
-                Ok(summary) => println!(
-                    "Restored {} and reconciled {} in-flight outbox row(s), {} active lease(s).",
-                    src.display(),
-                    summary.reconciled_outbox,
-                    summary.released_leases
-                ),
-                Err(e) => {
-                    eprintln!("yori restore error: {e}");
-                    std::process::exit(1);
-                }
-            }
+            db::restore_and_reconcile(&src, &cfg.db_path()).map(|summary| println!(
+                "Restored {} and reconciled {} in-flight outbox row(s), {} active lease(s).",
+                src.display(), summary.reconciled_outbox, summary.released_leases
+            ))
         }
         "version" | "--version" | "-V" => {
-            println!(
-                "yori {} ({})",
-                env!("CARGO_PKG_VERSION"),
-                env!("YORI_GIT_SHA")
-            );
+            println!("yori {} ({})", env!("CARGO_PKG_VERSION"), env!("YORI_GIT_SHA"));
+            return;
         }
         "help" | "--help" | "-h" => {
             println!(
@@ -149,6 +91,7 @@ async fn main() {
             );
             println!("  yori doctor                      Check configuration, Kageha health, and channels");
             println!("  yori version                     Show version and build SHA");
+            return;
         }
         other => {
             eprintln!(
@@ -156,6 +99,15 @@ async fn main() {
             );
             std::process::exit(2);
         }
+    };
+    if let Err(e) = result {
+        let name = match cmd {
+            "llm" => "models",
+            "cost" => "usage",
+            _ => cmd,
+        };
+        eprintln!("yori {name} error: {e}");
+        std::process::exit(1);
     }
 }
 
@@ -172,68 +124,39 @@ async fn run_serve(open_browser: bool) -> Result<(), String> {
     let mut supervisor: Option<KagehaSupervisor> = None;
     let mut kageha_missing_hint = false;
     let mut kageha_spawn_failed = false;
-    let saved_local_kageha: Option<(String, String)> = if cfg.kageha_url.is_none() && cfg.mode == Mode::Local {
-        db.lock()
-            .ok()
-            .and_then(|conn| db::get_tenant(&conn, db::DEFAULT_TENANT).ok().flatten())
-            .filter(|t| {
-                !t.kageha_token.trim().is_empty()
-                    && (t.kageha_url.starts_with("http://127.0.0.1:")
-                        || t.kageha_url.starts_with("http://localhost:"))
-            })
-            .map(|t| (t.kageha_url, t.kageha_token))
-    } else {
-        None
-    };
-    let reattached_kageha = match saved_local_kageha {
-        Some((url, tok)) if KagehaClient::new(&url, &tok).health_check().await.is_ok() => {
-            eprintln!("Reattached to surviving local kageha-loop at {url}");
-            Some((url, tok))
-        }
-        _ => None,
-    };
-    let (kageha_url, kageha_token) = if let Some(url) = cfg.kageha_url.clone() {
-        (url, cfg.kageha_token.clone().unwrap_or_default())
-    } else if let Some(pair) = reattached_kageha {
-        pair
-    } else if cfg.mode == Mode::Local {
-        if let Some(bin) = cfg.kageha_bin.clone() {
-            eprintln!("Spawning local kageha-loop from {}...", bin.display());
-            match KagehaSupervisor::spawn(
-                bin,
-                cfg.kageha_workspace.clone(),
-                cfg.data_dir.clone(),
-                cfg.kageha_resource_dir.clone(),
-            )
-            .await
-            {
-                Ok(sup) => {
-                    let pair = (sup.url.clone(), sup.token.clone());
-                    supervisor = Some(sup);
-                    pair
-                }
-                Err(e) => {
-                    eprintln!("Warning: could not auto-spawn kageha-loop ({e}). Continuing in setup mode.");
-                    kageha_spawn_failed = true;
-                    (
-                        "http://127.0.0.1:8787".to_string(),
-                        cfg.kageha_token.clone().unwrap_or_default(),
-                    )
-                }
+    let mut connection = cfg.kageha_url.clone().map(|url| (url, cfg.kageha_token.clone().unwrap_or_default()));
+    if connection.is_none() && cfg.mode == Mode::Local {
+        let saved = db.lock().ok().and_then(|c| db::get_tenant(&c, db::DEFAULT_TENANT).ok().flatten());
+        if let Some(t) = saved.filter(|t| !t.kageha_token.trim().is_empty()
+            && (t.kageha_url.starts_with("http://127.0.0.1:") || t.kageha_url.starts_with("http://localhost:")))
+        {
+            if KagehaClient::new(&t.kageha_url, &t.kageha_token).health_check().await.is_ok() {
+                eprintln!("Reattached to surviving local kageha-loop at {}", t.kageha_url);
+                connection = Some((t.kageha_url, t.kageha_token));
             }
-        } else {
-            kageha_missing_hint = true;
-            (
-                "http://127.0.0.1:8787".to_string(),
-                cfg.kageha_token.clone().unwrap_or_default(),
-            )
         }
-    } else {
-        (
-            "http://127.0.0.1:8787".to_string(),
-            cfg.kageha_token.clone().unwrap_or_default(),
-        )
-    };
+        if connection.is_none() {
+            if let Some(bin) = cfg.kageha_bin.clone() {
+                eprintln!("Spawning local kageha-loop from {}...", bin.display());
+                match KagehaSupervisor::spawn(
+                    bin, cfg.kageha_workspace.clone(), cfg.data_dir.clone(), cfg.kageha_resource_dir.clone(),
+                ).await {
+                    Ok(sup) => {
+                        connection = Some((sup.url.clone(), sup.token.clone()));
+                        supervisor = Some(sup);
+                    }
+                    Err(e) => {
+                        eprintln!("Warning: could not auto-spawn kageha-loop ({e}). Continuing in setup mode.");
+                        kageha_spawn_failed = true;
+                    }
+                }
+            } else {
+                kageha_missing_hint = true;
+            }
+        }
+    }
+    let (kageha_url, kageha_token) = connection
+        .unwrap_or_else(|| ("http://127.0.0.1:8787".into(), cfg.kageha_token.clone().unwrap_or_default()));
 
     {
         let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
@@ -267,19 +190,9 @@ async fn run_serve(open_browser: bool) -> Result<(), String> {
 
     // Best-effort: if GEMINI_API_KEY/GOOGLE_API_KEY is in the environment, ensure Kageha's
     // `media:gemini` credential is also registered so image & video generation work out of the box.
-    if let Some(gemini_key) = std::env::var("GEMINI_API_KEY")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            std::env::var("GOOGLE_API_KEY")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-        })
-    {
-        let k_url = kageha_url.clone();
-        let k_tok = kageha_token.clone();
+    if let Some(gemini_key) = config::non_empty_env("GEMINI_API_KEY").or_else(|| config::non_empty_env("GOOGLE_API_KEY")) {
+        let client = KagehaClient::new(&kageha_url, &kageha_token);
         tokio::spawn(async move {
-            let client = KagehaClient::new(&k_url, &k_tok);
             let already_ready = client.media_providers().await.ok().is_some_and(|v| {
                 media_provider_kind_ready(&v, "image") && media_provider_kind_ready(&v, "video")
             });
@@ -439,37 +352,18 @@ async fn run_doctor() {
         env!("CARGO_PKG_VERSION"),
         env!("YORI_GIT_SHA")
     );
-    let (effective_public_url, live_linq_configured, live_autonomy) = if cfg.db_path().exists() {
-        db::open(&cfg.db_path())
-            .ok()
-            .and_then(|conn| {
-                let g = conn.lock().ok()?;
-                let tenant = db::get_tenant(&g, db::DEFAULT_TENANT).ok().flatten();
-                let pub_url = tenant
-                    .as_ref()
-                    .map(|t| db::effective_public_url(t, &cfg.public_url))
-                    .unwrap_or_else(|| cfg.public_url.clone());
-                let auto = tenant
-                    .as_ref()
-                    .map(|t| t.autonomy.clone())
-                    .unwrap_or_else(|| cfg.autonomy.clone());
-                let (linq_cfg, _) = db::resolve_linq_config(&g, db::DEFAULT_TENANT, &cfg.linq);
-                Some((pub_url, linq_cfg.api_token.is_some(), auto))
-            })
-            .unwrap_or_else(|| {
-                (
-                    cfg.public_url.clone(),
-                    cfg.linq.api_token.is_some(),
-                    cfg.autonomy.clone(),
-                )
-            })
-    } else {
-        (
-            cfg.public_url.clone(),
-            cfg.linq.api_token.is_some(),
-            cfg.autonomy.clone(),
-        )
-    };
+    let mut effective_public_url = cfg.public_url.clone();
+    let mut live_autonomy = cfg.autonomy.clone();
+    let mut live_linq_configured = cfg.linq.api_token.is_some();
+    if let Some(db) = cfg.db_path().exists().then(|| db::open(&cfg.db_path()).ok()).flatten() {
+        if let Ok(conn) = db.lock() {
+            if let Ok(Some(t)) = db::get_tenant(&conn, db::DEFAULT_TENANT) {
+                effective_public_url = db::effective_public_url(&t, &cfg.public_url);
+                live_autonomy = t.autonomy;
+            }
+            live_linq_configured = db::resolve_linq_config(&conn, db::DEFAULT_TENANT, &cfg.linq).0.api_token.is_some();
+        }
+    }
     println!("  Mode:          {:?}", cfg.mode);
     println!("  Bind:          {}", cfg.bind);
     println!("  Public URL:    {effective_public_url}");
@@ -600,7 +494,12 @@ mod integration_tests {
         addr
     }
 
-    async fn spawn_yori(db: db::Db, cfg: Arc<Config>, queues: Arc<ChannelQueues>, boot: &str) -> std::net::SocketAddr {
+    fn session_cookie(response: &reqwest::Response) -> String {
+        response.headers()[reqwest::header::SET_COOKIE].to_str().unwrap()
+            .split(';').next().unwrap().to_owned()
+    }
+
+    pub(crate) async fn spawn_yori(db: db::Db, cfg: Arc<Config>, queues: Arc<ChannelQueues>, boot: &str) -> std::net::SocketAddr {
         spawn_router(api::build_router(test_state(db, cfg, queues, boot, 32))).await
     }
 
@@ -943,16 +842,7 @@ mod integration_tests {
             .json(&json!({ "code": invite_code }))
             .response().await;
         assert_eq!(redeem.status(), StatusCode::OK);
-        let cookie = redeem
-            .headers()
-            .get(axum::http::header::SET_COOKIE)
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .split(';')
-            .next()
-            .unwrap()
-            .to_string();
+        let cookie = session_cookie(&redeem);
 
         // 3. Issue Mac bridge token for Alice's tenant
         let br: Value = client
@@ -1101,57 +991,18 @@ mod integration_tests {
         let addr = spawn_yori(db, cfg, Arc::new(ChannelQueues::default()), "tok").await;
 
         let client = reqwest::Client::new();
-        // Missing/bad secrets -> 401
-        assert_eq!(
-            client
-                .post(format!("http://{addr}/hooks/telegram"))
-                .json(&json!({}))
-                .response().await
-                .status(),
-            StatusCode::UNAUTHORIZED
-        );
-        assert_eq!(
-            client
-                .post(format!("http://{addr}/hooks/telegram"))
-                .header("x-telegram-bot-api-secret-token", "tg-top-secret")
-                .json(&json!({}))
-                .response().await
-                .status(),
-            StatusCode::OK
-        );
-        assert_eq!(
-            client
-                .post(format!("http://{addr}/hooks/linq"))
-                .body("{}")
-                .response().await
-                .status(),
-            StatusCode::UNAUTHORIZED
-        );
-        assert_eq!(
-            client
-                .post(format!("http://{addr}/hooks/twilio/sms"))
-                .body("From=%2B1555&Body=hi")
-                .response().await
-                .status(),
-            StatusCode::UNAUTHORIZED
-        );
-        assert_eq!(
-            client
-                .post(format!("http://{addr}/hooks/whatsapp-qr"))
-                .json(&json!({}))
-                .response().await
-                .status(),
-            StatusCode::UNAUTHORIZED
-        );
-        assert_eq!(
-            client
-                .post(format!("http://{addr}/hooks/whatsapp-qr"))
-                .header("x-yori-sidecar-secret", "wa-sidecar-secret")
-                .json(&json!({}))
-                .response().await
-                .status(),
-            StatusCode::OK
-        );
+        let hook = |path: &str| client.post(format!("http://{addr}/hooks/{path}"));
+        let telegram = || hook("telegram").json(&json!({}));
+        let whatsapp = || hook("whatsapp-qr").json(&json!({}));
+        assert_eq!(telegram().response().await.status(), StatusCode::UNAUTHORIZED);
+        let valid = telegram().header("x-telegram-bot-api-secret-token", "tg-top-secret");
+        assert_eq!(valid.response().await.status(), StatusCode::OK);
+        assert_eq!(hook("linq").body("{}").response().await.status(), StatusCode::UNAUTHORIZED);
+        let sms = hook("twilio/sms").body("From=%2B1555&Body=hi");
+        assert_eq!(sms.response().await.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(whatsapp().response().await.status(), StatusCode::UNAUTHORIZED);
+        let valid = whatsapp().header("x-yori-sidecar-secret", "wa-sidecar-secret");
+        assert_eq!(valid.response().await.status(), StatusCode::OK);
     }
 
     #[tokio::test]
@@ -1177,23 +1028,18 @@ mod integration_tests {
         let addr = spawn_yori(db, cfg, Arc::new(ChannelQueues::default()), "owner-local-tok").await;
 
         let client = reqwest::Client::new();
-        let part = reqwest::multipart::Part::bytes(b"invoice total: $42.00".to_vec())
-            .file_name("receipt.txt")
-            .mime_str("text/plain")
-            .unwrap();
-        let form = reqwest::multipart::Form::new().part("file", part);
-        let up: Value = client
-            .post(format!("http://{addr}/api/desk/files"))
-            .bearer_auth("owner-local-tok")
-            .multipart(form)
-            .json_response().await;
+        let files = format!("http://{addr}/api/desk/files");
+        let owner = |method, url: &str| client.request(method, url).bearer_auth("owner-local-tok");
+        let upload = |bytes: Vec<u8>, name: &str, mime: &str| {
+            let part = reqwest::multipart::Part::bytes(bytes).file_name(name.to_owned()).mime_str(mime).unwrap();
+            owner(reqwest::Method::POST, &files).multipart(reqwest::multipart::Form::new().part("file", part))
+        };
+        let up = upload(b"invoice total: $42.00".to_vec(), "receipt.txt", "text/plain").json_response().await;
         let token = up["files"][0]["token"].as_str().unwrap();
 
         // Owner downloads exact bytes
-        let dl = client
-            .get(format!("http://{addr}/api/desk/files/{token}"))
-            .bearer_auth("owner-local-tok")
-            .response().await;
+        let url = format!("{files}/{token}");
+        let dl = owner(reqwest::Method::GET, &url).response().await;
         assert_eq!(dl.status(), StatusCode::OK);
         assert_eq!(
             dl.headers().get("x-content-type-options").unwrap(),
@@ -1202,37 +1048,19 @@ mod integration_tests {
         assert_eq!(dl.text().await.unwrap(), "invoice total: $42.00");
 
         // Second tenant MUST get 404
-        let cross = client
-            .get(format!("http://{addr}/api/desk/files/{token}"))
-            .bearer_auth(&other_cookie)
-            .response().await;
+        let cross = client.get(&url).bearer_auth(&other_cookie).response().await;
         assert_eq!(cross.status(), StatusCode::NOT_FOUND);
 
         // Owner deletes file cleanly
-        let del = client
-            .delete(format!("http://{addr}/api/desk/files/{token}"))
-            .bearer_auth("owner-local-tok")
-            .response().await;
+        let del = owner(reqwest::Method::DELETE, &url).response().await;
         assert_eq!(del.status(), StatusCode::OK);
-        let after = client
-            .get(format!("http://{addr}/api/desk/files/{token}"))
-            .bearer_auth("owner-local-tok")
-            .response().await;
+        let after = owner(reqwest::Method::GET, &url).response().await;
         assert_eq!(after.status(), StatusCode::NOT_FOUND);
 
         // Upload >2 MiB .tar.gz archive (proves Axum DefaultBodyLimit was raised above 2 MiB
         // and archive MIME type is normalized from application/octet-stream -> application/gzip).
         let big_payload = vec![0x1fu8; 3 * 1024 * 1024];
-        let big_part = reqwest::multipart::Part::bytes(big_payload)
-            .file_name("bundle.tar.gz")
-            .mime_str("application/octet-stream")
-            .unwrap();
-        let big_form = reqwest::multipart::Form::new().part("file", big_part);
-        let big_res = client
-            .post(format!("http://{addr}/api/desk/files"))
-            .bearer_auth("owner-local-tok")
-            .multipart(big_form)
-            .response().await;
+        let big_res = upload(big_payload, "bundle.tar.gz", "application/octet-stream").response().await;
         assert_eq!(big_res.status(), StatusCode::OK);
         let big_json: Value = big_res.json().await.unwrap();
         assert_eq!(big_json["files"][0]["mime_type"], "application/gzip");
@@ -1412,22 +1240,12 @@ mod integration_tests {
 
         // 1. Proxy allowlist checks
         assert!(api::desk::allowed_kageha_proxy_path("email-commands"));
-        assert!(api::desk::allowed_public_integration_path(
-            &axum::http::Method::GET,
-            "gmail/callback"
-        ));
-        assert!(api::desk::allowed_public_integration_path(
-            &axum::http::Method::POST,
-            "shopify/webhook"
-        ));
-        assert!(!api::desk::allowed_public_integration_path(
-            &axum::http::Method::PUT,
-            "gmail/setup"
-        ));
-        assert!(!api::desk::allowed_public_integration_path(
-            &axum::http::Method::POST,
-            "gmail/connect"
-        ));
+        use api::desk::allowed_public_integration_path as allowed;
+        use axum::http::Method;
+        assert!(allowed(&Method::GET, "gmail/callback"));
+        assert!(allowed(&Method::POST, "shopify/webhook"));
+        assert!(!allowed(&Method::PUT, "gmail/setup"));
+        assert!(!allowed(&Method::POST, "gmail/connect"));
 
         // 2. Public OAuth callback & signed webhook passthrough (no Desk auth needed)
         let cb: Value = client
@@ -1548,37 +1366,14 @@ mod integration_tests {
         assert_eq!(approved["allowed_senders"], json!(["+15559998888"]));
 
         // 5. Security & Hub routing regressions:
-        // - Forged Host: localhost behind a tunnel/proxy header MUST NOT allow tokenless local login
-        assert_eq!(
-            client
-                .post(format!("http://{addr}/api/auth/local"))
-                .header("x-forwarded-for", "203.0.113.10")
-                .json(&json!({}))
-                .response().await
-                .status(),
-            StatusCode::FORBIDDEN
-        );
-        assert_eq!(
-            client
-                .post(format!("http://{addr}/api/auth/local"))
-                .header("cf-connecting-ip", "203.0.113.10")
-                .json(&json!({}))
-                .response().await
-                .status(),
-            StatusCode::FORBIDDEN
-        );
-        // - HEAD callback probe passes cleanly
-        assert!(api::desk::allowed_public_integration_path(
-            &axum::http::Method::HEAD,
-            "gmail/callback"
-        ));
-        assert_eq!(
-            client
-                .head(format!("http://{addr}/api/integrations/gmail/callback"))
-                .response().await
-                .status(),
-            StatusCode::OK
-        );
+        // Proxy headers prevent tokenless login even with a localhost Host.
+        let login = |header: &'static str| client.post(format!("http://{addr}/api/auth/local"))
+            .header(header, "203.0.113.10").json(&json!({}));
+        assert_eq!(login("x-forwarded-for").response().await.status(), StatusCode::FORBIDDEN);
+        assert_eq!(login("cf-connecting-ip").response().await.status(), StatusCode::FORBIDDEN);
+        assert!(allowed(&Method::HEAD, "gmail/callback"));
+        let probe = client.head(format!("http://{addr}/api/integrations/gmail/callback"));
+        assert_eq!(probe.response().await.status(), StatusCode::OK);
         // - Multi-tenant /t/{tenant}/api/integrations/{provider}/callback routes to that tenant's Kageha
         assert_eq!(
             api::desk::tenant_integration_base(Mode::Hub, "https://hub.example.com", "tenant_a"),
@@ -2709,56 +2504,35 @@ mod integration_tests {
             .json(&json!({}))
             .response().await;
         assert_eq!(login.status(), StatusCode::OK);
-        let cookie = login
-            .headers()
-            .get(axum::http::header::SET_COOKIE)
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .split(';')
-            .next()
-            .unwrap()
-            .to_string();
+        let cookie = session_cookie(&login);
+
+        let desk = |method, path: &str| client.request(method, format!("http://{addr}/api/desk/{path}"))
+            .header(reqwest::header::COOKIE, &cookie);
+        let profile = |name: &str, revision: i64| desk(reqwest::Method::PUT, "profile")
+            .json(&json!({"name": name, "expected_revision": revision}));
 
         // 1. Overview exposes pending_decisions, deliveries, links, and preferred_link_id cleanly.
-        let ov: Value = client
-            .get(format!("http://{addr}/api/desk/overview"))
-            .header(axum::http::header::COOKIE, &cookie)
-            .json_response().await;
+        let ov: Value = desk(reqwest::Method::GET, "overview").json_response().await;
         assert_eq!(ov["pending_decisions"].as_array().unwrap().len(), 1);
         assert_eq!(ov["pending_decisions"][0]["decision_id"], "apr_m3_1");
         assert_eq!(ov["links"].as_array().unwrap().len(), 1);
         assert_eq!(ov["preferred_link_id"], link_id);
 
         // 2. Optimistic revision check on Owner Profile prevents stale screens from overwriting edits!
-        let save1: Value = client
-            .put(format!("http://{addr}/api/desk/profile"))
-            .header(axum::http::header::COOKIE, &cookie)
-            .json(&json!({"name": "Rakesh", "expected_revision": 0}))
-            .json_response().await;
+        let save1: Value = profile("Rakesh", 0).json_response().await;
         assert_eq!(save1["profile"]["revision"], 1);
 
-        let stale = client
-            .put(format!("http://{addr}/api/desk/profile"))
-            .header(axum::http::header::COOKIE, &cookie)
-            .json(&json!({"name": "Stale Edit", "expected_revision": 0}))
-            .response().await;
+        let stale = profile("Stale Edit", 0).response().await;
         assert_eq!(stale.status(), StatusCode::CONFLICT);
         let stale_body: Value = stale.json().await.unwrap();
         assert_eq!(stale_body["conflict"], true);
         assert_eq!(stale_body["current_revision"], 1);
 
-        let save2 = client
-            .put(format!("http://{addr}/api/desk/profile"))
-            .header(axum::http::header::COOKIE, &cookie)
-            .json(&json!({"name": "Rakesh P.", "expected_revision": 1}))
-            .response().await;
+        let save2 = profile("Rakesh P.", 1).response().await;
         assert_eq!(save2.status(), StatusCode::OK);
 
         // 3. Verified link test ping reports HONEST receipt status (without TELEGRAM_BOT_TOKEN -> failed, NOT ok!).
-        let ping: Value = client
-            .post(format!("http://{addr}/api/desk/links/{link_id}/test-ping"))
-            .header(axum::http::header::COOKIE, &cookie)
+        let ping: Value = desk(reqwest::Method::POST, &format!("links/{link_id}/test-ping"))
             .json(&json!({}))
             .json_response().await;
         assert_eq!(ping["ok"], false, "unconfigured Telegram token must NEVER report delivered");
@@ -2779,24 +2553,18 @@ mod integration_tests {
         let client = reqwest::Client::new();
 
         // 1. Create two isolated tenants with single-use invites.
-        let t_a: Value = client
-            .post(format!("http://{addr}/api/hub/tenants"))
-            .bearer_auth("adm-secret-m4")
-            .json(&json!({"slug": "alice", "kageha_url": kageha_url}))
-            .json_response().await;
-        let t_b: Value = client
-            .post(format!("http://{addr}/api/hub/tenants"))
-            .bearer_auth("adm-secret-m4")
-            .json(&json!({"slug": "bob", "kageha_url": kageha_url}))
-            .json_response().await;
+        let hub = |path: &str| client.post(format!("http://{addr}/api/hub/{path}"));
+        let admin = |path: &str| hub(path).bearer_auth("adm-secret-m4");
+        let create = |slug: &str| admin("tenants").json(&json!({"slug": slug, "kageha_url": kageha_url}));
+        let t_a = create("alice").json_response().await;
+        let t_b = create("bob").json_response().await;
         let invite_a = t_a["invite_code"].as_str().unwrap().to_string();
         let invite_b = t_b["invite_code"].as_str().unwrap().to_string();
         let tid_a = t_a["tenant_id"].as_str().unwrap().to_string();
         let tid_b = t_b["tenant_id"].as_str().unwrap().to_string();
 
         // 2. Interrupt Alice midway, reject conflicting redeemer on Alice's invite, and retry Alice cleanly!
-        let inter = client
-            .post(format!("http://{addr}/api/hub/provision/redeem"))
+        let inter = hub("provision/redeem")
             .json(&json!({"code": invite_a, "redeemer_id": "alice-device-1", "simulate_interrupt": true}))
             .response().await;
         assert_eq!(inter.status(), StatusCode::SERVICE_UNAVAILABLE);
@@ -2806,41 +2574,35 @@ mod integration_tests {
         assert!(inter_body["operation"].get("worker_data_dir").is_none(), "worker_data_dir must never leak publicly");
 
         // Competing redeemer on same single-use invite MUST be rejected with 409 Conflict!
-        let conflict = client
-            .post(format!("http://{addr}/api/hub/provision/redeem"))
+        let conflict = hub("provision/redeem")
             .json(&json!({"code": invite_a, "redeemer_id": "attacker-device"}))
             .response().await;
         assert_eq!(conflict.status(), StatusCode::CONFLICT);
 
-        assert_eq!(client.post(format!("http://{addr}/api/hub/provision/{op_a}/retry")).response().await.status(), StatusCode::UNAUTHORIZED);
-        let active_a: Value = client.post(format!("http://{addr}/api/hub/provision/{op_a}/retry")).header("x-yori-retry-token", &retry_tok_a).json_response().await;
+        assert_eq!(hub(&format!("provision/{op_a}/retry")).response().await.status(), StatusCode::UNAUTHORIZED);
+        let active_a: Value = hub(&format!("provision/{op_a}/retry")).header("x-yori-retry-token", &retry_tok_a).json_response().await;
         assert_eq!(active_a["ok"], true);
         assert!(active_a.get("gateway_token").is_none() && active_a.get("kageha_url").is_none() && active_a["operation"].get("worker_data_dir").is_none());
         let email_a = active_a["assigned_email"].as_str().unwrap().to_string();
-        let gw_a = client.post(format!("http://{addr}/api/hub/tenants/{tid_a}/gateway-token"))
-            .bearer_auth("adm-secret-m4").json_response().await["gateway_token"]
+        let gw_a = admin(&format!("tenants/{tid_a}/gateway-token")).json_response().await["gateway_token"]
             .as_str().unwrap().to_string();
 
         // Provision Bob concurrently / independently.
-        let active_b: Value = client
-            .post(format!("http://{addr}/api/hub/provision/redeem"))
+        let active_b: Value = hub("provision/redeem")
             .json(&json!({"code": invite_b, "redeemer_id": "bob-device-1"}))
             .json_response().await;
         assert_eq!(active_b["ok"], true);
         assert_ne!(active_a["assigned_email"], active_b["assigned_email"]);
 
         // 3. Cross-tenant gateway delivery spoofing AND mismatched recipient with a valid link ID MUST both be rejected (403)!
-        let spoof = client
-            .post(format!("http://{addr}/api/hub/gateway/deliver"))
+        let spoof = hub("gateway/deliver")
             .bearer_auth(&gw_a)
             .json(&json!({"tenant_id": tid_b, "channel_id": "telegram", "peer_id": "p1", "body": "hijack"}))
             .response().await;
         assert_eq!(spoof.status(), StatusCode::FORBIDDEN);
 
         // Verify Alice's email sender link; unverified sender to Alice's assigned email is rejected!
-        let unverified_email: Value = client
-            .post(format!("http://{addr}/api/hub/email/inbound"))
-            .bearer_auth("adm-secret-m4")
+        let unverified_email: Value = admin("email/inbound")
             .json(&json!({"to": email_a, "from": "stranger@evil.test", "body": "schedules"}))
             .json_response().await;
         assert!(unverified_email["reply"].as_str().unwrap().contains("not verified yet"));
@@ -2854,16 +2616,13 @@ mod integration_tests {
                 &mut conn, &cfg.auth_secret, "email", &email_a, "alice@real.test", "private", &code, "alice email",
             ).unwrap()
         };
-        let verified_email: Value = client
-            .post(format!("http://{addr}/api/hub/email/inbound"))
-            .bearer_auth("adm-secret-m4")
+        let verified_email: Value = admin("email/inbound")
             .json(&json!({"to": email_a, "from": "alice@real.test", "body": "Hello from email"}))
             .json_response().await;
         assert_eq!(verified_email["reply"], "Echo from Kageha: Hello from email");
 
         // Using Alice's valid link_id with a DIFFERENT peer_id MUST be rejected (403)!
-        let wrong_rcpt = client
-            .post(format!("http://{addr}/api/hub/gateway/deliver"))
+        let wrong_rcpt = hub("gateway/deliver")
             .bearer_auth(&gw_a)
             .json(&json!({
                 "tenant_id": tid_a,
@@ -2876,7 +2635,7 @@ mod integration_tests {
             .response().await;
         assert_eq!(wrong_rcpt.status(), StatusCode::FORBIDDEN);
 
-        let gw_proactive: Value = client.post(format!("http://{addr}/api/hub/gateway/deliver")).bearer_auth(&gw_a)
+        let gw_proactive: Value = hub("gateway/deliver").bearer_auth(&gw_a)
             .json(&json!({"tenant_id": tid_a, "channel_id": "email", "provider_account": email_a, "peer_id": "alice@real.test", "destination_link_id": link_a.id, "body": "unsolicited proactive update"}))
             .json_response().await;
         assert_eq!(gw_proactive["ok"], true);
@@ -2884,22 +2643,17 @@ mod integration_tests {
         assert_eq!(cat, "event", "gateway_deliver without inbound evidence must be proactive (event)");
 
         // 4. Teardown revokes Alice's gateway token, verified links, and pauses routing immediately!
-        let td: Value = client
-            .post(format!("http://{addr}/api/hub/tenants/{tid_a}/teardown"))
-            .bearer_auth("adm-secret-m4")
+        let td: Value = admin(&format!("tenants/{tid_a}/teardown"))
             .json_response().await;
         assert_eq!(td["status"], "teardown");
 
-        let post_td_gw = client
-            .post(format!("http://{addr}/api/hub/gateway/deliver"))
+        let post_td_gw = hub("gateway/deliver")
             .bearer_auth(&gw_a)
             .json(&json!({"tenant_id": tid_a, "channel_id": "email", "provider_account": email_a, "peer_id": "alice@real.test", "destination_link_id": link_a.id, "body": "after teardown"}))
             .response().await;
         assert_eq!(post_td_gw.status(), StatusCode::UNAUTHORIZED);
 
-        let post_td_email = client
-            .post(format!("http://{addr}/api/hub/email/inbound"))
-            .bearer_auth("adm-secret-m4")
+        let post_td_email = admin("email/inbound")
             .json(&json!({"to": email_a, "from": "alice@real.test", "body": "still there?"}))
             .response().await;
         assert_eq!(post_td_email.status(), StatusCode::FORBIDDEN);
@@ -3310,16 +3064,7 @@ mod integration_tests {
             .post(format!("{public_url}/api/auth/local"))
             .json(&serde_json::json!({}))
             .response().await;
-        let cookie = auth_res
-            .headers()
-            .get(reqwest::header::SET_COOKIE)
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .split(';')
-            .next()
-            .unwrap()
-            .to_string();
+        let cookie = session_cookie(&auth_res);
 
         let sign_twilio = |full_url: &str, params: &[(&str, &str)]| -> String {
             let mut sorted: Vec<(&str, &str)> = params.to_vec();
@@ -3334,10 +3079,13 @@ mod integration_tests {
             base64::engine::general_purpose::STANDARD.encode(mac.finalize().into_bytes())
         };
 
+        let desk_post = |path: &str| client.post(format!("{public_url}/api/desk/{path}"))
+            .header(reqwest::header::COOKIE, &cookie);
+        let takeover = || desk_post("voice/calls/vcall_live_1/takeover")
+            .json(&serde_json::json!({ "owner_phone": "+15550100550", "owner_leg_verified": true }));
+
         // 1. Outbound delegated voice call dials Twilio & returns carrier CallSid receipt
-        let started: serde_json::Value = client
-            .post(format!("{public_url}/api/desk/voice/calls"))
-            .header(reqwest::header::COOKIE, &cookie)
+        let started: serde_json::Value = desk_post("voice/calls")
             .json(&serde_json::json!({
                 "destination": "+15551230000",
                 "purpose": "Confirm hotel late checkout",
@@ -3384,17 +3132,12 @@ mod integration_tests {
 
         // 5. Unverified owner phone is rejected fail-closed (403); once verified, takeover initiates
         // Twilio <Dial> transfer WITHOUT falsely asserting carrier-confirmed owner join (`owner_leg_verified: false`).
-        let unverified_res = client
-            .post(format!("{public_url}/api/desk/voice/calls/vcall_live_1/takeover"))
-            .header(reqwest::header::COOKIE, &cookie)
-            .json(&serde_json::json!({ "owner_phone": "+15550100550", "owner_leg_verified": true }))
+        let unverified_res = takeover()
             .response().await;
         assert_eq!(unverified_res.status(), 403);
 
         // Generic Desk->Kageha proxy must also block direct POST mutations to voice/calls/*.
-        let proxy_bypass = client
-            .post(format!("{public_url}/api/desk/kageha/voice/calls/vcall_live_1/takeover"))
-            .header(reqwest::header::COOKIE, &cookie)
+        let proxy_bypass = desk_post("kageha/voice/calls/vcall_live_1/takeover")
             .json(&serde_json::json!({ "owner_leg_verified": true }))
             .response().await;
         assert_eq!(proxy_bypass.status(), 403);
@@ -3408,10 +3151,7 @@ mod integration_tests {
                 rusqlite::params![now],
             ).unwrap();
         }
-        let take: serde_json::Value = client
-            .post(format!("{public_url}/api/desk/voice/calls/vcall_live_1/takeover"))
-            .header(reqwest::header::COOKIE, &cookie)
-            .json(&serde_json::json!({ "owner_phone": "+15550100550", "owner_leg_verified": true }))
+        let take: serde_json::Value = takeover()
             .json_response().await;
         assert_eq!(take["transfer_initiated"], true);
         assert_eq!(take["carrier_join_verified"], false);
@@ -3456,9 +3196,7 @@ mod integration_tests {
         assert!(events_log.lock().unwrap().iter().any(|e| e == "audio_dropped"));
 
         // 8. Hangup terminates active Twilio call and marks Kageha call terminated
-        let h_res = client
-            .post(format!("{public_url}/api/desk/voice/calls/vcall_live_1/hangup"))
-            .header(reqwest::header::COOKIE, &cookie)
+        let h_res = desk_post("voice/calls/vcall_live_1/hangup")
             .response().await;
         assert_eq!(h_res.status(), 200);
         assert!(twilio_actions
@@ -3554,8 +3292,7 @@ mod integration_tests {
             base64::engine::general_purpose::STANDARD.encode(mac.finalize().into_bytes())
         };
         let client = reqwest::Client::new();
-        let cookie = client.post(format!("{public_url}/api/auth/local")).json(&json!({})).response().await
-            .headers().get(reqwest::header::SET_COOKIE).unwrap().to_str().unwrap().split(';').next().unwrap().to_string();
+        let cookie = session_cookie(&client.post(format!("{public_url}/api/auth/local")).json(&json!({})).response().await);
 
         // 1. Stream-mode TwiML omits query params on <Stream url> and passes tenant/token as <Parameter>.
         let stream_hook = format!("{public_url}/hooks/twilio/voice/delegated/vcall_ws_1?tenant=default&mode=stream");
@@ -3760,7 +3497,7 @@ httpd.serve_forever()
         let inv_gamma = t_gamma["invite_code"].as_str().unwrap().to_string();
         let auth_res = client.post(format!("{base}/api/auth/invite")).json(&json!({"code": inv_gamma})).response().await;
         assert_eq!(auth_res.status(), StatusCode::OK);
-        let gamma_cookie = auth_res.headers().get(reqwest::header::SET_COOKIE).unwrap().to_str().unwrap().split(';').next().unwrap().to_string();
+        let gamma_cookie = session_cookie(&auth_res);
         assert_eq!(client.post(format!("{base}/api/auth/invite")).json(&json!({"code": inv_gamma})).response().await.status(), StatusCode::UNAUTHORIZED);
         let tid_gamma = t_gamma["tenant_id"].as_str().unwrap().to_string();
         assert_eq!(db::get_tenant(&db.lock().unwrap(), &tid_gamma).unwrap().unwrap().status, "active");

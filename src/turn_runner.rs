@@ -510,12 +510,12 @@ fn first_str<'a>(val: &'a Value, keys: &[&str]) -> Option<&'a str> {
     keys.iter().find_map(|k| val.get(*k).and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()))
 }
 
-fn collect_artifacts(attachments: &mut Vec<Value>, source: &Value, keys: &[&str]) {
+pub(crate) fn collect_artifacts(attachments: &mut Vec<Value>, source: &Value, keys: &[&str]) {
     for key in keys {
         if let Some(arr) = source.get(*key).and_then(|v| v.as_array()) {
             for item in arr {
                 if item.get("available").and_then(|v| v.as_bool()) == Some(false) { continue; }
-                if let Some(p) = item.as_str().or_else(|| item["path"].as_str()) {
+                if let Some(p) = item.as_str().or_else(|| first_str(item, &["path", "url"])) {
                     push_unique_artifact(attachments, p, item);
                 }
             }
@@ -705,6 +705,7 @@ enum LiveDecision<'a> {
     PendingQuestion { id: Option<&'a str>, question: &'a str, payload: &'a Value, expires_at: Option<i64> },
     PendingApproval { id: Option<&'a str>, detail: &'a str, expires_at: Option<i64> },
     BrowserHandoff { handoffs: &'a [Value] },
+    SecretHandoff(&'a str),
 }
 
 impl<'a> LiveDecision<'a> {
@@ -718,6 +719,7 @@ impl<'a> LiveDecision<'a> {
                 id_match(*id, Some("pending")) || (id.is_none() && waiting_for.is_some_and(|wf| wf.starts_with("question:")))
             }
             Self::PendingQuestion { id, .. } | Self::PendingApproval { id, .. } => id_match(*id, None),
+            Self::SecretHandoff(id) => id_match(Some(id), None),
             Self::BrowserHandoff { handoffs } => {
                 handoffs.iter().any(|h| id_match(first_str(h, &["id", "handoff_id"]), Some("active")))
             }
@@ -729,6 +731,14 @@ impl<'a> LiveDecision<'a> {
 /// Single source of truth for inspecting Kageha's `turn.input_wait` and `live` decisions across
 /// both inline polling and background recovery.
 fn detect_live_decision(page: &Value, saw_done_event: bool) -> Option<LiveDecision<'_>> {
+    if !saw_done_event {
+        let challenges = page["live"]["secret_handoffs"].as_array().into_iter().flatten();
+        let requested = page["events"].as_array().into_iter().flatten()
+            .filter(|e| event_kind(e) == "secret_required").map(|e| e.get("payload").unwrap_or(e));
+        if let Some(id) = challenges.chain(requested).find_map(|h| first_str(h, &["challenge_id", "id"])) {
+            return Some(LiveDecision::SecretHandoff(id));
+        }
+    }
     if let Some(wait) = page["turn"].get("input_wait").filter(|v| v.is_object()) {
         match wait["state"].as_str().unwrap_or("") {
             "continued" => {
@@ -838,6 +848,21 @@ fn emit_live_decision(
                 category: MessageCategory::Approval, dedupe: &format!("approval:{}:{aid}", ctx.tenant.id), body: &body,
             })
         }
+        LiveDecision::SecretHandoff(id) => {
+            let detail = "A private credential is required. Never paste it in chat.";
+            let remote = reqwest::Url::parse(public_url).is_ok_and(|u| u.scheme() == "https"
+                && !crate::api::handoff::is_loopback_url(public_url));
+            let body = if remote || is_desk_target(ctx, lease) {
+                let url = auth::secret_handoff_url(public_url, &ctx.cfg.auth_secret, &ctx.tenant.id, &ctx.thread.kageha_session_id, &ctx.thread.id, id);
+                format!("{detail}\nOpen the secure form (15 minutes): {url}")
+            } else {
+                format!("{detail} Open Owner Desk to continue securely.")
+            };
+            emit_waiting(ctx, lease, WaitingSpec {
+                turn_id: active_turn_id, after, kind: "secret_handoff", id, detail, expires_at: None,
+                category: MessageCategory::Question, dedupe: &format!("secret:{}:{}:{id}", ctx.tenant.id, ctx.thread.id), body: &body,
+            })
+        }
         LiveDecision::BrowserHandoff { handoffs } => {
             let first = &handoffs[0];
             let handoff_id = first_str(first, &["id", "handoff_id"]).unwrap_or("active");
@@ -866,7 +891,7 @@ async fn poll_with_budget(
     let deadline = tokio::time::Instant::now() + Duration::from_secs(max_secs);
     let public_url = db::effective_public_url(tenant, &ctx.cfg.public_url);
     let mut active_turn_id: Option<String> = turn_id.map(str::to_string);
-    let (mut final_text, mut narrative_chunks) = (String::new(), Vec::<String>::new());
+    let mut final_text = String::new();
     let (mut terminal_failure, mut last_diagnostic) = (None::<String>, None::<String>);
     let (mut attachments, mut latest_budget, mut models) = (Vec::<Value>::new(), None::<Value>, Vec::<String>::new());
     let (mut saw_done_event, mut saw_manual_handoff) = (false, false);
@@ -878,7 +903,22 @@ async fn poll_with_budget(
             after = after.max(next_after);
         }
 
-        if let Some(LiveDecision::ContinuedTurn(next_tid)) = detect_live_decision(&page, false) {
+        // A question or continuation can settle the page early. Do not skip milestones
+        // later in that same page when advancing the durable cursor.
+        let events = page["events"].as_array().map(Vec::as_slice).unwrap_or_default();
+        for ev in events.iter().filter(|e| event_kind(e) == "owner_notify") {
+            let item = ev.get("payload").unwrap_or(ev);
+            crate::proactive::owner_notify(db, ctx.cfg, tenant, kageha, item, &thread.kageha_session_id, None).await?;
+        }
+        // A structured secret challenge takes precedence over a generic chat question.
+        let done = saw_done_event || events.iter().any(|e| event_kind(e) == "done");
+        let decision = detect_live_decision(&page, done);
+        if let Some(d @ LiveDecision::SecretHandoff(_)) = decision {
+            for ev in events { track_event_meta(ev, &mut after, &mut models, &mut latest_budget); }
+            return emit_live_decision(ctx, lease, active_turn_id.as_deref(), after, &public_url, &final_text, d)
+                .map(PollOutcome::Settled);
+        }
+        if let Some(LiveDecision::ContinuedTurn(next_tid)) = decision {
             if active_turn_id.as_deref() != Some(next_tid) {
                 active_turn_id = Some(next_tid.to_string());
                 saw_done_event = false;
@@ -892,75 +932,67 @@ async fn poll_with_budget(
             }
         }
 
-        let mut saw_new_events = false;
-        if let Some(events) = page["events"].as_array() {
-            saw_new_events = !events.is_empty();
-            for ev in events {
-                let (kind, payload) = track_event_meta(ev, &mut after, &mut models, &mut latest_budget);
-                match kind {
-                    "done" | "assistant_message" | "answer" | "final" | "turn_completed" => {
-                        if kind == "done" {
-                            saw_done_event = true;
-                            if let Some(cause) = first_str(payload, &["failure_cause"]) {
-                                terminal_failure = Some(cause.to_string());
-                            }
-                            collect_artifacts(&mut attachments, payload, &["turn_artifacts", "artifacts"]);
+        let saw_new_events = !events.is_empty();
+        for ev in events {
+            let (kind, payload) = track_event_meta(ev, &mut after, &mut models, &mut latest_budget);
+            match kind {
+                "done" | "assistant_message" | "answer" | "final" | "turn_completed" => {
+                    if kind == "done" {
+                        saw_done_event = true;
+                        if let Some(cause) = first_str(payload, &["failure_cause"]) {
+                            terminal_failure = Some(cause.to_string());
                         }
-                        if let Some(text) = first_str(payload, &["message", "answer", "content", "text"])
-                            .or_else(|| first_str(ev, &["answer", "content", "text"]))
-                        {
-                            final_text = text.to_string();
-                        }
+                        collect_artifacts(&mut attachments, payload, &["turn_artifacts", "artifacts"]);
                     }
-                    "assistant_narrative" => {
-                        if let Some(text) = payload["text"].as_str().filter(|s| !s.trim().is_empty()) {
-                            narrative_chunks.push(text.to_string());
-                        }
+                    if let Some(text) = first_str(payload, &["message", "answer", "content", "text"])
+                        .or_else(|| first_str(ev, &["answer", "content", "text"]))
+                    {
+                        final_text = text.to_string();
                     }
-                    "error" => {
-                        if let Some(msg) = first_str(payload, &["error", "message"]).or_else(|| first_str(ev, &["error"])) {
-                            last_diagnostic = Some(msg.to_string());
-                        }
-                    }
-                    "ask_human" | "question" => {
-                        let qid = first_str(payload, &["approval_id", "question_id", "id"]).unwrap_or("pending");
-                        let q = first_str(payload, &["question", "prompt", "content"])
-                            .or_else(|| first_str(ev, &["question"]))
-                            .unwrap_or("Quick question before I keep going:");
-                        let body = format_question_body(q, "", payload, &public_url, &thread.kageha_session_id, active_turn_id.as_deref());
-                        return emit_waiting(ctx, lease, WaitingSpec {
-                            turn_id: active_turn_id.as_deref(), after, kind: "question", id: qid, detail: q, expires_at: None,
-                            category: MessageCategory::Question, dedupe: &format!("q:{}:{qid}", tenant.id), body: &body,
-                        }).map(PollOutcome::Settled);
-                    }
-                    "browser_manual_handoff" => saw_manual_handoff = true,
-                    "deliverable" | "attachment" => {
-                        if let Some(path) = first_str(payload, &["path", "url"]).or_else(|| first_str(ev, &["path", "url"])) {
-                            let mut marked = payload.clone();
-                            if kind == "deliverable" {
-                                if let Some(obj) = marked.as_object_mut() { obj.insert("explicit".into(), json!(true)); }
-                            }
-                            push_unique_artifact(&mut attachments, path, &marked);
-                        }
-                    }
-                    _ => {}
                 }
+                "error" => {
+                    if let Some(msg) = first_str(payload, &["error", "message"]).or_else(|| first_str(ev, &["error"])) {
+                        last_diagnostic = Some(msg.to_string());
+                    }
+                }
+                "ask_human" | "question" => {
+                    let qid = first_str(payload, &["approval_id", "question_id", "id"]).unwrap_or("pending");
+                    let q = first_str(payload, &["question", "prompt", "content"])
+                        .or_else(|| first_str(ev, &["question"]))
+                        .unwrap_or("Quick question before I keep going:");
+                    let body = format_question_body(q, "", payload, &public_url, &thread.kageha_session_id, active_turn_id.as_deref());
+                    return emit_waiting(ctx, lease, WaitingSpec {
+                        turn_id: active_turn_id.as_deref(), after, kind: "question", id: qid, detail: q, expires_at: None,
+                        category: MessageCategory::Question, dedupe: &format!("q:{}:{qid}", tenant.id), body: &body,
+                    }).map(PollOutcome::Settled);
+                }
+                "browser_manual_handoff" => saw_manual_handoff = true,
+                "deliverable" | "attachment" => {
+                    if let Some(path) = first_str(payload, &["path", "url"]).or_else(|| first_str(ev, &["path", "url"])) {
+                        let mut marked = payload.clone();
+                        if kind == "deliverable" {
+                            if let Some(obj) = marked.as_object_mut() { obj.insert("explicit".into(), json!(true)); }
+                        }
+                        push_unique_artifact(&mut attachments, path, &marked);
+                    }
+                }
+                _ => {}
             }
         }
 
         let mut input_wait_terminal: Option<&'static str> = None;
-        match detect_live_decision(&page, saw_done_event) {
+        match decision {
             Some(LiveDecision::TerminalInputWait { status, reason }) => {
                 input_wait_terminal = Some(status);
                 if terminal_failure.is_none() {
                     terminal_failure = reason.map(str::to_string);
                 }
             }
-            Some(d @ (LiveDecision::ParkedInputWait { .. } | LiveDecision::PendingQuestion { .. } | LiveDecision::PendingApproval { .. } | LiveDecision::BrowserHandoff { .. })) => {
+            Some(LiveDecision::ContinuedTurn(_)) | None => {}
+            Some(d) => {
                 return emit_live_decision(ctx, lease, active_turn_id.as_deref(), after, &public_url, &final_text, d)
                     .map(PollOutcome::Settled);
             }
-            Some(LiveDecision::ContinuedTurn(_)) | None => {}
         }
 
         let running = is_live_running(&page, false);
@@ -982,9 +1014,6 @@ async fn poll_with_budget(
             } else {
                 SavedTurnEvidence::default()
             };
-            if final_text.is_empty() && !narrative_chunks.is_empty() {
-                final_text = narrative_chunks.join("\n\n");
-            }
             latest_budget = latest_budget.or(saved_ev.budget);
             terminal_failure = terminal_failure.or(saved_ev.failure);
             let has_terminal_error = terminal_failure.is_some()
@@ -1145,11 +1174,12 @@ fn artifact_filename(item: &Value, kpath: &str) -> String {
 
 /// Downloads Kageha-generated session artifacts over HTTP into `media_blobs`, returning
 /// `(staged_items, failed_artifact_names, omitted_explicit_count)` so missing parts are reported honestly.
-async fn stage_turn_artifacts(ctx: &TurnCtx<'_>, raw_media: &[Value]) -> (Vec<Value>, Vec<String>, usize) {
+pub(crate) async fn stage_turn_artifacts(
+    db: &Db, cfg: &Config, tenant: &Tenant, kageha: &KagehaClient, session: &str, raw_media: &[Value],
+) -> (Vec<Value>, Vec<String>, usize) {
     if raw_media.is_empty() {
         return (Vec::new(), Vec::new(), 0);
     }
-    let TurnCtx { db, cfg, tenant, kageha, thread } = *ctx;
     let public_url = db::effective_public_url(tenant, &cfg.public_url);
     let media_dir = cfg.media_dir();
     let _ = tokio::fs::create_dir_all(&media_dir).await;
@@ -1170,7 +1200,7 @@ async fn stage_turn_artifacts(ctx: &TurnCtx<'_>, raw_media: &[Value]) -> (Vec<Va
         }
         let Some(kpath) = item["path"].as_str().filter(|s| !s.is_empty()) else { continue };
         let filename = artifact_filename(item, kpath);
-        let Ok((bytes, mime)) = kageha.download_session_file(&thread.kageha_session_id, kpath).await else {
+        let Ok((bytes, mime)) = kageha.download_session_file(session, kpath).await else {
             missing.push(filename);
             continue;
         };
@@ -1228,7 +1258,9 @@ async fn reconcile_media_attachments(
     for linked_path in &linked_paths {
         push_unique_artifact(&mut combined_raw, linked_path, &json!({ "explicit": true }));
     }
-    let (staged_media, missing_artifacts, omitted) = stage_turn_artifacts(ctx, &combined_raw).await;
+    let (staged_media, missing_artifacts, omitted) = stage_turn_artifacts(
+        ctx.db, ctx.cfg, ctx.tenant, ctx.kageha, &ctx.thread.kageha_session_id, &combined_raw,
+    ).await;
     let origin = resolve_reply_origin(&*lock_db(ctx.db)?, ctx.thread, lease)?;
 
     let channel_media = if origin.channel_id == "desk" {
@@ -1797,7 +1829,9 @@ async fn reconcile_claim(
         };
         let saw_done_event = page["events"].as_array().is_some_and(|evs| evs.iter().any(|ev| event_kind(ev) == "done"));
         let decision = detect_live_decision(&page, saw_done_event);
-        if decision.as_ref().is_some_and(|d| d.matches_waiting(req.waiting_id.as_deref(), req.waiting_for.as_deref())) {
+        let event_only_secret = req.waiting_for.as_deref().is_some_and(|w| w.starts_with("secret_handoff:"))
+            && page["live"].get("secret_handoffs").is_none() && !saw_done_event && decision.is_none();
+        if event_only_secret || decision.as_ref().is_some_and(|d| d.matches_waiting(req.waiting_id.as_deref(), req.waiting_for.as_deref())) {
             release_lease_after(db, &req.id, req.lease_generation, 10_000);
             return Ok(None);
         }
@@ -2100,6 +2134,93 @@ mod tests {
             params![id, thr.channel_id, thr.peer_id, cr_id, thr.id, thr.kageha_session_id, turn_id, adm, waiting_for, waiting_id, lease_gen, now],
         )
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn owner_notify_is_gated_once_across_live_and_polled_events() {
+        use axum::{routing::get, Json, Router};
+        let item = json!({"id":"progress", "body":"Report ready", "responsibility_id":"r", "responsibility_revision":2,
+            "deliverable_refs":[{"url":"https://example.org/report.pdf","local_path":"/private"}]});
+        let page = json!({"events":[
+            {"kind":"assistant_narrative","payload":{"text":"noise"}},
+            {"kind":"owner_notify","payload":{"id":"blank","body":" "}},
+            {"kind":"owner_notify","payload":item},
+            {"kind":"question","payload":{"question":"Generic question"}},
+            {"kind":"secret_required","payload":{"challenge_id":"ch1"}}
+        ]});
+        let app = Router::new().route("/api/sessions/s/events", get(move || async move { Json(page) }));
+        let url = format!("http://{}", spawn_mock(app).await);
+        let (_dir, db, mut cfg, tenant, thread) = test_env(&url, "telegram", "peer", "s", "Reports");
+        cfg.public_url = "https://localhost:4141".into();
+        cfg.proactive_cap_per_hour = 0;
+        let kageha = KagehaClient::new(url, "tok");
+        let ctx = TurnCtx { db: &db, cfg: &cfg, tenant: &tenant, thread: &thread, kageha: &kageha };
+        let reply = poll_until_settled(&ctx, None, Some("turn"), 0).await.unwrap();
+        assert!(reply.contains("Owner Desk") && !reply.contains("/handoff/"));
+        let mut conn = db.lock().unwrap();
+        let ids = crate::proactive::ingest_kageha_notifications(&mut conn, &cfg, &tenant, &[item], None, db::now_ms() + 1000).unwrap();
+        assert_eq!(ids, ["progress"]);
+        assert_eq!(conn.query_row("SELECT count(*) FROM outbox", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
+        let row = conn.query_row(&format!("SELECT {} FROM outbox WHERE dedupe_key='knotif:default:progress'", db::OUTBOX_SELECT_COLS),
+            [], db::map_outbox).unwrap();
+        assert_eq!(row.category, "event");
+        assert_eq!(row.body, "Report ready");
+        assert_eq!(row.responsibility_revision, Some(2));
+        assert!(row.suppression_reason.is_some());
+        assert!(row.media_json.contains("report.pdf") && !row.media_json.contains("/private"));
+    }
+
+    #[tokio::test]
+    async fn secret_handoff_preview_redeem_and_exact_wake_keep_sqlite_clean() {
+        use axum::{routing::{get, post}, Json, Router};
+        use crate::integration_tests::{spawn_yori, TestRequest};
+        const CANARY: &str = "never-store-secret-4c386";
+        let app = Router::new()
+            .route("/api/secret-handoffs/ch", get(|| async { Json(json!({"label":"Mail <key>", "purpose":"Sync"})) }))
+            .route("/api/secret-handoffs/ch/redeem", post(|Json(v): Json<Value>| async move {
+                Json(json!({"consumed": v["secret"] == CANARY, "echo": v}))
+            }));
+        let upstream = format!("http://{}", spawn_mock(app).await);
+        let (dir, db, mut cfg, tenant, thread) = test_env(&upstream, "desk", "owner", "s", "Mail");
+        let addr = spawn_yori(db.clone(), Arc::new(cfg.clone()), Default::default(), "boot").await;
+        cfg.public_url = format!("http://{addr}");
+        let client = KagehaClient::new(upstream, "tok");
+        let ctx = TurnCtx { db: &db, cfg: &cfg, tenant: &tenant, thread: &thread, kageha: &client };
+        seed_req(&db.lock().unwrap(), "req", &thread, "cr", "accepted", Some("turn"), None, None, 1);
+        let lease = RequestLease { request_id: "req".into(), lease_generation: 1 };
+        let page = json!({"live":{"secret_handoffs":[{"challenge_id":"ch"}]}});
+        let decision = detect_live_decision(&page, false).unwrap();
+        let body = emit_live_decision(&ctx, Some(&lease), Some("turn"), 1, &cfg.public_url, "", decision).unwrap();
+        let url = body.split_whitespace().last().unwrap();
+        let token = url.rsplit('/').next().unwrap();
+        let sign = |ttl| auth::sign_secret_handoff_token(&cfg.auth_secret, "default", "s", &thread.id, "ch", ttl);
+        assert_ne!(sign(60_000), sign(60_000));
+        assert!(auth::verify_secret_handoff_token(&cfg.auth_secret, &sign(0)).is_none());
+        let browser = auth::sign_handoff_token(&cfg.auth_secret, "default", "s", &thread.id, 60_000);
+        let http = reqwest::Client::new();
+        assert_eq!(http.get(format!("http://{addr}/handoff/{token}")).response().await.status(), 404);
+        assert_eq!(http.get(format!("http://{addr}/handoff/secret/{browser}")).response().await.status(), 404);
+        for _ in 0..2 {
+            let html = http.get(url).response().await.text().await.unwrap();
+            assert!(html.contains("Mail &lt;key&gt;") && html.contains("Sync"));
+        }
+        let burned = || db::is_handoff_burned(&db.lock().unwrap(), &auth::sha256_hex(token)).unwrap();
+        assert!(!burned());
+        let req = db::get_inbound_request(&db.lock().unwrap(), "req").unwrap().unwrap();
+        assert_eq!(req.waiting_id.as_deref(), Some("ch"));
+        let rejected = http.post(url).json(&json!({"secret":"wrong"})).response().await;
+        assert_eq!(rejected.status(), 502);
+        assert!(!burned());
+        let redeem = || http.post(url).form(&[("secret", CANARY)]);
+        assert_eq!(redeem().json_response().await, json!({"ok":true,"consumed":true}));
+        assert!(burned());
+        assert_eq!(redeem().response().await.status(), 410);
+        assert_eq!(http.get(url).response().await.status(), 410);
+        let conn = db.lock().unwrap();
+        assert_ne!(db::get_inbound_request(&conn, "req").unwrap().unwrap().admission_state, "waiting");
+        let snapshot = dir.path().join("snapshot.sqlite");
+        conn.execute("VACUUM INTO ?1", [snapshot.to_str().unwrap()]).unwrap();
+        assert!(!std::fs::read(snapshot).unwrap().windows(CANARY.len()).any(|w| w == CANARY.as_bytes()));
     }
 
     #[test]

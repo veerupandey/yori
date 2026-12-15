@@ -1,3 +1,12 @@
+macro_rules! try_res {
+    ($e:expr) => {
+        match $e {
+            Ok(v) => v,
+            Err(r) => return r,
+        }
+    };
+}
+
 pub mod desk;
 pub mod handoff;
 pub mod hub;
@@ -59,7 +68,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/auth/invite", post(auth_invite_redeem))
         .route("/api/auth/local", post(auth_local_login))
         .route("/api/auth/me", get(auth_me))
-        // One-time live browser handoff (signed token; works on phone & desktop without cookie)
+        // Cookie-free handoffs use separate HMAC domains for browser and secret access.
+        .route("/handoff/secret/{token}", get(handoff::secret).post(handoff::secret)
+            .layer(axum::extract::DefaultBodyLimit::max(64 * 1024)))
         .route("/handoff/{token}", get(handoff::page))
         .route("/handoff/{token}/state", get(handoff::state))
         .route("/handoff/{token}/frame", get(handoff::frame))
@@ -682,10 +693,7 @@ fn hook_twilio_messaging(
     body: &[u8],
     whatsapp: bool,
 ) -> Response {
-    let (form, tenant_id) = match verified_twilio_form(st, headers, uri, q, body) {
-        Ok(v) => v,
-        Err(resp) => return resp,
-    };
+    let (form, tenant_id) = try_res!(verified_twilio_form(st, headers, uri, q, body));
     if let Some(msg) = twilio::parse_inbound_form(&form, tenant_id, whatsapp) {
         let account = st.cfg.twilio.account_sid.as_deref().unwrap_or("");
         if let Err(code) = persist_webhook_inbound(st, msg, account) {
@@ -714,10 +722,7 @@ async fn hook_twilio_voice(
     Query(q): Query<HashMap<String, String>>,
     body: Bytes,
 ) -> Response {
-    let (form, tenant_id) = match verified_twilio_form(&st, &headers, &uri, &q, &body) {
-        Ok(v) => v,
-        Err(resp) => return resp,
-    };
+    let (form, tenant_id) = try_res!(verified_twilio_form(&st, &headers, &uri, &q, &body));
     let gather_action = uri.path_and_query().map(|pq| pq.as_str()).unwrap_or("/hooks/twilio/voice");
     let twiml = if let Some(mut msg) = twilio::parse_inbound_form(&form, tenant_id, false) {
         msg.channel_id = "twilio_voice".into();
@@ -744,14 +749,8 @@ async fn hook_twilio_delegated_voice(
     Query(q): Query<HashMap<String, String>>,
     body: Bytes,
 ) -> Response {
-    let (form, tenant_id) = match verified_twilio_form(&st, &headers, &uri, &q, &body) {
-        Ok(v) => v,
-        Err(resp) => return resp,
-    };
-    let tenant = match load_tenant_or_404(&st, tenant_id) {
-        Ok(t) => t,
-        Err(resp) => return resp,
-    };
+    let (form, tenant_id) = try_res!(verified_twilio_form(&st, &headers, &uri, &q, &body));
+    let tenant = try_res!(load_tenant_or_404(&st, tenant_id));
     let kageha = KagehaClient::new(&tenant.kageha_url, &tenant.kageha_token);
     let call = match kageha
         .proxy_raw(reqwest::Method::GET, &format!("voice/calls/{call_id}"), None, Vec::new(), None)
@@ -786,19 +785,6 @@ async fn hook_twilio_delegated_voice(
     let stream_mode = q.get("mode").is_some_and(|m| m.eq_ignore_ascii_case("stream"));
     #[cfg(not(test))]
     let stream_mode = false;
-    if stream_mode && speech.is_empty() {
-        let disc = call["assistant_disclosure"].as_str().filter(|s| !s.trim().is_empty()).unwrap_or("Hi, I am Yori, an AI assistant calling on behalf of my owner.");
-        let purpose = call["purpose"].as_str().unwrap_or("");
-        let greeting = if purpose.is_empty() { disc.to_string() } else { format!("{disc} I am calling regarding {purpose}.") };
-        if !matches!(kageha.proxy_raw(reqwest::Method::POST, &format!("voice/calls/{call_id}/speak"), None, serde_json::to_vec(&json!({"text": greeting})).unwrap_or_default(), Some("application/json")).await, Ok((200..=299, _, _, _))) {
-            return xml_ok(twilio::voice_twiml_silent());
-        }
-        let pb = desk::carrier_public_url(&st, &tenant);
-        let ws_base = pb.strip_prefix("https://").map(|r| format!("wss://{r}")).or_else(|| pb.strip_prefix("http://").map(|r| format!("ws://{r}"))).unwrap_or(pb);
-        let tok = auth::sign_voice_stream_token(&st.cfg.auth_secret, &tenant.id, &call_id, call_sid, 600_000);
-        st.notify(tenant_id, "update");
-        return xml_ok(twilio::voice_twiml_stream(&format!("{ws_base}/ws/twilio/media/{call_id}"), &tok, &tenant.id, &call_id, Some(&greeting)));
-    }
     let candidate_utterance = if speech.is_empty() {
         let disclosure = call["assistant_disclosure"]
             .as_str()
@@ -820,13 +806,18 @@ async fn hook_twilio_delegated_voice(
         }.to_string()
     };
     // Every assistant utterance MUST clear Kageha's scoped disclosure & speaking-authority gate.
-    let speak_payload = serde_json::to_vec(&json!({ "text": candidate_utterance })).unwrap_or_default();
-    let twiml = match kageha
-        .proxy_raw(reqwest::Method::POST, &format!("voice/calls/{call_id}/speak"), None, speak_payload, Some("application/json"))
-        .await
-    {
-        Ok((200..=299, _, _, _)) => twilio::voice_twiml(&candidate_utterance, Some(gather_action)),
-        Ok((409, _, _, _)) => twilio::voice_twiml_silent(),
+    let payload = json!({ "text": candidate_utterance });
+    let speak = desk::kageha_proxy_json(&kageha, reqwest::Method::POST, &format!("voice/calls/{call_id}/speak"), &payload).await;
+    let twiml = match speak {
+        Ok((200..=299, _, _)) if stream_mode && speech.is_empty() => {
+            let pb = desk::carrier_public_url(&st, &tenant);
+            let ws_base = KagehaClient::ws_base(&pb);
+            let tok = auth::sign_voice_stream_token(&st.cfg.auth_secret, &tenant.id, &call_id, call_sid, 600_000);
+            twilio::voice_twiml_stream(&format!("{ws_base}/ws/twilio/media/{call_id}"), &tok, &tenant.id, &call_id, Some(&candidate_utterance))
+        }
+        Ok((200..=299, _, _)) => twilio::voice_twiml(&candidate_utterance, Some(gather_action)),
+        _ if stream_mode && speech.is_empty() => return xml_ok(twilio::voice_twiml_silent()),
+        Ok((409, _, _)) => twilio::voice_twiml_silent(),
         _ => twilio::voice_twiml_hold("One moment please while I confirm the details with the owner.", gather_action),
     };
     st.notify(tenant_id, "update");
@@ -841,14 +832,8 @@ async fn hook_twilio_voice_status(
     Query(q): Query<HashMap<String, String>>,
     body: Bytes,
 ) -> Response {
-    let (form, tenant_id) = match verified_twilio_form(&st, &headers, &uri, &q, &body) {
-        Ok(v) => v,
-        Err(resp) => return resp,
-    };
-    let tenant = match load_tenant_or_404(&st, tenant_id) {
-        Ok(t) => t,
-        Err(resp) => return resp,
-    };
+    let (form, tenant_id) = try_res!(verified_twilio_form(&st, &headers, &uri, &q, &body));
+    let tenant = try_res!(load_tenant_or_404(&st, tenant_id));
     let call_sid = form.get("CallSid").map(String::as_str).unwrap_or("call");
     let raw_status = form.get("CallStatus").or_else(|| form.get("DialCallStatus")).map(|s| s.to_ascii_lowercase()).unwrap_or_default();
     let seq = form.get("SequenceNumber").map(String::as_str).unwrap_or("0");
@@ -887,15 +872,18 @@ fn enqueue_voice_owner_notice(st: &AppState, tenant: &db::Tenant, dedupe_key: &s
     let _ = crate::proactive::enqueue_for_dest(&conn, &st.cfg, tenant, &dest, now, crate::proactive::ProactiveItem {
         media: &[],
         thread_id_override: None, category: crate::outbound_gate::MessageCategory::Event,
-        dedupe_key, body, source_due_at: now, result_ref: dedupe_key, notification_created_at: Some(now),
+        dedupe_key, body, source_due_at: now,
+        meta: crate::outbound_gate::DeliveryMeta {
+            result_ref: Some(dedupe_key), notification_created_at: Some(now), ..Default::default()
+        },
     });
 }
 
 async fn hook_twilio_voice_owner_leg(
     State(st): State<AppState>, Path(call_id): Path<String>, headers: HeaderMap, uri: Uri, Query(q): Query<HashMap<String, String>>, body: Bytes,
 ) -> Response {
-    let (form, tenant_id) = match verified_twilio_form(&st, &headers, &uri, &q, &body) { Ok(v) => v, Err(r) => return r };
-    let tenant = match load_tenant_or_404(&st, tenant_id) { Ok(t) => t, Err(r) => return r };
+    let (form, tenant_id) = try_res!(verified_twilio_form(&st, &headers, &uri, &q, &body));
+    let tenant = try_res!(load_tenant_or_404(&st, tenant_id));
     let (attempt_id, phase) = (q.get("attempt").map(String::as_str).unwrap_or(""), q.get("phase").map(String::as_str).unwrap_or("number"));
     let parent_sid = if phase == "dial" { form.get("CallSid").or_else(|| form.get("ParentCallSid")) } else { form.get("ParentCallSid") }.map(String::as_str).unwrap_or("");
     let child_sid = form.get("DialCallSid").or_else(|| (phase != "dial").then(|| form.get("CallSid")).flatten()).map(String::as_str).unwrap_or("");

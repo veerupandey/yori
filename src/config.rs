@@ -105,18 +105,13 @@ impl Config {
             _ => Mode::Local,
         };
         let bind = env::var("YORI_BIND").unwrap_or_else(|_| "127.0.0.1:4141".into());
-        let data_dir = env::var("YORI_DATA_DIR").map(PathBuf::from).unwrap_or_else(|_| default_data_dir());
+        let data_dir = data_dir_from_env();
         let kageha_bin = non_empty_env("KAGEHA_BIN").map(PathBuf::from).or_else(discover_kageha_bin);
         let kageha_workspace = non_empty_env("KAGEHA_WORKSPACE").map(PathBuf::from).unwrap_or_else(|| data_dir.join("workspace"));
         let kageha_resource_dir = non_empty_env("KAGEHA_RESOURCE_DIR")
             .map(PathBuf::from)
             .or_else(|| kageha_bin.as_deref().and_then(discover_kageha_resources));
-        let autonomy = match env::var("YORI_AUTONOMY").unwrap_or_else(|_| "full".into()).trim().to_ascii_lowercase().as_str() {
-            "ask" => "ask",
-            "auto_review" | "auto" => "auto_review",
-            _ => "full",
-        }
-        .to_string();
+        let autonomy = crate::turn_runner::normalized_autonomy(&env::var("YORI_AUTONOMY").unwrap_or_default()).into();
         let auth_secret = non_empty_env("YORI_AUTH_SECRET").unwrap_or_else(|| load_or_create_auth_secret(&data_dir));
 
         Self {
@@ -179,7 +174,7 @@ impl Config {
     }
 }
 
-fn non_empty_env(name: &str) -> Option<String> {
+pub(crate) fn non_empty_env(name: &str) -> Option<String> {
     env::var(name).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }
 
@@ -187,12 +182,16 @@ fn env_u8(name: &str, default: u8) -> u8 {
     env::var(name).ok().and_then(|v| v.trim().parse::<u8>().ok()).filter(|&h| h < 24).unwrap_or(default)
 }
 
-fn detect_system_tz() -> String {
+pub(crate) fn detect_system_tz() -> String {
     jiff::tz::TimeZone::try_system()
         .ok()
         .and_then(|tz| tz.iana_name().map(str::to_string))
         .filter(|name| name.contains('/') && !name.starts_with("Etc/"))
         .unwrap_or_else(|| "UTC".to_string())
+}
+
+pub(crate) fn data_dir_from_env() -> PathBuf {
+    env::var("YORI_DATA_DIR").map(PathBuf::from).unwrap_or_else(|_| default_data_dir())
 }
 
 pub fn default_data_dir() -> PathBuf {
@@ -201,7 +200,7 @@ pub fn default_data_dir() -> PathBuf {
 
 pub fn load_dotenv_defaults() {
     // Precedence: explicit shell env > ./.env > $YORI_DATA_DIR/.env (or ~/.yori/.env)
-    let home_env = env::var("YORI_DATA_DIR").map(PathBuf::from).unwrap_or_else(|_| default_data_dir()).join(".env");
+    let home_env = data_dir_from_env().join(".env");
     for path in [PathBuf::from(".env"), home_env] {
         if path.is_file() {
             load_dotenv_file(&path);

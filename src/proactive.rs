@@ -8,6 +8,7 @@ use crate::router::format_local_time;
 use jiff::tz::TimeZone;
 use jiff::Timestamp;
 use rusqlite::{params, Connection, OptionalExtension};
+use serde_json::Value;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -42,8 +43,7 @@ pub fn process_daily_digests(conn: &Connection, cfg: &Config, now_millis: i64) -
             body: &body,
             media: &[],
             source_due_at: now_millis,
-            result_ref: &dedupe,
-            notification_created_at: None,
+            meta: DeliveryMeta { result_ref: Some(&dedupe), ..Default::default() },
         })?;
         if row.is_some_and(|r| r.delivery_state == "queued" && r.suppression_reason.is_none()) {
             queued += 1;
@@ -95,8 +95,7 @@ pub(crate) struct ProactiveItem<'a> {
     pub body: &'a str,
     pub media: &'a [serde_json::Value],
     pub source_due_at: i64,
-    pub result_ref: &'a str,
-    pub notification_created_at: Option<i64>,
+    pub meta: DeliveryMeta<'a>,
 }
 
 pub(crate) fn enqueue_for_dest(
@@ -136,14 +135,7 @@ pub(crate) fn enqueue_for_dest(
         source_due_at: Some(item.source_due_at),
         proactive_cap_per_hour: cfg.proactive_cap_per_hour,
     };
-    let meta = DeliveryMeta {
-        hold_reason, message_id: None,
-        result_ref: Some(item.result_ref),
-        part_index: 0,
-        notification_created_at: item.notification_created_at,
-        destination_link_id: link_id,
-        provider_account,
-    };
+    let meta = DeliveryMeta { hold_reason, destination_link_id: link_id, provider_account, ..item.meta };
     outbound_gate::enqueue_gated_with_meta(conn, &req, &meta, now_millis)
 }
 
@@ -241,104 +233,109 @@ fn origin_peer_for_session(
 }
 
 pub fn ingest_kageha_notifications(
-    conn: &mut Connection,
-    cfg: &Config,
-    tenant: &Tenant,
-    items: &[serde_json::Value],
-    unit_hint: Option<&str>,
-    now: i64,
+    conn: &mut Connection, cfg: &Config, tenant: &Tenant, items: &[Value], unit_hint: Option<&str>, now: i64,
 ) -> rusqlite::Result<Vec<String>> {
-    let mut to_mark_read = Vec::new();
+    let mut read = Vec::new();
     for item in items {
-        if item["read"].as_bool() == Some(true) || item["read_at"].is_i64() {
-            continue;
+        if ingest(conn, cfg, tenant, item, &[], unit_hint, now)? {
+            read.push(item["id"].as_str().unwrap_or_default().to_owned());
         }
-        let nid = item["id"].as_str().unwrap_or("");
-        let summary = item["summary"].as_str()
-            .or_else(|| item["body"].as_str())
-            .or_else(|| item["message"].as_str())
-            .unwrap_or("")
-            .trim();
-        if nid.is_empty() || summary.is_empty() {
-            continue;
-        }
-        let dest = resolve_proactive_destination(conn, tenant, item["origin_session_id"].as_str(), now)?;
-        let (channel_id, peer_id) = dest.channel_peer();
+    }
+    Ok(read)
+}
 
-        let norm = |k: &str| item[k].as_i64().map(|t| normalize_epoch_ms(t, unit_hint));
-        let notif_created_at = norm("created_at");
-        let due_at = norm("due_at").or_else(|| norm("scheduled_for")).or(notif_created_at).unwrap_or(now);
+fn already_read(item: &Value) -> bool {
+    item["read"] == true || item["read_at"].is_i64()
+}
 
-        let tx = conn.transaction()?;
-        let existing_state: Option<String> = tx
-            .query_row(
-                "SELECT delivery_state FROM schedule_deliveries WHERE tenant_id=?1 AND schedule_id=?2 AND due_at=?3",
-                params![tenant.id, nid, due_at],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if let Some(prev_state) = existing_state.as_deref() {
-            if prev_state != "held" {
-                tx.commit()?;
-                if !matches!(dest, ProactiveDest::Held { .. }) {
-                    to_mark_read.push(nid.to_string());
-                }
-                continue;
-            }
-            // Previously held because no verified destination was active: if still held, keep
-            // waiting unread on Kageha; once a verified destination exists, fall through to release!
-            if matches!(dest, ProactiveDest::Held { .. }) {
-                tx.commit()?;
-                continue;
-            }
-        }
-        let title = item["title"].as_str().or_else(|| item["job_name"].as_str()).unwrap_or("Scheduled check");
-        let kind = item["kind"].as_str().unwrap_or("schedule_run");
-        let category = if kind.eq_ignore_ascii_case("reminder") {
-            MessageCategory::Reminder
-        } else if kind.eq_ignore_ascii_case("allowance_depleted") {
-            MessageCategory::Event
-        } else {
-            MessageCategory::Digest
-        };
-        let body = if category == MessageCategory::Reminder && now - due_at > STALE_REMINDER_MS {
-            format!("Missed reminder (was due {}): {title}\n{summary}", format_local_time(due_at, &tenant.timezone))
-        } else {
-            format!("{title}:\n{summary}")
-        };
-        let dedupe = if existing_state.is_some() {
-            format!("notif:{}:{nid}:{due_at}:{channel_id}:{peer_id}:released:part:0", tenant.id)
-        } else {
-            format!("notif:{}:{nid}:{due_at}:{channel_id}:{peer_id}:part:0", tenant.id)
-        };
-        let enqueued = enqueue_for_dest(&tx, cfg, tenant, &dest, now, ProactiveItem {
-            thread_id_override: None,
-            category,
-            dedupe_key: &dedupe,
-            body: &body,
-            media: &[],
-            source_due_at: due_at,
-            result_ref: nid,
-            notification_created_at: notif_created_at,
-        })?;
-        let (outbox_id, delivery_state) = match enqueued {
-            Some(row) => (Some(row.id), row.delivery_state),
-            None => (None, "deduped".into()),
-        };
-        // Zero is unconfirmed in the legacy NOT NULL timestamp column.
+fn ingest(
+    conn: &mut Connection, cfg: &Config, tenant: &Tenant, item: &Value, media: &[Value], unit: Option<&str>, now: i64,
+) -> rusqlite::Result<bool> {
+    let nid = item["id"].as_str().unwrap_or_default();
+    let kind = item["kind"].as_str().unwrap_or_default();
+    let milestone = kind == "owner_notify";
+    let summary = if milestone { item["body"].as_str() } else {
+        item["summary"].as_str().or_else(|| item["body"].as_str()).or_else(|| item["message"].as_str())
+    }.unwrap_or_default().trim();
+    if nid.trim().is_empty() || summary.is_empty() || already_read(item) {
+        return Ok(false);
+    }
+    let dest = resolve_proactive_destination(conn, tenant, item["origin_session_id"].as_str(), now)?;
+    let held = matches!(dest, ProactiveDest::Held { .. });
+    let norm = |k: &str| item[k].as_i64().map(|t| normalize_epoch_ms(t, unit));
+    let created = norm("created_at");
+    let due = norm("due_at").or_else(|| norm("scheduled_for"));
+    let due_at = due.or(created).unwrap_or(now);
+    // Legacy recurring schedules reuse one ID across runs. Milestones keep the same
+    // identity across polling, restart, destination changes and missing timestamps.
+    let dedupe = if !milestone && (kind == "schedule_run" || due.is_some()) {
+        format!("notif:{}:{nid}:{due_at}", tenant.id)
+    } else {
+        format!("knotif:{}:{nid}", tenant.id)
+    };
+    let tx = conn.transaction()?;
+    let existing: Option<String> = tx.query_row(
+        "SELECT delivery_state FROM outbox WHERE tenant_id=?1 AND dedupe_key=?2
+         UNION ALL SELECT delivery_state FROM schedule_deliveries WHERE tenant_id=?1 AND schedule_id=?3 AND due_at=?4 LIMIT 1",
+        params![tenant.id, dedupe, nid, due_at], |r| r.get(0),
+    ).optional()?;
+    if let Some(state) = existing {
+        if held || state != "held" { return Ok(!held); }
+        // Preserve the held audit row while releasing its identity to the verified destination.
+        tx.execute("UPDATE outbox SET dedupe_key=NULL WHERE tenant_id=?1 AND dedupe_key=?2 AND delivery_state='held'",
+            params![tenant.id, dedupe])?;
+    }
+    let title = item["title"].as_str().or_else(|| item["job_name"].as_str()).unwrap_or("Scheduled check");
+    let category = if kind.eq_ignore_ascii_case("reminder") { MessageCategory::Reminder }
+        else if milestone || kind.eq_ignore_ascii_case("allowance_depleted") { MessageCategory::Event }
+        else { MessageCategory::Digest };
+    let body = if milestone {
+        summary.to_owned()
+    } else if category == MessageCategory::Reminder && now - due_at > STALE_REMINDER_MS {
+        format!("Missed reminder (was due {}): {title}\n{summary}", format_local_time(due_at, &tenant.timezone))
+    } else {
+        format!("{title}:\n{summary}")
+    };
+    let row = enqueue_for_dest(&tx, cfg, tenant, &dest, now, ProactiveItem {
+        thread_id_override: None, category, dedupe_key: &dedupe, body: &body, media, source_due_at: due_at,
+        meta: DeliveryMeta {
+            result_ref: Some(nid), notification_created_at: created, expires_at: norm("expires_at"),
+            responsibility_id: item["responsibility_id"].as_str(),
+            responsibility_revision: item["responsibility_revision"].as_i64(),
+            ..Default::default()
+        },
+    })?;
+    if let Some(row) = row {
         tx.execute(
             "INSERT INTO schedule_deliveries(tenant_id, schedule_id, due_at, delivered_at, outbox_id, delivery_state)
              VALUES (?1, ?2, ?3, 0, ?4, ?5)
              ON CONFLICT(tenant_id, schedule_id, due_at) DO UPDATE SET
                delivered_at=0, outbox_id=excluded.outbox_id, delivery_state=excluded.delivery_state",
-            params![tenant.id, nid, due_at, outbox_id, delivery_state],
+            params![tenant.id, nid, due_at, row.id, row.delivery_state],
         )?;
-        tx.commit()?;
-        if !matches!(dest, ProactiveDest::Held { .. }) && delivery_state != "held" {
-            to_mark_read.push(nid.to_string());
-        }
     }
-    Ok(to_mark_read)
+    tx.commit()?;
+    Ok(!held)
+}
+
+pub(crate) async fn owner_notify(
+    db: &Db, cfg: &Config, tenant: &Tenant, client: &KagehaClient, item: &Value, session: &str, unit: Option<&str>,
+) -> Result<bool, String> {
+    if already_read(item) || ["id", "body"].iter().any(|k| crate::channels::media_str(item, k).is_none()) {
+        return Ok(false);
+    }
+    let mut item = item.clone();
+    item["kind"] = "owner_notify".into();
+    item["origin_session_id"] = session.into();
+    let mut refs = Vec::new();
+    crate::turn_runner::collect_artifacts(&mut refs, &item, &["deliverable_refs"]);
+    for entry in &mut refs { entry["explicit"] = true.into(); }
+    let (media, missing, omitted) = crate::turn_runner::stage_turn_artifacts(db, cfg, tenant, client, session, &refs).await;
+    if !missing.is_empty() || omitted > 0 {
+        item["body"] = format!("{}\n{} file(s) could not be attached.", item["body"].as_str().unwrap_or_default(), missing.len() + omitted).into();
+    }
+    let mut conn = db.lock().map_err(|_| "db poisoned")?;
+    ingest(&mut conn, cfg, tenant, &item, &media, unit, db::now_ms()).map_err(|e| e.to_string())
 }
 
 async fn poll_kageha_schedules(db: &Db, cfg: &Config) {
@@ -368,22 +365,18 @@ async fn poll_tenant(db: &Db, cfg: &Config, tenant: Tenant) {
     else {
         return;
     };
-    let to_mark_read = {
-        let Ok(mut conn) = db.lock() else {
-            return;
+    for item in items {
+        let read = if item["kind"] == "owner_notify" {
+            let session = item["origin_session_id"].as_str().unwrap_or_default();
+            owner_notify(db, cfg, &tenant, &client, item, session, unit_hint.as_deref()).await.unwrap_or(false)
+        } else {
+            db.lock().is_ok_and(|mut conn| ingest_kageha_notifications(
+                &mut conn, cfg, &tenant, std::slice::from_ref(item), unit_hint.as_deref(), db::now_ms(),
+            ).is_ok_and(|ids| !ids.is_empty()))
         };
-        ingest_kageha_notifications(
-            &mut conn,
-            cfg,
-            &tenant,
-            items,
-            unit_hint.as_deref(),
-            db::now_ms(),
-        )
-        .unwrap_or_default()
-    };
-    for nid in to_mark_read {
-        let _ = client.mark_notification_read(&nid).await;
+        if read {
+            let _ = client.mark_notification_read(item["id"].as_str().unwrap_or_default()).await;
+        }
     }
 }
 
@@ -526,24 +519,11 @@ mod tests {
             "created_at": base_sec + 86_400,
             "due_at": base_sec + 86_400
         });
-        let ack1 = ingest_kageha_notifications(
-            &mut conn,
-            &cfg,
-            &tenant,
-            &[run1],
-            Some("seconds"),
-            base_sec * 1000,
-        )
-        .unwrap();
-        let ack2 = ingest_kageha_notifications(
-            &mut conn,
-            &cfg,
-            &tenant,
-            &[run2],
-            Some("seconds"),
-            (base_sec + 86_400) * 1000,
-        )
-        .unwrap();
+        let ingest_run = |conn: &mut Connection, item, now| {
+            ingest_kageha_notifications(conn, &cfg, &tenant, &[item], Some("seconds"), now).unwrap()
+        };
+        let ack1 = ingest_run(&mut conn, run1, base_sec * 1000);
+        let ack2 = ingest_run(&mut conn, run2, (base_sec + 86_400) * 1000);
         assert_eq!(ack1, vec!["sched_daily_1"]);
         assert_eq!(ack2, vec!["sched_daily_1"]);
         let outbox_count: i64 = conn
@@ -579,15 +559,7 @@ mod tests {
             "created_at": base_sec,
             "due_at": base_sec
         });
-        let ack_held = ingest_kageha_notifications(
-            &mut conn,
-            &cfg,
-            &tenant,
-            &[held_item],
-            Some("seconds"),
-            base_sec * 1000,
-        )
-        .unwrap();
+        let ack_held = ingest_run(&mut conn, held_item.clone(), base_sec * 1000);
         assert!(ack_held.is_empty());
 
         // Once the owner re-verifies a channel, re-polling the held notification MUST release it
@@ -604,23 +576,7 @@ mod tests {
             params![new_link_id, base_sec * 1000],
         )
         .unwrap();
-        let held_retry = serde_json::json!({
-            "id": "sched_held_1",
-            "kind": "schedule_run",
-            "title": "Hold check",
-            "body": "Should stay unread",
-            "created_at": base_sec,
-            "due_at": base_sec
-        });
-        let ack_released = ingest_kageha_notifications(
-            &mut conn,
-            &cfg,
-            &tenant,
-            &[held_retry],
-            Some("seconds"),
-            base_sec * 1000 + 60_000,
-        )
-        .unwrap();
+        let ack_released = ingest_run(&mut conn, held_item, base_sec * 1000 + 60_000);
         assert_eq!(ack_released, vec!["sched_held_1".to_string()]);
         let (sd_state, ob_state): (String, String) = conn
             .query_row(

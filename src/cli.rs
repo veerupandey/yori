@@ -26,18 +26,12 @@ pub fn open_in_browser(url: &str) {
 
 pub fn run_init(advanced: bool) -> Result<(), String> {
     config::load_dotenv_defaults();
-    let data_dir = std::env::var("YORI_DATA_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| config::default_data_dir());
+    let data_dir = config::data_dir_from_env();
     std::fs::create_dir_all(&data_dir).map_err(|e| e.to_string())?;
 
     println!("\n  Yori Setup (powered by Kageha)\n  ──────────────────────────────\n  Press Enter to accept any default shown in [brackets].\n");
 
-    let detected_tz = jiff::tz::TimeZone::try_system()
-        .ok()
-        .and_then(|tz| tz.iana_name().map(str::to_string))
-        .filter(|n| n.contains('/') && !n.starts_with("Etc/"))
-        .unwrap_or_else(|| "UTC".to_string());
+    let detected_tz = config::detect_system_tz();
     let detected_bin = config::discover_kageha_bin();
 
     let (mode, timezone, quiet_start, quiet_end) = if advanced {
@@ -287,9 +281,7 @@ pub fn run_service(action: &str) -> Result<(), String> {
     config::load_dotenv_defaults();
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let home = std::env::var("HOME").map_err(|_| "HOME is not set".to_string())?;
-    let data_dir = std::env::var("YORI_DATA_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from(&home).join(".yori"));
+    let data_dir = config::data_dir_from_env();
     let logs_dir = data_dir.join("logs");
     std::fs::create_dir_all(&logs_dir).map_err(|e| e.to_string())?;
     let path_env = std::env::var("PATH").unwrap_or_else(|_| {

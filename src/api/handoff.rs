@@ -9,49 +9,31 @@ use axum::Json;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{LazyLock, Mutex};
 use tokio::sync::oneshot;
 use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message as UpstreamWsMsg};
 
 type RelayRegistry = HashMap<String, Vec<(String, oneshot::Sender<()>)>>;
 
-static ACTIVE_RELAYS: OnceLock<Mutex<RelayRegistry>> = OnceLock::new();
-
-fn active_relays() -> &'static Mutex<RelayRegistry> {
-    ACTIVE_RELAYS.get_or_init(|| Mutex::new(HashMap::new()))
-}
+static ACTIVE_RELAYS: LazyLock<Mutex<RelayRegistry>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn register_relay(tenant_id: &str, token_hash: &str) -> oneshot::Receiver<()> {
     let (tx, rx) = oneshot::channel();
-    if let Ok(mut map) = active_relays().lock() {
+    if let Ok(mut map) = ACTIVE_RELAYS.lock() {
         map.entry(token_hash.to_string()).or_default().push((tenant_id.to_string(), tx));
     }
     rx
 }
 
+// relay_ws closes both sockets when its oneshot completes, including sender drop.
 fn revoke_relays(token_hash: &str) {
-    if let Ok(mut map) = active_relays().lock() {
-        if let Some(entries) = map.remove(token_hash) {
-            for (_, tx) in entries {
-                let _ = tx.send(());
-            }
-        }
-    }
+    if let Ok(mut map) = ACTIVE_RELAYS.lock() { map.remove(token_hash); }
 }
 
-/// Immediately closes all active browser-handoff WebSocket relays belonging to a suspended or torn-down tenant.
 pub fn revoke_tenant_relays(tenant_id: &str) {
-    if let Ok(mut map) = active_relays().lock() {
+    if let Ok(mut map) = ACTIVE_RELAYS.lock() {
         map.retain(|_, entries| {
-            let mut keep = Vec::new();
-            for (tid, tx) in entries.drain(..) {
-                if tid == tenant_id {
-                    let _ = tx.send(());
-                } else {
-                    keep.push((tid, tx));
-                }
-            }
-            *entries = keep;
+            entries.retain(|(tid, _)| tid != tenant_id);
             !entries.is_empty()
         });
     }
@@ -67,8 +49,11 @@ struct HandoffCtx {
 }
 
 pub(crate) fn is_loopback_url(url: &str) -> bool {
-    let lo = url.trim().to_ascii_lowercase();
-    ["http://127.0.0.1", "http://localhost", "http://[::1]"].iter().any(|p| lo.starts_with(p))
+    reqwest::Url::parse(url.trim()).is_ok_and(|u| {
+        let host = u.host_str().unwrap_or_default().trim_end_matches('.');
+        host == "localhost" || host.ends_with(".localhost")
+            || host.trim_matches(['[', ']']).parse::<std::net::IpAddr>().is_ok_and(|ip| ip.to_canonical().is_loopback())
+    })
 }
 
 pub(crate) fn format_handoff_cta(public_url: &str, allow_localhost: bool, secret: &str, tenant_id: &str, session_id: &str, thread_id: &str) -> String {
@@ -127,10 +112,14 @@ fn err_resp(code: StatusCode, msg: impl Into<String>) -> Response {
 }
 
 fn resolve(st: &AppState, token: &str) -> Result<HandoffCtx, Response> {
-    let token_hash = auth::sha256_hex(token);
     let Some((tenant_id, session_id, thread_id, exp_ms)) = auth::verify_handoff_token_with_exp(&st.cfg.auth_secret, token) else {
         return Err((StatusCode::NOT_FOUND, "Expired or invalid browser handoff link.").into_response());
     };
+    load(st, token, tenant_id, session_id, thread_id, exp_ms)
+}
+
+fn load(st: &AppState, token: &str, tenant_id: String, session_id: String, thread_id: String, exp_ms: i64) -> Result<HandoffCtx, Response> {
+    let token_hash = auth::sha256_hex(token);
     let conn = st.db.lock().map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Database unavailable.").into_response())?;
     if db::is_handoff_burned(&conn, &token_hash).map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Could not verify handoff state.").into_response())? {
         return Err((StatusCode::GONE, "This handoff link was already completed.").into_response());
@@ -144,6 +133,65 @@ fn resolve(st: &AppState, token: &str) -> Result<HandoffCtx, Response> {
     }
     let kageha = KagehaClient::new(&tenant.kageha_url, &tenant.kageha_token);
     Ok(HandoffCtx { tenant, session_id, thread_id, kageha, token_hash, exp_ms })
+}
+
+fn claim(st: &AppState, ctx: &HandoffCtx) -> Result<(), Response> {
+    let conn = st.db.lock().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
+    match db::claim_handoff_completion(&conn, &ctx.tenant.id, &ctx.token_hash) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err((StatusCode::CONFLICT, "Handoff completion is already in progress or completed.").into_response()),
+        Err(_) => Err(err_resp(StatusCode::INTERNAL_SERVER_ERROR, "Could not persist handoff completion state.")),
+    }
+}
+
+pub async fn secret(
+    State(st): State<AppState>, Path(token): Path<String>, method: axum::http::Method,
+    headers: axum::http::HeaderMap, body: axum::body::Bytes,
+) -> Response {
+    let Some((tenant, session, thread, id, exp)) = auth::verify_secret_handoff_token(&st.cfg.auth_secret, &token)
+        else { return StatusCode::NOT_FOUND.into_response() };
+    let ctx = try_res!(load(&st, &token, tenant, session, thread, exp));
+    let safe = [
+        ("cache-control", "no-store"), ("referrer-policy", "no-referrer"),
+        ("content-security-policy", "default-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"),
+    ];
+    if method != axum::http::Method::POST {
+        let Some(meta) = ctx.kageha.secret_handoff(&id, None).await else { return StatusCode::BAD_GATEWAY.into_response() };
+        let challenge = meta.get("challenge").unwrap_or(&meta);
+        if !challenge.is_object() || meta["ok"] == false || !meta["error"].is_null() {
+            return StatusCode::BAD_GATEWAY.into_response();
+        }
+        if challenge["consumed"] == true || matches!(challenge["status"].as_str(), Some("consumed" | "expired"))
+            || challenge["session_id"].as_str().is_some_and(|s| s != ctx.session_id)
+            || challenge["challenge_id"].as_str().or_else(|| challenge["id"].as_str()).is_some_and(|s| s != id) {
+            return StatusCode::GONE.into_response();
+        }
+        let field = |key: &str, fallback: &str| crate::channels::twilio::xml_escape(challenge[key].as_str().unwrap_or(fallback));
+        let page = format!(r#"<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<title>Yori secure handoff</title><h1>{}</h1><p>{}</p>
+<form method="post" autocomplete="off"><label>Secret <input required type="password" name="secret" autocomplete="off"></label>
+<button>Submit to Kageha</button></form>"#, field("label", "Secure handoff"), field("purpose", ""));
+        return (safe, Html(page)).into_response();
+    }
+    let content = super::hdr(&headers, header::CONTENT_TYPE).and_then(|v| v.split(';').next()).unwrap_or_default();
+    let payload = match content {
+        "application/json" => body.to_vec(),
+        "application/x-www-form-urlencoded" => {
+            let form = super::parse_form_urlencoded(&body);
+            if form.get("secret").is_none_or(String::is_empty) { return StatusCode::BAD_REQUEST.into_response(); }
+            serde_json::to_vec(&form).unwrap_or_default()
+        }
+        _ => return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response(),
+    };
+    try_res!(claim(&st, &ctx));
+    let receipt = ctx.kageha.secret_handoff(&id, Some(payload)).await;
+    if !receipt.is_some_and(|v| v["consumed"] == true && v["ok"] != false && v["error"].is_null()
+        && v["session_id"].as_str().is_none_or(|s| s == ctx.session_id)
+        && v["challenge_id"].as_str().is_none_or(|s| s == id)) {
+        if let Ok(conn) = st.db.lock() { let _ = db::unburn_handoff_token(&conn, &ctx.token_hash); }
+        return (StatusCode::BAD_GATEWAY, safe, "Consumption could not be confirmed.").into_response();
+    }
+    (safe, complete(&st, ctx, Some(&id), true)).into_response()
 }
 
 fn raw_resp(status: u16, ct: Option<String>, bytes: Vec<u8>) -> Response {
@@ -163,7 +211,7 @@ pub async fn page(State(st): State<AppState>, Path(token): Path<String>) -> Resp
 }
 
 pub async fn state(State(st): State<AppState>, Path(token): Path<String>) -> Response {
-    let ctx = match resolve(&st, &token) { Ok(c) => c, Err(r) => return r };
+    let ctx = try_res!(resolve(&st, &token));
     match ctx.kageha.proxy_raw(reqwest::Method::GET, &format!("sessions/{}/browser", ctx.session_id), None, Vec::new(), None).await {
         Ok((s, ct, _, b)) => raw_resp(s, ct, b),
         Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({"error": e}))).into_response(),
@@ -175,7 +223,7 @@ pub async fn frame(
     Path(token): Path<String>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
-    let ctx = match resolve(&st, &token) { Ok(c) => c, Err(r) => return r };
+    let ctx = try_res!(resolve(&st, &token));
     let qs = q.get("binding").map(|b| format!("binding={b}"));
     match ctx.kageha.proxy_raw(reqwest::Method::GET, &format!("sessions/{}/browser/frame", ctx.session_id), qs.as_deref(), Vec::new(), None).await {
         Ok((s, ct, _, b)) => raw_resp(s, ct, b),
@@ -191,7 +239,7 @@ pub async fn op(
     if !matches!(op.as_str(), "lease" | "action" | "layout" | "connect") {
         return (StatusCode::BAD_REQUEST, Json(json!({"error": "Unsupported browser op"}))).into_response();
     }
-    let ctx = match resolve(&st, &token) { Ok(c) => c, Err(r) => return r };
+    let ctx = try_res!(resolve(&st, &token));
     let payload = serde_json::to_vec(&body).unwrap_or_default();
     match ctx.kageha.proxy_raw(reqwest::Method::POST, &format!("sessions/{}/browser/{op}", ctx.session_id), None, payload, Some("application/json")).await {
         Ok((s, ct, _, b)) => raw_resp(s, ct, b),
@@ -200,19 +248,8 @@ pub async fn op(
 }
 
 pub async fn done(State(st): State<AppState>, Path(token): Path<String>, Json(body): Json<Value>) -> Response {
-    let ctx = match resolve(&st, &token) { Ok(c) => c, Err(r) => return r };
-    // Atomically claim recoverable handback ownership (`claiming`) before upstream lease return.
-    let claimed = match st.db.lock() {
-        Ok(conn) => match db::claim_handoff_completion(&conn, &ctx.tenant.id, &ctx.token_hash) {
-            Ok(won) => won,
-            Err(_) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "Could not persist handoff completion state."),
-        },
-        Err(_) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "Database unavailable."),
-    };
-    if !claimed {
-        return (StatusCode::CONFLICT, "Handoff completion is already in progress or completed.").into_response();
-    }
-
+    let ctx = try_res!(resolve(&st, &token));
+    try_res!(claim(&st, &ctx));
     let mut lease_body = json!({"action": "return"});
     for k in ["bindingId", "controlGeneration", "handoffId"] {
         if !body[k].is_null() { lease_body[k] = body[k].clone(); }
@@ -236,22 +273,26 @@ pub async fn done(State(st): State<AppState>, Path(token): Path<String>, Json(bo
 
     revoke_relays(&ctx.token_hash);
     let handoff_id = body["handoffId"].as_str().filter(|s| !s.is_empty());
+    complete(&st, ctx, handoff_id, false)
+}
+
+fn complete(st: &AppState, ctx: HandoffCtx, handoff_id: Option<&str>, secret: bool) -> Response {
     let Ok(conn) = st.db.lock() else {
-        return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "Lease returned but database unavailable.");
+        return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "Handoff completed but database unavailable.");
     };
     if db::complete_handoff_burn(&conn, &ctx.token_hash).is_err() {
-        return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "Lease returned, but failed to persist final handoff state.");
+        return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "Handoff completed, but failed to persist final state.");
     }
-    match resume_handoff(&conn, &ctx, &st.cfg, handoff_id) {
+    match resume_handoff(&conn, &ctx, &st.cfg, handoff_id, secret) {
         Ok(Some((thread, rid, legacy))) => super::desk::spawn_resume(st.clone(), ctx.tenant, thread, rid, legacy),
         Ok(None) => {}
-        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("Lease returned but continuation failed: {e}")),
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("Handoff completed but continuation failed: {e}")),
     }
-    Json(json!({"ok": true})).into_response()
+    Json(if secret { json!({"ok": true, "consumed": true}) } else { json!({"ok": true}) }).into_response()
 }
 
 fn resume_handoff(
-    conn: &rusqlite::Connection, ctx: &HandoffCtx, cfg: &crate::config::Config, handoff_id: Option<&str>,
+    conn: &rusqlite::Connection, ctx: &HandoffCtx, cfg: &crate::config::Config, handoff_id: Option<&str>, secret: bool,
 ) -> rusqlite::Result<Option<(db::ThreadRow, Option<String>, bool)>> {
     let tx = conn.unchecked_transaction()?;
     let tenant = &ctx.tenant.id;
@@ -264,6 +305,11 @@ fn resume_handoff(
         return Ok(None);
     };
     let (rid, legacy) = match t.state.as_str() {
+        _ if secret => {
+            if t.waiting_for.as_deref().and_then(|w| w.strip_prefix("secret_handoff:")) != handoff_id
+                && !db::thread_has_inbound_requests(&tx, tenant, &t.id)? { return Ok(None); }
+            db::resume_decision(&tx, &t, "secret_handoff", handoff_id, "resolved", None)?
+        }
         "waiting" if t.waiting_for.as_deref().is_some_and(|w| w.starts_with("browser_handoff")) =>
             db::resume_decision(&tx, &t, "browser_handoff", handoff_id, "resolved", None)?,
         "active" | "idle" => {
@@ -298,7 +344,7 @@ pub async fn input_ws(State(st): State<AppState>, Path(tok): Path<String>, ws: W
 }
 
 fn ws_proxy(st: AppState, token: &str, ws: WebSocketUpgrade, suffix: &str) -> Response {
-    let ctx = match resolve(&st, token) { Ok(c) => c, Err(r) => return r };
+    let ctx = try_res!(resolve(&st, token));
     let url = ctx.kageha.ws_url(&format!("sessions/{}/browser/{suffix}", ctx.session_id));
     let auth = ctx.kageha.token().to_string();
     let cancel_rx = register_relay(&ctx.tenant.id, &ctx.token_hash);
@@ -421,7 +467,7 @@ setInterval(()=>{if(alive&&(!liveWs||liveWs.readyState!==1))syncState(false);},5
 #[cfg(test)]
 mod tests {
     use super::HANDOFF_HTML;
-    use crate::{api, auth, config::Config, db, kageha::{KagehaClient, WorkerPool}, router::ChannelQueues, tunnel};
+    use crate::{api, auth, config::Config, db, kageha::KagehaClient, integration_tests::{spawn_router, test_state}};
     use std::sync::Arc;
     use tokio_tungstenite::tungstenite::Error as WsErr;
 
@@ -449,15 +495,8 @@ mod tests {
         let used = auth::sign_handoff_token(&cfg.auth_secret, db::DEFAULT_TENANT, "s1", "t2", 60_000);
         assert!(db::claim_handoff_completion(&db.lock().unwrap(), db::DEFAULT_TENANT, &auth::sha256_hex(&used)).unwrap());
         db::complete_handoff_burn(&db.lock().unwrap(), &auth::sha256_hex(&used)).unwrap();
-        let (events, _) = tokio::sync::broadcast::channel(8);
-        let state = api::AppState {
-            db, cfg, queues: Arc::new(ChannelQueues::default()), http: reqwest::Client::new(),
-            local_bootstrap_token: "test".into(), events, tunnel: Arc::new(tunnel::TunnelManager::new()),
-            workers: Arc::new(WorkerPool::new()), whatsapp: Arc::new(crate::channels::whatsapp_qr::WhatsappSidecarManager::new()),
-        };
-        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = l.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(l, api::build_router(state)).await.unwrap(); });
+        let state = test_state(db, cfg, Default::default(), "test", 8);
+        let addr = spawn_router(api::build_router(state)).await;
         for (url, expected) in [(format!("ws://{addr}/handoff/bogus/live-ws"), 404), (format!("ws://{addr}/handoff/{used}/ws"), 410)] {
             match tokio_tungstenite::connect_async(url).await.unwrap_err() {
                 WsErr::Http(r) => assert_eq!(r.status().as_u16(), expected),
@@ -487,9 +526,7 @@ mod tests {
                 }
             }),
         );
-        let kl = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let kaddr = kl.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(kl, mock_kag).await.unwrap() });
+        let kaddr = spawn_router(mock_kag).await;
 
         let (db, cfg) = (db::open_memory().unwrap(), Arc::new(Config::from_env()));
         db::ensure_default_tenant(&db.lock().unwrap(), &format!("http://{kaddr}"), "tok", "UTC", 22, 8).unwrap();
@@ -497,16 +534,8 @@ mod tests {
         let token = auth::sign_handoff_token(&cfg.auth_secret, db::DEFAULT_TENANT, "s1", &target.id, 60_000);
         let other = db::create_thread(&db.lock().unwrap(), "default", "desk", "owner", "s2", "Other").unwrap();
         db::touch_thread_owner(&db.lock().unwrap(), "default", &other.id, db::now_ms() + 5000).unwrap();
-        let (events, _) = tokio::sync::broadcast::channel(8);
-        let state = api::AppState {
-            db: db.clone(), cfg: cfg.clone(), queues: Arc::new(ChannelQueues::default()), http: reqwest::Client::new(),
-            local_bootstrap_token: "test".into(), events, tunnel: Arc::new(tunnel::TunnelManager::new()),
-            workers: Arc::new(WorkerPool::new()), whatsapp: Arc::new(crate::channels::whatsapp_qr::WhatsappSidecarManager::new()),
-        };
-        let yl = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let yaddr = yl.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(yl, api::build_router(state)).await.unwrap() });
-
+        let state = test_state(db.clone(), cfg.clone(), Default::default(), "test", 8);
+        let yaddr = spawn_router(api::build_router(state)).await;
         let cli = reqwest::Client::new();
         // 1. Failing upstream lease return must return 502 and NOT burn the token.
         let r1 = cli.post(format!("http://{yaddr}/handoff/{token}/done")).json(&serde_json::json!({})).send().await.unwrap();
@@ -557,9 +586,7 @@ mod tests {
                 }
             }),
         ).with_state(barrier);
-        let kl = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let kaddr = kl.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(kl, mock).await.unwrap() });
+        let kaddr = spawn_router(mock).await;
 
         let db = db::open_memory().unwrap();
         let (tenant, t_idle, t_live) = {

@@ -103,7 +103,7 @@ pub async fn terminate_call(http: &reqwest::Client, cfg: &TwilioConfig, call_sid
     post_twilio_form(http, cfg, &format!("Calls/{call_sid}.json"), &[("Status", "completed")], "Twilio call terminate").await.map(|_| ())
 }
 
-fn xml_escape(raw: &str) -> String {
+pub(crate) fn xml_escape(raw: &str) -> String {
     raw.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 

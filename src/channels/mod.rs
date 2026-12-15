@@ -266,10 +266,9 @@ pub fn spawn_outbox_dispatcher(db: Db, cfg: Arc<Config>) {
         let mut sends = tokio::task::JoinSet::new();
         loop {
             if sends.len() < MAX_SENDS {
-                let batch = db.lock().ok().and_then(|conn| {
-                    outbound_gate::claim_batch(&conn, None, None, MAX_SENDS - sends.len(),
-                        cfg.proactive_cap_per_hour, Some(local_mac_send)).ok()
-                }).unwrap_or_default();
+                let batch = outbound_gate::claim_validated(
+                    &db, MAX_SENDS - sends.len(), cfg.proactive_cap_per_hour, local_mac_send, None,
+                ).await.unwrap_or_default();
                 for row in batch {
                     let (http, db, cfg) = (http.clone(), db.clone(), cfg.clone());
                     sends.spawn(async move { dispatch_claimed_row(&http, &db, &cfg, &row).await });
@@ -373,8 +372,11 @@ fn reroute_voice_outbox(db: &Db, cfg: &Config, row: &OutboxRow) -> DispatchOutco
         body: &row.body,
         media: &media,
         source_due_at: row.source_due_at.unwrap_or(row.created_at),
-        result_ref: row.result_ref.as_deref().unwrap_or(&row.id),
-        notification_created_at: row.notification_created_at,
+        meta: outbound_gate::DeliveryMeta {
+            result_ref: Some(row.result_ref.as_deref().unwrap_or(&row.id)), notification_created_at: row.notification_created_at,
+            responsibility_id: row.responsibility_id.as_deref(), responsibility_revision: row.responsibility_revision,
+            expires_at: row.expires_at, ..Default::default()
+        },
     };
     if let Err(e) = crate::proactive::enqueue_for_dest(&conn, cfg, &tenant, &dest, now, item) {
         return DispatchOutcome::Retryable(e.to_string());

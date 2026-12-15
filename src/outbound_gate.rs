@@ -1,7 +1,8 @@
-use crate::db::{map_outbox, now_ms, OutboxRow, Tenant, OUTBOX_SELECT_COLS};
+use crate::db::{self, map_outbox, now_ms, OutboxRow, Tenant, OUTBOX_SELECT_COLS};
+use crate::kageha::NotificationDisposition::{self, Expired, Superseded, Unknown, Valid};
 use jiff::tz::TimeZone;
 use jiff::Timestamp;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -39,48 +40,27 @@ fn insert_outbox_row(
     next_attempt_at: i64,
     now_millis: i64,
 ) -> rusqlite::Result<Option<OutboxRow>> {
-    if let Some(key) = req.dedupe_key {
-        let exists: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM outbox WHERE tenant_id=?1 AND dedupe_key=?2)",
-            params![req.tenant.id, key],
-            |r| r.get(0),
-        )?;
-        if exists {
-            return Ok(None);
-        }
-    }
     let id = format!("out_{}", uuid::Uuid::new_v4().simple());
     let provider_request_key = format!("yori-{id}");
     let media_json = serde_json::to_string(req.media).unwrap_or_else(|_| "[]".into());
     let status = legacy_status_for(delivery_state);
-    conn.execute(
-        "INSERT INTO outbox(
+    conn.query_row(
+        &format!("INSERT INTO outbox(
             id, tenant_id, channel_id, peer_id, thread_id, category, dedupe_key, body, media_json,
             status, suppression_reason, attempts, next_attempt_at, created_at,
             result_ref, part_index, provider_request_key, delivery_state, source_due_at, notification_created_at,
-            destination_link_id, provider_account, message_id
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
+            destination_link_id, provider_account, message_id, responsibility_id, responsibility_revision, expires_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)
+         ON CONFLICT(tenant_id, dedupe_key) WHERE dedupe_key IS NOT NULL DO NOTHING RETURNING {OUTBOX_SELECT_COLS}"),
         params![
             id, req.tenant.id, req.channel_id, req.peer_id, req.thread_id, req.category.as_str(),
             req.dedupe_key, req.body, media_json, status, suppression_reason, next_attempt_at,
             now_millis, meta.result_ref, meta.part_index, provider_request_key, delivery_state,
             req.source_due_at, meta.notification_created_at, meta.destination_link_id, meta.provider_account, meta.message_id,
+            meta.responsibility_id, meta.responsibility_revision, meta.expires_at,
         ],
-    )?;
-    conn.query_row(&format!("SELECT {OUTBOX_SELECT_COLS} FROM outbox WHERE id=?1"), [&id], map_outbox)
-        .map(Some)
-}
-
-/// Inserts an outbound item directly in `held` state (e.g., preferred verified link revoked/expired)
-/// so the update is preserved for the owner without guessing an unverified destination.
-pub fn enqueue_held(
-    conn: &Connection,
-    req: &OutboundRequest<'_>,
-    meta: &DeliveryMeta<'_>,
-    reason: &str,
-    now_millis: i64,
-) -> rusqlite::Result<Option<OutboxRow>> {
-    insert_outbox_row(conn, req, meta, "held", Some(reason), now_millis, now_millis)
+        map_outbox,
+    ).optional()
 }
 
 #[derive(Debug, Clone, Default)]
@@ -90,6 +70,9 @@ pub struct DeliveryMeta<'a> {
     pub result_ref: Option<&'a str>,
     pub part_index: i64,
     pub notification_created_at: Option<i64>,
+    pub responsibility_id: Option<&'a str>,
+    pub responsibility_revision: Option<i64>,
+    pub expires_at: Option<i64>,
     pub destination_link_id: Option<&'a str>,
     pub provider_account: &'a str,
 }
@@ -271,7 +254,7 @@ pub fn enqueue_gated_with_meta(
     now_millis: i64,
 ) -> rusqlite::Result<Option<OutboxRow>> {
     if let Some(reason) = meta.hold_reason {
-        return enqueue_held(conn, req, meta, reason, now_millis);
+        return insert_outbox_row(conn, req, meta, "held", Some(reason), now_millis, now_millis);
     }
     let decision = evaluate_policy(
         conn, req.tenant, req.channel_id, req.category, req.source_due_at, req.proactive_cap_per_hour, now_millis,
@@ -435,6 +418,7 @@ pub fn hold_outbox_row(conn: &Connection, row_id: &str, reason: &str) -> rusqlit
     set_row_terminal_state(conn, row_id, "held", reason, now_ms())
 }
 
+#[cfg(test)]
 pub fn claim_due_outbox_with_cap(
     conn: &Connection,
     channel_filter: Option<&str>,
@@ -446,16 +430,68 @@ pub fn claim_due_outbox_with_cap(
     claim_batch(conn, channel_filter, tenant_filter, limit, proactive_cap_per_hour, bridge)
 }
 
-/// Only queued work can be overtaken. Within each class, enqueue_parts inserts
-/// in part_index order in one transaction, so rowid breaks timestamp ties.
+#[cfg(test)]
 pub(crate) fn claim_batch(
-    conn: &Connection, channel_filter: Option<&str>, tenant_filter: Option<&str>, limit: usize,
-    proactive_cap_per_hour: usize, local_mac: Option<bool>,
+    conn: &Connection, channel: Option<&str>, tenant: Option<&str>, limit: usize, cap: usize, local_mac: Option<bool>,
 ) -> rusqlite::Result<Vec<OutboxRow>> {
-    let now = now_ms();
-    let tx = conn.unchecked_transaction()?;
-    let conn = &tx;
-    reconcile_orphaned_sending(conn, now, now - 5 * 60 * 1000)?;
+    claim(conn, (channel, tenant, limit, local_mac), cap, |_, _, _| Valid)
+}
+
+type Batch<'a> = (Option<&'a str>, Option<&'a str>, usize, Option<bool>);
+
+fn notification(row: &OutboxRow) -> Option<Value> {
+    let key = row.dedupe_key.as_deref().unwrap_or_default();
+    if !key.starts_with("knotif:") && !key.starts_with("notif:") && row.responsibility_id.is_none()
+        && row.responsibility_revision.is_none() && row.expires_at.is_none() {
+        return None;
+    }
+    Some(serde_json::json!({"id": row.result_ref, "responsibility_id": row.responsibility_id,
+        "responsibility_revision": row.responsibility_revision, "expires_at": row.expires_at}))
+}
+
+/// Snapshot due notifications, validate per workspace without the SQLite mutex, then
+/// reselect under a write transaction so a concurrent claim or interactive reply wins.
+pub(crate) async fn claim_validated(
+    db: &db::Db, limit: usize, cap: usize, local_mac: bool, bridge: Option<(&str, &str)>,
+) -> rusqlite::Result<Vec<OutboxRow>> {
+    let batch = (bridge.map(|_| "mac_imessage"), bridge.map(|(id, _)| id), limit, Some(local_mac));
+    let lock = || db.lock().map_err(|_| rusqlite::Error::InvalidQuery);
+    let requests = {
+        let conn = lock()?;
+        let now = now_ms();
+        let mut groups = std::collections::HashMap::<String, Vec<(String, Value)>>::new();
+        for row in due_rows(&conn, batch, now)? {
+            if let Some(item) = notification(&row) {
+                if row.expires_at.is_none_or(|exp| exp > now) && is_destination_authorized(&conn, &row, now)? {
+                    groups.entry(row.tenant_id).or_default().push((row.id, item));
+                }
+            }
+        }
+        groups.into_iter().filter_map(|(id, rows)| {
+            let tenant = db::get_tenant(&conn, &id).ok()??;
+            Some(async move {
+                let client = crate::kageha::KagehaClient::new(&tenant.kageha_url, &tenant.kageha_token);
+                let items: Vec<_> = rows.iter().map(|(_, v)| v.clone()).collect();
+                let checks = client.validate_notifications(&items).await;
+                (tenant, rows, checks)
+            })
+        }).collect::<Vec<_>>()
+    };
+    let validated = futures_util::future::join_all(requests).await;
+    let conn = lock()?;
+    if let Some((id, token)) = bridge {
+        if crate::auth::verify_bridge_token(&conn, token)?.as_deref() != Some(id) { return Ok(Vec::new()); }
+    }
+    claim(&conn, batch, cap, |tenant, row_id, current| {
+        validated.iter().find(|(t, _, _)| t.id == tenant.id && t.kageha_url == tenant.kageha_url && t.kageha_token == tenant.kageha_token)
+            .and_then(|(_, rows, checks)| rows.iter().zip(checks)
+                .find(|((id, item), _)| id == row_id && item == current))
+            .map_or(Unknown, |(_, disposition)| *disposition)
+    })
+}
+
+fn due_rows(conn: &Connection, batch: Batch<'_>, now: i64) -> rusqlite::Result<Vec<OutboxRow>> {
+    let (channel_filter, tenant_filter, limit, local_mac) = batch;
     const INTERACTIVE: &str = "('reply','question','approval','verify_reply')";
     let mut stmt = conn.prepare(&format!(
         "SELECT {OUTBOX_SELECT_COLS} FROM outbox o
@@ -473,16 +509,20 @@ pub(crate) fn claim_batch(
                     (o.category NOT IN {INTERACTIVE}, o.created_at, o.rowid)))
          ORDER BY created_at, o.rowid LIMIT ?4"
     ))?;
-    let rows: Vec<OutboxRow> = stmt
-        .query_map(
-            params![now, channel_filter, tenant_filter, limit.max(1) as i64, local_mac],
-            map_outbox,
-        )?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let rows = stmt.query_map(params![now, channel_filter, tenant_filter, limit.max(1) as i64, local_mac], map_outbox)?;
+    rows.collect()
+}
 
-    drop(stmt);
+fn claim(
+    conn: &Connection, batch: Batch<'_>, proactive_cap_per_hour: usize,
+    check: impl Fn(&Tenant, &str, &Value) -> NotificationDisposition,
+) -> rusqlite::Result<Vec<OutboxRow>> {
+    let now = now_ms();
+    let tx = conn.unchecked_transaction()?;
+    let conn = &tx;
+    reconcile_orphaned_sending(conn, now, now - 5 * 60 * 1000)?;
     let mut claimed = Vec::new();
-    for mut row in rows {
+    for mut row in due_rows(conn, batch, now)? {
         if !is_destination_authorized(conn, &row, now)? {
             hold_outbox_row(conn, &row.id, "link_revoked_or_expired")?;
             continue;
@@ -491,7 +531,25 @@ pub(crate) fn claim_batch(
         if category.is_proactive() {
             let tenant = crate::db::get_tenant(conn, &row.tenant_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
             let due = row.source_due_at.unwrap_or(row.created_at);
-            match evaluate_policy(conn, &tenant, &row.channel_id, category, Some(due), proactive_cap_per_hour, now)? {
+            let policy = evaluate_policy(conn, &tenant, &row.channel_id, category, Some(due), proactive_cap_per_hour, now)?;
+            let verdict = if row.expires_at.is_some_and(|exp| exp <= now) {
+                Expired
+            } else if let Some(item) = notification(&row) {
+                check(&tenant, &row.id, &item)
+            } else {
+                Valid
+            };
+            let decision = match verdict {
+                Superseded => GateDecision::Suppress { reason: "superseded" },
+                Expired => GateDecision::Suppress { reason: "expired" },
+                Unknown if policy == GateDecision::Allow => {
+                    let reason = "validation_pending";
+                    let delay = if row.suppression_reason.as_deref() == Some(reason) { 60_000 } else { 15_000 };
+                    GateDecision::Defer { next_attempt_at: now + delay, reason }
+                }
+                _ => policy,
+            };
+            match decision {
                 GateDecision::Allow => {}
                 GateDecision::Suppress { reason } => {
                     set_row_terminal_state(conn, &row.id, "suppressed", reason, now)?;
@@ -511,10 +569,11 @@ pub(crate) fn claim_batch(
         }
         let next_attempt = row.attempts + 1;
         let req_key = row.provider_request_key.clone().unwrap_or_else(|| format!("yori-{}", row.id));
-        conn.execute(
-            "UPDATE outbox SET delivery_state='sending', status='claimed', attempts=?1, next_attempt_at=?2, provider_request_key=?3 WHERE id=?4",
+        if conn.execute(
+            "UPDATE outbox SET delivery_state='sending', status='claimed', attempts=?1, next_attempt_at=?2, provider_request_key=?3
+             WHERE id=?4 AND delivery_state='queued' AND next_attempt_at<=?2",
             params![next_attempt, now, req_key, row.id],
-        )?;
+        )? == 0 { continue; }
         let attempt_id = format!("att_{}", uuid::Uuid::new_v4().simple());
         conn.execute(
             "INSERT INTO delivery_attempts(id, tenant_id, outbox_id, attempt_no, provider_request_key, outcome, started_at)
@@ -605,7 +664,52 @@ pub fn mark_retry_or_fail(conn: &Connection, id: &str, attempts: i64, reason: &s
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db;
+
+    #[tokio::test]
+    async fn notifications_require_a_fresh_verdict_on_local_and_bridge_claims() {
+        use axum::{http::StatusCode, routing::post, Json, Router};
+        use serde_json::json;
+        for (code, verdict, expected) in [
+            (200, "valid", "sending"), (200, "expired", "suppressed"), (200, "superseded", "suppressed"),
+            (404, "unknown", "sending"), (405, "unknown", "sending"), (501, "unknown", "sending"),
+            (200, "unknown", "queued"), (503, "valid", "queued"), (404, "expired", "suppressed"),
+        ] {
+            let db = db::open_memory().unwrap();
+            let probe = db.clone();
+            let app = Router::new().route("/api/notifications/validate", post(move |Json(body): Json<Value>| async move {
+                assert!(probe.try_lock().is_ok());
+                let item = &body["items"][0];
+                assert_eq!(item["responsibility_id"], "work");
+                assert_eq!(item["responsibility_revision"], 7);
+                let result = json!({"items": [{"id": item["id"], "disposition": verdict}]});
+                (StatusCode::from_u16(code).unwrap(), Json(result))
+            }));
+            let url = format!("http://{}", crate::integration_tests::spawn_router(app).await);
+            let now = now_ms();
+            let expiry = if code == 404 && verdict == "expired" { now } else { now + 60_000 };
+            let bridge = {
+                let mut conn = db.lock().unwrap();
+                let t = db::ensure_default_tenant(&conn, &url, "", "UTC", 0, 0).unwrap();
+                let item = json!({"id":"n", "body":"Update", "responsibility_id":"work",
+                    "responsibility_revision":7, "expires_at":expiry});
+                let mut cfg = crate::config::Config::from_env();
+                cfg.proactive_cap_per_hour = 3;
+                crate::proactive::ingest_kageha_notifications(&mut conn, &cfg, &t, &[item], None, now).unwrap();
+                if matches!(code, 405 | 503) || verdict == "superseded" {
+                    conn.execute("UPDATE outbox SET channel_id='mac_imessage'", []).unwrap();
+                    Some(crate::auth::issue_bridge_token(&conn, &t.id).unwrap())
+                } else { None }
+            };
+            let rows = claim_validated(&db, 8, 3, bridge.is_some(), bridge.as_deref().map(|b| ("default", b))).await.unwrap();
+            assert_eq!(!rows.is_empty(), expected == "sending");
+            let row = db.lock().unwrap().query_row(&format!("SELECT {OUTBOX_SELECT_COLS} FROM outbox"), [], map_outbox).unwrap();
+            assert_eq!(row.delivery_state, expected);
+            assert_eq!(row.expires_at, Some(expiry));
+            assert_eq!(row.attempts, i64::from(expected == "sending"));
+            if expected == "queued" { assert!(row.next_attempt_at > now); }
+            if expected == "suppressed" { assert_eq!(row.suppression_reason.as_deref(), Some(verdict)); }
+        }
+    }
 
     fn utc_ms(iso: &str) -> i64 {
         iso.parse::<Timestamp>().unwrap().as_millisecond()

@@ -119,26 +119,51 @@ pub fn verify_media_token(secret: &str, token: &str, sig: &str) -> bool {
     ct_eq(sign_media_token(secret, token).as_bytes(), sig.trim().as_bytes())
 }
 
-pub fn sign_handoff_token(
-    secret: &str,
-    tenant_id: &str,
-    session_id: &str,
-    thread_id: &str,
-    ttl_ms: i64,
+fn signed_payload(secret: &str, domain: &[u8], payload: String) -> String {
+    let encoded = hex::encode(payload);
+    let sig = hmac_sha256_hex(secret, &[domain, encoded.as_bytes()]).expect("hmac key");
+    format!("{encoded}.{sig}")
+}
+
+fn verified_payload(secret: &str, domain: &[u8], token: &str) -> Option<String> {
+    let (encoded, sig) = token.split_once('.')?;
+    let expected = hmac_sha256_hex(secret, &[domain, encoded.as_bytes()])?;
+    if !ct_eq(expected.as_bytes(), sig.as_bytes()) { return None; }
+    String::from_utf8(hex::decode(encoded).ok()?).ok()
+}
+
+pub fn sign_secret_handoff_token(
+    secret: &str, tenant: &str, session: &str, thread: &str, challenge: &str, ttl_ms: i64,
 ) -> String {
+    let exp = now_ms() + ttl_ms.min(900_000);
+    let nonce = random_token(16);
+    signed_payload(secret, b"secret-handoff:", format!("{tenant}|{session}|{thread}|{challenge}|{nonce}|{exp}"))
+}
+
+pub fn verify_secret_handoff_token(secret: &str, token: &str) -> Option<(String, String, String, String, i64)> {
+    let raw = verified_payload(secret, b"secret-handoff:", token)?;
+    let mut p = raw.split('|');
+    let (tenant, session, thread, challenge, nonce) = (p.next()?, p.next()?, p.next()?, p.next()?, p.next()?);
+    let exp: i64 = p.next()?.parse().ok()?;
+    if p.next().is_some() || exp <= now_ms() || [tenant, session, thread, challenge, nonce].contains(&"")
+        || !challenge.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_:.".contains(&b)) || matches!(challenge, "." | "..") {
+        return None;
+    }
+    Some((tenant.into(), session.into(), thread.into(), challenge.into(), exp))
+}
+
+pub fn secret_handoff_url(base: &str, secret: &str, tenant: &str, session: &str, thread: &str, id: &str) -> String {
+    let token = sign_secret_handoff_token(secret, tenant, session, thread, id, 900_000);
+    format!("{}/handoff/secret/{token}", base.trim_end_matches('/'))
+}
+
+pub fn sign_handoff_token(secret: &str, tenant_id: &str, session_id: &str, thread_id: &str, ttl_ms: i64) -> String {
     let exp = now_ms() + ttl_ms.clamp(30_000, 3_600_000);
-    let payload_hex = hex::encode(format!("{tenant_id}|{session_id}|{thread_id}|{exp}"));
-    let sig = hmac_sha256_hex(secret, &[b"handoff:", payload_hex.as_bytes()]).expect("hmac key");
-    format!("{payload_hex}.{sig}")
+    signed_payload(secret, b"handoff:", format!("{tenant_id}|{session_id}|{thread_id}|{exp}"))
 }
 
 pub fn verify_handoff_token_with_exp(secret: &str, token: &str) -> Option<(String, String, String, i64)> {
-    let (payload_hex, sig_hex) = token.trim().split_once('.')?;
-    let expected = hmac_sha256_hex(secret, &[b"handoff:", payload_hex.as_bytes()])?;
-    if !ct_eq(expected.as_bytes(), sig_hex.as_bytes()) {
-        return None;
-    }
-    let raw = String::from_utf8(hex::decode(payload_hex).ok()?).ok()?;
+    let raw = verified_payload(secret, b"handoff:", token.trim())?;
     let mut parts = raw.splitn(4, '|');
     let (tid, sid, thr, exp) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?.parse::<i64>().ok()?);
     (exp >= now_ms() && !tid.is_empty() && !sid.is_empty()).then(|| (tid.into(), sid.into(), thr.into(), exp))
@@ -151,16 +176,11 @@ pub fn handoff_url(public_url: &str, secret: &str, tenant_id: &str, session_id: 
 
 pub fn sign_voice_stream_token(secret: &str, tenant_id: &str, call_id: &str, call_sid: &str, ttl_ms: i64) -> String {
     let (exp, nonce) = (now_ms() + ttl_ms.clamp(30_000, 600_000), random_token(12));
-    let payload_hex = hex::encode(format!("{tenant_id}|{call_id}|{call_sid}|{exp}|{nonce}"));
-    let sig = hmac_sha256_hex(secret, &[b"voice-ws:", payload_hex.as_bytes()]).expect("hmac key");
-    format!("{payload_hex}.{sig}")
+    signed_payload(secret, b"voice-ws:", format!("{tenant_id}|{call_id}|{call_sid}|{exp}|{nonce}"))
 }
 
 pub fn verify_voice_stream_token(secret: &str, token: &str) -> Option<(String, String, String, String, i64)> {
-    let (payload_hex, sig_hex) = token.trim().split_once('.')?;
-    let expected = hmac_sha256_hex(secret, &[b"voice-ws:", payload_hex.as_bytes()])?;
-    if !ct_eq(expected.as_bytes(), sig_hex.as_bytes()) { return None; }
-    let raw = String::from_utf8(hex::decode(payload_hex).ok()?).ok()?;
+    let raw = verified_payload(secret, b"voice-ws:", token.trim())?;
     let mut p = raw.splitn(5, '|');
     let (tid, cid, sid, exp, nonce) = (p.next()?, p.next()?, p.next()?, p.next()?.parse::<i64>().ok()?, p.next()?);
     (exp >= now_ms() && !tid.is_empty() && !cid.is_empty() && !nonce.is_empty()).then(|| (tid.into(), cid.into(), sid.into(), nonce.into(), exp))

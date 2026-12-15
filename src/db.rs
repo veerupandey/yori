@@ -178,7 +178,10 @@ fn init(conn: &Connection) -> rusqlite::Result<()> {
 
 // Version 1 databases also need these additive migrations on warm startup.
 fn ensure_delivery_columns(conn: &Connection) -> rusqlite::Result<()> {
-    ensure_columns(conn, "outbox", &[("message_id", "TEXT")])?;
+    ensure_columns(conn, "outbox", &[
+        ("message_id", "TEXT"), ("responsibility_id", "TEXT"),
+        ("responsibility_revision", "INTEGER"), ("expires_at", "INTEGER"),
+    ])?;
     ensure_columns(conn, "messages", &[("pending_rest", "TEXT"), ("turn_id", "TEXT")])?;
     ensure_columns(conn, "threads", &[("pending_message_id", "TEXT")])?;
     ensure_columns(conn, "inbound_requests", &[("provider_message_id", "TEXT")])?;
@@ -211,11 +214,22 @@ fn ensure_columns(
     Ok(cols)
 }
 
-fn row_str_or(r: &rusqlite::Row<'_>, idx: usize, default: &str) -> String {
-    r.get::<_, Option<String>>(idx)
-        .ok()
-        .flatten()
-        .unwrap_or_else(|| default.into())
+// Keep projections and positional decoding in sync. Only legacy defaults need custom reads.
+macro_rules! sql_row {
+    ($vis:vis $mapper:ident, $columns:ident, $ty:ident, |$row:ident, $idx:ident| $($field:ident $(=> $read:expr)?),+ $(,)?) => {
+        $vis const $columns: &str = stringify!($($field),+);
+        $vis fn $mapper($row: &rusqlite::Row<'_>) -> rusqlite::Result<$ty> {
+            let mut positions = 0usize..;
+            Ok($ty {
+                $($field: {
+                    let $idx = positions.next().unwrap();
+                    sql_row!(@read $row, $idx $(, $read)?)
+                }),+
+            })
+        }
+    };
+    (@read $row:ident, $idx:ident) => { $row.get($idx)? };
+    (@read $row:ident, $idx:ident, $read:expr) => { $read };
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -233,7 +247,6 @@ pub struct Tenant {
     pub created_at: i64,
     #[serde(default = "default_active_status")]
     pub status: String,
-    #[serde(default)]
     pub assigned_email: Option<String>,
 }
 
@@ -279,7 +292,6 @@ pub struct ThreadRow {
     pub last_event_seq: i64,
     pub pending_rest: Option<String>,
     pub updated_at: i64,
-    #[serde(default)]
     pub last_context_tokens: Option<i64>,
     #[serde(default)]
     pub last_owner_at: i64,
@@ -301,25 +313,20 @@ pub struct OutboxRow {
     pub attempts: i64,
     pub next_attempt_at: i64,
     pub created_at: i64,
-    #[serde(default)]
     pub result_ref: Option<String>,
     #[serde(default)]
     pub part_index: i64,
-    #[serde(default)]
     pub provider_request_key: Option<String>,
-    #[serde(default)]
     pub provider_receipt: Option<String>,
     #[serde(default = "default_delivery_state")]
     pub delivery_state: String,
-    #[serde(default)]
     pub sent_at: Option<i64>,
-    #[serde(default)]
     pub confirmed_at: Option<i64>,
-    #[serde(default)]
     pub source_due_at: Option<i64>,
-    #[serde(default)]
     pub notification_created_at: Option<i64>,
-    #[serde(default)]
+    pub responsibility_id: Option<String>,
+    pub responsibility_revision: Option<i64>,
+    pub expires_at: Option<i64>,
     pub destination_link_id: Option<String>,
     #[serde(default)]
     pub provider_account: String,
@@ -337,7 +344,6 @@ pub struct InboundRequestRow {
     pub provider_account: String,
     pub peer_id: String,
     pub provider_event_id: Option<String>,
-    #[serde(default)]
     pub provider_message_id: Option<String>,
     pub local_message_id: Option<String>,
     pub client_request_id: String,
@@ -367,9 +373,7 @@ pub struct InboundRequestRow {
     pub sender_id: String,
     #[serde(default = "default_conversation_kind")]
     pub conversation_kind: String,
-    #[serde(default)]
     pub origin_link_id: Option<String>,
-    #[serde(default)]
     pub reply_target_json: Option<String>,
 }
 
@@ -420,45 +424,25 @@ pub fn ensure_default_tenant(
     quiet_start: u8,
     quiet_end: u8,
 ) -> rusqlite::Result<Tenant> {
-    if let Some(existing) = get_tenant(conn, DEFAULT_TENANT)? {
-        conn.execute(
-            "UPDATE tenants SET kageha_url=?1, kageha_token=?2 WHERE id=?3",
-            params![kageha_url, kageha_token, DEFAULT_TENANT],
-        )?;
-        return Ok(Tenant {
-            kageha_url: kageha_url.to_string(),
-            kageha_token: kageha_token.to_string(),
-            ..existing
-        });
-    }
-    let created_at = now_ms();
-    conn.execute(
-        "INSERT INTO tenants(id, slug, kageha_url, kageha_token, timezone, quiet_start, quiet_end, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-        params![DEFAULT_TENANT, DEFAULT_TENANT, kageha_url, kageha_token, timezone, quiet_start as i64, quiet_end as i64, created_at],
-    )?;
-    get_tenant(conn, DEFAULT_TENANT).map(|t| t.expect("inserted default tenant"))
+    conn.query_row(
+        &format!("INSERT INTO tenants(id, slug, kageha_url, kageha_token, timezone, quiet_start, quiet_end, created_at)
+                  VALUES (?1, ?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                  ON CONFLICT(id) DO UPDATE SET kageha_url=excluded.kageha_url, kageha_token=excluded.kageha_token
+                  RETURNING {TENANT_COLS}"),
+        params![DEFAULT_TENANT, kageha_url, kageha_token, timezone, quiet_start, quiet_end, now_ms()],
+        map_tenant,
+    )
 }
 
-const TENANT_COLS: &str = "id, slug, kageha_url, kageha_token, timezone, quiet_start, quiet_end, digest_hour, public_url, autonomy, created_at, status, assigned_email";
-
-fn map_tenant(r: &rusqlite::Row<'_>) -> rusqlite::Result<Tenant> {
-    Ok(Tenant {
-        id: r.get(0)?,
-        slug: r.get(1)?,
-        kageha_url: r.get(2)?,
-        kageha_token: r.get(3)?,
-        timezone: r.get(4)?,
-        quiet_start: r.get::<_, i64>(5)? as u8,
-        quiet_end: r.get::<_, i64>(6)? as u8,
-        digest_hour: r.get::<_, Option<i64>>(7)?.map(|h| h as u8),
-        public_url: r.get(8)?,
-        autonomy: row_str_or(r, 9, "full"),
-        created_at: r.get(10)?,
-        status: row_str_or(r, 11, "active"),
-        assigned_email: r.get(12).ok().flatten(),
-    })
-}
+sql_row!(map_tenant, TENANT_COLS, Tenant, |r, i|
+    id, slug, kageha_url, kageha_token, timezone,
+    quiet_start => r.get::<_, i64>(i)? as u8,
+    quiet_end => r.get::<_, i64>(i)? as u8,
+    digest_hour => r.get::<_, Option<i64>>(i)?.map(|h| h as u8),
+    public_url, autonomy => r.get(i).unwrap_or_else(|_| "full".into()),
+    created_at, status => r.get(i).unwrap_or_else(|_| "active".into()),
+    assigned_email => r.get(i).ok().flatten(),
+);
 
 pub fn get_tenant(conn: &Connection, id: &str) -> rusqlite::Result<Option<Tenant>> {
     conn.query_row(&format!("SELECT {TENANT_COLS} FROM tenants WHERE id=?1"), [id], map_tenant)
@@ -540,19 +524,11 @@ pub fn teardown_tenant_access(conn: &mut Connection, tenant_id: &str) -> rusqlit
 }
 
 pub fn get_provisioning_op(conn: &Connection, op_id: &str) -> rusqlite::Result<Option<ProvisioningOpRow>> {
-    conn.query_row(
-        "SELECT id, tenant_id, invite_code_hash, redeemer_id, state, runtime_version,
-                worker_data_dir, assigned_email, attempts, last_error, created_at, updated_at
-         FROM tenant_provisioning_ops WHERE id=?1",
-        [op_id],
-        |r| Ok(ProvisioningOpRow {
-            id: r.get(0)?, tenant_id: r.get(1)?, invite_code_hash: r.get(2)?, redeemer_id: r.get(3)?,
-            state: r.get(4)?, runtime_version: r.get(5)?, worker_data_dir: r.get(6)?,
-            assigned_email: r.get(7)?, attempts: r.get(8)?, last_error: r.get(9)?,
-            created_at: r.get(10)?, updated_at: r.get(11)?,
-        }),
-    )
-    .optional()
+    sql_row!(map_op, OP_COLS, ProvisioningOpRow, |r, i|
+        id, tenant_id, invite_code_hash, redeemer_id, state, runtime_version, worker_data_dir,
+        assigned_email, attempts, last_error, created_at, updated_at,
+    );
+    conn.query_row(&format!("SELECT {OP_COLS} FROM tenant_provisioning_ops WHERE id=?1"), [op_id], map_op).optional()
 }
 
 pub fn burn_kv_once(
@@ -833,7 +809,11 @@ pub fn resolve_pending_linq_sender(
     Ok(allowed)
 }
 
-const THREAD_COLS: &str = "id, tenant_id, channel_id, peer_id, kageha_session_id, title, state, waiting_for, last_turn_id, last_event_seq, pending_rest, updated_at, last_context_tokens, last_owner_at";
+sql_row!(map_thread, THREAD_COLS, ThreadRow, |r, i|
+    id, tenant_id, channel_id, peer_id, kageha_session_id, title, state, waiting_for, last_turn_id,
+    last_event_seq, pending_rest, updated_at, last_context_tokens => r.get(i).ok().flatten(),
+    last_owner_at => r.get(i).unwrap_or_else(|_| r.get("updated_at").unwrap_or(0)),
+);
 
 pub fn list_threads_for_tenant(
     conn: &Connection,
@@ -1073,98 +1053,28 @@ pub fn record_message(
     Ok(id)
 }
 
-fn map_thread(r: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadRow> {
-    Ok(ThreadRow {
-        id: r.get(0)?,
-        tenant_id: r.get(1)?,
-        channel_id: r.get(2)?,
-        peer_id: r.get(3)?,
-        kageha_session_id: r.get(4)?,
-        title: r.get(5)?,
-        state: r.get(6)?,
-        waiting_for: r.get(7)?,
-        last_turn_id: r.get(8)?,
-        last_event_seq: r.get(9)?,
-        pending_rest: r.get(10)?,
-        updated_at: r.get(11)?,
-        last_context_tokens: r.get(12).ok().flatten(),
-        last_owner_at: r.get(13).unwrap_or_else(|_| r.get(11).unwrap_or(0)),
-    })
-}
+sql_row!(pub map_outbox, OUTBOX_SELECT_COLS, OutboxRow, |r, i|
+    id, tenant_id, channel_id, peer_id, thread_id, category, dedupe_key, body, media_json, status,
+    suppression_reason, attempts, next_attempt_at, created_at,
+    result_ref => r.get(i).ok().flatten(), part_index => r.get(i).unwrap_or(0),
+    provider_request_key => r.get(i).ok().flatten(), provider_receipt => r.get(i).ok().flatten(),
+    delivery_state => r.get(i).unwrap_or_else(|_| default_delivery_state()),
+    sent_at => r.get(i).ok().flatten(), confirmed_at => r.get(i).ok().flatten(),
+    source_due_at => r.get(i).ok().flatten(), notification_created_at => r.get(i).ok().flatten(),
+    destination_link_id => r.get(i).ok().flatten(), provider_account => r.get(i).unwrap_or_default(),
+    responsibility_id, responsibility_revision, expires_at,
+);
 
-pub const OUTBOX_SELECT_COLS: &str = "id, tenant_id, channel_id, peer_id, thread_id, category, dedupe_key, body, media_json, status, suppression_reason, attempts, next_attempt_at, created_at, result_ref, part_index, provider_request_key, provider_receipt, delivery_state, sent_at, confirmed_at, source_due_at, notification_created_at, destination_link_id, provider_account";
-
-pub fn map_outbox(r: &rusqlite::Row<'_>) -> rusqlite::Result<OutboxRow> {
-    Ok(OutboxRow {
-        id: r.get(0)?,
-        tenant_id: r.get(1)?,
-        channel_id: r.get(2)?,
-        peer_id: r.get(3)?,
-        thread_id: r.get(4)?,
-        category: r.get(5)?,
-        dedupe_key: r.get(6)?,
-        body: r.get(7)?,
-        media_json: r.get(8)?,
-        status: r.get(9)?,
-        suppression_reason: r.get(10)?,
-        attempts: r.get(11)?,
-        next_attempt_at: r.get(12)?,
-        created_at: r.get(13)?,
-        result_ref: r.get(14).ok().flatten(),
-        part_index: r.get(15).unwrap_or(0),
-        provider_request_key: r.get(16).ok().flatten(),
-        provider_receipt: r.get(17).ok().flatten(),
-        delivery_state: row_str_or(r, 18, "queued"),
-        sent_at: r.get(19).ok().flatten(),
-        confirmed_at: r.get(20).ok().flatten(),
-        source_due_at: r.get(21).ok().flatten(),
-        notification_created_at: r.get(22).ok().flatten(),
-        destination_link_id: r.get(23).ok().flatten(),
-        provider_account: row_str_or(r, 24, ""),
-    })
-}
-
-const INBOUND_REQUEST_COLS: &str = "id, tenant_id, channel_id, provider_account, peer_id, provider_event_id, local_message_id, client_request_id, thread_id, kageha_session_id, turn_id, raw_text, media_json, reply_to_external_id, payload_json, admission_state, waiting_for, waiting_id, last_event_seq, lease_owner, lease_generation, lease_expires_at, next_check_at, attempts, result_status, result_summary, error_detail, received_at, created_at, updated_at, sender_id, conversation_kind, origin_link_id, reply_target_json, provider_message_id";
-
-fn map_inbound_request(r: &rusqlite::Row<'_>) -> rusqlite::Result<InboundRequestRow> {
-    Ok(InboundRequestRow {
-        id: r.get(0)?,
-        tenant_id: r.get(1)?,
-        channel_id: r.get(2)?,
-        provider_account: r.get(3)?,
-        peer_id: r.get(4)?,
-        provider_event_id: r.get(5)?,
-        provider_message_id: r.get(34)?,
-        local_message_id: r.get(6)?,
-        client_request_id: r.get(7)?,
-        thread_id: r.get(8)?,
-        kageha_session_id: r.get(9)?,
-        turn_id: r.get(10)?,
-        raw_text: r.get(11)?,
-        media_json: r.get(12)?,
-        reply_to_external_id: r.get(13)?,
-        payload_json: r.get(14)?,
-        admission_state: r.get(15)?,
-        waiting_for: r.get(16)?,
-        waiting_id: r.get(17)?,
-        last_event_seq: r.get(18)?,
-        lease_owner: r.get(19)?,
-        lease_generation: r.get(20)?,
-        lease_expires_at: r.get(21)?,
-        next_check_at: r.get(22)?,
-        attempts: r.get(23)?,
-        result_status: r.get(24)?,
-        result_summary: r.get(25)?,
-        error_detail: r.get(26)?,
-        received_at: r.get(27)?,
-        created_at: r.get(28)?,
-        updated_at: r.get(29)?,
-        sender_id: row_str_or(r, 30, ""),
-        conversation_kind: row_str_or(r, 31, "private"),
-        origin_link_id: r.get(32).ok().flatten(),
-        reply_target_json: r.get(33).ok().flatten(),
-    })
-}
+sql_row!(map_inbound_request, INBOUND_REQUEST_COLS, InboundRequestRow, |r, i|
+    id, tenant_id, channel_id, provider_account, peer_id, provider_event_id, provider_message_id,
+    local_message_id, client_request_id, thread_id, kageha_session_id, turn_id, raw_text, media_json,
+    reply_to_external_id, payload_json, admission_state, waiting_for, waiting_id, last_event_seq,
+    lease_owner, lease_generation, lease_expires_at, next_check_at, attempts, result_status,
+    result_summary, error_detail, received_at, created_at, updated_at,
+    sender_id => r.get(i).unwrap_or_default(),
+    conversation_kind => r.get(i).unwrap_or_else(|_| default_conversation_kind()),
+    origin_link_id => r.get(i).ok().flatten(), reply_target_json => r.get(i).ok().flatten(),
+);
 
 /// Records an explicit cross-channel reply target on a woken waiting request without mutating
 /// its immutable intake deduplication key `(channel_id, provider_account, peer_id, provider_event_id)`.
@@ -1600,25 +1510,10 @@ pub fn resolve_pending_decision(
     )
 }
 
-fn map_verified_link(r: &rusqlite::Row<'_>) -> rusqlite::Result<VerifiedChannelLink> {
-    Ok(VerifiedChannelLink {
-        id: r.get(0)?,
-        tenant_id: r.get(1)?,
-        owner_id: r.get(2)?,
-        channel_id: r.get(3)?,
-        provider_account: r.get(4)?,
-        peer_id: r.get(5)?,
-        display_label: r.get(6)?,
-        status: r.get(7)?,
-        verified_at: r.get(8)?,
-        revoked_at: r.get(9)?,
-        expires_at: r.get(10)?,
-        updated_at: r.get(11)?,
-        sender_id: row_str_or(r, 12, ""),
-    })
-}
-
-const VERIFIED_LINK_COLS: &str = "id, tenant_id, owner_id, channel_id, provider_account, peer_id, display_label, status, verified_at, revoked_at, expires_at, updated_at, sender_id";
+sql_row!(map_verified_link, VERIFIED_LINK_COLS, VerifiedChannelLink, |r, i|
+    id, tenant_id, owner_id, channel_id, provider_account, peer_id, display_label,
+    status, verified_at, revoked_at, expires_at, updated_at, sender_id => r.get(i).unwrap_or_default(),
+);
 
 pub fn list_verified_links(
     conn: &Connection,

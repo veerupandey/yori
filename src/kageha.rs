@@ -10,6 +10,14 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 
+#[derive(Clone, Copy)]
+pub(crate) enum NotificationDisposition {
+    Valid,
+    Superseded,
+    Expired,
+    Unknown,
+}
+
 #[derive(Debug, Clone)]
 pub struct KagehaClient {
     base_url: String,
@@ -19,40 +27,24 @@ pub struct KagehaClient {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct KagehaCapabilities {
-    #[serde(default)]
     pub request_lookup: bool,
-    #[serde(default)]
     pub replay_protection: bool,
-    #[serde(default)]
     pub saved_turns: bool,
-    #[serde(default)]
     pub chat_resume: bool,
-    #[serde(default)]
     pub structured_conflicts: bool,
-    #[serde(default)]
     pub responsibilities: bool,
-    #[serde(default)]
     pub monitoring: bool,
-    #[serde(default)]
     pub standing_grants: bool,
-    #[serde(default)]
     pub disclosure_scoping: bool,
-    #[serde(default)]
     pub skill_learning: bool,
-    #[serde(default)]
     pub managed_allowance: bool,
-    #[serde(default)]
     pub provider_boundary_allowance: bool,
-    #[serde(default)]
     pub allowance_resume: bool,
-    #[serde(default)]
     pub voice_delegation: bool,
-    #[serde(default)]
     pub voice_media_streams: bool,
-    #[serde(default)]
     pub carrier_verified_takeover: bool,
-    #[serde(default)]
     pub schedule_time_unit: Option<String>,
 }
 
@@ -202,13 +194,14 @@ impl KagehaClient {
         }
     }
 
+    pub(crate) fn ws_base(url: &str) -> String {
+        url.strip_prefix("https://").map(|r| format!("wss://{r}"))
+            .or_else(|| url.strip_prefix("http://").map(|r| format!("ws://{r}")))
+            .unwrap_or_else(|| url.to_owned())
+    }
+
     pub fn ws_url(&self, subpath: &str) -> String {
-        let ws_base = self
-            .base_url
-            .strip_prefix("https://")
-            .map(|r| format!("wss://{r}"))
-            .or_else(|| self.base_url.strip_prefix("http://").map(|r| format!("ws://{r}")))
-            .unwrap_or_else(|| self.base_url.clone());
+        let ws_base = Self::ws_base(&self.base_url);
         format!("{ws_base}/api/{}", subpath.trim_start_matches('/'))
     }
 
@@ -586,6 +579,51 @@ impl KagehaClient {
     pub async fn delete_schedule(&self, id: &str) -> Result<(), String> {
         self.post_ok("/api/schedules", &json!({ "op": "delete", "id": id }), "delete_schedule").await
     }
+    // Only explicit "unsupported" responses bypass validation. Missing or malformed
+    // entries (including duplicate IDs) cannot authorize a send.
+    pub async fn validate_notifications(&self, items: &[Value]) -> Vec<NotificationDisposition> {
+        use NotificationDisposition::*;
+        let url = format!("{}/api/notifications/validate", self.base_url);
+        let res = self.auth(self.no_redirect_http.post(url)).timeout(Duration::from_secs(5))
+            .json(&json!({"items": items})).send().await;
+        let response = match res {
+            Ok(r) if matches!(r.status().as_u16(), 404 | 405 | 501) => return vec![Valid; items.len()],
+            Ok(r) if r.status().is_success() => r.json::<Value>().await.unwrap_or_default(),
+            _ => Value::Null,
+        };
+        let results = response["items"].as_array().or_else(|| response["results"].as_array())
+            .or_else(|| response["dispositions"].as_array()).or_else(|| response.as_array());
+        items.iter().map(|item| {
+            let Some(id) = item["id"].as_str() else { return Unknown };
+            let mut found = results.into_iter().flatten().filter(|v| {
+                v["id"].as_str().or_else(|| v["notification_id"].as_str()) == Some(id)
+            });
+            let (Some(v), None) = (found.next(), found.next()) else { return Unknown };
+            if response["ok"] == false || !response["error"].is_null() || v["ok"] == false || !v["error"].is_null() {
+                return Unknown;
+            }
+            match v["disposition"].as_str() {
+                Some("valid") => Valid,
+                Some("superseded") => Superseded,
+                Some("expired") => Expired,
+                _ => Unknown,
+            }
+        }).collect()
+    }
+
+    // Shorter than the handoff claim lease. Never forward a secret through redirects
+    // or include an upstream error body in a diagnostic.
+    pub async fn secret_handoff(&self, id: &str, payload: Option<Vec<u8>>) -> Option<Value> {
+        let url = format!("{}/api/secret-handoffs/{id}", self.base_url);
+        let req = match payload {
+            Some(bytes) => self.no_redirect_http.post(format!("{url}/redeem")).header(header::CONTENT_TYPE, "application/json").body(bytes),
+            None => self.no_redirect_http.get(url),
+        };
+        let res = self.auth(req).timeout(Duration::from_secs(15)).send().await.ok()?;
+        if !res.status().is_success() { return None; }
+        res.json().await.ok()
+    }
+
     pub async fn list_notifications(&self) -> Result<Value, String> { self.get_json("/api/notifications", 10).await }
     pub async fn mark_notification_read(&self, id: &str) -> Result<(), String> {
         self.post_ok(&format!("/api/notifications/{id}/read"), &json!({}), "mark_notification_read").await
