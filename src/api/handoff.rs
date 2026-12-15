@@ -404,7 +404,7 @@ let bindingId=null,gen=null,handoffId=null,hasTabs=false,alive=true,fitMode=true
 let liveWs=null,inWs=null,inSeq=0,pendingFrame=null,decoding=false,snapBusy=false,snapTm=null,resizeTm=null,lastLayout='';
 let press=null,lastClk=null,touch=null,pendingMove=null,moveRaf=null,moveInFlight=null,moveTimer=null;
 let wdx=0,wdy=0,wpt=null,wmods=0,wheelRaf=null,wheelInFlight=null,wheelTimer=null,httpQ=Promise.resolve();
-function fitCanvas(){if(!hasLive)return;const sw=stage.clientWidth,sh=stage.clientHeight;if(!sw||!sh||!vpW||!vpH)return;const s=Math.min(sw/vpW,sh/vpH);view.style.width=Math.max(1,Math.floor(vpW*s))+'px';view.style.height=Math.max(1,Math.floor(vpH*s))+'px';}
+function fitCanvas(){if(!alive||!hasLive)return;const sw=stage.clientWidth,sh=stage.clientHeight;if(!sw||!sh||!vpW||!vpH)return;const s=Math.min(sw/vpW,sh/vpH);view.style.width=Math.max(1,Math.floor(vpW*s))+'px';view.style.height=Math.max(1,Math.floor(vpH*s))+'px';}
 function setVp(w,h){const nw=+w,nh=+h;if(nw>0&&nh>0&&(nw!==vpW||nh!==vpH)){vpW=nw;vpH=nh;fitCanvas();}}
 function renderTabs(list){
   hasTabs=Array.isArray(list)&&list.length>0;if(!hasTabs){hasLive=false;view.style.display='none';empty.style.display='block';empty.textContent='No open browser tabs in this session yet (if Yori restarted, ask it to reopen the page).';}
@@ -436,10 +436,10 @@ const pt=e=>{const r=view.getBoundingClientRect();return r.width&&r.height?{x:cl
 const ring=(x,y)=>{const d=document.createElement('div');d.className='dot';d.style.left=x+'px';d.style.top=y+'px';document.body.appendChild(d);setTimeout(()=>d.remove(),360);};
 const sendLayout=b=>inWs&&inWs.readyState===1?inWs.send(JSON.stringify({id:++inSeq,...b})):void post('/op/layout',b).catch(()=>{});
 function scheduleResize(delay=120){
-  if(!fitMode||!stage.clientWidth||!stage.clientHeight)return;
+  if(!alive||!fitMode||!stage.clientWidth||!stage.clientHeight)return;
   clearTimeout(resizeTm);resizeTm=setTimeout(()=>{resizeTm=null;if(!fitMode||!alive)return;const w=clamp(Math.round(stage.clientWidth),320,1920),h=clamp(Math.round(stage.clientHeight),320,1200),dpr=clamp(window.devicePixelRatio||1,1,2),mob=w<640,k=`${w}x${h}x${dpr}x${mob}`;if(k!==lastLayout){lastLayout=k;sendLayout({action:'resize',width:w,height:h,dpr,mobile:mob});}},delay);
 }
-if(typeof ResizeObserver!=='undefined')new ResizeObserver(()=>{fitCanvas();scheduleResize(120);}).observe(stage);else window.addEventListener('resize',()=>{fitCanvas();scheduleResize(120);});
+const ro=typeof ResizeObserver!=='undefined'?new ResizeObserver(()=>{fitCanvas();scheduleResize(120);}):null;if(ro)ro.observe(stage);else window.addEventListener('resize',()=>{fitCanvas();scheduleResize(120);});
 function toggleFit(){fitMode=!fitMode;fitBtn.classList.toggle('on',fitMode);fitBtn.textContent=fitMode?'Fit':'1280';lastLayout='';if(fitMode)scheduleResize(10);else sendLayout({action:'layout',mode:'native'});fitCanvas();}
 function toggleFs(){document.fullscreenElement?document.exitFullscreen():document.documentElement.requestFullscreen?.();}
 function toggleDrag(){drag=!drag;dragBtn.classList.toggle('on',drag);}
@@ -458,7 +458,7 @@ view.addEventListener('wheel',e=>{e.preventDefault();const p=pt(e);if(!p)return;
 view.addEventListener('keydown',e=>{if(e.isComposing||['Meta','Control','Shift','Alt'].includes(e.key))return;if((e.metaKey||e.ctrlKey)&&!e.altKey&&e.key.toLowerCase()==='v')return;if(!e.metaKey&&!e.ctrlKey&&!e.altKey&&e.key.length===1){e.preventDefault();sendWs('type',{text:e.key});return;}if(e.metaKey||e.ctrlKey||e.altKey||['Enter','Backspace','Tab','Escape','ArrowUp','ArrowDown','ArrowLeft','ArrowRight','PageUp','PageDown','Delete','Home','End'].includes(e.key)){e.preventDefault();sendWs('press',{key:combo(e)});}});
 document.addEventListener('paste',e=>{if(document.activeElement===txt)return;const t=e.clipboardData?.getData('text');if(t){e.preventDefault();sendWs('type',{text:t});}});
 txt.addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();sendText();}});
-async function finish(){await httpQ;const r=await post('/done',{bindingId,controlGeneration:gen,handoffId});if(!r.ok){const j=await r.json().catch(()=>({}));showErr(j.error||'Could not hand control back to Yori — please try again.');return;}alive=false;clearTimeout(snapTm);clearTimeout(resizeTm);stopLive();stopIn();document.body.innerHTML='<h2 style="margin:40px auto;color:#6ee7b7">Handed back to Yori. You can close this tab.</h2>';}
+async function finish(){await httpQ;const r=await post('/done',{bindingId,controlGeneration:gen,handoffId});if(!r.ok){const j=await r.json().catch(()=>({}));showErr(j.error||'Could not hand control back to Yori — please try again.');return;}alive=false;ro?.disconnect();clearTimeout(snapTm);clearTimeout(resizeTm);stopLive();stopIn();document.body.innerHTML='<h2 style="margin:40px auto;color:#6ee7b7">Handed back to Yori. You can close this tab.</h2>';}
 syncState(true).then(()=>{if(!hasLive)snapTm=setTimeout(fetchSnap,150);});
 setInterval(()=>{if(alive&&gen!=null)post('/op/lease',{action:'renew',controlGeneration:gen}).catch(()=>{});},20000);
 setInterval(()=>{if(alive&&(!liveWs||liveWs.readyState!==1))syncState(false);},5000);
