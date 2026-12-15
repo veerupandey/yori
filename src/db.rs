@@ -133,7 +133,7 @@ pub fn open_memory() -> rusqlite::Result<Db> {
 fn init(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;")?;
     if conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? >= 1 {
-        return Ok(());
+        return ensure_delivery_columns(conn);
     }
     invalidate_channel_config_cache_for_conn(conn);
     conn.execute_batch(include_str!("schema.sql"))?;
@@ -168,10 +168,28 @@ fn init(conn: &Connection) -> rusqlite::Result<()> {
                  updated_at) WHERE last_owner_at = 0;",
         )?;
     }
+    ensure_delivery_columns(conn)?;
     conn.execute_batch(
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_tenants_assigned_email ON tenants(assigned_email) WHERE assigned_email IS NOT NULL;
          CREATE INDEX IF NOT EXISTS idx_threads_owner_focus ON threads(tenant_id, last_owner_at DESC, id DESC);
          PRAGMA user_version = 1;",
+    )
+}
+
+// Version 1 databases also need these additive migrations on warm startup.
+fn ensure_delivery_columns(conn: &Connection) -> rusqlite::Result<()> {
+    ensure_columns(conn, "outbox", &[("message_id", "TEXT")])?;
+    ensure_columns(conn, "messages", &[("pending_rest", "TEXT")])?;
+    ensure_columns(conn, "threads", &[("pending_message_id", "TEXT")])?;
+    ensure_columns(conn, "inbound_requests", &[("provider_message_id", "TEXT")])?;
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_outbox_fifo ON outbox(tenant_id, channel_id, peer_id, created_at)
+             WHERE delivery_state IN ('queued','sending');
+         CREATE INDEX IF NOT EXISTS idx_outbox_message ON outbox(message_id);
+         CREATE INDEX IF NOT EXISTS idx_inbound_message ON inbound_requests(local_message_id);
+         UPDATE inbound_requests SET admission_state='steer_uncertain', payload_json=NULL,
+             lease_owner=NULL, lease_expires_at=0, lease_generation=lease_generation+1
+         WHERE admission_state='uncertain' AND result_status='unconfirmed';"
     )
 }
 
@@ -319,6 +337,8 @@ pub struct InboundRequestRow {
     pub provider_account: String,
     pub peer_id: String,
     pub provider_event_id: Option<String>,
+    #[serde(default)]
+    pub provider_message_id: Option<String>,
     pub local_message_id: Option<String>,
     pub client_request_id: String,
     pub thread_id: Option<String>,
@@ -855,72 +875,61 @@ pub fn redact_otp_for_storage(text: &str) -> String {
     }
 }
 
+pub(crate) struct QuotedMessage {
+    pub thread_id: String,
+    pub message_id: String,
+    snippet: String,
+}
+
+pub(crate) fn quoted_message(
+    conn: &Connection, tenant: &str, channel: &str, account: &str, peer: &str, external: &str,
+) -> rusqlite::Result<Option<QuotedMessage>> {
+    // Each multipart receipt points to the same canonical message. Only legacy rows
+    // without a durable association may fall back to the message's own external ID.
+    conn.query_row(
+        "SELECT m.thread_id, substr(m.body, 1, 240), m.id FROM messages m
+         JOIN threads t ON t.id=m.thread_id AND t.tenant_id=m.tenant_id
+         WHERE m.tenant_id=?1 AND m.channel_id=?2 AND (
+           (m.direction='out' AND EXISTS (
+             SELECT 1 FROM outbox o WHERE o.tenant_id=?1 AND o.channel_id=?2 AND o.thread_id=t.id
+               AND o.provider_account=?3 AND o.peer_id=?4 AND o.provider_receipt=?5
+               AND (o.message_id=m.id OR (o.message_id IS NULL AND m.external_msg_id=?5))))
+           OR (m.direction='in' AND m.external_msg_id=?5 AND EXISTS (
+             SELECT 1 FROM inbound_requests i WHERE i.tenant_id=?1 AND i.channel_id=?2
+               AND i.local_message_id=m.id AND i.provider_account=?3 AND i.peer_id=?4))
+           OR (?3='' AND t.peer_id=?4 AND m.external_msg_id=?5
+               AND NOT EXISTS (SELECT 1 FROM outbox WHERE message_id=m.id)
+               AND NOT EXISTS (SELECT 1 FROM inbound_requests WHERE local_message_id=m.id)))
+         ORDER BY m.created_at DESC, m.rowid DESC LIMIT 1",
+        params![tenant, channel, account, peer, external],
+        |r| Ok(QuotedMessage { thread_id: r.get(0)?, snippet: r.get(1)?, message_id: r.get(2)? }),
+    ).optional()
+}
+
 pub fn find_thread_by_external_msg(
-    conn: &Connection,
-    tenant_id: &str,
-    channel_id: &str,
-    peer_id: &str,
-    external_msg_id: &str,
+    conn: &Connection, tenant: &str, channel: &str, account: &str, peer: &str, external: &str,
 ) -> rusqlite::Result<Option<ThreadRow>> {
-    let thread_id: Option<String> = conn
-        .query_row(
-            "SELECT m.thread_id
-             FROM messages m
-             JOIN threads t ON t.id = m.thread_id
-             WHERE m.tenant_id=?1 AND m.channel_id=?2 AND m.external_msg_id=?4
-               AND (t.peer_id=?3
-                    OR (m.direction='out' AND EXISTS (
-                        SELECT 1 FROM outbox o
-                        WHERE o.tenant_id=?1 AND o.thread_id=t.id AND o.channel_id=?2
-                          AND o.peer_id=?3 AND o.provider_receipt=?4
-                    ))
-                    OR (m.direction='in' AND EXISTS (
-                        SELECT 1 FROM inbound_requests ir
-                        WHERE ir.tenant_id=?1 AND ir.local_message_id=m.id AND ir.channel_id=?2
-                          AND ir.peer_id=?3
-                    )))
-             ORDER BY m.created_at DESC LIMIT 1",
-            params![tenant_id, channel_id, peer_id, external_msg_id],
-            |r| r.get(0),
-        )
-        .optional()?;
-    match thread_id {
-        Some(id) => get_thread(conn, &id),
+    match quoted_message(conn, tenant, channel, account, peer, external)? {
+        Some(m) => get_thread(conn, &m.thread_id),
         None => Ok(None),
     }
 }
 
 pub fn find_quoted_message_snippet(
-    conn: &Connection,
-    tenant_id: &str,
-    thread_id: &str,
-    channel_id: &str,
-    peer_id: &str,
-    external_msg_id: &str,
+    conn: &Connection, tenant: &str, thread: &str, channel: &str, account: &str, peer: &str, external: &str,
 ) -> Option<String> {
-    conn.query_row::<String, _, _>(
-        "SELECT substr(m.body, 1, 240)
-         FROM messages m
-         JOIN threads t ON t.id = m.thread_id
-         WHERE m.tenant_id=?1 AND m.thread_id=?2 AND m.channel_id=?3 AND m.external_msg_id=?5
-           AND (t.peer_id=?4
-                OR (m.direction='out' AND EXISTS (
-                    SELECT 1 FROM outbox o
-                    WHERE o.tenant_id=?1 AND o.thread_id=t.id AND o.channel_id=?3
-                      AND o.peer_id=?4 AND o.provider_receipt=?5
-                ))
-                OR (m.direction='in' AND EXISTS (
-                    SELECT 1 FROM inbound_requests ir
-                    WHERE ir.tenant_id=?1 AND ir.local_message_id=m.id AND ir.channel_id=?3
-                      AND ir.peer_id=?4
-                )))
-         ORDER BY m.created_at DESC LIMIT 1",
-        params![tenant_id, thread_id, channel_id, peer_id, external_msg_id],
-        |r| r.get(0),
-    )
-    .ok()
-    .map(|s| s.trim().to_string())
-    .filter(|s| !s.is_empty())
+    let m = quoted_message(conn, tenant, channel, account, peer, external).ok()??;
+    (m.thread_id == thread && !m.snippet.trim().is_empty()).then(|| m.snippet.trim().to_string())
+}
+
+pub fn email_reply_id(conn: &Connection, row: &OutboxRow) -> rusqlite::Result<Option<String>> {
+    conn.query_row(
+        "SELECT m.external_msg_id FROM messages m LEFT JOIN inbound_requests i ON i.local_message_id=m.id
+         WHERE m.tenant_id=?1 AND m.thread_id=?2 AND m.channel_id='email' AND m.direction='in'
+           AND m.external_msg_id IS NOT NULL AND (i.id IS NULL OR (i.peer_id=?3 AND i.provider_account=?4))
+         ORDER BY m.created_at DESC, m.rowid DESC LIMIT 1",
+        params![row.tenant_id, row.thread_id, row.peer_id, row.provider_account], |r| r.get(0),
+    ).optional()
 }
 
 pub fn create_thread(
@@ -1065,7 +1074,7 @@ pub fn map_outbox(r: &rusqlite::Row<'_>) -> rusqlite::Result<OutboxRow> {
     })
 }
 
-const INBOUND_REQUEST_COLS: &str = "id, tenant_id, channel_id, provider_account, peer_id, provider_event_id, local_message_id, client_request_id, thread_id, kageha_session_id, turn_id, raw_text, media_json, reply_to_external_id, payload_json, admission_state, waiting_for, waiting_id, last_event_seq, lease_owner, lease_generation, lease_expires_at, next_check_at, attempts, result_status, result_summary, error_detail, received_at, created_at, updated_at, sender_id, conversation_kind, origin_link_id, reply_target_json";
+const INBOUND_REQUEST_COLS: &str = "id, tenant_id, channel_id, provider_account, peer_id, provider_event_id, local_message_id, client_request_id, thread_id, kageha_session_id, turn_id, raw_text, media_json, reply_to_external_id, payload_json, admission_state, waiting_for, waiting_id, last_event_seq, lease_owner, lease_generation, lease_expires_at, next_check_at, attempts, result_status, result_summary, error_detail, received_at, created_at, updated_at, sender_id, conversation_kind, origin_link_id, reply_target_json, provider_message_id";
 
 fn map_inbound_request(r: &rusqlite::Row<'_>) -> rusqlite::Result<InboundRequestRow> {
     Ok(InboundRequestRow {
@@ -1075,6 +1084,7 @@ fn map_inbound_request(r: &rusqlite::Row<'_>) -> rusqlite::Result<InboundRequest
         provider_account: r.get(3)?,
         peer_id: r.get(4)?,
         provider_event_id: r.get(5)?,
+        provider_message_id: r.get(34)?,
         local_message_id: r.get(6)?,
         client_request_id: r.get(7)?,
         thread_id: r.get(8)?,
@@ -1139,7 +1149,6 @@ pub enum IntakeOutcome {
     Duplicate(InboundRequestRow),
 }
 
-#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn record_inbound_request(
     conn: &Connection,
@@ -1155,7 +1164,7 @@ pub fn record_inbound_request(
 ) -> rusqlite::Result<IntakeOutcome> {
     record_inbound_request_with_meta(
         conn, tenant_id, channel_id, provider_account, peer_id, "", "private",
-        provider_event_id, raw_text, media, reply_to_external_id, received_at,
+        provider_event_id, None, raw_text, media, reply_to_external_id, received_at,
     )
 }
 
@@ -1188,6 +1197,7 @@ pub fn record_inbound_request_with_meta(
     sender_id: &str,
     conversation_kind: &str,
     provider_event_id: Option<&str>,
+    provider_message_id: Option<&str>,
     raw_text: &str,
     media: &[Value],
     reply_to_external_id: Option<&str>,
@@ -1211,9 +1221,9 @@ pub fn record_inbound_request_with_meta(
             id, tenant_id, channel_id, provider_account, peer_id, provider_event_id,
             client_request_id, raw_text, media_json, reply_to_external_id,
             admission_state, next_check_at, received_at, created_at, updated_at,
-            sender_id, conversation_kind
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'received', ?11, ?12, ?13, ?14, ?15, ?16)",
-        params![id, tenant_id, channel_id, provider_account, peer_id, clean_event, client_request_id, stored_text, media_json, reply_to_external_id, now, received_at, now, now, sender_id, conv_kind],
+            sender_id, conversation_kind, provider_message_id
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'received', ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+        params![id, tenant_id, channel_id, provider_account, peer_id, clean_event, client_request_id, stored_text, media_json, reply_to_external_id, now, received_at, now, now, sender_id, conv_kind, provider_message_id],
     )?;
     if inserted == 0 {
         if let Some(ev_id) = clean_event {
@@ -1249,7 +1259,9 @@ pub fn claim_inbound_request_lease(
     let changed = conn.execute(
         "UPDATE inbound_requests
          SET lease_owner=?1, lease_generation=lease_generation+1, lease_expires_at=?2, updated_at=?3
-         WHERE id=?4 AND (lease_expires_at <= ?3 OR lease_owner IS NULL OR lease_owner=?1)",
+         WHERE id=?4 AND (lease_expires_at <= ?3 OR lease_owner IS NULL)
+           AND (admission_state IN ('received','routing','submitting','accepted','waiting','uncertain')
+                OR (admission_state='interrupted' AND result_summary IS NULL))",
         params![lease_owner, expires, now, id],
     )?;
     if changed == 0 {
@@ -1312,6 +1324,8 @@ pub fn wake_waiting_inbound_request(
             "SELECT id FROM inbound_requests
              WHERE tenant_id=?1 AND thread_id=?2 AND admission_state='waiting'
                AND (waiting_for=?4 OR (waiting_id=?3 AND (waiting_for LIKE ?5 OR waiting_for=?6)))
+               AND id=COALESCE((SELECT request_id FROM pending_decisions WHERE tenant_id=?1
+                   AND thread_id=?2 AND kind=?6 AND decision_id=?3 AND status='pending'), id)
              ORDER BY updated_at DESC LIMIT 1",
             params![tenant_id, thread_id, did, exact_wf, kind_pattern, kind],
             |r| r.get(0),
@@ -1350,6 +1364,33 @@ pub fn wake_waiting_inbound_request(
         params![now, req_id, tenant_id],
     )?;
     Ok((changed == 1).then_some(req_id))
+}
+
+pub fn resume_decision(
+    tx: &rusqlite::Transaction<'_>, thread: &ThreadRow, kind: &str, decision_id: Option<&str>,
+    status: &str, target: Option<(&crate::channels::InboundMessage, Option<&str>)>,
+) -> rusqlite::Result<(Option<String>, bool)> {
+    let now = now_ms();
+    let tenant = &thread.tenant_id;
+    let rid = wake_waiting_inbound_request(tx, tenant, &thread.id, kind, decision_id, now)?;
+    if let Some(id) = decision_id {
+        resolve_pending_decision(tx, tenant, &thread.kageha_session_id, kind, id, status)?;
+    } else if let Some(id) = &rid {
+        tx.execute(
+            "UPDATE pending_decisions SET status=?1, updated_at=?2
+             WHERE tenant_id=?3 AND request_id=?4 AND kind=?5 AND status='pending'",
+            params![status, now, tenant, id, kind],
+        )?;
+    }
+    let legacy = !thread_has_inbound_requests(tx, tenant, &thread.id)?;
+    if rid.is_some() || (legacy && thread.state == "waiting") {
+        update_thread_state(tx, &thread.id, "working", None, thread.last_turn_id.as_deref())?;
+    }
+    if let (Some(id), Some((msg, link))) = (&rid, target) {
+        set_inbound_reply_target(tx, tenant, id, &msg.channel_id, &msg.provider_account, &msg.peer_id, link, now)?;
+    }
+    touch_thread_owner(tx, tenant, &thread.id, now)?;
+    Ok((rid, legacy))
 }
 
 pub fn thread_has_inbound_requests(conn: &Connection, tenant_id: &str, thread_id: &str) -> rusqlite::Result<bool> {
@@ -1516,7 +1557,7 @@ pub fn resolve_pending_decision(
 ) -> rusqlite::Result<usize> {
     conn.execute(
         "UPDATE pending_decisions SET status=?1, updated_at=?2
-         WHERE tenant_id=?3 AND kageha_session_id=?4 AND kind=?5 AND decision_id=?6",
+         WHERE tenant_id=?3 AND kageha_session_id=?4 AND kind=?5 AND decision_id=?6 AND status='pending'",
         params![
             new_status,
             now_ms(),

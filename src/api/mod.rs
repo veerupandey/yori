@@ -378,6 +378,12 @@ pub(crate) fn record_inbound(
     conn: &rusqlite::Connection,
     msg: &crate::channels::InboundMessage,
 ) -> Result<db::IntakeOutcome, StatusCode> {
+    record_inbound_event(conn, msg, None)
+}
+
+pub(crate) fn record_inbound_event(
+    conn: &rusqlite::Connection, msg: &crate::channels::InboundMessage, event_id: Option<&str>,
+) -> Result<db::IntakeOutcome, StatusCode> {
     db::record_inbound_request_with_meta(
         conn,
         &msg.tenant_id,
@@ -386,7 +392,8 @@ pub(crate) fn record_inbound(
         &msg.peer_id,
         msg.sender_id.as_deref().unwrap_or(""),
         &msg.conversation_kind,
-        msg.external_msg_id.as_deref(),
+        event_id.or(msg.external_msg_id.as_deref()),
+        event_id.and(msg.external_msg_id.as_deref()),
         &msg.text,
         &msg.media,
         msg.reply_to_external_id.as_deref(),
@@ -416,11 +423,11 @@ pub(crate) fn spawn_durable_inbound(
     });
 }
 
-fn persist_webhook_inbound_with_msg_id(
+fn persist_webhook_event(
     st: &AppState,
     mut msg: crate::channels::InboundMessage,
     provider_account: &str,
-    message_ext_id: Option<String>,
+    event_id: Option<&str>,
 ) -> Result<(), StatusCode> {
     if msg.provider_account.is_empty() {
         msg.provider_account = provider_account.to_string();
@@ -438,11 +445,8 @@ fn persist_webhook_inbound_with_msg_id(
         if !is_tenant_active(&conn, &msg.tenant_id) {
             return Err(StatusCode::FORBIDDEN);
         }
-        record_inbound(&conn, &msg)?
+        record_inbound_event(&conn, &msg, event_id)?
     };
-    if let Some(mid) = message_ext_id {
-        msg.external_msg_id = Some(mid);
-    }
     if let db::IntakeOutcome::Created(req_row) = intake {
         spawn_durable_inbound(st, req_row, msg, true);
     }
@@ -454,7 +458,7 @@ fn persist_webhook_inbound(
     msg: crate::channels::InboundMessage,
     provider_account: &str,
 ) -> Result<(), StatusCode> {
-    persist_webhook_inbound_with_msg_id(st, msg, provider_account, None)
+    persist_webhook_event(st, msg, provider_account, None)
 }
 
 fn query_tenant(q: &HashMap<String, String>) -> &str {
@@ -494,13 +498,10 @@ async fn hook_telegram(
     ) {
         return code;
     }
-    if let Some(mut msg) = telegram::parse_update(&payload, tenant_id, &tg_cfg.allowed_chat_ids) {
-        let orig_msg_id = msg.external_msg_id.clone();
-        if let Some(uid) = payload["update_id"].as_i64() {
-            msg.external_msg_id = Some(format!("upd:{uid}"));
-        }
+    if let Some(msg) = telegram::parse_update(&payload, tenant_id, &tg_cfg.allowed_chat_ids) {
+        let event = payload["update_id"].as_i64().map(|uid| format!("upd:{uid}"));
         let account = tg_cfg.bot_token.as_deref().and_then(|t| t.split(':').next()).unwrap_or("bot");
-        if let Err(code) = persist_webhook_inbound_with_msg_id(&st, msg, account, orig_msg_id) {
+        if let Err(code) = persist_webhook_event(&st, msg, account, event.as_deref()) {
             return code;
         }
     }
@@ -721,8 +722,8 @@ async fn hook_twilio_voice(
             "{}:{}:{}:{}", call_sid, twilio_seq(&form), form.get("Digits").map(String::as_str).unwrap_or(""), msg.text
         ));
         msg.external_msg_id = Some(format!("voice:{call_sid}:{}", &turn_digest[..16]));
-        match router::handle_inbound(st.db.clone(), st.cfg.clone(), st.queues.clone(), msg).await {
-            Ok(reply) => twilio::voice_twiml(&reply, Some(gather_action)),
+        match persist_webhook_inbound(&st, msg, "") {
+            Ok(()) => twilio::voice_twiml("I received your request. Check Owner Desk for updates.", Some(gather_action)),
             Err(_) => twilio::voice_twiml("Sorry, I ran into an issue. Please try again.", None),
         }
     } else {
@@ -880,6 +881,7 @@ fn enqueue_voice_owner_notice(st: &AppState, tenant: &db::Tenant, dedupe_key: &s
     let Ok(conn) = st.db.lock() else { return; };
     let Ok(dest) = crate::proactive::resolve_proactive_destination(&conn, tenant, None, now) else { return; };
     let _ = crate::proactive::enqueue_for_dest(&conn, &st.cfg, tenant, &dest, now, crate::proactive::ProactiveItem {
+        media: &[],
         thread_id_override: None, category: crate::outbound_gate::MessageCategory::Event,
         dedupe_key, body, source_due_at: now, result_ref: dedupe_key, notification_created_at: Some(now),
     });

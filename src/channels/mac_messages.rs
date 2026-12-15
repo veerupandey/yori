@@ -36,7 +36,7 @@ pub fn spawn_local_watcher(db: Db, cfg: Arc<Config>, queues: Arc<ChannelQueues>)
                     .with_ids(Some(row.guid), row.reply_guid, Some(row.handle))
                     .with_context("local", vec![], is_group);
                 let Some(created) = intake_poller_msg(
-                    &db, &mut msg, false, Some(("mac_imessage", "local", &mut last_rowid, row.rowid)), "Mac Messages",
+                    &db, &mut msg, false, None, Some(("mac_imessage", "local", &mut last_rowid, row.rowid)), "Mac Messages",
                 ) else { break };
                 if let Some(req_row) = created {
                     spawn_poller_inbound(&db, &cfg, &queues, req_row, msg, "Mac Messages");

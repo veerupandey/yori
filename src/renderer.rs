@@ -10,6 +10,19 @@ pub struct RenderedReply {
     pub remainder: Option<String>,
 }
 
+pub fn clean_internal_links(text: &str) -> String {
+    strip_artifact_hash_prefixes(&rewrite_markdown_links(text, true))
+}
+
+pub fn render_for_channel(channel: &str, text: &str) -> RenderedReply {
+    if matches!(channel, "desk" | "email") {
+        let cleaned = clean_internal_links(text);
+        RenderedReply { chunks: if cleaned.trim().is_empty() { vec![] } else { vec![cleaned] }, remainder: None }
+    } else {
+        render_for_phone(text)
+    }
+}
+
 pub fn render_for_phone(text: &str) -> RenderedReply {
     render_with_limits(text, DEFAULT_CHUNK_CHARS, MAX_IMMEDIATE_CHUNKS)
 }
@@ -152,7 +165,7 @@ fn format_markdown_line(raw: &str) -> String {
 }
 
 fn strip_inline_markdown(input: &str) -> String {
-    let mut s = strip_delim(&rewrite_markdown_links(input), "`", true);
+    let mut s = strip_delim(&rewrite_markdown_links(input, false), "`", true);
     for d in ["**", "__", "~~"] {
         s = strip_delim(&s, d, false);
     }
@@ -181,7 +194,7 @@ fn strip_artifact_hash_prefixes(s: &str) -> String {
     out
 }
 
-fn rewrite_markdown_links(s: &str) -> String {
+fn rewrite_markdown_links(s: &str, keep_http_md: bool) -> String {
     let mut out = String::with_capacity(s.len());
     let bytes = s.as_bytes();
     let mut i = 0;
@@ -196,7 +209,9 @@ fn rewrite_markdown_links(s: &str) -> String {
                         let label = s[b_start + 1..close_b].trim();
                         let target = s[close_b + 2..close_p].trim();
                         if target.starts_with("http://") || target.starts_with("https://") {
-                            if label.is_empty() || label == target {
+                            if keep_http_md {
+                                out.push_str(&s[i..=close_p]);
+                            } else if label.is_empty() || label == target {
                                 out.push_str(target);
                             } else {
                                 out.push_str(&format!("{label} ({target})"));

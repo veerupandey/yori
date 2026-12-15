@@ -211,7 +211,7 @@ pub async fn bridge_ack(State(st): State<AppState>, headers: HeaderMap, Json(bod
         return StatusCode::NOT_FOUND.into_response();
     };
     if ok {
-        let _ = outbound_gate::mark_accepted(&conn, &row, receipt);
+        or_resp!(outbound_gate::mark_accepted(&conn, &row, receipt).map_err(err_500));
     } else {
         let _ = outbound_gate::mark_retry_or_fail(&conn, &row.id, row.attempts, err);
     }
@@ -549,6 +549,7 @@ pub async fn gateway_deliver(State(st): State<AppState>, headers: HeaderMap, Jso
             proactive_cap_per_hour: st.cfg.proactive_cap_per_hour,
         },
         &outbound_gate::DeliveryMeta {
+            hold_reason: None, message_id: None,
             result_ref: effective_result_ref,
             part_index: 0,
             notification_created_at,

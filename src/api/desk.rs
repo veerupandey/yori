@@ -273,36 +273,35 @@ fn resume_thread_after_decision(
     status: &str,
     record_answer: Option<&str>,
 ) {
-    let wake = thread_id.and_then(|tid| {
-        let conn = st.db.lock().ok()?;
+    st.notify(&tenant.id, "update");
+    let Some(tid) = thread_id else { return };
+    let wake = st.db.lock().ok().and_then(|conn| {
         let t = db::get_thread(&conn, tid).ok()??;
         if t.tenant_id != tenant.id { return None; }
-        let now = db::now_ms();
-        let _ = db::resolve_pending_decision(&conn, &tenant.id, &t.kageha_session_id, kind, decision_id, status);
-        let req_id = db::wake_waiting_inbound_request(&conn, &tenant.id, tid, kind, Some(decision_id), now).ok().flatten();
-        let has_durable = db::thread_has_inbound_requests(&conn, &tenant.id, tid).unwrap_or(true);
-        if req_id.is_some() || !has_durable {
-            let _ = db::update_thread_state(&conn, tid, "working", None, t.last_turn_id.as_deref());
-        }
-        let _ = db::touch_thread_owner(&conn, &tenant.id, tid, now);
+        let tx = conn.unchecked_transaction().ok()?;
+        let (rid, legacy) = db::resume_decision(&tx, &t, kind, Some(decision_id), status, None).ok()?;
         if let Some(ans) = record_answer.filter(|s| !s.is_empty()) {
-            let _ = db::record_message(&conn, &tenant.id, tid, "desk", None, "in", ans, &[], None);
+            db::record_message(&tx, &tenant.id, tid, "desk", None, "in", ans, &[], None).ok()?;
         }
-        Some((t, req_id, has_durable))
+        tx.commit().ok()?;
+        Some((t, rid, legacy))
     });
-    st.notify(&tenant.id, "update");
-    if let Some((t, req_id, has_durable)) = wake {
-        let (db_c, cfg_c, q_c, ev_c, tid_owner) = (st.db.clone(), st.cfg.clone(), st.queues.clone(), st.events.clone(), tenant.id.clone());
-        tokio::spawn(async move {
-            if let Some(rid) = req_id {
-                let _ = turn_runner::reconcile_request_by_id_with_queues(&db_c, &cfg_c, &q_c, &rid).await;
-            } else if !has_durable {
-                let kageha = kageha_for(&tenant);
-                let _ = turn_runner::poll_until_settled(db_c, cfg_c, tenant, kageha, t.clone(), None, t.last_turn_id.clone(), t.last_event_seq).await;
-            }
-            let _ = ev_c.send(crate::api::DeskEvent { tenant_id: tid_owner, kind: "update" });
-        });
+    if let Some((thread, rid, legacy)) = wake {
+        spawn_resume(st.clone(), tenant, thread, rid, legacy);
     }
+}
+
+pub(super) fn spawn_resume(st: AppState, tenant: Tenant, thread: db::ThreadRow, rid: Option<String>, legacy: bool) {
+    tokio::spawn(async move {
+        if let Some(id) = rid {
+            let _ = turn_runner::reconcile_request_by_id_with_queues(&st.db, &st.cfg, &st.queues, &id).await;
+        } else if legacy && thread.state == "waiting" {
+            let kageha = kageha_for(&tenant);
+            let ctx = turn_runner::TurnCtx { db: &st.db, cfg: &st.cfg, tenant: &tenant, kageha: &kageha, thread: &thread };
+            let _ = turn_runner::poll_until_settled(&ctx, None, thread.last_turn_id.as_deref(), thread.last_event_seq).await;
+        }
+        st.notify(&tenant.id, "update");
+    });
 }
 
 pub async fn event_stream(State(st): State<AppState>, headers: HeaderMap) -> Response {
@@ -388,6 +387,21 @@ pub async fn send_message(State(st): State<AppState>, headers: HeaderMap, Json(b
         media: body["media"].as_array().cloned().unwrap_or_default(),
         received_at: db::now_ms(), provider_account: String::new(), sender_id: Some("owner".into()), conversation_kind: "private".into(),
     };
+    if body["async"] == true {
+        let intake = {
+            let conn = lock_db!(st);
+            try_res!(super::record_inbound(&conn, &msg).map_err(IntoResponse::into_response))
+        };
+        let request_id = match intake {
+            db::IntakeOutcome::Created(row) => {
+                let id = row.id.clone();
+                super::spawn_durable_inbound(&st, row, msg, false);
+                id
+            }
+            db::IntakeOutcome::Duplicate(row) => row.id,
+        };
+        return json_status(StatusCode::ACCEPTED, json!({"ok": true, "request_id": request_id}));
+    }
     let res = router::handle_inbound(st.db.clone(), st.cfg.clone(), st.queues.clone(), msg).await;
     st.notify(tid, "update");
     match res {
@@ -437,16 +451,11 @@ pub async fn thread_control(State(st): State<AppState>, headers: HeaderMap, Path
         _ => Err(StatusCode::NOT_FOUND.into_response()),
     }));
     let action = body["action"].as_str().unwrap_or("");
-    let next_state = match action {
-        "stop" => { let _ = kageha_for(&tenant).cancel_chat(&thread.kageha_session_id).await; "done" }
-        "pause" => { let _ = kageha_for(&tenant).cancel_chat(&thread.kageha_session_id).await; "paused" }
-        "resume" => "active",
-        _ => return bad_req("action must be stop, pause, or resume"),
-    };
-    if let Ok(conn) = st.db.lock() {
-        let _ = db::update_thread_state(&conn, &thread.id, next_state, None, None);
-        if action == "resume" { let _ = db::touch_thread_owner(&conn, &tenant.id, &thread.id, db::now_ms()); }
+    if !matches!(action, "stop" | "cancel" | "pause" | "resume") {
+        return bad_req("action must be stop, cancel, pause, or resume");
     }
+    let next_state = try_res!(router::control_thread(&st.db, &st.queues, &kageha_for(&tenant), &thread, action)
+        .await.map_err(bad_gw));
     st.notify(&tenant.id, "update");
     json_res!({ "ok": true, "state": next_state })
 }
@@ -1150,6 +1159,7 @@ pub async fn test_verified_link(State(st): State<AppState>, headers: HeaderMap, 
                 source_due_at: None, proactive_cap_per_hour: st.cfg.proactive_cap_per_hour,
             },
             &outbound_gate::DeliveryMeta {
+                hold_reason: None, message_id: None,
                 result_ref: Some(&dedupe), part_index: 0, notification_created_at: None,
                 destination_link_id: Some(&link.id), provider_account: &link.provider_account,
             },

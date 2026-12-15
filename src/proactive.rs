@@ -35,14 +35,29 @@ pub fn process_daily_digests(conn: &Connection, cfg: &Config, now_millis: i64) -
             continue;
         }
         let dest = resolve_proactive_destination(conn, &tenant, None, now_millis)?;
-        let body = format!(
+        let mut body = format!(
             "Morning brief ({date_key}): {active_threads} active/waiting topic(s), {pending_decisions} pending decision(s)."
         );
+        let highlights = [
+            "SELECT kind, detail FROM pending_decisions WHERE tenant_id=?1 AND status='pending' ORDER BY updated_at DESC LIMIT 3",
+            "SELECT state, title FROM threads WHERE tenant_id=?1 AND state IN ('working','waiting') ORDER BY last_owner_at DESC LIMIT 3",
+        ];
+        for sql in highlights {
+            let mut stmt = conn.prepare(sql)?;
+            let rows = stmt.query_map([&tenant.id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            for row in rows {
+                let (kind, detail) = row?;
+                body.push_str(&format!("\n• {kind} — {}", crate::router::summarize_title(&detail)));
+            }
+        }
+        let base = db::effective_public_url(&tenant, &cfg.public_url);
+        body.push_str(&format!("\nReview in Owner Desk: {base}/desk/"));
         let enqueued = enqueue_for_dest(conn, cfg, &tenant, &dest, now_millis, ProactiveItem {
             thread_id_override: None,
             category: MessageCategory::Digest,
             dedupe_key: &dedupe,
             body: &body,
+            media: &[],
             source_due_at: now_millis,
             result_ref: &dedupe,
             notification_created_at: None,
@@ -97,6 +112,7 @@ pub(crate) struct ProactiveItem<'a> {
     pub category: MessageCategory,
     pub dedupe_key: &'a str,
     pub body: &'a str,
+    pub media: &'a [serde_json::Value],
     pub source_due_at: i64,
     pub result_ref: &'a str,
     pub notification_created_at: Option<i64>,
@@ -135,22 +151,19 @@ pub(crate) fn enqueue_for_dest(
         category: item.category,
         dedupe_key: Some(item.dedupe_key),
         body,
-        media: &[],
+        media: item.media,
         source_due_at: Some(item.source_due_at),
         proactive_cap_per_hour: cfg.proactive_cap_per_hour,
     };
     let meta = DeliveryMeta {
+        hold_reason, message_id: None,
         result_ref: Some(item.result_ref),
         part_index: 0,
         notification_created_at: item.notification_created_at,
         destination_link_id: link_id,
         provider_account,
     };
-    if let Some(reason) = hold_reason {
-        outbound_gate::enqueue_held(conn, &req, &meta, reason, now_millis)
-    } else {
-        outbound_gate::enqueue_gated_with_meta(conn, &req, &meta, now_millis)
-    }
+    outbound_gate::enqueue_gated_with_meta(conn, &req, &meta, now_millis)
 }
 
 fn verified_dest_from_link(link: db::VerifiedChannelLink, thread_id: Option<String>) -> ProactiveDest {
@@ -322,6 +335,7 @@ pub fn ingest_kageha_notifications(
             category,
             dedupe_key: &dedupe,
             body: &body,
+            media: &[],
             source_due_at: due_at,
             result_ref: nid,
             notification_created_at: notif_created_at,
@@ -330,19 +344,14 @@ pub fn ingest_kageha_notifications(
             Some(row) => (Some(row.id), row.delivery_state),
             None => (None, "deduped".into()),
         };
-        if existing_state.is_some() {
-            tx.execute(
-                "UPDATE schedule_deliveries SET outbox_id=?1, delivery_state=?2, delivered_at=?3
-                 WHERE tenant_id=?4 AND schedule_id=?5 AND due_at=?6",
-                params![outbox_id, delivery_state, now, tenant.id, nid, due_at],
-            )?;
-        } else {
-            tx.execute(
-                "INSERT OR IGNORE INTO schedule_deliveries(tenant_id, schedule_id, due_at, delivered_at, outbox_id, delivery_state)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![tenant.id, nid, due_at, now, outbox_id, delivery_state],
-            )?;
-        }
+        // Zero is unconfirmed in the legacy NOT NULL timestamp column.
+        tx.execute(
+            "INSERT INTO schedule_deliveries(tenant_id, schedule_id, due_at, delivered_at, outbox_id, delivery_state)
+             VALUES (?1, ?2, ?3, 0, ?4, ?5)
+             ON CONFLICT(tenant_id, schedule_id, due_at) DO UPDATE SET
+               delivered_at=0, outbox_id=excluded.outbox_id, delivery_state=excluded.delivery_state",
+            params![tenant.id, nid, due_at, outbox_id, delivery_state],
+        )?;
         tx.commit()?;
         if !matches!(dest, ProactiveDest::Held { .. }) && delivery_state != "held" {
             to_mark_read.push(nid.to_string());
@@ -356,40 +365,44 @@ async fn poll_kageha_schedules(db: &Db, cfg: &Config) {
         Ok(conn) => db::list_tenants(&conn).unwrap_or_default(),
         Err(_) => return,
     };
-    for tenant in tenants {
-        let client = KagehaClient::new(&tenant.kageha_url, &tenant.kageha_token);
-        let unit_hint = client
-            .capabilities()
-            .await
-            .ok()
-            .and_then(|c| c.schedule_time_unit);
-        let Ok(resp) = client.list_notifications().await else {
-            continue;
+    use futures_util::StreamExt;
+    futures_util::stream::iter(tenants.into_iter().filter(|t| t.status == "active"))
+        .for_each_concurrent(4, |tenant| poll_tenant(db, cfg, tenant)).await;
+}
+
+async fn poll_tenant(db: &Db, cfg: &Config, tenant: Tenant) {
+    let client = KagehaClient::new(&tenant.kageha_url, &tenant.kageha_token);
+    let unit_hint = client
+        .capabilities()
+        .await
+        .ok()
+        .and_then(|c| c.schedule_time_unit);
+    let Ok(resp) = client.list_notifications().await else {
+        return;
+    };
+    let Some(items) = resp["notifications"]
+        .as_array()
+        .or_else(|| resp["items"].as_array())
+        .or_else(|| resp.as_array())
+    else {
+        return;
+    };
+    let to_mark_read = {
+        let Ok(mut conn) = db.lock() else {
+            return;
         };
-        let Some(items) = resp["notifications"]
-            .as_array()
-            .or_else(|| resp["items"].as_array())
-            .or_else(|| resp.as_array())
-        else {
-            continue;
-        };
-        let to_mark_read = {
-            let Ok(mut conn) = db.lock() else {
-                continue;
-            };
-            ingest_kageha_notifications(
-                &mut conn,
-                cfg,
-                &tenant,
-                items,
-                unit_hint.as_deref(),
-                db::now_ms(),
-            )
-            .unwrap_or_default()
-        };
-        for nid in to_mark_read {
-            let _ = client.mark_notification_read(&nid).await;
-        }
+        ingest_kageha_notifications(
+            &mut conn,
+            cfg,
+            &tenant,
+            items,
+            unit_hint.as_deref(),
+            db::now_ms(),
+        )
+        .unwrap_or_default()
+    };
+    for nid in to_mark_read {
+        let _ = client.mark_notification_read(&nid).await;
     }
 }
 
@@ -499,6 +512,7 @@ mod tests {
             )
             .unwrap();
         assert!(body.contains("1 active/waiting topic(s), 1 pending decision(s)"));
+        assert!(body.contains("Prep board deck") && body.contains("Topic") && body.contains("/desk/"));
         // Same day second tick deduplicates cleanly
         assert_eq!(
             process_daily_digests(&conn, &cfg, morning + 60_000).unwrap(),

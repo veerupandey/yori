@@ -98,9 +98,11 @@ pub fn parse_webhook(payload: &Value, tenant_id: &str, fallback_to: &str) -> Opt
     )
 }
 
+pub(crate) const MAX_ATTACHMENTS: usize = 6;
+
 async fn encode_attachments(media: &[Value]) -> Result<Vec<Value>, String> {
     let mut out = Vec::new();
-    for item in media.iter().take(6) {
+    for item in media.iter().take(MAX_ATTACHMENTS) {
         let Some(path) = media_str(item, "local_path") else { continue };
         let bytes = read_media_bytes(path, "Failed to read attachment").await?;
         out.push(json!({
@@ -169,7 +171,7 @@ pub fn spawn_poller(db: Db, cfg: Arc<Config>, queues: Arc<ChannelQueues>) {
                         for item in items.into_iter().rev() {
                             let Some(mut msg) = parse_webhook(&item, DEFAULT_TENANT, &email_cfg.agent_email) else { continue };
                             if !email_cfg.agent_email.is_empty() && msg.peer_id == email_cfg.agent_email { continue; }
-                            let Some(created) = intake_poller_msg(&db, &mut msg, true, None, "Email poller") else { break };
+                            let Some(created) = intake_poller_msg(&db, &mut msg, true, None, None, "Email poller") else { break };
                             if let Some(req_row) = created {
                                 spawn_poller_inbound(&db, &cfg, &queues, req_row, msg, "Email poller");
                             }

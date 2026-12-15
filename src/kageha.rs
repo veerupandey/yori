@@ -477,7 +477,14 @@ impl KagehaClient {
     }
 
     pub async fn cancel_chat(&self, session_id: &str) -> Result<(), String> {
-        self.post_ok("/api/chat/cancel", &json!({ "session_id": session_id }), "cancel_chat").await
+        let body = json!({ "session_id": session_id });
+        let receipt = self.send_json(Method::POST, "/api/chat/cancel", Some(&body), None, "cancel_chat").await?;
+        let flags = ["ok", "cancelled", "canceled", "success"].map(|key| receipt[key].as_bool());
+        if flags.contains(&Some(true)) && !flags.contains(&Some(false)) && receipt["error"].is_null() {
+            Ok(())
+        } else {
+            Err("Kageha did not confirm cancellation".into())
+        }
     }
 
     pub async fn submit_approval(&self, approval_id: &str, decision: &str, session_id: Option<&str>) -> Result<Value, String> {

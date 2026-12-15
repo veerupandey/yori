@@ -1,7 +1,6 @@
 use crate::api::AppState;
-use crate::channels::InboundMessage;
 use crate::kageha::KagehaClient;
-use crate::{auth, db, router, turn_runner};
+use crate::{auth, db};
 use axum::extract::ws::{Message as AxumWsMsg, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderValue, StatusCode};
@@ -101,15 +100,13 @@ pub async fn prepare_handoff_reply(
         if !candidates.iter().any(|c| c.kageha_session_id == t.kageha_session_id) { candidates.push(t); }
     }
     if candidates.is_empty() { return "No active browser session yet — start a browser task first.".into(); }
-    let mut probed = Vec::new();
-    for t in candidates {
-        if let Ok(st) = kageha.browser_state(&t.kageha_session_id).await {
-            if st.is_viewable() { probed.push((t, st)); }
-        }
-    }
-    let chosen = probed.iter().find(|(_, st)| st.has_manual_handoff)
-        .or_else(|| preferred_thread_id.and_then(|pid| probed.iter().find(|(t, _)| t.id == pid)))
-        .or_else(|| probed.first());
+    let probes = candidates.into_iter().map(|t| async move {
+        let state = kageha.browser_state(&t.kageha_session_id).await.ok()?;
+        state.is_viewable().then_some((t, state))
+    });
+    // join_all retains input order for equal-priority candidates.
+    let chosen = futures_util::future::join_all(probes).await.into_iter().flatten()
+        .min_by_key(|(t, state)| (!state.has_manual_handoff, preferred_thread_id != Some(t.id.as_str())));
     let Some((target, state)) = chosen else {
         return "No live browser is connected right now — ask me to open the page first, or open Owner Desk.".into();
     };
@@ -225,7 +222,8 @@ pub async fn done(State(st): State<AppState>, Path(token): Path<String>, Json(bo
         None, serde_json::to_vec(&lease_body).unwrap_or_default(), Some("application/json"),
     ).await;
     match lease_res {
-        Ok((s, _, _, _)) if (200..300).contains(&s) => {}
+        Ok((s, _, _, ref bytes)) if (200..300).contains(&s)
+            && !serde_json::from_slice::<Value>(bytes).is_ok_and(|v| v["ok"] == false) => {}
         other => {
             if let Ok(conn) = st.db.lock() { let _ = db::unburn_handoff_token(&conn, &ctx.token_hash); }
             let msg = match other {
@@ -236,78 +234,59 @@ pub async fn done(State(st): State<AppState>, Path(token): Path<String>, Json(bo
         }
     }
 
-    if let Ok(conn) = st.db.lock() {
-        if db::complete_handoff_burn(&conn, &ctx.token_hash).is_err() {
-            return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "Lease returned, but failed to persist final handoff state.");
-        }
-    }
     revoke_relays(&ctx.token_hash);
-
     let handoff_id = body["handoffId"].as_str().filter(|s| !s.is_empty());
-    // Wake the authoritative leased recovery path for a waiting handoff, or idempotently nudge an idle thread.
-    let wake = st.db.lock().ok().and_then(|c| {
-        let t = if !ctx.thread_id.is_empty() {
-            db::get_thread(&c, &ctx.thread_id).ok().flatten().filter(|t| t.tenant_id == ctx.tenant.id)
-        } else {
-            db::list_threads_for_tenant(&c, &ctx.tenant.id, 30)
-                .ok()
-                .and_then(|ts| ts.into_iter().find(|t| t.kageha_session_id == ctx.session_id))
-        }?;
-        let has_durable = db::thread_has_inbound_requests(&c, &ctx.tenant.id, &t.id).unwrap_or(true);
-        let req_id = if t.state == "waiting" {
-            let now = db::now_ms();
-            if let Some(hid) = handoff_id {
-                let _ = db::resolve_pending_decision(&c, &ctx.tenant.id, &ctx.session_id, "browser_handoff", hid, "resolved");
-            }
-            let woken = db::wake_waiting_inbound_request(&c, &ctx.tenant.id, &t.id, "browser_handoff", handoff_id, now)
-                .ok()
-                .flatten();
-            if woken.is_some() || !has_durable {
-                let _ = db::update_thread_state(&c, &t.id, "working", None, t.last_turn_id.as_deref());
-            }
-            woken
-        } else {
-            None
-        };
-        Some((t, req_id, has_durable))
-    });
-    if let Some((t, req_id, has_durable)) = wake {
-        if let Some(rid) = req_id {
-            let (db_c, cfg_c, q_c, ev_c, tid_owner) = (st.db.clone(), st.cfg.clone(), st.queues.clone(), st.events.clone(), ctx.tenant.id.clone());
-            tokio::spawn(async move {
-                let _ = turn_runner::reconcile_request_by_id_with_queues(&db_c, &cfg_c, &q_c, &rid).await;
-                let _ = ev_c.send(crate::api::DeskEvent { tenant_id: tid_owner, kind: "update" });
-            });
-        } else if t.state == "waiting" && !has_durable {
-            let (db_c, cfg_c, ev_c, tenant, kageha) = (st.db.clone(), st.cfg.clone(), st.events.clone(), ctx.tenant, ctx.kageha);
-            tokio::spawn(async move {
-                let tid_owner = tenant.id.clone();
-                let _ = turn_runner::poll_until_settled(db_c, cfg_c, tenant, kageha, t.clone(), None, t.last_turn_id.clone(), t.last_event_seq).await;
-                let _ = ev_c.send(crate::api::DeskEvent { tenant_id: tid_owner, kind: "update" });
-            });
-        } else if t.state != "working" && t.state != "waiting" {
-            let (db_c, cfg_c, q_c, ev_c, tid_owner) = (st.db.clone(), st.cfg.clone(), st.queues.clone(), st.events.clone(), ctx.tenant.id.clone());
-            let ext_id = format!("handoff-done-{}", &ctx.token_hash[..16]);
-            tokio::spawn(async move {
-                let msg = InboundMessage {
-                    tenant_id: tid_owner.clone(),
-                    channel_id: t.channel_id,
-                    peer_id: t.peer_id,
-                    text: "I completed the browser handoff — inspect the current tab and continue.".into(),
-                    external_msg_id: Some(ext_id),
-                    reply_to_external_id: None,
-                    media: Vec::new(),
-                    received_at: db::now_ms(),
-                    provider_account: String::new(),
-                    sender_id: None,
-                    conversation_kind: "private".into(),
-                };
-                let _ = router::handle_inbound(db_c, cfg_c, q_c, msg).await;
-                let _ = ev_c.send(crate::api::DeskEvent { tenant_id: tid_owner, kind: "update" });
-            });
-        }
+    let Ok(conn) = st.db.lock() else {
+        return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "Lease returned but database unavailable.");
+    };
+    if db::complete_handoff_burn(&conn, &ctx.token_hash).is_err() {
+        return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "Lease returned, but failed to persist final handoff state.");
+    }
+    match resume_handoff(&conn, &ctx, &st.cfg, handoff_id) {
+        Ok(Some((thread, rid, legacy))) => super::desk::spawn_resume(st.clone(), ctx.tenant, thread, rid, legacy),
+        Ok(None) => {}
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("Lease returned but continuation failed: {e}")),
     }
     Json(json!({"ok": true})).into_response()
+}
+
+fn resume_handoff(
+    conn: &rusqlite::Connection, ctx: &HandoffCtx, cfg: &crate::config::Config, handoff_id: Option<&str>,
+) -> rusqlite::Result<Option<(db::ThreadRow, Option<String>, bool)>> {
+    let tx = conn.unchecked_transaction()?;
+    let tenant = &ctx.tenant.id;
+    let thread = if ctx.thread_id.is_empty() {
+        db::list_threads_for_tenant(&tx, tenant, 30)?.into_iter().find(|t| t.kageha_session_id == ctx.session_id)
+    } else {
+        db::get_thread(&tx, &ctx.thread_id)?
+    };
+    let Some(t) = thread.filter(|t| t.tenant_id == *tenant && t.kageha_session_id == ctx.session_id) else {
+        return Ok(None);
+    };
+    let (rid, legacy) = match t.state.as_str() {
+        "waiting" if t.waiting_for.as_deref().is_some_and(|w| w.starts_with("browser_handoff")) =>
+            db::resume_decision(&tx, &t, "browser_handoff", handoff_id, "resolved", None)?,
+        "active" | "idle" => {
+            // Bind before commit so even restart recovery cannot choose a different topic.
+            let key = format!("handoff-done-{}", ctx.token_hash);
+            let intake = db::record_inbound_request(
+                &tx, tenant, "desk", "", "owner", Some(&key),
+                "Browser control returned. Inspect the current tab and continue.", &[], None, db::now_ms(),
+            )?;
+            let db::IntakeOutcome::Created(req) = intake else { return Ok(None) };
+            let payload = KagehaClient::build_chat_payload(
+                &ctx.session_id, &req.client_request_id, &req.raw_text, &cfg.channel_models, None, &[], None,
+            );
+            tx.execute(
+                "UPDATE inbound_requests SET thread_id=?1, kageha_session_id=?2, payload_json=?3, last_event_seq=?4 WHERE id=?5",
+                rusqlite::params![t.id, ctx.session_id, payload.to_string(), t.last_event_seq, req.id],
+            )?;
+            (Some(req.id), false)
+        }
+        _ => return Ok(None),
+    };
+    tx.commit()?;
+    Ok(Some((t, rid, legacy)))
 }
 
 pub async fn live_ws(State(st): State<AppState>, Path(tok): Path<String>, ws: WebSocketUpgrade) -> Response {
@@ -514,7 +493,10 @@ mod tests {
 
         let (db, cfg) = (db::open_memory().unwrap(), Arc::new(Config::from_env()));
         db::ensure_default_tenant(&db.lock().unwrap(), &format!("http://{kaddr}"), "tok", "UTC", 22, 8).unwrap();
-        let token = auth::sign_handoff_token(&cfg.auth_secret, db::DEFAULT_TENANT, "s1", "t1", 60_000);
+        let target = db::create_thread(&db.lock().unwrap(), "default", "desk", "owner", "s1", "Browser").unwrap();
+        let token = auth::sign_handoff_token(&cfg.auth_secret, db::DEFAULT_TENANT, "s1", &target.id, 60_000);
+        let other = db::create_thread(&db.lock().unwrap(), "default", "desk", "owner", "s2", "Other").unwrap();
+        db::touch_thread_owner(&db.lock().unwrap(), "default", &other.id, db::now_ms() + 5000).unwrap();
         let (events, _) = tokio::sync::broadcast::channel(8);
         let state = api::AppState {
             db: db.clone(), cfg: cfg.clone(), queues: Arc::new(ChannelQueues::default()), http: reqwest::Client::new(),
@@ -535,6 +517,12 @@ mod tests {
         lease_ok.store(true, Ordering::SeqCst);
         let r2 = cli.post(format!("http://{yaddr}/handoff/{token}/done")).json(&serde_json::json!({})).send().await.unwrap();
         assert_eq!(r2.status(), 200);
+        let bound: (String, String, String) = db.lock().unwrap().query_row(
+            "SELECT thread_id, kageha_session_id, payload_json FROM inbound_requests WHERE provider_event_id LIKE 'handoff-done-%'",
+            [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        ).unwrap();
+        assert_eq!((bound.0, bound.1), (target.id, "s1".into()));
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&bound.2).unwrap()["session_id"], "s1");
         assert!(db::is_handoff_burned(&db.lock().unwrap(), &auth::sha256_hex(&token)).unwrap());
         let r3 = cli.post(format!("http://{yaddr}/handoff/{token}/done")).json(&serde_json::json!({})).send().await.unwrap();
         assert_eq!(r3.status(), 410);
@@ -549,9 +537,15 @@ mod tests {
     #[tokio::test]
     async fn prepare_handoff_reply_verifies_live_browser_and_blocks_loopback_external() {
         use axum::{extract::Path as AxPath, routing::get, Json as AxJson, Router};
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
         let mock = Router::new().route(
             "/api/sessions/{sid}/browser",
-            get(|AxPath(sid): AxPath<String>| async move {
+            get(|axum::extract::State(pair): axum::extract::State<Arc<tokio::sync::Barrier>>, AxPath(sid): AxPath<String>| async move {
+                if sid.starts_with("pair") {
+                    let concurrent = tokio::time::timeout(std::time::Duration::from_secs(2), pair.wait()).await.is_ok();
+                    if !concurrent { return AxJson(serde_json::json!({"connected":false})); }
+                    return AxJson(serde_json::json!({"connected":true, "tabs":[{"title":sid}]}));
+                }
                 if sid == "sess_live" {
                     AxJson(serde_json::json!({
                         "connected": true,
@@ -562,7 +556,7 @@ mod tests {
                     AxJson(serde_json::json!({"connected": false, "tabs": []}))
                 }
             }),
-        );
+        ).with_state(barrier);
         let kl = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let kaddr = kl.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(kl, mock).await.unwrap() });
@@ -589,6 +583,12 @@ mod tests {
         cfg.public_url = "https://yori.example.com".into();
         let ok = super::prepare_handoff_reply(&cfg, &tenant, &kageha, &[t_idle.clone(), t_live.clone()], None, false).await;
         assert!(ok.contains("https://yori.example.com/handoff/") && ok.contains("Solve hCaptcha") && ok.contains("Basis Application"));
+
+        let mut pair = [t_idle.clone(), t_live.clone()];
+        pair[0].kageha_session_id = "pair-first".into();
+        pair[1].kageha_session_id = "pair-preferred".into();
+        let preferred = super::prepare_handoff_reply(&cfg, &tenant, &kageha, &pair, Some(&pair[1].id), false).await;
+        assert!(preferred.contains("pair-preferred"));
 
         // 3. Disconnected browser reports honestly instead of signing a dead link.
         let none = super::prepare_handoff_reply(&cfg, &tenant, &kageha, &[t_idle], None, false).await;

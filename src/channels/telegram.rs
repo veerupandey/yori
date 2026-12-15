@@ -232,13 +232,11 @@ pub fn spawn_poller(db: Db, cfg: Arc<Config>, queues: Arc<ChannelQueues>) {
                     }
                     continue;
                 };
-                let orig_msg_id = msg.external_msg_id.clone();
-                if let Some(u) = uid { msg.external_msg_id = Some(format!("upd:{u}")); }
+                let event = uid.map(|u| format!("upd:{u}"));
                 msg.provider_account = account_key.clone();
-                let Some(created) = intake_poller_msg(&db, &mut msg, true, uid.map(|u| ("telegram", account_key.as_str(), &mut offset, u + 1)), "Telegram") else {
+                let Some(created) = intake_poller_msg(&db, &mut msg, true, event.as_deref(), uid.map(|u| ("telegram", account_key.as_str(), &mut offset, u + 1)), "Telegram") else {
                     break;
                 };
-                if let Some(mid) = orig_msg_id { msg.external_msg_id = Some(mid); }
                 if let Some(req_row) = created {
                     let (http_c, tok_c, peer_c) = (http.clone(), token.clone(), msg.peer_id.clone());
                     let stop_typing = Arc::new(std::sync::atomic::AtomicBool::new(false));

@@ -578,10 +578,25 @@ mod integration_tests {
     use axum::routing::{get, post};
     use serde_json::{json, Value};
 
+    trait TestRequest {
+        async fn response(self) -> reqwest::Response;
+        async fn json_response(self) -> Value;
+    }
+
+    impl TestRequest for reqwest::RequestBuilder {
+        async fn response(self) -> reqwest::Response {
+            self.send().await.unwrap()
+        }
+
+        async fn json_response(self) -> Value {
+            self.response().await.json().await.unwrap()
+        }
+    }
+
     async fn spawn_router(app: axum::Router) -> std::net::SocketAddr {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
-        tokio::spawn(async move { let _ = axum::serve(l, app).await; });
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
         addr
     }
 
@@ -817,6 +832,36 @@ mod integration_tests {
     }
 
     #[tokio::test]
+    async fn rejected_cancel_leaves_work_active_and_async_desk_deduplicates() {
+        let addr = spawn_router(axum::Router::new().route("/api/chat/cancel",
+            post(|| async { axum::Json(json!({"ok":false})) }))).await;
+        let db = db::open_memory().unwrap();
+        let cfg = Arc::new(Config::from_env());
+        let queues = Arc::new(ChannelQueues::default());
+        let t = {
+            let conn = db.lock().unwrap();
+            db::ensure_default_tenant(&conn, &format!("http://{addr}"), "", "UTC", 0, 0).unwrap();
+            let t = db::create_thread(&conn, "default", "desk", "owner", "sess", "Work").unwrap();
+            db::update_thread_state(&conn, &t.id, "working", None, Some("turn")).unwrap();
+            t
+        };
+        let yori = spawn_yori(db.clone(), cfg.clone(), queues.clone(), "tok").await;
+        let chat = router::handle_inbound(db.clone(), cfg, queues, test_msg("desk", "owner", "stop", None)).await.unwrap();
+        assert!(!chat.contains("Stopped") && chat.contains("couldn't confirm"));
+        let client = reqwest::Client::new();
+        let desk = |path: &str| client.post(format!("http://{yori}/api/desk/{path}")).bearer_auth("tok");
+        let stop = desk(&format!("threads/{}/control", t.id)).json(&json!({"action":"stop"})).response().await;
+        assert_eq!(stop.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(db::get_thread(&db.lock().unwrap(), &t.id).unwrap().unwrap().state, "working");
+        let send = || desk("send").json(&json!({"text":"status","async":true,"client_send_id":"same"}));
+        let first = send().response().await;
+        assert_eq!(first.status(), StatusCode::ACCEPTED);
+        let accepted: Value = first.json().await.unwrap();
+        assert!(accepted["request_id"].is_string());
+        assert_eq!(accepted["request_id"], send().json_response().await["request_id"]);
+    }
+
+    #[tokio::test]
     async fn full_end_to_end_turn_approval_and_desk_flow() {
         let kageha_url = spawn_mock_kageha().await;
         let db = db::open_memory().unwrap();
@@ -845,12 +890,7 @@ mod integration_tests {
         let client = reqwest::Client::new();
         let health: Value = client
             .get(format!("http://{addr}/health"))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+            .json_response().await;
         assert_eq!(health["ok"], true);
         assert_eq!(health["service"], "yori");
         assert_eq!(health["kageha_reachable"], true);
@@ -858,20 +898,13 @@ mod integration_tests {
         let profile: Value = client
             .get(format!("http://{addr}/api/desk/profile"))
             .bearer_auth("test-local-token")
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+            .json_response().await;
         assert_eq!(profile["profile"]["name"], "Alex");
 
         // 4. Embedded Owner Desk PWA HTML is served cleanly
         let desk_html = client
             .get(format!("http://{addr}/desk/"))
-            .send()
-            .await
-            .unwrap()
+            .response().await
             .text()
             .await
             .unwrap();
@@ -893,24 +926,7 @@ mod integration_tests {
         cfg.admin_token = Some("hub-admin-secret".into());
         let cfg = Arc::new(cfg);
 
-        let (events, _) = tokio::sync::broadcast::channel(32);
-        let state = AppState {
-            db: db.clone(),
-            cfg: cfg.clone(),
-            queues: Arc::new(ChannelQueues::default()),
-            http: reqwest::Client::new(),
-            local_bootstrap_token: "unused-in-hub".into(),
-            events,
-            tunnel: Arc::new(tunnel::TunnelManager::new()),
-            workers: Arc::new(kageha::WorkerPool::new()),
-            whatsapp: Arc::new(channels::whatsapp_qr::WhatsappSidecarManager::new()),
-        };
-        let app = api::build_router(state);
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
-        });
+        let addr = spawn_yori(db.clone(), cfg.clone(), Arc::new(ChannelQueues::default()), "unused-in-hub").await;
 
         let client = reqwest::Client::new();
         // 1. Admin creates an isolated tenant & gets an invite code
@@ -918,12 +934,7 @@ mod integration_tests {
             .post(format!("http://{addr}/api/hub/tenants"))
             .bearer_auth("hub-admin-secret")
             .json(&json!({ "slug": "alice", "kageha_url": kageha_url, "timezone": "America/New_York" }))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+            .json_response().await;
         let invite_code = created["invite_code"].as_str().unwrap();
         let tenant_id = created["tenant_id"].as_str().unwrap();
 
@@ -931,9 +942,7 @@ mod integration_tests {
         let redeem = client
             .post(format!("http://{addr}/api/auth/invite"))
             .json(&json!({ "code": invite_code }))
-            .send()
-            .await
-            .unwrap();
+            .response().await;
         assert_eq!(redeem.status(), StatusCode::OK);
         let cookie = redeem
             .headers()
@@ -950,12 +959,7 @@ mod integration_tests {
         let br: Value = client
             .post(format!("http://{addr}/api/hub/bridge/token"))
             .header(axum::http::header::COOKIE, &cookie)
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+            .json_response().await;
         assert_eq!(br["tenant_id"], tenant_id);
         let bridge_token = br["bridge_token"].as_str().unwrap();
 
@@ -973,9 +977,7 @@ mod integration_tests {
             .post(format!("http://{addr}/api/hub/bridge/inbound"))
             .bearer_auth(bridge_token)
             .json(&json!({ "peer_id": "+15551234567", "text": "Plan my weekend" }))
-            .send()
-            .await
-            .unwrap();
+            .response().await;
         assert_eq!(push.status(), StatusCode::OK);
 
         let mut pulled_id = String::new();
@@ -983,12 +985,7 @@ mod integration_tests {
             let out: Value = client
                 .get(format!("http://{addr}/api/hub/bridge/outbox"))
                 .bearer_auth(bridge_token)
-                .send()
-                .await
-                .unwrap()
-                .json()
-                .await
-                .unwrap();
+                .json_response().await;
             if let Some(first) = out["items"].as_array().and_then(|a| a.first()) {
                 assert_eq!(first["peer_id"], "+15551234567");
                 assert!(first["body"].as_str().unwrap().contains("Plan my weekend"));
@@ -1006,9 +1003,7 @@ mod integration_tests {
             .post(format!("http://{addr}/api/hub/bridge/ack"))
             .bearer_auth(bridge_token)
             .json(&json!({ "id": pulled_id, "ok": true }))
-            .send()
-            .await
-            .unwrap();
+            .response().await;
         assert_eq!(ack.status(), StatusCode::OK);
     }
 
@@ -1112,9 +1107,7 @@ mod integration_tests {
             client
                 .post(format!("http://{addr}/hooks/telegram"))
                 .json(&json!({}))
-                .send()
-                .await
-                .unwrap()
+                .response().await
                 .status(),
             StatusCode::UNAUTHORIZED
         );
@@ -1123,9 +1116,7 @@ mod integration_tests {
                 .post(format!("http://{addr}/hooks/telegram"))
                 .header("x-telegram-bot-api-secret-token", "tg-top-secret")
                 .json(&json!({}))
-                .send()
-                .await
-                .unwrap()
+                .response().await
                 .status(),
             StatusCode::OK
         );
@@ -1133,9 +1124,7 @@ mod integration_tests {
             client
                 .post(format!("http://{addr}/hooks/linq"))
                 .body("{}")
-                .send()
-                .await
-                .unwrap()
+                .response().await
                 .status(),
             StatusCode::UNAUTHORIZED
         );
@@ -1143,9 +1132,7 @@ mod integration_tests {
             client
                 .post(format!("http://{addr}/hooks/twilio/sms"))
                 .body("From=%2B1555&Body=hi")
-                .send()
-                .await
-                .unwrap()
+                .response().await
                 .status(),
             StatusCode::UNAUTHORIZED
         );
@@ -1153,9 +1140,7 @@ mod integration_tests {
             client
                 .post(format!("http://{addr}/hooks/whatsapp-qr"))
                 .json(&json!({}))
-                .send()
-                .await
-                .unwrap()
+                .response().await
                 .status(),
             StatusCode::UNAUTHORIZED
         );
@@ -1164,9 +1149,7 @@ mod integration_tests {
                 .post(format!("http://{addr}/hooks/whatsapp-qr"))
                 .header("x-yori-sidecar-secret", "wa-sidecar-secret")
                 .json(&json!({}))
-                .send()
-                .await
-                .unwrap()
+                .response().await
                 .status(),
             StatusCode::OK
         );
@@ -1204,21 +1187,14 @@ mod integration_tests {
             .post(format!("http://{addr}/api/desk/files"))
             .bearer_auth("owner-local-tok")
             .multipart(form)
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+            .json_response().await;
         let token = up["files"][0]["token"].as_str().unwrap();
 
         // Owner downloads exact bytes
         let dl = client
             .get(format!("http://{addr}/api/desk/files/{token}"))
             .bearer_auth("owner-local-tok")
-            .send()
-            .await
-            .unwrap();
+            .response().await;
         assert_eq!(dl.status(), StatusCode::OK);
         assert_eq!(
             dl.headers().get("x-content-type-options").unwrap(),
@@ -1230,25 +1206,19 @@ mod integration_tests {
         let cross = client
             .get(format!("http://{addr}/api/desk/files/{token}"))
             .bearer_auth(&other_cookie)
-            .send()
-            .await
-            .unwrap();
+            .response().await;
         assert_eq!(cross.status(), StatusCode::NOT_FOUND);
 
         // Owner deletes file cleanly
         let del = client
             .delete(format!("http://{addr}/api/desk/files/{token}"))
             .bearer_auth("owner-local-tok")
-            .send()
-            .await
-            .unwrap();
+            .response().await;
         assert_eq!(del.status(), StatusCode::OK);
         let after = client
             .get(format!("http://{addr}/api/desk/files/{token}"))
             .bearer_auth("owner-local-tok")
-            .send()
-            .await
-            .unwrap();
+            .response().await;
         assert_eq!(after.status(), StatusCode::NOT_FOUND);
 
         // Upload >2 MiB .tar.gz archive (proves Axum DefaultBodyLimit was raised above 2 MiB
@@ -1263,9 +1233,7 @@ mod integration_tests {
             .post(format!("http://{addr}/api/desk/files"))
             .bearer_auth("owner-local-tok")
             .multipart(big_form)
-            .send()
-            .await
-            .unwrap();
+            .response().await;
         assert_eq!(big_res.status(), StatusCode::OK);
         let big_json: Value = big_res.json().await.unwrap();
         assert_eq!(big_json["files"][0]["mime_type"], "application/gzip");
@@ -1292,12 +1260,7 @@ mod integration_tests {
         let intg: Value = no_redir
             .get(format!("http://{addr}/api/desk/integrations"))
             .bearer_auth("desk-tok")
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+            .json_response().await;
         assert_eq!(intg["providers"]["gmail"]["connected"], true);
         assert_eq!(intg["models"]["default"], "provider/frontier-1");
         assert_eq!(intg["mcp"]["servers"][0]["name"], "github-mcp");
@@ -1308,9 +1271,7 @@ mod integration_tests {
                 "http://{addr}/api/desk/kageha/integrations/gmail/sign-in"
             ))
             .bearer_auth("desk-tok")
-            .send()
-            .await
-            .unwrap();
+            .response().await;
         assert_eq!(oauth.status(), StatusCode::SEE_OTHER);
         assert!(oauth
             .headers()
@@ -1323,33 +1284,21 @@ mod integration_tests {
         let blocked = no_redir
             .get(format!("http://{addr}/api/desk/kageha/sessions"))
             .bearer_auth("desk-tok")
-            .send()
-            .await
-            .unwrap();
+            .response().await;
         assert_eq!(blocked.status(), StatusCode::FORBIDDEN);
 
         // 2b. LLM provider-setup proxy round-trips (GET setup, POST key, POST roles, POST test)
         let setup_resp: Value = no_redir
             .get(format!("http://{addr}/api/desk/kageha/provider-setup"))
             .bearer_auth("desk-tok")
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+            .json_response().await;
         assert_eq!(setup_resp["default_model"], "provider/frontier-1");
 
         let key_resp: Value = no_redir
             .post(format!("http://{addr}/api/desk/kageha/provider-setup/key"))
             .bearer_auth("desk-tok")
             .json(&json!({"provider": "openai", "api_key": "sk-test", "verify": true}))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+            .json_response().await;
         assert_eq!(key_resp["ok"], true);
         assert_eq!(key_resp["provider"], "openai");
 
@@ -1359,24 +1308,14 @@ mod integration_tests {
             ))
             .bearer_auth("desk-tok")
             .json(&json!({"default": "provider/frontier-1"}))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+            .json_response().await;
         assert_eq!(roles_resp["ok"], true);
 
         let test_resp: Value = no_redir
             .post(format!("http://{addr}/api/desk/kageha/provider-setup/test"))
             .bearer_auth("desk-tok")
             .json(&json!({"model_id": "provider/frontier-1"}))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+            .json_response().await;
         assert_eq!(test_resp["message"], "OK");
 
         // 3. Natural & conditional reminder requests flow intact to Kageha (Yohaku-style autonomy),
@@ -1385,12 +1324,7 @@ mod integration_tests {
             .post(format!("http://{addr}/api/desk/send"))
             .bearer_auth("desk-tok")
             .json(&json!({"text": "remind me if the supplier does not reply by Friday"}))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+            .json_response().await;
         assert!(
             r1["reply"].as_str().is_some_and(|s| !s.contains("Reminder set:")),
             "conditional reminder should go to Kageha, not local regex: {r1}"
@@ -1400,22 +1334,12 @@ mod integration_tests {
             .post(format!("http://{addr}/api/desk/schedules"))
             .bearer_auth("desk-tok")
             .json(&json!({"name": "Call dentist", "kind": "reminder", "active": true}))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+            .json_response().await;
         let sched_b: Value = no_redir
             .post(format!("http://{addr}/api/desk/schedules"))
             .bearer_auth("desk-tok")
             .json(&json!({"name": "Call Mom", "kind": "reminder", "active": true}))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+            .json_response().await;
         let (sched_a_id, sched_b_id) = (
             sched_a["id"].as_str().unwrap().to_string(),
             sched_b["id"].as_str().unwrap().to_string(),
@@ -1425,12 +1349,7 @@ mod integration_tests {
             .post(format!("http://{addr}/api/desk/send"))
             .bearer_auth("desk-tok")
             .json(&json!({"text": "reminders"}))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+            .json_response().await;
         let list_txt = list_r["reply"].as_str().unwrap();
         assert!(list_txt.contains(&sched_a_id) && list_txt.contains(&sched_b_id));
 
@@ -1439,35 +1358,20 @@ mod integration_tests {
             .post(format!("http://{addr}/api/desk/send"))
             .bearer_auth("desk-tok")
             .json(&json!({"text": "cancel reminder call"}))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+            .json_response().await;
         assert!(ambig["reply"].as_str().unwrap().contains("Multiple reminders matched"));
 
         let exact: Value = no_redir
             .post(format!("http://{addr}/api/desk/send"))
             .bearer_auth("desk-tok")
             .json(&json!({"text": format!("cancel reminder {sched_a_id}")}))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+            .json_response().await;
         assert!(exact["reply"].as_str().unwrap().contains("Cancelled Kageha schedule"));
 
         let scheds_after: Value = no_redir
             .get(format!("http://{addr}/api/desk/schedules"))
             .bearer_auth("desk-tok")
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+            .json_response().await;
         let remaining = scheds_after["jobs"].as_array().unwrap();
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0]["id"], sched_b_id);
@@ -1477,30 +1381,21 @@ mod integration_tests {
             .put(format!("http://{addr}/api/desk/kageha"))
             .bearer_auth("desk-tok")
             .json(&json!({"kageha_url": "ftp://bad.example"}))
-            .send()
-            .await
-            .unwrap();
+            .response().await;
         assert_eq!(bad_k.status(), StatusCode::BAD_REQUEST);
 
         let good_k: Value = no_redir
             .put(format!("http://{addr}/api/desk/kageha"))
             .bearer_auth("desk-tok")
             .json(&json!({"kageha_url": kageha_url}))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+            .json_response().await;
         assert_eq!(good_k["kageha_reachable"], true);
 
         // 5. SSE stream emits `ready` and live `update`
         let mut sse = no_redir
             .get(format!("http://{addr}/api/desk/stream"))
             .bearer_auth("desk-tok")
-            .send()
-            .await
-            .unwrap();
+            .response().await;
         assert_eq!(sse.status(), StatusCode::OK);
         let first_chunk = sse.chunk().await.unwrap().unwrap();
         let first_str = String::from_utf8_lossy(&first_chunk);
@@ -1555,22 +1450,7 @@ mod integration_tests {
             db::ensure_default_tenant(&conn, &kageha_url, "", "UTC", 22, 8).unwrap();
         }
         let cfg = Arc::new(Config::from_env());
-        let (events, _) = tokio::sync::broadcast::channel(32);
-        let state = AppState {
-            db: db.clone(),
-            cfg,
-            queues: Arc::new(ChannelQueues::default()),
-            http: reqwest::Client::new(),
-            local_bootstrap_token: "desk-tok".into(),
-            events,
-            tunnel: Arc::new(tunnel::TunnelManager::new()),
-            workers: Arc::new(kageha::WorkerPool::new()),
-            whatsapp: Arc::new(channels::whatsapp_qr::WhatsappSidecarManager::new()),
-        };
-        let app = api::build_router(state);
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let addr = spawn_yori(db.clone(), cfg, Arc::new(ChannelQueues::default()), "desk-tok").await;
 
         let client = reqwest::Client::new();
 
@@ -1598,12 +1478,7 @@ mod integration_tests {
             .get(format!(
                 "http://{addr}/api/integrations/gmail/callback?state=st1&code=cd2"
             ))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+            .json_response().await;
         assert_eq!(cb["callback"], "gmail");
         assert_eq!(cb["code"], "cd2");
         assert_eq!(cb["state"], "st1");
@@ -1613,12 +1488,7 @@ mod integration_tests {
             .header("x-shopify-hmac-sha256", "sig-shop-123")
             .header("x-shopify-topic", "orders/create")
             .body(r#"{"id":1}"#)
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+            .json_response().await;
         assert_eq!(shop_wh["hmac"], "sig-shop-123");
         assert_eq!(shop_wh["topic"], "orders/create");
 
@@ -1626,12 +1496,7 @@ mod integration_tests {
             .post(format!("http://{addr}/api/integrations/instagram/webhook"))
             .header("x-hub-signature-256", "sha256=abc")
             .body("{}")
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+            .json_response().await;
         assert_eq!(ig_wh["sig"], "sha256=abc");
 
         // Non-public root paths MUST be rejected with 403
@@ -1639,9 +1504,7 @@ mod integration_tests {
             client
                 .put(format!("http://{addr}/api/integrations/gmail/setup"))
                 .json(&json!({"client_id": "x"}))
-                .send()
-                .await
-                .unwrap()
+                .response().await
                 .status(),
             StatusCode::FORBIDDEN
         );
@@ -1656,12 +1519,7 @@ mod integration_tests {
                 "from_number": "+15550001111",
                 "allowed_senders": ""
             }))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+            .json_response().await;
         assert_eq!(save_res["configured"], true);
         assert_eq!(save_res["has_api_token"], true);
         assert_eq!(save_res["has_webhook_secret"], true);
@@ -1709,9 +1567,7 @@ mod integration_tests {
                 .header("x-webhook-timestamp", &ts)
                 .header("x-webhook-signature", sig)
                 .body(body)
-                .send()
-                .await
-                .unwrap()
+                .response().await
                 .status(),
             StatusCode::OK
         );
@@ -1719,12 +1575,7 @@ mod integration_tests {
         let ch: Value = client
             .get(format!("http://{addr}/api/desk/channels"))
             .bearer_auth("desk-tok")
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+            .json_response().await;
         let pending = ch["channels"]["linq"]["pending_senders"]
             .as_array()
             .unwrap();
@@ -1737,12 +1588,7 @@ mod integration_tests {
             .post(format!("http://{addr}/api/desk/channels/linq/pending"))
             .bearer_auth("desk-tok")
             .json(&json!({"sender": "+15559998888", "action": "approve"}))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+            .json_response().await;
         assert_eq!(approved["allowed_senders"], json!(["+15559998888"]));
 
         // 5. Security & Hub routing regressions:
@@ -1752,9 +1598,7 @@ mod integration_tests {
                 .post(format!("http://{addr}/api/auth/local"))
                 .header("x-forwarded-for", "203.0.113.10")
                 .json(&json!({}))
-                .send()
-                .await
-                .unwrap()
+                .response().await
                 .status(),
             StatusCode::FORBIDDEN
         );
@@ -1763,9 +1607,7 @@ mod integration_tests {
                 .post(format!("http://{addr}/api/auth/local"))
                 .header("cf-connecting-ip", "203.0.113.10")
                 .json(&json!({}))
-                .send()
-                .await
-                .unwrap()
+                .response().await
                 .status(),
             StatusCode::FORBIDDEN
         );
@@ -1777,9 +1619,7 @@ mod integration_tests {
         assert_eq!(
             client
                 .head(format!("http://{addr}/api/integrations/gmail/callback"))
-                .send()
-                .await
-                .unwrap()
+                .response().await
                 .status(),
             StatusCode::OK
         );
@@ -1808,12 +1648,7 @@ mod integration_tests {
             .get(format!(
                 "http://{addr}/t/tenant_a/api/integrations/gmail/callback"
             ))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+            .json_response().await;
         assert_eq!(tenant_cb["routed_tenant"], "tenant_a");
 
         // - Linq webhook without a configured signing secret MUST be rejected (401)
@@ -1823,9 +1658,7 @@ mod integration_tests {
                 .json(
                     &json!({"event_type": "message.received", "data": {"from": "+1", "text": "hi"}})
                 )
-                .send()
-                .await
-                .unwrap()
+                .response().await
                 .status(),
             StatusCode::UNAUTHORIZED
         );
@@ -1947,15 +1780,8 @@ mod integration_tests {
         }
 
         let reply = router::handle_inbound(db.clone(), cfg.clone(), queues.clone(), test_msg("desk", "owner", "Make me a slide", None)).await.unwrap();
-        assert!(
-            !reply.contains("**"),
-            "Markdown bold must be stripped: {reply}"
-        );
-        assert!(reply.contains("1080 × 1350"));
-        assert!(
-            !reply.contains("artifacts/0123"),
-            "Internal path must be stripped: {reply}"
-        );
+        assert!(reply.contains("**1080 × 1350**"), "Desk preserves markdown formatting: {reply}");
+        assert!(!reply.contains("artifacts/0123"), "Internal path must be stripped: {reply}");
 
         // 1. Verify full autonomy was explicitly applied via POST /api/permissions
         let perms = perm_log.lock().unwrap().clone();
@@ -1978,12 +1804,7 @@ mod integration_tests {
         let ov: Value = client
             .get(format!("http://{addr}/api/desk/overview"))
             .bearer_auth("desk-tok")
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+            .json_response().await;
         assert_eq!(ov["tenant"]["autonomy"], "full");
         let out_msg = ov["messages"]
             .as_array()
@@ -1997,7 +1818,7 @@ mod integration_tests {
         let signed_url = media[0]["url"].as_str().unwrap();
 
         // 4. Signed URL returns PNG bytes with 200 OK; tampered signature returns 403
-        let media_resp = client.get(signed_url).send().await.unwrap();
+        let media_resp = client.get(signed_url).response().await;
         assert_eq!(media_resp.status(), StatusCode::OK);
         assert_eq!(
             media_resp
@@ -2012,7 +1833,7 @@ mod integration_tests {
         );
 
         let tampered = signed_url.replacen("/slide-01.png", "bad/slide-01.png", 1);
-        let bad_resp = client.get(tampered).send().await.unwrap();
+        let bad_resp = client.get(tampered).response().await;
         assert_eq!(bad_resp.status(), StatusCode::FORBIDDEN);
 
         // 5. Autonomy setting can be updated via PUT /api/desk/settings and rejects bad values
@@ -2020,21 +1841,14 @@ mod integration_tests {
             .put(format!("http://{addr}/api/desk/settings"))
             .bearer_auth("desk-tok")
             .json(&json!({"autonomy": "auto_review"}))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+            .json_response().await;
         assert_eq!(upd["autonomy"], "auto_review");
         assert_eq!(
             client
                 .put(format!("http://{addr}/api/desk/settings"))
                 .bearer_auth("desk-tok")
                 .json(&json!({"autonomy": "bogus"}))
-                .send()
-                .await
-                .unwrap()
+                .response().await
                 .status(),
             StatusCode::BAD_REQUEST
         );
@@ -2237,9 +2051,7 @@ mod integration_tests {
             )
             .with_state(st.clone());
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let mock_addr = listener.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+        let mock_addr = spawn_router(mock).await;
 
         let db = db::open_memory().unwrap();
         let cfg = Config::from_env();
@@ -2363,9 +2175,7 @@ mod integration_tests {
             )
             .with_state(app_ids);
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let mock_addr = listener.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+        let mock_addr = spawn_router(mock).await;
 
         let db = db::open_memory().unwrap();
         let cfg = Arc::new(Config::from_env());
@@ -2594,12 +2404,12 @@ mod integration_tests {
             .unwrap();
             assert!(peer_b_decs.is_empty());
             assert!(db::find_thread_by_external_msg(
-                &conn, "default", "telegram", "peer_b", "otp-ev-1"
+                &conn, "default", "telegram", "", "peer_b", "otp-ev-1"
             )
             .unwrap()
             .is_none());
             assert!(db::find_thread_by_external_msg(
-                &conn, "default", "telegram", "peer_a", "otp-ev-1"
+                &conn, "default", "telegram", "", "peer_a", "otp-ev-1"
             )
             .unwrap()
             .is_some());
@@ -2650,9 +2460,7 @@ mod integration_tests {
                 }),
             )
             .with_state(cleared_c);
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let mock_addr = listener.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+        let mock_addr = spawn_router(mock).await;
 
         let wait_req_id = {
             let conn = db.lock().unwrap();
@@ -2740,9 +2548,7 @@ mod integration_tests {
                     Json(json!({"events": [], "next_after": 1, "has_more": false, "turn": {"running": false, "native_status": "done"}, "live": {}}))
                 }),
             );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let mock_addr = listener.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+        let mock_addr = spawn_router(mock).await;
 
         let db = db::open_memory().unwrap();
         let cfg = Arc::new(Config::from_env());
@@ -2947,9 +2753,7 @@ mod integration_tests {
         let login = client
             .post(format!("http://{addr}/api/auth/local"))
             .json(&json!({}))
-            .send()
-            .await
-            .unwrap();
+            .response().await;
         assert_eq!(login.status(), StatusCode::OK);
         let cookie = login
             .headers()
@@ -2966,12 +2770,7 @@ mod integration_tests {
         let ov: Value = client
             .get(format!("http://{addr}/api/desk/overview"))
             .header(axum::http::header::COOKIE, &cookie)
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+            .json_response().await;
         assert_eq!(ov["pending_decisions"].as_array().unwrap().len(), 1);
         assert_eq!(ov["pending_decisions"][0]["decision_id"], "apr_m3_1");
         assert_eq!(ov["links"].as_array().unwrap().len(), 1);
@@ -2982,21 +2781,14 @@ mod integration_tests {
             .put(format!("http://{addr}/api/desk/profile"))
             .header(axum::http::header::COOKIE, &cookie)
             .json(&json!({"name": "Rakesh", "expected_revision": 0}))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+            .json_response().await;
         assert_eq!(save1["profile"]["revision"], 1);
 
         let stale = client
             .put(format!("http://{addr}/api/desk/profile"))
             .header(axum::http::header::COOKIE, &cookie)
             .json(&json!({"name": "Stale Edit", "expected_revision": 0}))
-            .send()
-            .await
-            .unwrap();
+            .response().await;
         assert_eq!(stale.status(), StatusCode::CONFLICT);
         let stale_body: Value = stale.json().await.unwrap();
         assert_eq!(stale_body["conflict"], true);
@@ -3006,9 +2798,7 @@ mod integration_tests {
             .put(format!("http://{addr}/api/desk/profile"))
             .header(axum::http::header::COOKIE, &cookie)
             .json(&json!({"name": "Rakesh P.", "expected_revision": 1}))
-            .send()
-            .await
-            .unwrap();
+            .response().await;
         assert_eq!(save2.status(), StatusCode::OK);
 
         // 3. Verified link test ping reports HONEST receipt status (without TELEGRAM_BOT_TOKEN -> failed, NOT ok!).
@@ -3016,12 +2806,7 @@ mod integration_tests {
             .post(format!("http://{addr}/api/desk/links/{link_id}/test-ping"))
             .header(axum::http::header::COOKIE, &cookie)
             .json(&json!({}))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+            .json_response().await;
         assert_eq!(ping["ok"], false, "unconfigured Telegram token must NEVER report delivered");
         assert_eq!(ping["delivery_state"], "failed");
     }
@@ -3044,12 +2829,12 @@ mod integration_tests {
             .post(format!("http://{addr}/api/hub/tenants"))
             .bearer_auth("adm-secret-m4")
             .json(&json!({"slug": "alice", "kageha_url": kageha_url}))
-            .send().await.unwrap().json().await.unwrap();
+            .json_response().await;
         let t_b: Value = client
             .post(format!("http://{addr}/api/hub/tenants"))
             .bearer_auth("adm-secret-m4")
             .json(&json!({"slug": "bob", "kageha_url": kageha_url}))
-            .send().await.unwrap().json().await.unwrap();
+            .json_response().await;
         let invite_a = t_a["invite_code"].as_str().unwrap().to_string();
         let invite_b = t_b["invite_code"].as_str().unwrap().to_string();
         let tid_a = t_a["tenant_id"].as_str().unwrap().to_string();
@@ -3059,7 +2844,7 @@ mod integration_tests {
         let inter = client
             .post(format!("http://{addr}/api/hub/provision/redeem"))
             .json(&json!({"code": invite_a, "redeemer_id": "alice-device-1", "simulate_interrupt": true}))
-            .send().await.unwrap();
+            .response().await;
         assert_eq!(inter.status(), StatusCode::SERVICE_UNAVAILABLE);
         let inter_body: Value = inter.json().await.unwrap();
         let op_a = inter_body["operation"]["id"].as_str().unwrap().to_string();
@@ -3070,21 +2855,23 @@ mod integration_tests {
         let conflict = client
             .post(format!("http://{addr}/api/hub/provision/redeem"))
             .json(&json!({"code": invite_a, "redeemer_id": "attacker-device"}))
-            .send().await.unwrap();
+            .response().await;
         assert_eq!(conflict.status(), StatusCode::CONFLICT);
 
-        assert_eq!(client.post(format!("http://{addr}/api/hub/provision/{op_a}/retry")).send().await.unwrap().status(), StatusCode::UNAUTHORIZED);
-        let active_a: Value = client.post(format!("http://{addr}/api/hub/provision/{op_a}/retry")).header("x-yori-retry-token", &retry_tok_a).send().await.unwrap().json().await.unwrap();
+        assert_eq!(client.post(format!("http://{addr}/api/hub/provision/{op_a}/retry")).response().await.status(), StatusCode::UNAUTHORIZED);
+        let active_a: Value = client.post(format!("http://{addr}/api/hub/provision/{op_a}/retry")).header("x-yori-retry-token", &retry_tok_a).json_response().await;
         assert_eq!(active_a["ok"], true);
         assert!(active_a.get("gateway_token").is_none() && active_a.get("kageha_url").is_none() && active_a["operation"].get("worker_data_dir").is_none());
         let email_a = active_a["assigned_email"].as_str().unwrap().to_string();
-        let gw_a = client.post(format!("http://{addr}/api/hub/tenants/{tid_a}/gateway-token")).bearer_auth("adm-secret-m4").send().await.unwrap().json::<Value>().await.unwrap()["gateway_token"].as_str().unwrap().to_string();
+        let gw_a = client.post(format!("http://{addr}/api/hub/tenants/{tid_a}/gateway-token"))
+            .bearer_auth("adm-secret-m4").json_response().await["gateway_token"]
+            .as_str().unwrap().to_string();
 
         // Provision Bob concurrently / independently.
         let active_b: Value = client
             .post(format!("http://{addr}/api/hub/provision/redeem"))
             .json(&json!({"code": invite_b, "redeemer_id": "bob-device-1"}))
-            .send().await.unwrap().json().await.unwrap();
+            .json_response().await;
         assert_eq!(active_b["ok"], true);
         assert_ne!(active_a["assigned_email"], active_b["assigned_email"]);
 
@@ -3093,7 +2880,7 @@ mod integration_tests {
             .post(format!("http://{addr}/api/hub/gateway/deliver"))
             .bearer_auth(&gw_a)
             .json(&json!({"tenant_id": tid_b, "channel_id": "telegram", "peer_id": "p1", "body": "hijack"}))
-            .send().await.unwrap();
+            .response().await;
         assert_eq!(spoof.status(), StatusCode::FORBIDDEN);
 
         // Verify Alice's email sender link; unverified sender to Alice's assigned email is rejected!
@@ -3101,7 +2888,7 @@ mod integration_tests {
             .post(format!("http://{addr}/api/hub/email/inbound"))
             .bearer_auth("adm-secret-m4")
             .json(&json!({"to": email_a, "from": "stranger@evil.test", "body": "schedules"}))
-            .send().await.unwrap().json().await.unwrap();
+            .json_response().await;
         assert!(unverified_email["reply"].as_str().unwrap().contains("not verified yet"));
 
         let link_a = {
@@ -3117,7 +2904,7 @@ mod integration_tests {
             .post(format!("http://{addr}/api/hub/email/inbound"))
             .bearer_auth("adm-secret-m4")
             .json(&json!({"to": email_a, "from": "alice@real.test", "body": "Hello from email"}))
-            .send().await.unwrap().json().await.unwrap();
+            .json_response().await;
         assert_eq!(verified_email["reply"], "Echo from Kageha: Hello from email");
 
         // Using Alice's valid link_id with a DIFFERENT peer_id MUST be rejected (403)!
@@ -3132,12 +2919,12 @@ mod integration_tests {
                 "destination_link_id": link_a.id,
                 "body": "wrong recipient test"
             }))
-            .send().await.unwrap();
+            .response().await;
         assert_eq!(wrong_rcpt.status(), StatusCode::FORBIDDEN);
 
         let gw_proactive: Value = client.post(format!("http://{addr}/api/hub/gateway/deliver")).bearer_auth(&gw_a)
             .json(&json!({"tenant_id": tid_a, "channel_id": "email", "provider_account": email_a, "peer_id": "alice@real.test", "destination_link_id": link_a.id, "body": "unsolicited proactive update"}))
-            .send().await.unwrap().json().await.unwrap();
+            .json_response().await;
         assert_eq!(gw_proactive["ok"], true);
         let cat: String = db.lock().unwrap().query_row("SELECT category FROM outbox WHERE id=?1", [gw_proactive["outbox_id"].as_str().unwrap()], |r| r.get(0)).unwrap();
         assert_eq!(cat, "event", "gateway_deliver without inbound evidence must be proactive (event)");
@@ -3146,21 +2933,21 @@ mod integration_tests {
         let td: Value = client
             .post(format!("http://{addr}/api/hub/tenants/{tid_a}/teardown"))
             .bearer_auth("adm-secret-m4")
-            .send().await.unwrap().json().await.unwrap();
+            .json_response().await;
         assert_eq!(td["status"], "teardown");
 
         let post_td_gw = client
             .post(format!("http://{addr}/api/hub/gateway/deliver"))
             .bearer_auth(&gw_a)
             .json(&json!({"tenant_id": tid_a, "channel_id": "email", "provider_account": email_a, "peer_id": "alice@real.test", "destination_link_id": link_a.id, "body": "after teardown"}))
-            .send().await.unwrap();
+            .response().await;
         assert_eq!(post_td_gw.status(), StatusCode::UNAUTHORIZED);
 
         let post_td_email = client
             .post(format!("http://{addr}/api/hub/email/inbound"))
             .bearer_auth("adm-secret-m4")
             .json(&json!({"to": email_a, "from": "alice@real.test", "body": "still there?"}))
-            .send().await.unwrap();
+            .response().await;
         assert_eq!(post_td_email.status(), StatusCode::FORBIDDEN);
     }
 
@@ -3217,7 +3004,20 @@ mod integration_tests {
         let http = reqwest::Client::new();
         let outcome = channels::dispatch_claimed_row(&http, &db, &cfg, &voice_row).await;
         assert!(matches!(outcome, channels::DispatchOutcome::Held("rerouted_to_verified_messaging_destination")));
+        let mut proactive = voice_row.clone();
+        proactive.id = "voice-reminder".into();
+        proactive.category = "reminder".into();
+        proactive.source_due_at = Some(db::now_ms());
+        db.lock().unwrap().execute("UPDATE tenants SET quiet_start=0, quiet_end=0", []).unwrap();
+        let mut capped = (*cfg).clone();
+        capped.proactive_cap_per_hour = 0;
+        channels::dispatch_claimed_row(&http, &db, &capped, &proactive).await;
         let conn = db.lock().unwrap();
+        let fallback: (String, String) = conn.query_row(
+            "SELECT category, suppression_reason FROM outbox WHERE result_ref='voice-reminder'", [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        ).unwrap();
+        assert_eq!(fallback, ("reminder".into(), "proactive_hourly_cap".into()));
         let (fb_ch, fb_peer, fb_state): (String, String, String) = conn
             .query_row(
                 "SELECT channel_id, peer_id, delivery_state FROM outbox WHERE result_ref=?1",
@@ -3570,9 +3370,7 @@ mod integration_tests {
         let auth_res = client
             .post(format!("{public_url}/api/auth/local"))
             .json(&serde_json::json!({}))
-            .send()
-            .await
-            .unwrap();
+            .response().await;
         let cookie = auth_res
             .headers()
             .get(reqwest::header::SET_COOKIE)
@@ -3607,12 +3405,7 @@ mod integration_tests {
                 "spending_ceiling_cents": 3000,
                 "currency": "USD"
             }))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+            .json_response().await;
         assert_eq!(started["dialed"], true);
         assert_eq!(started["carrier_call_sid"], "CA_live_999");
 
@@ -3621,9 +3414,7 @@ mod integration_tests {
         let unsigned = client
             .post(&deleg_url)
             .form(&[("CallSid", "CA_live_999")])
-            .send()
-            .await
-            .unwrap();
+            .response().await;
         assert_eq!(unsigned.status(), 401);
 
         // 3. Signed initial answer returns barge-in TwiML with AI assistant disclosure
@@ -3632,9 +3423,7 @@ mod integration_tests {
             .post(&deleg_url)
             .header("x-twilio-signature", sign_twilio(&deleg_url, &init_params))
             .form(&init_params)
-            .send()
-            .await
-            .unwrap()
+            .response().await
             .text()
             .await
             .unwrap();
@@ -3647,9 +3436,7 @@ mod integration_tests {
             .post(&deleg_url)
             .header("x-twilio-signature", sign_twilio(&deleg_url, &init_params))
             .form(&init_params)
-            .send()
-            .await
-            .unwrap()
+            .response().await
             .text()
             .await
             .unwrap();
@@ -3662,9 +3449,7 @@ mod integration_tests {
             .post(format!("{public_url}/api/desk/voice/calls/vcall_live_1/takeover"))
             .header(reqwest::header::COOKIE, &cookie)
             .json(&serde_json::json!({ "owner_phone": "+15550100550", "owner_leg_verified": true }))
-            .send()
-            .await
-            .unwrap();
+            .response().await;
         assert_eq!(unverified_res.status(), 403);
 
         // Generic Desk->Kageha proxy must also block direct POST mutations to voice/calls/*.
@@ -3672,9 +3457,7 @@ mod integration_tests {
             .post(format!("{public_url}/api/desk/kageha/voice/calls/vcall_live_1/takeover"))
             .header(reqwest::header::COOKIE, &cookie)
             .json(&serde_json::json!({ "owner_leg_verified": true }))
-            .send()
-            .await
-            .unwrap();
+            .response().await;
         assert_eq!(proxy_bypass.status(), 403);
 
         // Register an active, unexpired verified phone link for +15550100550.
@@ -3690,12 +3473,7 @@ mod integration_tests {
             .post(format!("{public_url}/api/desk/voice/calls/vcall_live_1/takeover"))
             .header(reqwest::header::COOKIE, &cookie)
             .json(&serde_json::json!({ "owner_phone": "+15550100550", "owner_leg_verified": true }))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+            .json_response().await;
         assert_eq!(take["transfer_initiated"], true);
         assert_eq!(take["carrier_join_verified"], false);
         assert_eq!(take["takeover_completed"], false, "TwiML submission alone must never claim verified owner join");
@@ -3716,9 +3494,7 @@ mod integration_tests {
             .post(&deleg_url)
             .header("x-twilio-signature", sign_twilio(&deleg_url, &init_params))
             .form(&init_params)
-            .send()
-            .await
-            .unwrap()
+            .response().await
             .text()
             .await
             .unwrap();
@@ -3736,9 +3512,7 @@ mod integration_tests {
             .post(&status_url)
             .header("x-twilio-signature", sign_twilio(&status_url, &status_params))
             .form(&status_params)
-            .send()
-            .await
-            .unwrap();
+            .response().await;
         assert_eq!(st_res.status(), 200);
         assert!(events_log.lock().unwrap().iter().any(|e| e == "audio_dropped"));
 
@@ -3746,9 +3520,7 @@ mod integration_tests {
         let h_res = client
             .post(format!("{public_url}/api/desk/voice/calls/vcall_live_1/hangup"))
             .header(reqwest::header::COOKIE, &cookie)
-            .send()
-            .await
-            .unwrap();
+            .response().await;
         assert_eq!(h_res.status(), 200);
         assert!(twilio_actions
             .lock()
@@ -3853,13 +3625,13 @@ mod integration_tests {
             base64::engine::general_purpose::STANDARD.encode(mac.finalize().into_bytes())
         };
         let client = reqwest::Client::new();
-        let cookie = client.post(format!("{public_url}/api/auth/local")).json(&json!({})).send().await.unwrap()
+        let cookie = client.post(format!("{public_url}/api/auth/local")).json(&json!({})).response().await
             .headers().get(reqwest::header::SET_COOKIE).unwrap().to_str().unwrap().split(';').next().unwrap().to_string();
 
         // 1. Stream-mode TwiML omits query params on <Stream url> and passes tenant/token as <Parameter>.
         let stream_hook = format!("{public_url}/hooks/twilio/voice/delegated/vcall_ws_1?tenant=default&mode=stream");
         let init_p = [("CallSid", "CA_ws_777")];
-        let twiml = client.post(&stream_hook).header("x-twilio-signature", sign_twilio(&stream_hook, &init_p)).form(&init_p).send().await.unwrap().text().await.unwrap();
+        let twiml = client.post(&stream_hook).header("x-twilio-signature", sign_twilio(&stream_hook, &init_p)).form(&init_p).response().await.text().await.unwrap();
         assert!(twiml.contains("<Connect><Stream url=\"ws://") && !twiml.contains("?tenant=") && twiml.contains("<Parameter name=\"tenant\" value=\"default\"/>"));
         let ts = twiml.find("name=\"token\" value=\"").unwrap() + 20;
         let stream_token = twiml[ts..ts + twiml[ts..].find('"').unwrap()].to_string();
@@ -3900,7 +3672,9 @@ mod integration_tests {
         let post_signed = |url: &str, params: &[(&str, &str)]| {
             client.post(url).header("x-twilio-signature", sign_twilio(url, params)).form(params).send()
         };
-        assert_eq!(client.post(format!("{public_url}/api/desk/voice/calls/vcall_ws_1/takeover")).header(reqwest::header::COOKIE, &cookie).json(&json!({"owner_phone": "1 (555) 010-9999"})).send().await.unwrap().status(), 202);
+        assert_eq!(client.post(format!("{public_url}/api/desk/voice/calls/vcall_ws_1/takeover"))
+            .header(reqwest::header::COOKIE, &cookie)
+            .json(&json!({"owner_phone": "1 (555) 010-9999"})).response().await.status(), 202);
         assert!(ws.next().await.unwrap().unwrap().into_text().unwrap().contains("\"event\":\"clear\""));
         assert!(events_log.lock().unwrap().iter().any(|e| e == "transfer_pending"));
 
@@ -3920,7 +3694,9 @@ mod integration_tests {
 
         // 6. Fresh takeover #2 -> owner-leg `answered` verifies owner join -> bridged_owner!
         call_state.lock().unwrap()["call_status"] = json!("connected");
-        assert_eq!(client.post(format!("{public_url}/api/desk/voice/calls/vcall_ws_1/takeover")).header(reqwest::header::COOKIE, &cookie).json(&json!({"owner_phone": "+15550109999"})).send().await.unwrap().status(), 202);
+        assert_eq!(client.post(format!("{public_url}/api/desk/voice/calls/vcall_ws_1/takeover"))
+            .header(reqwest::header::COOKIE, &cookie)
+            .json(&json!({"owner_phone": "+15550109999"})).response().await.status(), 202);
         let (_, cb2) = extract_cb(&twilio_updates.lock().unwrap().last().cloned().unwrap());
         assert_eq!(post_signed(&cb2, &[("ParentCallSid", "CA_ws_777"), ("CallSid", "CA_child_2"), ("CallStatus", "answered"), ("SequenceNumber", "2")]).await.unwrap().status(), 200);
         assert_eq!(takeover_log.lock().unwrap().last().unwrap()["owner_leg_verified"], true);
@@ -3955,7 +3731,7 @@ mod integration_tests {
         assert_eq!(ok_remote.status(), StatusCode::OK);
         let sc = ok_remote.headers().get(reqwest::header::SET_COOKIE).unwrap().to_str().unwrap();
         assert!(sc.contains("yori_session=") && sc.contains("Secure"));
-        let ok_local = c.post(&url).json(&json!({})).send().await.unwrap();
+        let ok_local = c.post(&url).json(&json!({})).response().await;
         assert!(ok_local.status() == StatusCode::OK && ok_local.headers().contains_key(reqwest::header::SET_COOKIE));
     }
 
@@ -4047,21 +3823,11 @@ httpd.serve_forever()
         let res_a: serde_json::Value = client
             .post(format!("{base}/api/hub/provision/redeem"))
             .json(&serde_json::json!({ "code": inv_a, "redeemer_id": "alice" }))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+            .json_response().await;
         let res_b: serde_json::Value = client
             .post(format!("{base}/api/hub/provision/redeem"))
             .json(&serde_json::json!({ "code": inv_b, "redeemer_id": "bob" }))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+            .json_response().await;
         assert_eq!(res_a["ok"], true, "alpha provision failed: {res_a}");
         assert_eq!(res_b["ok"], true, "beta provision failed: {res_b}");
         assert_eq!(res_a["worker_spawned"], true);
@@ -4078,18 +3844,18 @@ httpd.serve_forever()
             .post(format!("{base}/api/hub/tenants"))
             .bearer_auth("hub-admin-secret")
             .json(&serde_json::json!({ "slug": "gamma" }))
-            .send().await.unwrap().json().await.unwrap();
+            .json_response().await;
         assert_eq!(t_gamma["status"], "provisioning");
         let inv_gamma = t_gamma["invite_code"].as_str().unwrap().to_string();
-        let auth_res = client.post(format!("{base}/api/auth/invite")).json(&json!({"code": inv_gamma})).send().await.unwrap();
+        let auth_res = client.post(format!("{base}/api/auth/invite")).json(&json!({"code": inv_gamma})).response().await;
         assert_eq!(auth_res.status(), StatusCode::OK);
         let gamma_cookie = auth_res.headers().get(reqwest::header::SET_COOKIE).unwrap().to_str().unwrap().split(';').next().unwrap().to_string();
-        assert_eq!(client.post(format!("{base}/api/auth/invite")).json(&json!({"code": inv_gamma})).send().await.unwrap().status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(client.post(format!("{base}/api/auth/invite")).json(&json!({"code": inv_gamma})).response().await.status(), StatusCode::UNAUTHORIZED);
         let tid_gamma = t_gamma["tenant_id"].as_str().unwrap().to_string();
         assert_eq!(db::get_tenant(&db.lock().unwrap(), &tid_gamma).unwrap().unwrap().status, "active");
-        assert_eq!(client.get(format!("{base}/api/desk/overview")).header(reqwest::header::COOKIE, &gamma_cookie).send().await.unwrap().status(), StatusCode::OK);
-        let _ = client.post(format!("{base}/api/hub/tenants/{tid_gamma}/teardown")).bearer_auth("hub-admin-secret").send().await.unwrap();
-        assert_eq!(client.get(format!("{base}/api/desk/overview")).header(reqwest::header::COOKIE, &gamma_cookie).send().await.unwrap().status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(client.get(format!("{base}/api/desk/overview")).header(reqwest::header::COOKIE, &gamma_cookie).response().await.status(), StatusCode::OK);
+        let _ = client.post(format!("{base}/api/hub/tenants/{tid_gamma}/teardown")).bearer_auth("hub-admin-secret").response().await;
+        assert_eq!(client.get(format!("{base}/api/desk/overview")).header(reqwest::header::COOKIE, &gamma_cookie).response().await.status(), StatusCode::UNAUTHORIZED);
 
         // Verify isolated 0600 vault.key files exist in separate per-tenant directories
         let dir_a = tmp.path().join("hub-data/tenants/ten_alpha/vault.key");
@@ -4099,39 +3865,24 @@ httpd.serve_forever()
         assert_ne!(std::fs::read(&dir_a).unwrap(), std::fs::read(&dir_b).unwrap());
 
         // 2. Admin GET /api/hub/workers lists both running workers (and rejects unauthorized requests)
-        let unauth = client.get(format!("{base}/api/hub/workers")).send().await.unwrap();
+        let unauth = client.get(format!("{base}/api/hub/workers")).response().await;
         assert_eq!(unauth.status(), 401);
         let list: serde_json::Value = client
             .get(format!("{base}/api/hub/workers"))
             .bearer_auth("hub-admin-secret")
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+            .json_response().await;
         assert_eq!(list["workers"].as_array().unwrap().len(), 2);
 
         // 3. Suspend alpha stops alpha's worker while leaving beta's worker running
         let susp: serde_json::Value = client
             .post(format!("{base}/api/hub/tenants/{tid_a}/suspend"))
             .bearer_auth("hub-admin-secret")
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+            .json_response().await;
         assert_eq!(susp["worker_stopped"], true);
         let list2: serde_json::Value = client
             .get(format!("{base}/api/hub/workers"))
             .bearer_auth("hub-admin-secret")
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+            .json_response().await;
         assert_eq!(list2["workers"].as_array().unwrap().len(), 1);
         assert_eq!(list2["workers"][0]["tenant_id"], tid_b);
 
@@ -4139,12 +3890,7 @@ httpd.serve_forever()
         let td: serde_json::Value = client
             .post(format!("{base}/api/hub/tenants/{tid_b}/teardown"))
             .bearer_auth("hub-admin-secret")
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+            .json_response().await;
         assert_eq!(td["worker_stopped"], true);
         assert_eq!(td["status"], "teardown");
 
@@ -4277,12 +4023,7 @@ httpd.serve_forever()
                 "api_base": format!("http://{mail_addr}"),
                 "poll": false
             }))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+            .json_response().await;
         assert_eq!(saved["configured"], true);
         assert_eq!(saved["agent_email"], "yori@myagent.test");
 
@@ -4295,20 +4036,13 @@ httpd.serve_forever()
                 "peer_id": "owner@myagent.test",
                 "conversation_kind": "private"
             }))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+            .json_response().await;
         let code = chal["code"].as_str().unwrap();
 
         let unauth = client
             .post(format!("{base}/hooks/email"))
             .json(&json!({ "from": "owner@myagent.test", "to": "yori@myagent.test", "subject": format!("verify {code}") }))
-            .send()
-            .await
-            .unwrap();
+            .response().await;
         assert_eq!(unauth.status(), 401);
 
         let ok_hook = client
@@ -4321,9 +4055,7 @@ httpd.serve_forever()
                 "text": "verifying my email",
                 "message_id": "<verify-msg-1@myagent.test>"
             }))
-            .send()
-            .await
-            .unwrap();
+            .response().await;
         assert_eq!(ok_hook.status(), 200);
 
         tokio::time::sleep(Duration::from_millis(300)).await;

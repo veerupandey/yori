@@ -52,13 +52,13 @@ fn insert_outbox_row(
             id, tenant_id, channel_id, peer_id, thread_id, category, dedupe_key, body, media_json,
             status, suppression_reason, attempts, next_attempt_at, created_at,
             result_ref, part_index, provider_request_key, delivery_state, source_due_at, notification_created_at,
-            destination_link_id, provider_account
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
+            destination_link_id, provider_account, message_id
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
         params![
             id, req.tenant.id, req.channel_id, req.peer_id, req.thread_id, req.category.as_str(),
             req.dedupe_key, req.body, media_json, status, suppression_reason, next_attempt_at,
             now_millis, meta.result_ref, meta.part_index, provider_request_key, delivery_state,
-            req.source_due_at, meta.notification_created_at, meta.destination_link_id, meta.provider_account,
+            req.source_due_at, meta.notification_created_at, meta.destination_link_id, meta.provider_account, meta.message_id,
         ],
     )?;
     conn.query_row(&format!("SELECT {OUTBOX_SELECT_COLS} FROM outbox WHERE id=?1"), [&id], map_outbox)
@@ -79,6 +79,8 @@ pub fn enqueue_held(
 
 #[derive(Debug, Clone, Default)]
 pub struct DeliveryMeta<'a> {
+    pub hold_reason: Option<&'a str>,
+    pub message_id: Option<&'a str>,
     pub result_ref: Option<&'a str>,
     pub part_index: i64,
     pub notification_created_at: Option<i64>,
@@ -111,6 +113,12 @@ impl MessageCategory {
             Self::VerifyReply => "verify_reply",
             Self::VoiceCall => "voice_call",
         }
+    }
+
+    pub fn from_db(value: &str) -> rusqlite::Result<Self> {
+        use MessageCategory::*;
+        [Reply, Approval, Question, Reminder, Event, Digest, VerifyReply, VoiceCall]
+            .into_iter().find(|c| c.as_str() == value).ok_or(rusqlite::Error::InvalidQuery)
     }
 
     pub fn is_proactive(self) -> bool {
@@ -160,8 +168,10 @@ pub fn count_recent_proactive(
 ) -> rusqlite::Result<usize> {
     let since = now_millis - ONE_HOUR_MS;
     let count: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM outbound_policy_log
-         WHERE tenant_id=?1 AND channel_id=?2 AND dispatched_at >= ?3",
+        "SELECT (SELECT COUNT(*) FROM outbound_policy_log
+                  WHERE tenant_id=?1 AND channel_id=?2 AND dispatched_at >= ?3)
+              + (SELECT COUNT(*) FROM outbox WHERE tenant_id=?1 AND channel_id=?2
+                  AND delivery_state='sending' AND category IN ('reminder','event','digest','voice_call'))",
         params![tenant_id, channel_id, since],
         |r| r.get(0),
     )?;
@@ -196,7 +206,7 @@ pub fn evaluate_policy(
             reason: "quiet_hours",
         });
     }
-    if count_recent_proactive(conn, &tenant.id, channel_id, now_millis)? >= proactive_cap_per_hour {
+    if count_recent_proactive(conn, &tenant.id, channel_id, now_millis)? >= proactive_cap_per_hour.min(3) {
         return Ok(GateDecision::Defer {
             next_attempt_at: now_millis + 15 * 60 * 1000,
             reason: "proactive_hourly_cap",
@@ -219,6 +229,27 @@ pub struct OutboundRequest<'a> {
     pub proactive_cap_per_hour: usize,
 }
 
+pub(crate) type ReplyPart<'a> = (Option<String>, &'a str, &'a [Value]);
+
+pub(crate) fn enqueue_parts(
+    conn: &Connection, cfg: &crate::config::Config, tenant: &Tenant,
+    destination: (&str, &str, Option<&str>), mut meta: DeliveryMeta<'_>,
+    category: MessageCategory, parts: &[ReplyPart<'_>],
+) -> Result<(), String> {
+    let (channel_id, peer_id, thread_id) = destination;
+    let now = now_ms();
+    for (index, (key, body, media)) in parts.iter().enumerate() {
+        meta.part_index = index as i64;
+        let req = OutboundRequest {
+            tenant, channel_id, peer_id, thread_id, category,
+            dedupe_key: key.as_deref(), body, media, source_due_at: None,
+            proactive_cap_per_hour: cfg.proactive_cap_per_hour,
+        };
+        enqueue_gated_with_meta(conn, &req, &meta, now).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 pub fn enqueue_gated(
     conn: &Connection,
     req: &OutboundRequest<'_>,
@@ -233,6 +264,9 @@ pub fn enqueue_gated_with_meta(
     meta: &DeliveryMeta<'_>,
     now_millis: i64,
 ) -> rusqlite::Result<Option<OutboxRow>> {
+    if let Some(reason) = meta.hold_reason {
+        return enqueue_held(conn, req, meta, reason, now_millis);
+    }
     let decision = evaluate_policy(
         conn, req.tenant, req.channel_id, req.category, req.source_due_at, req.proactive_cap_per_hour, now_millis,
     )?;
@@ -271,7 +305,7 @@ pub fn record_proactive_dispatch(
     category: &str,
     now_millis: i64,
 ) -> rusqlite::Result<()> {
-    if matches!(category, "reminder" | "event" | "digest" | "voice_call") {
+    if MessageCategory::from_db(category)?.is_proactive() {
         conn.execute(
             "INSERT INTO outbound_policy_log(tenant_id, channel_id, category, dispatched_at)
              VALUES (?1, ?2, ?3, ?4)",
@@ -402,79 +436,65 @@ pub fn claim_due_outbox_with_cap(
     limit: usize,
     proactive_cap_per_hour: usize,
 ) -> rusqlite::Result<Vec<OutboxRow>> {
-    let now = now_ms();
-    let _ = reconcile_orphaned_sending(conn, now, now - 5 * 60 * 1000);
+    let bridge = (channel_filter == Some("mac_imessage")).then_some(true);
+    claim_batch(conn, channel_filter, tenant_filter, limit, proactive_cap_per_hour, bridge)
+}
 
+/// The local dispatcher reserves only the head of each destination queue. A retry
+/// keeps its place, and an outstanding provider call blocks only its own destination.
+pub(crate) fn claim_batch(
+    conn: &Connection, channel_filter: Option<&str>, tenant_filter: Option<&str>, limit: usize,
+    proactive_cap_per_hour: usize, local_mac: Option<bool>,
+) -> rusqlite::Result<Vec<OutboxRow>> {
+    let now = now_ms();
+    let tx = conn.unchecked_transaction()?;
+    let conn = &tx;
+    reconcile_orphaned_sending(conn, now, now - 5 * 60 * 1000)?;
     let mut stmt = conn.prepare(&format!(
-        "SELECT {OUTBOX_SELECT_COLS} FROM outbox
+        "SELECT {OUTBOX_SELECT_COLS} FROM outbox o
          WHERE delivery_state='queued' AND next_attempt_at <= ?1
            AND (?2 IS NULL OR channel_id = ?2)
            AND (?3 IS NULL OR tenant_id = ?3)
-         ORDER BY created_at ASC, part_index ASC LIMIT ?4"
+           AND (?5 IS NULL OR ((?5 OR channel_id!='mac_imessage') AND NOT EXISTS (
+             SELECT 1 FROM outbox prev WHERE prev.tenant_id=o.tenant_id AND prev.channel_id=o.channel_id
+               AND prev.peer_id=o.peer_id AND prev.delivery_state IN ('queued','sending')
+               AND (prev.created_at, prev.rowid) < (o.created_at, o.rowid))))
+         ORDER BY created_at, o.rowid LIMIT ?4"
     ))?;
     let rows: Vec<OutboxRow> = stmt
         .query_map(
-            params![now, channel_filter, tenant_filter, limit.max(1) as i64],
+            params![now, channel_filter, tenant_filter, limit.max(1) as i64, local_mac],
             map_outbox,
         )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
 
+    drop(stmt);
     let mut claimed = Vec::new();
     for mut row in rows {
-        // Fail-closed revalidation of verified destination link before claiming for external dispatch.
-        match is_destination_authorized(conn, &row, now) {
-            Ok(true) => {}
-            Ok(false) => {
-                let _ = hold_outbox_row(conn, &row.id, "link_revoked_or_expired");
-                continue;
-            }
-            Err(_) => continue, // Fail closed on verification query errors — do NOT dispatch.
+        if !is_destination_authorized(conn, &row, now)? {
+            hold_outbox_row(conn, &row.id, "link_revoked_or_expired")?;
+            continue;
         }
-        if matches!(row.category.as_str(), "reminder" | "event" | "digest" | "voice_call") {
-            // Re-enforce 24h expiry (using source_due_at when known), quiet hours, and rolling hourly cap at dispatch time
-            if now - row.source_due_at.unwrap_or(row.created_at) > EXPIRED_PROACTIVE_MS {
-                let _ = conn.execute(
-                    "UPDATE outbox SET delivery_state='suppressed', status='suppressed', suppression_reason='expired_over_24h' WHERE id=?1",
-                    [&row.id],
-                );
-                continue;
-            }
-            if let Ok(Some(tenant)) = crate::db::get_tenant(conn, &row.tenant_id) {
-                let defer_reason = if in_quiet_hours(now, &tenant.timezone, tenant.quiet_start, tenant.quiet_end) {
-                    Some("quiet_hours")
-                } else {
-                    let sent_recent = count_recent_proactive(conn, &tenant.id, &row.channel_id, now).unwrap_or(0);
-                    let inflight_db: usize = conn
-                        .query_row::<i64, _, _>(
-                            "SELECT COUNT(*) FROM outbox
-                             WHERE tenant_id=?1 AND channel_id=?2 AND delivery_state='sending'
-                               AND category IN ('reminder','event','digest','voice_call')",
-                            params![tenant.id, row.channel_id],
-                            |r| r.get(0),
-                        )
-                        .unwrap_or(0)
-                        .max(0) as usize;
-                    (sent_recent + inflight_db >= proactive_cap_per_hour).then_some("proactive_hourly_cap")
-                };
-                if let Some(reason) = defer_reason {
-                    let _ = conn.execute(
-                        "UPDATE outbox SET next_attempt_at=?1, suppression_reason=?2 WHERE id=?3",
-                        params![now + 15 * 60 * 1000, reason, row.id],
-                    );
+        let category = MessageCategory::from_db(&row.category)?;
+        if category.is_proactive() {
+            let tenant = crate::db::get_tenant(conn, &row.tenant_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+            let due = row.source_due_at.unwrap_or(row.created_at);
+            match evaluate_policy(conn, &tenant, &row.channel_id, category, Some(due), proactive_cap_per_hour, now)? {
+                GateDecision::Allow => {}
+                GateDecision::Suppress { reason } => {
+                    set_row_terminal_state(conn, &row.id, "suppressed", reason, now)?;
                     continue;
                 }
-                // If a reminder was deferred (e.g. across quiet hours) and is now >2h past its
-                // original due time, rewrite its wording honestly before dispatch.
-                if row.category == "reminder" && !row.body.starts_with("Missed reminder") {
-                    if let Some(due_at) = row.source_due_at.filter(|d| now - *d > STALE_REMINDER_MS) {
-                        let stripped = row.body.strip_prefix("Reminder: ").unwrap_or(&row.body);
-                        row.body = format!(
-                            "Missed reminder (was due {}): {stripped}",
-                            crate::router::format_local_time(due_at, &tenant.timezone)
-                        );
-                        let _ = conn.execute("UPDATE outbox SET body=?1 WHERE id=?2", params![row.body, row.id]);
-                    }
+                GateDecision::Defer { next_attempt_at, reason } => {
+                    conn.execute("UPDATE outbox SET next_attempt_at=?1, suppression_reason=?2 WHERE id=?3",
+                        params![next_attempt_at, reason, row.id])?;
+                    continue;
                 }
+            }
+            if category == MessageCategory::Reminder && now - due > STALE_REMINDER_MS && !row.body.starts_with("Missed reminder") {
+                let stripped = row.body.strip_prefix("Reminder: ").unwrap_or(&row.body);
+                row.body = format!("Missed reminder (was due {}): {stripped}", crate::router::format_local_time(due, &tenant.timezone));
+                conn.execute("UPDATE outbox SET body=?1 WHERE id=?2", params![row.body, row.id])?;
             }
         }
         let next_attempt = row.attempts + 1;
@@ -484,17 +504,18 @@ pub fn claim_due_outbox_with_cap(
             params![next_attempt, now, req_key, row.id],
         )?;
         let attempt_id = format!("att_{}", uuid::Uuid::new_v4().simple());
-        let _ = conn.execute(
+        conn.execute(
             "INSERT INTO delivery_attempts(id, tenant_id, outbox_id, attempt_no, provider_request_key, outcome, started_at)
              VALUES (?1, ?2, ?3, ?4, ?5, 'sending', ?6)",
             params![attempt_id, row.tenant_id, row.id, next_attempt, req_key, now],
-        );
+        )?;
         row.attempts = next_attempt;
         row.delivery_state = "sending".into();
         row.status = "claimed".into();
         row.provider_request_key = Some(req_key);
         claimed.push(row);
     }
+    tx.commit()?;
     Ok(claimed)
 }
 
@@ -504,6 +525,8 @@ pub fn mark_accepted(
     provider_receipt: Option<&str>,
 ) -> rusqlite::Result<()> {
     let now = now_ms();
+    let tx = conn.unchecked_transaction()?;
+    let conn = &tx;
     let state = if row.channel_id == "desk" { "delivered" } else { "accepted" };
     let confirmed_at = (state == "delivered").then_some(now);
     conn.execute(
@@ -514,16 +537,34 @@ pub fn mark_accepted(
          WHERE id=?6",
         params![state, legacy_status_for(state), provider_receipt, now, confirmed_at, row.id],
     )?;
-    let _ = conn.execute(
+    if state == "delivered" && MessageCategory::from_db(&row.category)?.is_proactive() {
+        let tid = match &row.thread_id {
+            Some(id) => id.clone(),
+            None => crate::db::ensure_desk_system_thread(conn, &row.tenant_id)?,
+        };
+        let media: Vec<Value> = serde_json::from_str(&row.media_json).unwrap_or_default();
+        let mid = crate::db::record_message(conn, &row.tenant_id, &tid, "desk", None, "out", &row.body, &media, None)?;
+        conn.execute("UPDATE outbox SET message_id=?1, thread_id=?2 WHERE id=?3", params![mid, tid, row.id])?;
+    }
+    if let Some(receipt) = provider_receipt {
+        conn.execute(
+            "UPDATE messages SET external_msg_id=COALESCE(external_msg_id, ?1)
+             WHERE tenant_id=?2 AND channel_id=?3 AND direction='out'
+               AND id=(SELECT message_id FROM outbox WHERE id=?4 AND tenant_id=?2)",
+            params![receipt, row.tenant_id, row.channel_id, row.id],
+        )?;
+    }
+    conn.execute(
         "UPDATE delivery_attempts SET outcome=?1, provider_receipt=COALESCE(?2, provider_receipt), finished_at=?3
          WHERE outbox_id=?4 AND outcome='sending'",
         params![state, provider_receipt, now, row.id],
-    );
-    let _ = conn.execute(
-        "UPDATE schedule_deliveries SET delivery_state=?1 WHERE outbox_id=?2",
-        params![state, row.id],
-    );
-    record_proactive_dispatch(conn, &row.tenant_id, &row.channel_id, &row.category, now)
+    )?;
+    conn.execute(
+        "UPDATE schedule_deliveries SET delivery_state=?1, delivered_at=COALESCE(?3, 0) WHERE outbox_id=?2",
+        params![state, row.id, confirmed_at],
+    )?;
+    record_proactive_dispatch(conn, &row.tenant_id, &row.channel_id, &row.category, now)?;
+    tx.commit()
 }
 
 pub fn mark_unconfirmed(conn: &Connection, row: &OutboxRow, reason: &str) -> rusqlite::Result<()> {
@@ -774,6 +815,12 @@ mod tests {
             )
             .unwrap();
         assert_eq!(deferred_reason.as_deref(), Some("proactive_hourly_cap"));
+        conn.execute("UPDATE outbox SET next_attempt_at=0 WHERE dedupe_key='vc:2'", []).unwrap();
+        conn.execute("DROP TABLE outbound_policy_log", []).unwrap();
+        assert!(claim_due_outbox_with_cap(&conn, Some("desk"), Some(&tenant.id), 1, 3).is_err());
+        let queued: bool = conn.query_row("SELECT delivery_state='queued' FROM outbox WHERE dedupe_key='vc:2'",
+            [], |r| r.get(0)).unwrap();
+        assert!(queued);
     }
 
     #[test]
