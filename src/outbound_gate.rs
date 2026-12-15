@@ -440,8 +440,8 @@ pub fn claim_due_outbox_with_cap(
     claim_batch(conn, channel_filter, tenant_filter, limit, proactive_cap_per_hour, bridge)
 }
 
-/// The local dispatcher reserves only the head of each destination queue. A retry
-/// keeps its place, and an outstanding provider call blocks only its own destination.
+/// Only queued work can be overtaken. Within each class, enqueue_parts inserts
+/// in part_index order in one transaction, so rowid breaks timestamp ties.
 pub(crate) fn claim_batch(
     conn: &Connection, channel_filter: Option<&str>, tenant_filter: Option<&str>, limit: usize,
     proactive_cap_per_hour: usize, local_mac: Option<bool>,
@@ -450,15 +450,21 @@ pub(crate) fn claim_batch(
     let tx = conn.unchecked_transaction()?;
     let conn = &tx;
     reconcile_orphaned_sending(conn, now, now - 5 * 60 * 1000)?;
+    const INTERACTIVE: &str = "('reply','question','approval','verify_reply')";
     let mut stmt = conn.prepare(&format!(
         "SELECT {OUTBOX_SELECT_COLS} FROM outbox o
          WHERE delivery_state='queued' AND next_attempt_at <= ?1
            AND (?2 IS NULL OR channel_id = ?2)
            AND (?3 IS NULL OR tenant_id = ?3)
-           AND (?5 IS NULL OR ((?5 OR channel_id!='mac_imessage') AND NOT EXISTS (
+           AND (?5 IS NULL OR ?5 OR channel_id!='mac_imessage')
+           AND NOT EXISTS (
              SELECT 1 FROM outbox prev WHERE prev.tenant_id=o.tenant_id AND prev.channel_id=o.channel_id
                AND prev.peer_id=o.peer_id AND prev.delivery_state IN ('queued','sending')
-               AND (prev.created_at, prev.rowid) < (o.created_at, o.rowid))))
+               AND (?5 IS NOT NULL OR o.category IN {INTERACTIVE}
+                    OR (prev.delivery_state='sending' AND prev.category IN {INTERACTIVE}))
+               AND (prev.delivery_state='sending' OR
+                    (prev.category NOT IN {INTERACTIVE}, prev.created_at, prev.rowid) <
+                    (o.category NOT IN {INTERACTIVE}, o.created_at, o.rowid)))
          ORDER BY created_at, o.rowid LIMIT ?4"
     ))?;
     let rows: Vec<OutboxRow> = stmt

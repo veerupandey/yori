@@ -879,6 +879,7 @@ pub(crate) struct QuotedMessage {
     pub thread_id: String,
     pub message_id: String,
     snippet: String,
+    unique_outbound: bool,
 }
 
 pub(crate) fn quoted_message(
@@ -887,7 +888,8 @@ pub(crate) fn quoted_message(
     // Each multipart receipt points to the same canonical message. Only legacy rows
     // without a durable association may fall back to the message's own external ID.
     conn.query_row(
-        "SELECT m.thread_id, substr(m.body, 1, 240), m.id FROM messages m
+        "SELECT m.thread_id, substr(m.body, 1, 240), m.id, m.direction='out' AND count(*) OVER ()=1
+         FROM messages m
          JOIN threads t ON t.id=m.thread_id AND t.tenant_id=m.tenant_id
          WHERE m.tenant_id=?1 AND m.channel_id=?2 AND (
            (m.direction='out' AND EXISTS (
@@ -902,7 +904,36 @@ pub(crate) fn quoted_message(
                AND NOT EXISTS (SELECT 1 FROM inbound_requests WHERE local_message_id=m.id)))
          ORDER BY m.created_at DESC, m.rowid DESC LIMIT 1",
         params![tenant, channel, account, peer, external],
-        |r| Ok(QuotedMessage { thread_id: r.get(0)?, snippet: r.get(1)?, message_id: r.get(2)? }),
+        |r| Ok(QuotedMessage {
+            thread_id: r.get(0)?, snippet: r.get(1)?, message_id: r.get(2)?, unique_outbound: r.get(3)?,
+        }),
+    ).optional()
+}
+
+pub(crate) fn quoted_approval(
+    conn: &Connection, tenant: &str, msg: &crate::channels::InboundMessage, external: &str, link: Option<&str>,
+) -> rusqlite::Result<Option<PendingDecisionRow>> {
+    let quote = quoted_message(conn, tenant, &msg.channel_id, &msg.provider_account, &msg.peer_id, external)?;
+    let Some(m) = quote.filter(|m| m.unique_outbound) else { return Ok(None) };
+    // Check receipt uniqueness before filtering its category or decision status.
+    conn.query_row(&format!(
+        "WITH receipt AS (
+             SELECT * FROM outbox WHERE tenant_id=?1 AND channel_id=?2
+               AND provider_account=?3 AND peer_id=?4 AND provider_receipt=?5 AND provider_receipt!='')
+         SELECT {PENDING_DECISION_COLS}, count(*) FROM receipt o
+         JOIN pending_decisions pd ON pd.tenant_id=o.tenant_id AND pd.thread_id=o.thread_id
+           AND pd.request_id IS o.result_ref AND o.dedupe_key='approval:' || pd.tenant_id || ':' || pd.decision_id
+         WHERE (SELECT count(*) FROM receipt)=1 AND o.message_id=?6 AND o.thread_id=?7
+           AND o.category='approval' AND o.delivery_state IN ('accepted','delivered')
+           AND (o.destination_link_id IS NULL OR o.destination_link_id=?8)
+           AND pd.kind='approval' AND pd.status='pending' AND trim(pd.decision_id) NOT IN ('','pending')
+           AND (o.result_ref IS NULL OR EXISTS (
+             SELECT 1 FROM inbound_requests i WHERE i.id=o.result_ref AND i.tenant_id=o.tenant_id
+               AND i.thread_id=o.thread_id AND i.kageha_session_id=pd.kageha_session_id
+               AND i.admission_state='waiting' AND i.waiting_id=pd.decision_id AND i.waiting_for='approval:' || pd.decision_id))
+         HAVING count(*)=1"),
+        params![tenant, msg.channel_id, msg.provider_account, msg.peer_id, external, m.message_id, m.thread_id, link],
+        map_pending_decision,
     ).optional()
 }
 
@@ -1337,20 +1368,13 @@ pub fn wake_waiting_inbound_request(
         } else {
             format!("{kind}:%")
         };
-        let mut stmt = conn.prepare(
-            "SELECT id FROM inbound_requests
+        conn.query_row(
+            "SELECT min(id) FROM inbound_requests
              WHERE tenant_id=?1 AND thread_id=?2 AND admission_state='waiting'
-               AND waiting_for LIKE ?3
-             ORDER BY updated_at DESC LIMIT 2",
-        )?;
-        let matches: Vec<String> = stmt
-            .query_map(params![tenant_id, thread_id, pattern], |r| r.get(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        if matches.len() == 1 {
-            matches.into_iter().next()
-        } else {
-            None
-        }
+               AND waiting_for LIKE ?3 HAVING count(*)=1",
+            params![tenant_id, thread_id, pattern],
+            |r| r.get(0),
+        ).optional()?
     };
     let Some(req_id) = target_id else {
         return Ok(None);
@@ -1523,28 +1547,16 @@ pub fn list_pending_decisions_for_peer(
     peer_id: &str,
     kind_filter: Option<&str>,
 ) -> rusqlite::Result<Vec<PendingDecisionRow>> {
-    if channel_id == "desk" {
-        let mut stmt = conn.prepare(&format!(
-            "SELECT {PENDING_DECISION_COLS} FROM pending_decisions pd
-             WHERE pd.tenant_id=?1 AND pd.status='pending' AND (?2 IS NULL OR pd.kind=?2)
-             ORDER BY pd.updated_at DESC"
-        ))?;
-        return stmt
-            .query_map(params![tenant_id, kind_filter], map_pending_decision)?
-            .collect();
-    }
-
     let mut stmt = conn.prepare(&format!(
         "SELECT {PENDING_DECISION_COLS} FROM pending_decisions pd
-         JOIN threads t ON t.id = pd.thread_id
-         WHERE pd.tenant_id=?1 AND pd.status='pending' AND t.channel_id=?2 AND t.peer_id=?3
-           AND (?4 IS NULL OR pd.kind=?4)
+         WHERE pd.tenant_id=?1 AND pd.status='pending' AND (?4 IS NULL OR pd.kind=?4)
+           AND (?2='desk' OR EXISTS (
+             SELECT 1 FROM threads t WHERE t.id=pd.thread_id AND t.tenant_id=pd.tenant_id
+               AND t.channel_id=?2 AND t.peer_id=?3))
          ORDER BY pd.updated_at DESC"
     ))?;
-    let rows = stmt
-        .query_map(params![tenant_id, channel_id, peer_id, kind_filter], map_pending_decision)?
-        .collect();
-    rows
+    let rows = stmt.query_map(params![tenant_id, channel_id, peer_id, kind_filter], map_pending_decision)?;
+    rows.collect()
 }
 
 pub fn resolve_pending_decision(

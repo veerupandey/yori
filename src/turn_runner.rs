@@ -440,7 +440,7 @@ pub async fn run_durable_turn(
         format!("[Attachment ingestion notice: {}]\n\n{}", inbound_warnings.join("; "), base_prompt)
     };
 
-    let personal_context = build_personal_context(&db, &cfg, &tenant, &thread, &req.channel_id, &req.peer_id, autonomy);
+    let personal_context = build_personal_context(&cfg, &tenant, &thread, &req.channel_id, &req.peer_id, autonomy);
     let payload = KagehaClient::build_chat_payload(
         &thread.kageha_session_id,
         &req.client_request_id,
@@ -464,7 +464,6 @@ pub(crate) fn normalized_autonomy(raw: &str) -> &'static str {
 }
 
 fn build_personal_context(
-    db: &Db,
     cfg: &Config,
     tenant: &Tenant,
     thread: &ThreadRow,
@@ -484,59 +483,20 @@ fn build_personal_context(
     };
 
     let public_url = db::effective_public_url(tenant, &cfg.public_url);
-    let recent_artifacts = load_recent_thread_artifacts(db, &tenant.id, &thread.id);
-    let verified_channels = load_verified_channels_summary(db, tenant);
-    let configured_gateways = configured_gateways_list(cfg);
-
-    // Keep core desk links and autonomy guidance identical across turns for KV-cache prefix stability.
     let mut ctx = json!({
         "channel": active_channel,
         "peer_id": active_peer,
         "thread_id": thread.id,
         "timezone": tenant.timezone,
         "autonomy": autonomy,
-        "desk": {
-            "url": format!("{public_url}/desk/"),
-            "links": {
-                "messaging": format!("{public_url}/desk/#connections/messaging"),
-                "apps": format!("{public_url}/desk/#connections/apps"),
-                "mcp_keys_template": format!("{public_url}/desk/#connections/mcp/<name>"),
-                "monitoring": format!("{public_url}/desk/#connections/monitoring"),
-                "memory": format!("{public_url}/desk/#memory"),
-                "models": format!("{public_url}/desk/#settings/models"),
-            }
-        },
+        "desk": { "url": format!("{public_url}/desk/") },
         "communication_style": style_guide,
         "execution_guidance": autonomy_guide,
     });
-    if !verified_channels.is_empty() { ctx["verified_channels"] = json!(verified_channels); }
-    if !configured_gateways.is_empty() { ctx["configured_gateways"] = json!(configured_gateways); }
-    if !recent_artifacts.is_empty() { ctx["recent_artifacts"] = json!(recent_artifacts); }
-    if thread.last_turn_id.is_none() {
-        let recent_topics = load_recent_sibling_topics(db, &tenant.id, &thread.id);
-        if !recent_topics.is_empty() { ctx["recent_topics"] = json!(recent_topics); }
-    }
     if autonomy == "full" && !tenant.kageha_token.trim().is_empty() {
         ctx["scene_video"] = json!("generate");
     }
     ctx
-}
-
-fn load_recent_sibling_topics(db: &Db, tenant_id: &str, current_thread_id: &str) -> Vec<Value> {
-    let Ok(conn) = db.lock() else { return Vec::new() };
-    let Ok(mut stmt) = conn.prepare(
-        "SELECT t.title, t.state,
-                (SELECT substr(m.body, 1, 140) FROM messages m WHERE m.thread_id=t.id ORDER BY m.created_at DESC LIMIT 1)
-         FROM threads t
-         WHERE t.tenant_id=?1 AND t.id!=?2 AND t.peer_id != 'system' AND t.state!='archived'
-         ORDER BY t.last_owner_at DESC, t.id DESC LIMIT 3",
-    ) else { return Vec::new() };
-    stmt.query_map(params![tenant_id, current_thread_id], |r| {
-        Ok(json!({ "title": r.get::<_, String>(0)?, "state": r.get::<_, String>(1)?, "last": r.get::<_, Option<String>>(2)?.unwrap_or_default() }))
-    })
-    .ok()
-    .map(|rows| rows.flatten().collect())
-    .unwrap_or_default()
 }
 
 fn first_str<'a>(val: &'a Value, keys: &[&str]) -> Option<&'a str> {
@@ -620,51 +580,6 @@ fn update_request_admission(
             );
         }
     }
-}
-
-fn load_verified_channels_summary(db: &Db, tenant: &Tenant) -> Vec<Value> {
-    let Ok(conn) = db.lock() else { return Vec::new() };
-    let pref = db::get_preferred_link_id(&conn, &tenant.id).ok().flatten();
-    let now = db::now_ms();
-    db::list_verified_links(&conn, &tenant.id)
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|l| l.status == "active" && l.expires_at.is_none_or(|exp| exp > now))
-        .map(|l| json!({ "channel": l.channel_id, "label": l.display_label, "preferred": pref.as_deref() == Some(l.id.as_str()) }))
-        .collect()
-}
-
-fn configured_gateways_list(cfg: &Config) -> Vec<&'static str> {
-    let mut out = Vec::new();
-    if cfg.linq.api_token.is_some() { out.push("linq"); }
-    if cfg.telegram.bot_token.is_some() { out.push("telegram"); }
-    if cfg.twilio.account_sid.is_some() && cfg.twilio.auth_token.is_some() {
-        if cfg.twilio.sms_from.is_some() { out.push("twilio_sms"); }
-        if cfg.twilio.voice_configured() { out.push("twilio_voice"); }
-    }
-    if cfg.whatsapp_qr.enabled { out.push("whatsapp_qr"); }
-    if cfg.mac_messages_local { out.push("mac_imessage"); }
-    out
-}
-
-fn load_recent_thread_artifacts(db: &Db, tenant_id: &str, thread_id: &str) -> Vec<Value> {
-    let Ok(conn) = db.lock() else { return Vec::new() };
-    let Ok(mut stmt) = conn.prepare(
-        "SELECT media_json FROM messages WHERE tenant_id=?1 AND thread_id=?2 AND direction='out' AND media_json != '[]' ORDER BY created_at DESC LIMIT 3",
-    ) else { return Vec::new() };
-    let rows: Vec<String> = stmt.query_map(params![tenant_id, thread_id], |r| r.get(0)).ok().map(|it| it.flatten().collect()).unwrap_or_default();
-    let mut out = Vec::new();
-    for raw in rows {
-        if let Ok(Value::Array(items)) = serde_json::from_str::<Value>(&raw) {
-            for item in items {
-                let Some(kpath) = item["kageha_path"].as_str().filter(|s| !s.is_empty()) else { continue };
-                if out.iter().any(|x: &Value| x["path"].as_str() == Some(kpath)) { continue; }
-                out.push(json!({ "name": item["name"].as_str().unwrap_or("file"), "path": kpath }));
-                if out.len() >= 3 { return out; }
-            }
-        }
-    }
-    out
 }
 
 async fn download_inbound_media(
@@ -1405,6 +1320,10 @@ fn resolve_reply_origin(
     };
     let r = db::get_inbound_request(conn, &l.request_id).map_err(|e| e.to_string())?
         .filter(|r| r.tenant_id == thread.tenant_id).ok_or("Reply origin unavailable")?;
+    request_origin(r)
+}
+
+fn request_origin(r: InboundRequestRow) -> Result<ReplyOrigin, String> {
     if let Some(target) = r.reply_target_json {
         return serde_json::from_str(&target).map_err(|e| e.to_string());
     }
@@ -1412,6 +1331,40 @@ fn resolve_reply_origin(
         channel_id: r.channel_id, peer_id: r.peer_id,
         provider_account: r.provider_account, origin_link_id: r.origin_link_id,
     })
+}
+
+/// Dropping the turn's JoinSet aborts even a stalled Telegram request.
+pub(crate) fn verified_typing(
+    db: &Db, cfg: &Config, tenant: &Tenant, req: &InboundRequestRow,
+) -> Option<tokio::task::JoinSet<()>> {
+    if req.channel_id != "telegram" && req.reply_target_json.is_none() { return None; }
+    let conn = db.lock().ok()?;
+    let current = db::get_inbound_request(&conn, &req.id).ok()??;
+    if current.tenant_id != tenant.id || current.lease_generation != req.lease_generation { return None; }
+    let origin = request_origin(current).ok()?;
+    if origin.channel_id != "telegram" { return None; }
+    let link = origin.origin_link_id?;
+    let token = db::resolve_telegram_config(&conn, &tenant.id, &cfg.telegram).0.bot_token?;
+    if token.is_empty() || token.split(':').next()? != origin.provider_account { return None; }
+    let (db, id, generation) = (db.clone(), req.id.clone(), req.lease_generation);
+    let mut guard = tokio::task::JoinSet::new();
+    guard.spawn(async move {
+        let Ok(http) = reqwest::Client::builder().timeout(Duration::from_secs(3)).build() else { return };
+        let active = || db.lock().ok()?.query_row(
+            "SELECT 1 FROM inbound_requests i JOIN verified_channel_links l ON l.tenant_id=i.tenant_id
+             JOIN tenants t ON t.id=i.tenant_id AND t.status='active'
+             WHERE i.id=?1 AND i.lease_generation=?2 AND i.lease_owner IS NOT NULL AND i.lease_expires_at>?3
+               AND i.admission_state IN ('received','routing','submitting','accepted') AND i.conversation_kind='private'
+               AND l.id=?4 AND l.channel_id='telegram' AND l.provider_account=?5 AND l.peer_id=?6
+               AND l.status='active' AND (l.expires_at IS NULL OR l.expires_at>?3)",
+            params![id, generation, db::now_ms(), link, origin.provider_account, origin.peer_id], |_| Ok(()),
+        ).ok();
+        while active().is_some() {
+            crate::channels::telegram::send_typing(&http, &token, &origin.peer_id).await;
+            tokio::time::sleep(Duration::from_secs(4)).await;
+        }
+    });
+    Some(guard)
 }
 
 /// Preserves exact `origin_link_id` from intake so a replacement link NEVER inherits in-flight results.
@@ -2055,6 +2008,7 @@ async fn submit_or_reconcile_payload(
 }
 
 async fn poll_recovery_slice(ctx: &TurnCtx<'_>, req: &InboundRequestRow, lease: &RequestLease) -> Result<Option<String>, String> {
+    let _typing = verified_typing(ctx.db, ctx.cfg, ctx.tenant, req);
     // Use this request's own event cursor so a concurrent newer request never skips its events.
     match poll_with_budget(ctx, Some(lease), req.turn_id.as_deref(), req.last_event_seq, RECOVERY_SLICE_SECS).await {
         Ok(PollOutcome::Settled(reply)) => Ok(Some(reply)),
@@ -2274,70 +2228,32 @@ mod tests {
     }
 
     #[test]
-    fn personal_context_exposes_live_desk_links_channels_and_self_extension_guidance() {
-        let (_dir, db, mut cfg, tenant, thread) = test_env("http://127.0.0.1:8787", "linq", "chat-1", "sess_1", "Test");
+    fn personal_context_exposes_only_stable_surface_and_execution_guidance() {
+        let (_dir, _db, mut cfg, tenant, thread) = test_env("http://127.0.0.1:8787", "linq", "chat-1", "sess_1", "Test");
         cfg.public_url = "https://yori.example.com".into();
-        cfg.mac_messages_local = false;
-        cfg.telegram.bot_token = None;
-        cfg.whatsapp_qr.enabled = false;
         cfg.linq.api_token = Some("tok".into());
-        cfg.twilio.account_sid = Some("AC123".into());
-        cfg.twilio.auth_token = Some("sec".into());
-        cfg.twilio.voice_from = Some("+15550001111".into());
-
-        let ctx = build_personal_context(&db, &cfg, &tenant, &thread, &thread.channel_id, &thread.peer_id, "full");
-        assert_eq!(ctx["desk"]["url"], "https://yori.example.com/desk/");
-        assert_eq!(ctx["desk"]["links"]["apps"], "https://yori.example.com/desk/#connections/apps");
-        let gateways = ctx["configured_gateways"].as_array().unwrap();
-        assert!(gateways.contains(&json!("linq")) && gateways.contains(&json!("twilio_voice")));
-        let guide = ctx["execution_guidance"].as_str().unwrap();
-        assert!(guide.contains("mcp_manage") && guide.contains("skill_author"));
+        let ctx = build_personal_context(&cfg, &tenant, &thread, "linq", "chat-1", "full");
+        assert_eq!(ctx, json!({
+            "channel": "linq", "peer_id": "chat-1", "thread_id": thread.id, "timezone": "UTC",
+            "autonomy": "full", "desk": {"url": "https://yori.example.com/desk/"},
+            "communication_style": "Be warm and concise. Use plain text and link final files.",
+            "execution_guidance": "Full autonomy. Complete the task using tools, mcp_manage and skill_author. Ask only for needed access or decisions. Require receipts for external actions.",
+            "scene_video": "generate",
+        }));
     }
 
     #[test]
     fn personal_context_follow_up_is_compact_stable_and_omits_links_and_topics() {
-        let (_dir, db, mut cfg, tenant, thread_t1) = test_env("http://127.0.0.1:8787", "linq", "chat-1", "sess_1", "Itinerary");
-        cfg.public_url = "https://yori.example.com".into();
-        cfg.mac_messages_local = false;
-        cfg.linq.api_token = None;
-        cfg.telegram.bot_token = None;
-        cfg.twilio.account_sid = None;
-        cfg.twilio.auth_token = None;
-        cfg.whatsapp_qr.enabled = false;
-
-        let thread_followup = {
-            let conn = db.lock().unwrap();
-            let sibling = db::create_thread(&conn, &tenant.id, "linq", "chat-1", "sess_sib", "Grocery list").unwrap();
-            db::record_message(&conn, &tenant.id, &sibling.id, "linq", None, "in", "Buy matcha and oat milk", &[], None).unwrap();
-            for batch in 0..2 {
-                let media = vec![
-                    json!({"name": format!("a{batch}_1.pdf"), "kageha_path": format!("outputs/a{batch}_1.pdf"), "mime_type": "application/pdf"}),
-                    json!({"name": format!("a{batch}_2.png"), "kageha_path": format!("outputs/a{batch}_2.png"), "mime_type": "image/png"}),
-                ];
-                db::record_message(&conn, &tenant.id, &thread_t1.id, "linq", None, "out", "here", &media, None).unwrap();
-            }
-            let mut followup = thread_t1.clone();
-            followup.last_turn_id = Some("turn_1".into());
-            followup
-        };
-
-        let ctx1 = build_personal_context(&db, &cfg, &tenant, &thread_t1, &thread_t1.channel_id, &thread_t1.peer_id, "full");
-        let ctx2 = build_personal_context(&db, &cfg, &tenant, &thread_followup, &thread_followup.channel_id, &thread_followup.peer_id, "full");
-
-        assert!(ctx1["desk"]["links"].is_object());
-        assert!(ctx1["recent_topics"].as_array().is_some_and(|a| !a.is_empty()));
-        assert_eq!(ctx1["recent_artifacts"].as_array().unwrap().len(), 3);
-        assert!(ctx1["communication_style"].as_str().unwrap().contains("warm"));
-        assert!(ctx1.get("verified_channels").is_none() && ctx1.get("configured_gateways").is_none());
-
-        assert_eq!(ctx2["desk"]["url"], "https://yori.example.com/desk/");
-        assert_eq!(ctx2["desk"]["links"], ctx1["desk"]["links"]);
-        assert_eq!(ctx2["execution_guidance"], ctx1["execution_guidance"]);
-        assert!(ctx2["execution_guidance"].as_str().unwrap().contains("Full autonomy"));
-        assert!(ctx2.get("recent_topics").is_none());
-        assert_eq!(ctx2["recent_artifacts"].as_array().unwrap().len(), 3);
-        assert!(ctx2["recent_artifacts"][0].get("mime_type").is_none());
-        assert!(ctx2.to_string().len() < ctx1.to_string().len());
+        let (_dir, _db, mut cfg, tenant, mut thread) = test_env("http://127.0.0.1:8787", "linq", "chat-1", "sess_1", "Itinerary");
+        let first = build_personal_context(&cfg, &tenant, &thread, "linq", "chat-1", "full");
+        thread.last_turn_id = Some("turn_1".into());
+        cfg.telegram.bot_token = Some("new-gateway".into());
+        let next = build_personal_context(&cfg, &tenant, &thread, "linq", "chat-1", "full");
+        assert_eq!(first, next);
+        assert!(next["communication_style"].as_str().unwrap().contains("warm"));
+        let restricted = build_personal_context(&cfg, &tenant, &thread, "desk", "owner", "ask");
+        assert!(restricted.get("scene_video").is_none());
+        assert!(restricted["execution_guidance"].as_str().unwrap().contains("Ask before"));
     }
 
     #[tokio::test]
@@ -2748,6 +2664,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn swipe_controls_require_the_exact_delivered_pending_approval() {
+        use axum::{routing::post, Json, Router};
+        let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let addr = spawn_mock(Router::new().route("/api/approvals", post(move |Json(body): Json<Value>| {
+            sent.send(body).unwrap();
+            async { Json(json!({"ok": true})) }
+        }))).await;
+        for command in ["approve", "deny"] {
+            let (_dir, db, cfg, tenant, thread) = test_env(&format!("http://{addr}"), "telegram", "42", "s", "Choices");
+            let kageha = KagehaClient::new(&tenant.kageha_url, "");
+            let ctx = TurnCtx { db: &db, cfg: &cfg, tenant: &tenant, kageha: &kageha, thread: &thread };
+            db.lock().unwrap().execute(
+                "INSERT INTO verified_channel_links(id,tenant_id,channel_id,peer_id,display_label,status,verified_at,updated_at)
+                 VALUES ('tg','default','telegram','42','Phone','active',1,1)", []).unwrap();
+            finish_turn(&ctx, None, 1, "verified", "ordinary", &[], None).await.unwrap();
+            for id in ["a", "b"] {
+                seed_req(&db.lock().unwrap(), id, &thread, id, "accepted", Some(id), None, None, 1);
+                let lease = RequestLease { request_id: id.into(), lease_generation: 1 };
+                let decision = LiveDecision::PendingApproval { id: Some(id), detail: "Send?", expires_at: None };
+                emit_live_decision(&ctx, Some(&lease), Some(id), 1, "", "", decision).unwrap();
+            }
+            for receipt in ["ordinary", "first", "second"] {
+                let conn = db.lock().unwrap();
+                let row = outbound_gate::claim_batch(&conn, None, None, 1, 3, Some(false)).unwrap().pop().unwrap();
+                outbound_gate::mark_accepted(&conn, &row, Some(receipt)).unwrap();
+            }
+            for (quote, valid) in [("first", true), ("first", false), ("ordinary", false)] {
+                let msg = crate::channels::InboundMessage::new("default", "telegram", "42", command)
+                    .with_ids(None, Some(quote.into()), Some("42".into()));
+                let reply = crate::router::handle_inbound(db.clone(), Arc::new(cfg.clone()), Default::default(), msg).await.unwrap();
+                if valid {
+                    assert_eq!(received.try_recv().unwrap(), json!({
+                        "approval_id":"a", "approved":command == "approve", "scope":"once", "session_id":"s"
+                    }));
+                } else {
+                    assert!(reply.contains("doesn't identify") && received.try_recv().is_err());
+                }
+                let pending = db::list_pending_decisions(&db.lock().unwrap(), "default", Some("approval")).unwrap();
+                assert_eq!(pending.len(), 1);
+                assert_eq!(pending[0].decision_id, "b");
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn quoted_more_keeps_the_newer_page_intact() {
         let (_dir, db, cfg, tenant, thread) = test_env("http://127.0.0.1:9", "telegram", "42", "s", "Long");
         let kageha = KagehaClient::new(&tenant.kageha_url, "");
@@ -2784,6 +2745,15 @@ mod tests {
                 db::record_message(&conn, "default", &thread.id, ch, Some(external), "in", "hello", &[], None).unwrap();
             }
         }
+        // An earlier quiet-hours digest cannot block the multipart reply on this same phone.
+        let now = db::now_ms();
+        let hour = outbound_gate::local_hour(now, "UTC");
+        let quiet = Tenant { quiet_start: hour, quiet_end: (hour + 1) % 24, ..tenant.clone() };
+        let digest = outbound_gate::enqueue_gated(&db.lock().unwrap(), &outbound_gate::OutboundRequest {
+            tenant: &quiet, channel_id: "telegram", peer_id: "owner", thread_id: None, category: MessageCategory::Digest,
+            dedupe_key: None, body: "later", media: &[], source_due_at: Some(now), proactive_cap_per_hour: 3,
+        }, now).unwrap().unwrap();
+        assert_eq!(digest.suppression_reason.as_deref(), Some("quiet_hours"));
         let file = json!({"explicit":true,"name":"report.pdf","url":"https://example.org/report.pdf"});
         finish_turn(&ctx, None, 1, "verified", "first", &[file], None).await.unwrap();
         finish_turn(&ctx, None, 2, "verified", "second", &[], None).await.unwrap();
@@ -2791,6 +2761,8 @@ mod tests {
         let claim = || outbound_gate::claim_batch(&conn, None, None, 8, 3, Some(false)).unwrap();
         let first = claim().pop().unwrap();
         assert_eq!(first.body, "first");
+        assert_eq!(first.part_index, 0);
+        assert!(outbound_gate::claim_due_outbox_with_cap(&conn, Some("telegram"), None, 8, 3).unwrap().is_empty());
         assert_eq!(db::email_reply_id(&conn, &first).unwrap().as_deref(), Some("mail-id"));
         assert!(claim().is_empty());
         outbound_gate::enqueue_gated(&conn, &outbound_gate::OutboundRequest {

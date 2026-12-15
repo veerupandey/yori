@@ -1,6 +1,6 @@
 use crate::channels::{
     check_media_size, get_cursor, intake_poller_msg, media_mime, media_name, media_str, media_url,
-    poller_http_client, read_media_bytes, save_cursor, send_json_checked, ChannelSendError,
+    poller_http_client, read_media_bytes, save_cursor, send_json_checked, spawn_poller_inbound, ChannelSendError,
     InboundMessage,
 };
 use crate::config::{Config, TelegramConfig};
@@ -238,20 +238,7 @@ pub fn spawn_poller(db: Db, cfg: Arc<Config>, queues: Arc<ChannelQueues>) {
                     break;
                 };
                 if let Some(req_row) = created {
-                    let (http_c, tok_c, peer_c) = (http.clone(), token.clone(), msg.peer_id.clone());
-                    let stop_typing = Arc::new(std::sync::atomic::AtomicBool::new(false));
-                    let stop_c = stop_typing.clone();
-                    tokio::spawn(async move {
-                        while !stop_c.load(std::sync::atomic::Ordering::Relaxed) {
-                            send_typing(&http_c, &tok_c, &peer_c).await;
-                            tokio::time::sleep(Duration::from_secs(4)).await;
-                        }
-                    });
-                    let (db_c, cfg_c, q_c) = (db.clone(), cfg.clone(), queues.clone());
-                    tokio::spawn(async move {
-                        let _ = crate::router::handle_durable_inbound(db_c, cfg_c, q_c, req_row, msg).await;
-                        stop_typing.store(true, std::sync::atomic::Ordering::Relaxed);
-                    });
+                    spawn_poller_inbound(&db, &cfg, &queues, req_row, msg, "Telegram");
                 }
             }
         }

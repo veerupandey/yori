@@ -12,47 +12,30 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub fn process_daily_digests(conn: &Connection, cfg: &Config, now_millis: i64) -> rusqlite::Result<usize> {
-    let mut sent = 0;
+    let ts = Timestamp::from_millisecond(now_millis).unwrap_or_else(|_| Timestamp::now());
+    let mut queued = 0;
     for tenant in db::list_tenants(conn)? {
-        let Some(target_hour) = tenant.digest_hour else {
-            continue;
-        };
-        let ts = Timestamp::from_millisecond(now_millis).unwrap_or_else(|_| Timestamp::now());
-        let zoned = TimeZone::get(&tenant.timezone).unwrap_or(TimeZone::UTC).to_datetime(ts);
-        if zoned.hour() as u8 != target_hour {
-            continue;
-        }
-        let date_key = format!("{:04}-{:02}-{:02}", zoned.year(), zoned.month(), zoned.day());
-        let dedupe = format!("digest:{}:{date_key}", tenant.id);
+        let Some(hour) = tenant.digest_hour else { continue };
+        let local = TimeZone::get(&tenant.timezone).unwrap_or(TimeZone::UTC).to_datetime(ts);
+        if local.hour() as u8 != hour { continue; }
 
-        let (active_threads, pending_decisions): (i64, i64) = conn.query_row(
-            "SELECT (SELECT COUNT(*) FROM threads WHERE tenant_id=?1 AND state IN ('working','waiting')),
-                    (SELECT COUNT(*) FROM pending_decisions WHERE tenant_id=?1 AND status='pending')",
-            [&tenant.id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
-        if active_threads == 0 && pending_decisions == 0 {
-            continue;
-        }
-        let dest = resolve_proactive_destination(conn, &tenant, None, now_millis)?;
-        let mut body = format!(
-            "Morning brief ({date_key}): {active_threads} active/waiting topic(s), {pending_decisions} pending decision(s)."
-        );
-        let highlights = [
-            "SELECT kind, detail FROM pending_decisions WHERE tenant_id=?1 AND status='pending' ORDER BY updated_at DESC LIMIT 3",
-            "SELECT state, title FROM threads WHERE tenant_id=?1 AND state IN ('working','waiting') ORDER BY last_owner_at DESC LIMIT 3",
-        ];
-        for sql in highlights {
-            let mut stmt = conn.prepare(sql)?;
-            let rows = stmt.query_map([&tenant.id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
-            for row in rows {
-                let (kind, detail) = row?;
-                body.push_str(&format!("\n• {kind} — {}", crate::router::summarize_title(&detail)));
-            }
-        }
+        // Legacy digest_hour stays local. SQLite's single MAX selects one recent preview per count.
+        let preview = |sql: &str| conn.query_row(sql, [&tenant.id], |r| {
+            let label = r.get::<_, Option<String>>(1)?;
+            Ok((r.get::<_, i64>(0)?, label.as_deref().map(crate::router::summarize_title)))
+        });
+        let (topics, title) = preview(
+            "SELECT count(*), title, max(last_owner_at) FROM threads WHERE tenant_id=?1 AND state IN ('working','waiting')")?;
+        let (pending, detail) = preview(
+            "SELECT count(*), detail, max(updated_at) FROM pending_decisions WHERE tenant_id=?1 AND status='pending'")?;
+        if topics + pending == 0 { continue; }
+
+        let dedupe = format!("digest:{}:{:04}-{:02}-{:02}", tenant.id, local.year(), local.month(), local.day());
         let base = db::effective_public_url(&tenant, &cfg.public_url);
-        body.push_str(&format!("\nReview in Owner Desk: {base}/desk/"));
-        let enqueued = enqueue_for_dest(conn, cfg, &tenant, &dest, now_millis, ProactiveItem {
+        let highlights = [detail, title].into_iter().flatten().collect::<Vec<_>>().join(" · ");
+        let body = format!("{topics} active/waiting topic(s), {pending} pending decision(s)\n{highlights}\n{base}/desk/");
+        let dest = resolve_proactive_destination(conn, &tenant, None, now_millis)?;
+        let row = enqueue_for_dest(conn, cfg, &tenant, &dest, now_millis, ProactiveItem {
             thread_id_override: None,
             category: MessageCategory::Digest,
             dedupe_key: &dedupe,
@@ -62,13 +45,11 @@ pub fn process_daily_digests(conn: &Connection, cfg: &Config, now_millis: i64) -
             result_ref: &dedupe,
             notification_created_at: None,
         })?;
-        if matches!(dest, ProactiveDest::Verified { .. })
-            && enqueued.as_ref().is_some_and(|row| row.delivery_state == "queued" && row.suppression_reason.is_none())
-        {
-            sent += 1;
+        if row.is_some_and(|r| r.delivery_state == "queued" && r.suppression_reason.is_none()) {
+            queued += 1;
         }
     }
-    Ok(sent)
+    Ok(queued)
 }
 
 #[derive(Debug, Clone)]

@@ -350,6 +350,7 @@ pub(crate) async fn handle_durable_inbound_leased(
     msg: InboundMessage,
 ) -> Result<String, String> {
     let initial_gen = req.lease_generation;
+    let _typing;
     // Hold the per-peer lock ONLY during fast control handling and thread routing,
     // then release it before Kageha polling so stop/pause/approve and unrelated tasks stay fast.
     let (tenant, kageha, thread, prompt_text, answer_question_id, active_link_id) = {
@@ -390,6 +391,8 @@ pub(crate) async fn handle_durable_inbound_leased(
                 return Ok(reply);
             }
         }
+
+        _typing = turn_runner::verified_typing(&db, &cfg, &tenant, &req);
 
         // 2. Choose thread: quoted reply -> warm idle burst -> `/api/decide` (including natural browser handoff)
         let route = if let Some(tid) = &req.thread_id {
@@ -769,13 +772,19 @@ async fn handle_approval_control(
     is_approve: bool,
     explicit_id: Option<String>,
 ) -> Result<Option<String>, String> {
-    let ControlCtx { db, queues, cfg, tenant, msg, threads, active_link_id, kageha } = *ctx;
-    let now = db::now_ms();
+    let ControlCtx { db, queues, cfg, tenant, msg, active_link_id, kageha, .. } = *ctx;
 
     let (approval_id, target_thread) = {
         let conn = lock_db(db)?;
-        let candidates = db::list_pending_decisions(&conn, &tenant.id, Some("approval"))
-            .map_err(|e| e.to_string())?;
+        let candidates = if let Some(external) = msg.reply_to_external_id.as_deref().filter(|_| explicit_id.is_none()) {
+            let Some(decision) = db::quoted_approval(&conn, &tenant.id, msg, external, active_link_id)
+                .map_err(|e| e.to_string())? else {
+                return Ok(Some("That message doesn't identify a pending approval. Please review it in Owner Desk.".into()));
+            };
+            vec![decision]
+        } else {
+            db::list_pending_decisions(&conn, &tenant.id, Some("approval")).map_err(|e| e.to_string())?
+        };
         let chosen = if let Some(ref eid) = explicit_id {
             match candidates.into_iter().find(|c| c.decision_id == *eid) {
                 Some(c) => c,
@@ -795,16 +804,13 @@ async fn handle_approval_control(
         if chosen.decision_id.is_empty() {
             return Ok(Some("No pending approval ID found on the current topic.".into()));
         }
-        let target_thread = match threads.iter().find(|t| t.id == chosen.thread_id).cloned() {
-            Some(t) => t,
-            None => match db::get_thread(&conn, &chosen.thread_id).map_err(|e| e.to_string())? {
-                Some(t) => t,
-                None => return Ok(Some("The thread for that pending approval no longer exists.".into())),
-            },
+        let Some(target_thread) = db::get_thread(&conn, &chosen.thread_id).map_err(|e| e.to_string())?
+            .filter(|t| t.tenant_id == tenant.id && t.kageha_session_id == chosen.kageha_session_id) else {
+            return Ok(Some("The thread for that pending approval no longer exists.".into()));
         };
         if let Some(exp) = chosen.expires_at {
             let exp_ms = proactive::normalize_epoch_ms(exp, None);
-            if exp_ms > 0 && now > exp_ms {
+            if exp_ms > 0 && db::now_ms() >= exp_ms {
                 let _ = db::resolve_pending_decision(
                     &conn, &tenant.id, &target_thread.kageha_session_id, "approval", &chosen.decision_id, "expired",
                 );
@@ -1179,6 +1185,37 @@ mod tests {
             sender_id: None,
             conversation_kind: "private".into(),
         }
+    }
+
+    #[tokio::test]
+    async fn shared_telegram_admission_scopes_typing_to_guard_lifetime() {
+        let db = db::open_memory().unwrap();
+        let mut cfg = Config::from_env();
+        cfg.telegram.bot_token = Some("7:test".into());
+        let msg = make_inbound("telegram", "hello", db::now_ms()).with_context("7", vec![], false);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (tenant, req) = {
+            let conn = db.lock().unwrap();
+            let tenant = db::ensure_default_tenant(&conn, &url, "", "UTC", 0, 0).unwrap();
+            let db::IntakeOutcome::Created(row) = crate::api::record_inbound(&conn, &msg).unwrap() else { panic!() };
+            conn.execute("INSERT INTO verified_channel_links(id,tenant_id,channel_id,provider_account,peer_id,display_label,status,verified_at,updated_at)
+                          VALUES ('tg','default','telegram','7','peer-1','Phone','active',1,1)", []).unwrap();
+            (tenant, claim_inline(&conn, &row.id).unwrap().unwrap())
+        };
+        assert!(turn_runner::verified_typing(&db, &cfg, &tenant, &req).is_none());
+        // Poll through admission to the pending session call, then cancel before any Telegram I/O.
+        let mut turn = Box::pin(handle_durable_inbound_leased(db.clone(), Arc::new(cfg), Default::default(), req, msg));
+        tokio::select! {
+            biased;
+            result = &mut turn => panic!("unexpected settlement: {result:?}"),
+            _ = std::future::ready(()) => {}
+        }
+        assert_eq!(Arc::strong_count(&db), 3); // test, leased turn, typing task
+        drop(turn);
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while Arc::strong_count(&db) > 1 { tokio::task::yield_now().await; }
+        }).await.expect("typing survived turn cancellation");
     }
 
     #[tokio::test]
