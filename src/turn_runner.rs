@@ -41,6 +41,13 @@ struct TurnUsage<'a> {
     models: &'a [String],
 }
 
+fn is_desk_target(ctx: &TurnCtx<'_>, lease: Option<&RequestLease>) -> bool {
+    let ch = lease
+        .and_then(|l| ctx.db.lock().ok().and_then(|c| db::get_inbound_request(&c, &l.request_id).ok().flatten()))
+        .map(|r| r.channel_id);
+    ch.as_deref().unwrap_or(&ctx.thread.channel_id) == "desk"
+}
+
 fn lock_db(db: &Db) -> Result<std::sync::MutexGuard<'_, rusqlite::Connection>, String> {
     db.lock().map_err(|_| "db poisoned".to_string())
 }
@@ -86,16 +93,23 @@ fn track_event_meta<'a>(ev: &'a Value, after: &mut i64, models: &mut Vec<String>
 
 pub(crate) fn is_otp_like(text: &str) -> bool { db::is_otp_like(text) }
 
-fn mark_request_accepted(db: &Db, lease: &RequestLease, turn_id: Option<&str>, after: Option<i64>) {
-    if let Ok(conn) = db.lock() {
-        let _ = conn.execute(
-            "UPDATE inbound_requests
-             SET admission_state='accepted', turn_id=COALESCE(?1, turn_id),
-                 last_event_seq=MAX(last_event_seq, COALESCE(?2, last_event_seq)),
-                 error_detail=NULL, updated_at=?3
-             WHERE id=?4 AND lease_generation=?5",
-            params![turn_id, after, db::now_ms(), lease.request_id, lease.lease_generation],
-        );
+/// Atomically marks a leased inbound request `accepted` AND synchronizes the thread to `working` + `last_turn_id`.
+fn mark_request_accepted(db: &Db, thread_id: &str, lease: &RequestLease, turn_id: Option<&str>, after: Option<i64>) {
+    if let Ok(mut conn) = db.lock() {
+        if let Ok(tx) = conn.transaction() {
+            let changed = tx.execute(
+                "UPDATE inbound_requests
+                 SET admission_state='accepted', turn_id=COALESCE(?1, turn_id),
+                     last_event_seq=MAX(last_event_seq, COALESCE(?2, last_event_seq)),
+                     error_detail=NULL, updated_at=?3
+                 WHERE id=?4 AND lease_generation=?5",
+                params![turn_id, after, db::now_ms(), lease.request_id, lease.lease_generation],
+            ).unwrap_or(0);
+            if changed == 1 {
+                let _ = db::update_thread_state(&tx, thread_id, "working", None, turn_id);
+            }
+            let _ = tx.commit();
+        }
     }
 }
 
@@ -483,9 +497,7 @@ pub async fn run_durable_turn(
     match send_outcome {
         SendChatOutcome::Accepted { turn_id, after_sequence, answer, .. } => {
             let after = after_sequence.unwrap_or(thread.last_event_seq);
-            mark_request_accepted(&db, &lease, turn_id.as_deref(), Some(after));
-            db::update_thread_state(&*lock_db(&db)?, &thread.id, "working", None, turn_id.as_deref())
-                .map_err(|e| e.to_string())?;
+            mark_request_accepted(&db, &thread.id, &lease, turn_id.as_deref(), Some(after));
             let out = if let Some(ans) = answer {
                 finish_turn(&ctx, Some(&lease), after, "verified", &ans, &[], None).await
             } else {
@@ -989,8 +1001,10 @@ fn emit_live_decision(
             let first = &handoffs[0];
             let handoff_id = first_str(first, &["id", "handoff_id"]).unwrap_or("active");
             let reason = first_str(first, &["reason", "summary"]).unwrap_or("I need a quick sign-in or verification in the browser.");
-            let link = auth::handoff_url(public_url, &ctx.cfg.auth_secret, &ctx.tenant.id, &ctx.thread.kageha_session_id, &ctx.thread.id);
-            let body = format!("Quick browser step needed: {reason}\nOpen live browser: {link}");
+            let cta = crate::api::handoff::format_handoff_cta(
+                public_url, is_desk_target(ctx, lease), &ctx.cfg.auth_secret, &ctx.tenant.id, &ctx.thread.kageha_session_id, &ctx.thread.id,
+            );
+            let body = format!("Quick browser step needed: {reason}\n{cta}");
             emit_waiting(ctx, lease, WaitingSpec {
                 turn_id: active_turn_id, after, kind: "browser_handoff", id: handoff_id, detail: reason, expires_at: None,
                 category: MessageCategory::Question, dedupe: &format!("handoff:{}:{}:{handoff_id}", ctx.tenant.id, ctx.thread.id), body: &body,
@@ -1151,8 +1165,10 @@ async fn poll_with_budget(
                 final_text = terminal_failure.or(last_diagnostic).unwrap_or_else(|| honest_empty_result_message(result_status).to_string());
             }
             if saw_manual_handoff && !final_text.contains("/handoff/") && !thread.kageha_session_id.is_empty() {
-                let link = auth::handoff_url(&public_url, &ctx.cfg.auth_secret, &tenant.id, &thread.kageha_session_id, &thread.id);
-                final_text.push_str(&format!("\n\nOpen live browser: {link}"));
+                let cta = crate::api::handoff::format_handoff_cta(
+                    &public_url, is_desk_target(ctx, lease), &ctx.cfg.auth_secret, &tenant.id, &thread.kageha_session_id, &thread.id,
+                );
+                final_text.push_str(&format!("\n\n{cta}"));
             }
             let usage = latest_budget.as_ref().map(|b| TurnUsage { turn_id: active_turn_id.as_deref(), budget: b, models: &models });
             return finish_turn(ctx, lease, after, result_status, &final_text, &attachments, usage)
@@ -1660,7 +1676,14 @@ async fn finish_turn(
     if let Some(u) = usage {
         persist_turn_usage_on_conn(&tx, ctx, lease, u);
     }
-    db::update_thread_state(&tx, &ctx.thread.id, "active", None, None).map_err(|e| e.to_string())?;
+    let has_other_active: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM inbound_requests WHERE thread_id=?1 AND id!=COALESCE(?2,'') AND admission_state IN ('submitting','accepted','waiting'))",
+        params![ctx.thread.id, lease.map(|l| l.request_id.as_str())],
+        |r| r.get(0),
+    ).unwrap_or(false);
+    if !has_other_active {
+        db::update_thread_state(&tx, &ctx.thread.id, "active", None, None).map_err(|e| e.to_string())?;
+    }
     tx.execute(
         "UPDATE threads SET pending_rest=?1, last_event_seq=MAX(last_event_seq, ?2) WHERE id=?3",
         params![rendered.remainder, after, ctx.thread.id],
@@ -1838,10 +1861,10 @@ async fn reconcile_leased_request(
                     release_lease_after(db, &req.id, req.lease_generation, 3_000);
                     return Ok(None);
                 }
-                let sess_lock = queues.session_lock(&tenant.id, sid);
-                let _g = sess_lock.lock().await;
                 let ctx = TurnCtx { db, cfg, tenant: &tenant, kageha: &kageha, thread: &thread };
-                return submit_or_reconcile_payload(&ctx, &req, &lease, &payload).await;
+                let out = submit_or_reconcile_payload(&ctx, &req, &lease, &payload, queues.session_lock(&tenant.id, sid)).await;
+                if matches!(out, Ok(Some(_))) { wake_next_queued_for_session(db, cfg, Some(queues), &tenant.id, sid); }
+                return out;
             }
         }
         let msg = crate::channels::InboundMessage {
@@ -1951,7 +1974,7 @@ async fn reconcile_leased_request(
                             release_lease_after(db, &req.id, req.lease_generation, backoff);
                             return Ok(None);
                         }
-                        mark_request_accepted(db, &lease, turn_id.as_deref(), None);
+                        mark_request_accepted(db, &thread.id, &lease, turn_id.as_deref(), None);
                         let mut updated_req = req.clone();
                         updated_req.turn_id = turn_id;
                         return poll_recovery_slice(&ctx, &updated_req, &lease).await;
@@ -1987,9 +2010,9 @@ async fn reconcile_leased_request(
                 let caps = kageha.capabilities().await.unwrap_or_default();
                 if caps.request_lookup && caps.replay_protection && session_exists && !session_erased && req.attempts < 2 {
                     if let Some(payload) = req.payload_json.as_deref().and_then(|s| serde_json::from_str::<Value>(s).ok()) {
-                        let sess_lock = queues.session_lock(&tenant.id, sid);
-                        let _g = sess_lock.lock().await;
-                        return submit_or_reconcile_payload(&ctx, &req, &lease, &payload).await;
+                        let out = submit_or_reconcile_payload(&ctx, &req, &lease, &payload, queues.session_lock(&tenant.id, sid)).await;
+                        if matches!(out, Ok(Some(_))) { wake_next_queued_for_session(db, cfg, Some(queues), &tenant.id, sid); }
+                        return out;
                     }
                 }
                 release_lease_after(db, &req.id, req.lease_generation, backoff);
@@ -2014,16 +2037,32 @@ async fn reconcile_leased_request(
     out
 }
 
-async fn submit_or_reconcile_payload(ctx: &TurnCtx<'_>, req: &InboundRequestRow, lease: &RequestLease, payload: &Value) -> Result<Option<String>, String> {
+async fn submit_or_reconcile_payload(
+    ctx: &TurnCtx<'_>,
+    req: &InboundRequestRow,
+    lease: &RequestLease,
+    payload: &Value,
+    sess_lock: Arc<tokio::sync::Mutex<()>>,
+) -> Result<Option<String>, String> {
     let autonomy = normalized_autonomy(&ctx.tenant.autonomy);
     ensure_session_permissions(ctx, Some(lease), autonomy, false).await?;
-    if !mark_request_submitting(ctx.db, lease, None)? {
-        return Ok(None);
-    }
-    match ctx.kageha.send_chat_payload(payload).await {
+    let send_outcome = {
+        let _guard = sess_lock.lock().await;
+        let has_att = payload["attachments"].as_array().is_some_and(|a| !a.is_empty());
+        if let Some(prompt) = payload["message"].as_str() {
+            if let Some(res) = try_steer_active_turn(ctx, req, lease, prompt, has_att).await {
+                return res.map(Some);
+            }
+        }
+        if !mark_request_submitting(ctx.db, lease, None)? {
+            return Ok(None);
+        }
+        ctx.kageha.send_chat_payload(payload).await
+    };
+    match send_outcome {
         SendChatOutcome::Accepted { turn_id, after_sequence, answer, .. } => {
             let after = after_sequence.unwrap_or(req.last_event_seq);
-            mark_request_accepted(ctx.db, lease, turn_id.as_deref(), Some(after));
+            mark_request_accepted(ctx.db, &ctx.thread.id, lease, turn_id.as_deref(), Some(after));
             if let Some(ans) = answer {
                 return finish_turn(ctx, Some(lease), after, "verified", &ans, &[], None).await.map(Some);
             }
@@ -2033,7 +2072,8 @@ async fn submit_or_reconcile_payload(ctx: &TurnCtx<'_>, req: &InboundRequestRow,
             poll_recovery_slice(ctx, &next_req, lease).await
         }
         SendChatOutcome::Conflict { code, message, .. } if code == "session_busy" => {
-            defer_busy_request(ctx.db, lease, &message, 2_000);
+            let delay = (3_000i64 * (1i64 << req.lease_generation.clamp(0, 3))).min(15_000);
+            defer_busy_request(ctx.db, lease, &message, delay);
             Ok(None)
         }
         SendChatOutcome::Conflict { code, .. } if code == "admission_in_progress" => {
@@ -2666,5 +2706,29 @@ mod tests {
         assert!(db::find_thread_by_external_msg(&conn, "default", "telegram", "999999", "9005").unwrap().is_none());
         assert_eq!(db::find_quoted_message_snippet(&conn, "default", &t.id, "telegram", "991001", "9005").as_deref(), Some("Recommended: Option A"));
         assert_eq!(db::find_quoted_message_snippet(&conn, "default", &t.id, "telegram", "999999", "9005"), None);
+    }
+
+    #[tokio::test]
+    async fn atomic_recovery_syncs_thread_state_and_finish_turn_guards_newer_request() {
+        let (_dir, db, cfg, tenant, thr) = test_env("http://127.0.0.1:9", "telegram", "p1", "sess_atom", "Jobs");
+        {
+            let conn = db.lock().unwrap();
+            seed_req(&conn, "req_old", &thr, "cr-old", "submitting", None, None, None, 2);
+            seed_req(&conn, "req_new", &thr, "cr-new", "submitting", None, None, None, 1);
+        }
+        let lease_old = RequestLease { request_id: "req_old".into(), lease_generation: 2 };
+        mark_request_accepted(&db, &thr.id, &lease_old, Some("turn_recovered"), Some(0));
+        {
+            let conn = db.lock().unwrap();
+            let updated = db::get_thread(&conn, &thr.id).unwrap().unwrap();
+            assert_eq!(updated.state, "working");
+            assert_eq!(updated.last_turn_id.as_deref(), Some("turn_recovered"));
+        }
+        // Completing req_old while req_new is still submitting/accepted must NOT reset thread state to active.
+        let kageha = KagehaClient::new(&tenant.kageha_url, &tenant.kageha_token);
+        let ctx = TurnCtx { db: &db, cfg: &cfg, tenant: &tenant, kageha: &kageha, thread: &thr };
+        let _ = finish_turn(&ctx, Some(&lease_old), 1, "verified", "Old done", &[], None).await.unwrap();
+        let after = db::get_thread(&db.lock().unwrap(), &thr.id).unwrap().unwrap();
+        assert_eq!(after.state, "working", "finish_turn must not clobber newer active request on same thread");
     }
 }

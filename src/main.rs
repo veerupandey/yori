@@ -555,49 +555,19 @@ async fn run_doctor() {
             }
         }
     }
+    let state_word = |on: bool| if on { "configured" } else { "unconfigured" };
     println!("  Channels:");
-    println!(
-        "    - Mac Messages:    {}",
-        if cfg.mac_messages_local {
-            "built-in local watcher (YORI_MAC_MESSAGES=1)"
-        } else if cfg!(target_os = "macos") {
-            "ready via `yori mac-bridge` (or set YORI_MAC_MESSAGES=1 locally)"
-        } else {
-            "remote relay via `yori mac-bridge` on a Mac"
-        }
-    );
-    println!(
-        "    - Linq iMessage:   {}",
-        if live_linq_configured {
-            "configured"
-        } else {
-            "unconfigured"
-        }
-    );
-    println!(
-        "    - Telegram:        {}",
-        if cfg.telegram.bot_token.is_some() {
-            "configured"
-        } else {
-            "unconfigured"
-        }
-    );
-    println!(
-        "    - Twilio SMS/WA:   {}",
-        if cfg.twilio.account_sid.is_some() {
-            "configured"
-        } else {
-            "unconfigured"
-        }
-    );
-    println!(
-        "    - WhatsApp QR:     {}",
-        if cfg.whatsapp_qr.enabled {
-            "enabled"
-        } else {
-            "disabled"
-        }
-    );
+    println!("    - Mac Messages:    {}", if cfg.mac_messages_local {
+        "built-in local watcher (YORI_MAC_MESSAGES=1)"
+    } else if cfg!(target_os = "macos") {
+        "ready via `yori mac-bridge` (or set YORI_MAC_MESSAGES=1 locally)"
+    } else {
+        "remote relay via `yori mac-bridge` on a Mac"
+    });
+    println!("    - Linq iMessage:   {}", state_word(live_linq_configured));
+    println!("    - Telegram:        {}", state_word(cfg.telegram.bot_token.is_some()));
+    println!("    - Twilio SMS/WA:   {}", state_word(cfg.twilio.account_sid.is_some()));
+    println!("    - WhatsApp QR:     {}", if cfg.whatsapp_qr.enabled { "enabled" } else { "disabled" });
 }
 
 #[cfg(test)]
@@ -607,6 +577,38 @@ mod integration_tests {
     use axum::http::{Request, StatusCode};
     use axum::routing::{get, post};
     use serde_json::{json, Value};
+
+    async fn spawn_router(app: axum::Router) -> std::net::SocketAddr {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move { let _ = axum::serve(l, app).await; });
+        addr
+    }
+
+    async fn spawn_yori(db: db::Db, cfg: Arc<Config>, queues: Arc<ChannelQueues>, boot: &str) -> std::net::SocketAddr {
+        let (events, _) = tokio::sync::broadcast::channel(32);
+        let state = AppState {
+            db, cfg, queues, http: reqwest::Client::new(), local_bootstrap_token: boot.into(), events,
+            tunnel: Arc::new(tunnel::TunnelManager::new()),
+            workers: Arc::new(kageha::WorkerPool::new()),
+            whatsapp: Arc::new(channels::whatsapp_qr::WhatsappSidecarManager::new()),
+        };
+        spawn_router(api::build_router(state)).await
+    }
+
+    fn test_msg(ch: &str, peer: &str, text: impl Into<String>, ext_id: Option<&str>) -> channels::InboundMessage {
+        channels::InboundMessage {
+            tenant_id: db::DEFAULT_TENANT.into(), channel_id: ch.into(), peer_id: peer.into(),
+            text: text.into(), external_msg_id: ext_id.map(str::to_string), reply_to_external_id: None,
+            media: vec![], received_at: db::now_ms(), provider_account: String::new(),
+            sender_id: Some(peer.into()), conversation_kind: "private".into(),
+        }
+    }
+
+    fn link_peer(conn: &mut rusqlite::Connection, secret: &str, tenant_id: &str, ch: &str, peer: &str, label: &str) -> String {
+        let (code, _) = auth::issue_channel_link_challenge(conn, secret, tenant_id, ch, "", peer, "private", "owner", 600_000).unwrap();
+        auth::verify_channel_link_from_channel(conn, secret, ch, "", peer, "private", &code, label).unwrap().id
+    }
 
     async fn spawn_mock_kageha() -> String {
         let app = axum::Router::new()
@@ -811,12 +813,7 @@ mod integration_tests {
                     }
                 }),
             );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
-        });
-        format!("http://{addr}")
+        format!("http://{}", spawn_router(app).await)
     }
 
     #[tokio::test]
@@ -827,91 +824,24 @@ mod integration_tests {
         {
             let mut conn = db.lock().unwrap();
             db::ensure_default_tenant(&conn, &kageha_url, "", "America/Toronto", 22, 8).unwrap();
-            let (code, _) = auth::issue_channel_link_challenge(
-                &conn, &cfg.auth_secret, db::DEFAULT_TENANT, "telegram", "", "1001", "private", "owner", 600_000,
-            ).unwrap();
-            auth::verify_channel_link_from_channel(
-                &mut conn, &cfg.auth_secret, "telegram", "", "1001", "private", &code, "tg:1001",
-            ).unwrap();
+            link_peer(&mut conn, &cfg.auth_secret, db::DEFAULT_TENANT, "telegram", "1001", "tg:1001");
         }
         let queues = Arc::new(ChannelQueues::default());
 
         // 1. Inbound message routes to Kageha and queues phone reply
-        let msg = channels::InboundMessage {
-            tenant_id: db::DEFAULT_TENANT.into(),
-            channel_id: "telegram".into(),
-            peer_id: "1001".into(),
-            text: "Hello Yori".into(),
-            external_msg_id: Some("tg-1".into()),
-            reply_to_external_id: None,
-            media: vec![],
-            received_at: db::now_ms(),
-            provider_account: String::new(),
-            sender_id: Some("1001".into()),
-            conversation_kind: "private".into(),
-        };
-        let reply = router::handle_inbound(db.clone(), cfg.clone(), queues.clone(), msg)
-            .await
-            .unwrap();
+        let reply = router::handle_inbound(db.clone(), cfg.clone(), queues.clone(), test_msg("telegram", "1001", "Hello Yori", Some("tg-1"))).await.unwrap();
         assert_eq!(reply, "Echo from Kageha: Hello Yori");
 
         // 2. Approval surfacing and deterministic "approve" control command
-        let msg2 = channels::InboundMessage {
-            tenant_id: db::DEFAULT_TENANT.into(),
-            channel_id: "telegram".into(),
-            peer_id: "1001".into(),
-            text: "please need approval".into(),
-            external_msg_id: Some("tg-2".into()),
-            reply_to_external_id: None,
-            media: vec![],
-            received_at: db::now_ms(),
-            provider_account: String::new(),
-            sender_id: Some("1001".into()),
-            conversation_kind: "private".into(),
-        };
-        let approval_prompt = router::handle_inbound(db.clone(), cfg.clone(), queues.clone(), msg2)
-            .await
-            .unwrap();
+        let approval_prompt = router::handle_inbound(db.clone(), cfg.clone(), queues.clone(), test_msg("telegram", "1001", "please need approval", Some("tg-2"))).await.unwrap();
         assert!(approval_prompt.contains("Approval needed: Send email to Alex?"));
         assert!(approval_prompt.contains("focus=approval"));
 
-        let approve_msg = channels::InboundMessage {
-            tenant_id: db::DEFAULT_TENANT.into(),
-            channel_id: "telegram".into(),
-            peer_id: "1001".into(),
-            text: "approve".into(),
-            external_msg_id: Some("tg-3".into()),
-            reply_to_external_id: None,
-            media: vec![],
-            received_at: db::now_ms(),
-            provider_account: String::new(),
-            sender_id: Some("1001".into()),
-            conversation_kind: "private".into(),
-        };
-        let approved = router::handle_inbound(db.clone(), cfg.clone(), queues.clone(), approve_msg)
-            .await
-            .unwrap();
+        let approved = router::handle_inbound(db.clone(), cfg.clone(), queues.clone(), test_msg("telegram", "1001", "approve", Some("tg-3"))).await.unwrap();
         assert!(approved.contains("Approved"));
 
         // 3. HTTP health & authenticated Owner Desk overview + profile proxy
-        let (events, _) = tokio::sync::broadcast::channel(32);
-        let state = AppState {
-            db: db.clone(),
-            cfg: cfg.clone(),
-            queues: queues.clone(),
-            http: reqwest::Client::new(),
-            local_bootstrap_token: "test-local-token".into(),
-            events,
-            tunnel: Arc::new(tunnel::TunnelManager::new()),
-            workers: Arc::new(kageha::WorkerPool::new()),
-            whatsapp: Arc::new(channels::whatsapp_qr::WhatsappSidecarManager::new()),
-        };
-        let app = api::build_router(state);
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
-        });
+        let addr = spawn_yori(db.clone(), cfg.clone(), queues.clone(), "test-local-token").await;
         let client = reqwest::Client::new();
         let health: Value = client
             .get(format!("http://{addr}/health"))
@@ -1174,22 +1104,7 @@ mod integration_tests {
         cfg.whatsapp_qr.shared_secret = Some("wa-sidecar-secret".into());
         let cfg = Arc::new(cfg);
 
-        let (events, _) = tokio::sync::broadcast::channel(32);
-        let state = AppState {
-            db,
-            cfg,
-            queues: Arc::new(ChannelQueues::default()),
-            http: reqwest::Client::new(),
-            local_bootstrap_token: "tok".into(),
-            events,
-            tunnel: Arc::new(tunnel::TunnelManager::new()),
-            workers: Arc::new(kageha::WorkerPool::new()),
-            whatsapp: Arc::new(channels::whatsapp_qr::WhatsappSidecarManager::new()),
-        };
-        let app = api::build_router(state);
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let addr = spawn_yori(db, cfg, Arc::new(ChannelQueues::default()), "tok").await;
 
         let client = reqwest::Client::new();
         // Missing/bad secrets -> 401
@@ -1277,22 +1192,7 @@ mod integration_tests {
         cfg.data_dir = dir.path().to_path_buf();
         let cfg = Arc::new(cfg);
 
-        let (events, _) = tokio::sync::broadcast::channel(32);
-        let state = AppState {
-            db,
-            cfg,
-            queues: Arc::new(ChannelQueues::default()),
-            http: reqwest::Client::new(),
-            local_bootstrap_token: "owner-local-tok".into(),
-            events,
-            tunnel: Arc::new(tunnel::TunnelManager::new()),
-            workers: Arc::new(kageha::WorkerPool::new()),
-            whatsapp: Arc::new(channels::whatsapp_qr::WhatsappSidecarManager::new()),
-        };
-        let app = api::build_router(state);
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let addr = spawn_yori(db, cfg, Arc::new(ChannelQueues::default()), "owner-local-tok").await;
 
         let client = reqwest::Client::new();
         let part = reqwest::multipart::Part::bytes(b"invoice total: $42.00".to_vec())
@@ -1381,22 +1281,7 @@ mod integration_tests {
             db::ensure_default_tenant(&conn, &kageha_url, "", "America/Toronto", 22, 8).unwrap();
         }
         let cfg = Arc::new(Config::from_env());
-        let (events, _) = tokio::sync::broadcast::channel(32);
-        let state = AppState {
-            db: db.clone(),
-            cfg: cfg.clone(),
-            queues: Arc::new(ChannelQueues::default()),
-            http: reqwest::Client::new(),
-            local_bootstrap_token: "desk-tok".into(),
-            events,
-            tunnel: Arc::new(tunnel::TunnelManager::new()),
-            workers: Arc::new(kageha::WorkerPool::new()),
-            whatsapp: Arc::new(channels::whatsapp_qr::WhatsappSidecarManager::new()),
-        };
-        let app = api::build_router(state);
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let addr = spawn_yori(db.clone(), cfg.clone(), Arc::new(ChannelQueues::default()), "desk-tok").await;
 
         let no_redir = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
@@ -2038,10 +1923,7 @@ mod integration_tests {
                     }
                 }),
             );
-        let kl = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let ka = kl.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(kl, mock_kageha).await.unwrap() });
-        let kageha_url = format!("http://{ka}");
+        let kageha_url = format!("http://{}", spawn_router(mock_kageha).await);
 
         let tmp = tempfile::tempdir().unwrap();
         let db = db::open(&tmp.path().join("yori.sqlite")).unwrap();
@@ -2055,22 +1937,7 @@ mod integration_tests {
         let cfg = Arc::new(cfg);
         let queues = Arc::new(ChannelQueues::default());
 
-        let (events, _) = tokio::sync::broadcast::channel(32);
-        let state = AppState {
-            db: db.clone(),
-            cfg: cfg.clone(),
-            queues: queues.clone(),
-            http: reqwest::Client::new(),
-            local_bootstrap_token: "desk-tok".into(),
-            events,
-            tunnel: Arc::new(tunnel::TunnelManager::new()),
-            workers: Arc::new(kageha::WorkerPool::new()),
-            whatsapp: Arc::new(channels::whatsapp_qr::WhatsappSidecarManager::new()),
-        };
-        let app = api::build_router(state);
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let addr = spawn_yori(db.clone(), cfg.clone(), queues.clone(), "desk-tok").await;
 
         // Point tenant public_url at our test server so signed media URLs resolve directly.
         {
@@ -2079,22 +1946,7 @@ mod integration_tests {
                 .unwrap();
         }
 
-        let msg = channels::InboundMessage {
-            tenant_id: db::DEFAULT_TENANT.into(),
-            channel_id: "desk".into(),
-            peer_id: "owner".into(),
-            text: "Make me a slide".into(),
-            external_msg_id: None,
-            reply_to_external_id: None,
-            media: vec![],
-            received_at: db::now_ms(),
-            provider_account: String::new(),
-            sender_id: Some("owner".into()),
-            conversation_kind: "private".into(),
-        };
-        let reply = router::handle_inbound(db.clone(), cfg.clone(), queues.clone(), msg)
-            .await
-            .unwrap();
+        let reply = router::handle_inbound(db.clone(), cfg.clone(), queues.clone(), test_msg("desk", "owner", "Make me a slide", None)).await.unwrap();
         assert!(
             !reply.contains("**"),
             "Markdown bold must be stripped: {reply}"
@@ -2522,12 +2374,7 @@ mod integration_tests {
             let mut conn = db.lock().unwrap();
             db::ensure_default_tenant(&conn, &format!("http://{mock_addr}"), "", "UTC", 22, 8)
                 .unwrap();
-            let (code, _) = auth::issue_channel_link_challenge(
-                &conn, &cfg.auth_secret, "default", "telegram", "", "99", "private", "owner", 600_000,
-            ).unwrap();
-            auth::verify_channel_link_from_channel(
-                &mut conn, &cfg.auth_secret, "telegram", "", "99", "private", &code, "tg:99",
-            ).unwrap();
+            link_peer(&mut conn, &cfg.auth_secret, "default", "telegram", "99", "tg:99");
             let t1 = db::create_thread(&conn, "default", "telegram", "99", "sess_app", "Job app")
                 .unwrap();
             let t2 =
@@ -2549,50 +2396,12 @@ mod integration_tests {
         };
 
         // 1. Bare `approve` with two simultaneous pending approvals MUST be rejected as ambiguous.
-        let ambig = router::handle_inbound(
-            db.clone(),
-            cfg.clone(),
-            queues.clone(),
-            channels::InboundMessage {
-                tenant_id: "default".into(),
-                channel_id: "telegram".into(),
-                peer_id: "99".into(),
-                text: "approve".into(),
-                external_msg_id: Some("m-ambig".into()),
-                reply_to_external_id: None,
-                media: vec![],
-                received_at: db::now_ms(),
-                provider_account: String::new(),
-                sender_id: Some("99".into()),
-                conversation_kind: "private".into(),
-            },
-        )
-        .await
-        .unwrap();
+        let ambig = router::handle_inbound(db.clone(), cfg.clone(), queues.clone(), test_msg("telegram", "99", "approve", Some("m-ambig"))).await.unwrap();
         assert!(ambig.contains("apr_job_1") && ambig.contains("apr_hotel_2"));
         assert!(approved_ids.lock().unwrap().is_empty());
 
         // 2. Explicit `approve apr_hotel_2` executes ONLY apr_hotel_2, leaving apr_job_1 pending.
-        let exact = router::handle_inbound(
-            db.clone(),
-            cfg.clone(),
-            queues.clone(),
-            channels::InboundMessage {
-                tenant_id: "default".into(),
-                channel_id: "telegram".into(),
-                peer_id: "99".into(),
-                text: "approve apr_hotel_2".into(),
-                external_msg_id: Some("m-exact".into()),
-                reply_to_external_id: None,
-                media: vec![],
-                received_at: db::now_ms(),
-                provider_account: String::new(),
-                sender_id: Some("99".into()),
-                conversation_kind: "private".into(),
-            },
-        )
-        .await
-        .unwrap();
+        let exact = router::handle_inbound(db.clone(), cfg.clone(), queues.clone(), test_msg("telegram", "99", "approve apr_hotel_2", Some("m-exact"))).await.unwrap();
         assert!(exact.contains("Approved"));
         assert_eq!(approved_ids.lock().unwrap().as_slice(), &["apr_hotel_2"]);
         let still_pending = db::list_pending_decisions(&db.lock().unwrap(), "default", Some("approval")).unwrap();
@@ -2601,26 +2410,7 @@ mod integration_tests {
 
         // 3. Second unrelated request while t1 waits on browser_handoff opens a fresh topic
         //    and leaves t1 untouched in waiting state.
-        let vid = router::handle_inbound(
-            db.clone(),
-            cfg.clone(),
-            queues.clone(),
-            channels::InboundMessage {
-                tenant_id: "default".into(),
-                channel_id: "telegram".into(),
-                peer_id: "99".into(),
-                text: "make a product video for Yori".into(),
-                external_msg_id: Some("m-vid".into()),
-                reply_to_external_id: None,
-                media: vec![],
-                received_at: db::now_ms(),
-                provider_account: String::new(),
-                sender_id: Some("99".into()),
-                conversation_kind: "private".into(),
-            },
-        )
-        .await
-        .unwrap();
+        let vid = router::handle_inbound(db.clone(), cfg.clone(), queues.clone(), test_msg("telegram", "99", "make a product video for Yori", Some("m-vid"))).await.unwrap();
         assert_eq!(vid, "Started product video.");
         let t1_after = db::get_thread(&db.lock().unwrap(), &t1_id).unwrap().unwrap();
         assert_eq!(t1_after.state, "waiting");
@@ -2637,12 +2427,7 @@ mod integration_tests {
             db::ensure_default_tenant(&conn, "http://127.0.0.1:8787", "", "UTC", 0, 0).unwrap();
         let thread =
             db::create_thread(&conn, "default", "telegram", "55", "sess_orig", "Flight").unwrap();
-            let (code, _) = auth::issue_channel_link_challenge(
-                &conn, &cfg.auth_secret, "default", "telegram", "", "55", "private", "owner", 600_000,
-            ).unwrap();
-            auth::verify_channel_link_from_channel(
-                &mut conn, &cfg.auth_secret, "telegram", "", "55", "private", &code, "tg:55",
-            ).unwrap();
+        link_peer(&mut conn, &cfg.auth_secret, "default", "telegram", "55", "tg:55");
 
         // 1. Kageha notification uses epoch seconds (due_at vs created_at):
         //    must convert once to ms so a fresh notification is NOT falsely suppressed as >24h expired,
@@ -2988,100 +2773,30 @@ mod integration_tests {
 
         // 2. Verify both channels directly from the channels (`verify <code>`).
         //    First confirm an UNVERIFIED sender cannot run owner commands (`schedules`) or Kageha!
-        let unverified = router::handle_inbound(
-            db.clone(), cfg.clone(), queues.clone(),
-            channels::InboundMessage {
-                tenant_id: "default".into(), channel_id: "telegram".into(), peer_id: "stranger_999".into(),
-                text: "schedules".into(), external_msg_id: Some("ev-stranger".into()),
-                reply_to_external_id: None, media: vec![], received_at: db::now_ms(),
-                provider_account: String::new(), sender_id: Some("stranger_999".into()),
-                conversation_kind: "private".into(),
-            },
-        )
-        .await
-        .unwrap();
+        let unverified = router::handle_inbound(db.clone(), cfg.clone(), queues.clone(), test_msg("telegram", "stranger_999", "schedules", Some("ev-stranger"))).await.unwrap();
         assert!(unverified.contains("not verified yet"));
 
-        let v_tg = router::handle_inbound(
-            db.clone(), cfg.clone(), queues.clone(),
-            channels::InboundMessage {
-                tenant_id: "default".into(), channel_id: "telegram".into(), peer_id: "tg_owner_1".into(),
-                text: format!("verify {tg_code}"), external_msg_id: Some("ev-v1".into()),
-                reply_to_external_id: None, media: vec![], received_at: db::now_ms(),
-                provider_account: String::new(), sender_id: Some("tg_owner_1".into()),
-                conversation_kind: "private".into(),
-            },
-        )
-        .await
-        .unwrap();
+        let v_tg = router::handle_inbound(db.clone(), cfg.clone(), queues.clone(), test_msg("telegram", "tg_owner_1", format!("verify {tg_code}"), Some("ev-v1"))).await.unwrap();
         assert!(v_tg.contains("Verified!"));
 
         // Single-use: replaying the same code fails AND records result_status='rejected'!
-        let v_tg_replay = router::handle_inbound(
-            db.clone(), cfg.clone(), queues.clone(),
-            channels::InboundMessage {
-                tenant_id: "default".into(), channel_id: "telegram".into(), peer_id: "tg_owner_1".into(),
-                text: format!("verify {tg_code}"), external_msg_id: Some("ev-v1-replay".into()),
-                reply_to_external_id: None, media: vec![], received_at: db::now_ms(),
-                provider_account: String::new(), sender_id: Some("tg_owner_1".into()),
-                conversation_kind: "private".into(),
-            },
-        )
-        .await
-        .unwrap();
+        let v_tg_replay = router::handle_inbound(db.clone(), cfg.clone(), queues.clone(), test_msg("telegram", "tg_owner_1", format!("verify {tg_code}"), Some("ev-v1-replay"))).await.unwrap();
         assert!(v_tg_replay.contains("Could not verify"));
         {
             let conn = db.lock().unwrap();
-            let rs: String = conn.query_row(
-                "SELECT result_status FROM inbound_requests WHERE provider_event_id='ev-v1-replay'",
-                [],
-                |r| r.get(0),
-            ).unwrap();
+            let rs: String = conn.query_row("SELECT result_status FROM inbound_requests WHERE provider_event_id='ev-v1-replay'", [], |r| r.get(0)).unwrap();
             assert_eq!(rs, "rejected");
         }
 
-        let v_linq = router::handle_inbound(
-            db.clone(), cfg.clone(), queues.clone(),
-            channels::InboundMessage {
-                tenant_id: "default".into(), channel_id: "linq".into(), peer_id: "+15550001111".into(),
-                text: format!("verify {linq_code}"), external_msg_id: Some("ev-v2".into()),
-                reply_to_external_id: None, media: vec![], received_at: db::now_ms(),
-                provider_account: String::new(), sender_id: Some("+15550001111".into()),
-                conversation_kind: "private".into(),
-            },
-        )
-        .await
-        .unwrap();
+        let v_linq = router::handle_inbound(db.clone(), cfg.clone(), queues.clone(), test_msg("linq", "+15550001111", format!("verify {linq_code}"), Some("ev-v2"))).await.unwrap();
         assert!(v_linq.contains("Verified!"));
 
         // 3. Start a task on Telegram, then continue it from verified Linq ->
         //    must reuse the same Kageha session/thread AND deliver the reply to Linq (initiating channel)!
-        let r_tg = router::handle_inbound(
-            db.clone(), cfg.clone(), queues.clone(),
-            channels::InboundMessage {
-                tenant_id: "default".into(), channel_id: "telegram".into(), peer_id: "tg_owner_1".into(),
-                text: "Start job application".into(), external_msg_id: Some("ev-t1".into()),
-                reply_to_external_id: None, media: vec![], received_at: db::now_ms(),
-                provider_account: String::new(), sender_id: Some("tg_owner_1".into()),
-                conversation_kind: "private".into(),
-            },
-        )
-        .await
-        .unwrap();
+        let r_tg = router::handle_inbound(db.clone(), cfg.clone(), queues.clone(), test_msg("telegram", "tg_owner_1", "Start job application", Some("ev-t1"))).await.unwrap();
         assert_eq!(r_tg, "Handled: Start job application");
 
-        let r_linq = router::handle_inbound(
-            db.clone(), cfg.clone(), queues.clone(),
-            channels::InboundMessage {
-                tenant_id: "default".into(), channel_id: "linq".into(), peer_id: "+15550001111".into(),
-                text: "What is the status of my application?".into(), external_msg_id: Some("ev-t2".into()),
-                reply_to_external_id: None, media: vec![], received_at: db::now_ms(),
-                provider_account: String::new(), sender_id: Some("+15550001111".into()),
-                conversation_kind: "private".into(),
-            },
-        )
-        .await
-        .unwrap();
+        let r_linq = router::handle_inbound(db.clone(), cfg.clone(), queues.clone(), test_msg("linq", "+15550001111", "What is the status of my application?", Some("ev-t2"))).await.unwrap();
         assert_eq!(r_linq, "Handled: What is the status of my application?");
 
         {
@@ -3197,30 +2912,14 @@ mod integration_tests {
             assert_eq!(st, "held");
         }
 
-        let blocked = router::handle_inbound(
-            db.clone(), cfg.clone(), queues.clone(),
-            channels::InboundMessage {
-                tenant_id: "default".into(), channel_id: "telegram".into(), peer_id: "tg_owner_1".into(),
-                text: "status".into(), external_msg_id: Some("ev-revoked".into()),
-                reply_to_external_id: None, media: vec![], received_at: db::now_ms(),
-                provider_account: String::new(), sender_id: Some("tg_owner_1".into()),
-                conversation_kind: "private".into(),
-            },
-        )
-        .await
-        .unwrap();
+        let blocked = router::handle_inbound(db.clone(), cfg.clone(), queues.clone(), test_msg("telegram", "tg_owner_1", "status", Some("ev-revoked"))).await.unwrap();
         assert!(blocked.contains("revoked or expired"));
 
         // Verify a replacement link does NOT automatically authorize the old link's claimed row!
         {
             let mut conn = db.lock().unwrap();
-            let (new_code, _) = auth::issue_channel_link_challenge(
-                &conn, &cfg.auth_secret, "default", "telegram", "", "tg_owner_1", "private", "owner", 600_000,
-            ).unwrap();
-            let new_link = auth::verify_channel_link_from_channel(
-                &mut conn, &cfg.auth_secret, "telegram", "", "tg_owner_1", "private", &new_code, "tg:replacement",
-            ).unwrap();
-            assert_ne!(new_link.id, tg_link_id);
+            let new_link_id = link_peer(&mut conn, &cfg.auth_secret, "default", "telegram", "tg_owner_1", "tg:replacement");
+            assert_ne!(new_link_id, tg_link_id);
             let old_authorized = outbound_gate::is_destination_authorized(&conn, &claimed_row, db::now_ms()).unwrap();
             assert!(!old_authorized, "replacement link must NOT authorize content bound to revoked link");
         }
@@ -3234,35 +2933,15 @@ mod integration_tests {
         let link_id = {
             let mut conn = db.lock().unwrap();
             db::ensure_default_tenant(&conn, &kageha_url, "", "America/Toronto", 22, 8).unwrap();
-            let (code, _) = auth::issue_channel_link_challenge(
-                &conn, &cfg.auth_secret, "default", "telegram", "", "tg_m3_1", "private", "owner", 600_000,
-            ).unwrap();
-            let link = auth::verify_channel_link_from_channel(
-                &mut conn, &cfg.auth_secret, "telegram", "", "tg_m3_1", "private", &code, "tg:m3",
-            ).unwrap();
+            let link_id = link_peer(&mut conn, &cfg.auth_secret, "default", "telegram", "tg_m3_1", "tg:m3");
             let t = db::create_thread(&conn, "default", "telegram", "tg_m3_1", "sess_m3", "Hotel booking").unwrap();
             db::upsert_pending_decision(
                 &conn, "default", None, &t.id, "sess_m3", Some("turn_1"),
                 "approval", "apr_m3_1", "Approve $45 room rate", Some(db::now_ms() + 600_000),
             ).unwrap();
-            link.id
+            link_id
         };
-        let (events, _) = tokio::sync::broadcast::channel(32);
-        let state = AppState {
-            db: db.clone(),
-            cfg: cfg.clone(),
-            queues: Arc::new(ChannelQueues::default()),
-            http: reqwest::Client::new(),
-            events,
-            tunnel: Arc::new(tunnel::TunnelManager::new()),
-            workers: Arc::new(kageha::WorkerPool::new()),
-            whatsapp: Arc::new(channels::whatsapp_qr::WhatsappSidecarManager::new()),
-            local_bootstrap_token: String::new(),
-        };
-        let app = api::build_router(state);
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let addr = spawn_yori(db.clone(), cfg.clone(), Arc::new(ChannelQueues::default()), "").await;
 
         let client = reqwest::Client::new();
         let login = client
@@ -3357,22 +3036,7 @@ mod integration_tests {
         cfg_raw.admin_token = Some("adm-secret-m4".into());
         cfg_raw.data_dir = tmp.path().to_path_buf();
         let cfg = Arc::new(cfg_raw);
-        let (events, _) = tokio::sync::broadcast::channel(32);
-        let state = AppState {
-            db: db.clone(),
-            cfg: cfg.clone(),
-            queues: Arc::new(ChannelQueues::default()),
-            http: reqwest::Client::new(),
-            events,
-            tunnel: Arc::new(tunnel::TunnelManager::new()),
-            workers: Arc::new(kageha::WorkerPool::new()),
-            whatsapp: Arc::new(channels::whatsapp_qr::WhatsappSidecarManager::new()),
-            local_bootstrap_token: String::new(),
-        };
-        let app = api::build_router(state);
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let addr = spawn_yori(db.clone(), cfg.clone(), Arc::new(ChannelQueues::default()), "").await;
         let client = reqwest::Client::new();
 
         // 1. Create two isolated tenants with single-use invites.
@@ -4501,11 +4165,7 @@ httpd.serve_forever()
                     )
                 }),
             );
-        let kl = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let kurl = format!("http://{}", kl.local_addr().unwrap());
-        tokio::spawn(async move {
-            let _ = axum::serve(kl, mock_kageha).await;
-        });
+        let kurl = format!("http://{}", spawn_router(mock_kageha).await);
 
         let tmp = tempfile::tempdir().unwrap();
         let db = db::open(&tmp.path().join("yori.sqlite")).unwrap();
@@ -4517,19 +4177,7 @@ httpd.serve_forever()
         cfg.data_dir = tmp.path().to_path_buf();
         cfg.kageha_url = Some(kurl);
         let queues = Arc::new(ChannelQueues::default());
-        let msg = channels::InboundMessage {
-            tenant_id: db::DEFAULT_TENANT.into(),
-            channel_id: "desk".into(),
-            peer_id: "owner".into(),
-            text: "Hello Yori".into(),
-            external_msg_id: Some("desk-nomodel-1".into()),
-            reply_to_external_id: None,
-            media: vec![],
-            received_at: db::now_ms(),
-            provider_account: String::new(),
-            sender_id: Some("owner".into()),
-            conversation_kind: "private".into(),
-        };
+        let msg = test_msg("desk", "owner", "Hello Yori", Some("desk-nomodel-1"));
 
         let err = router::handle_inbound(db.clone(), Arc::new(cfg), queues, msg)
             .await
@@ -4562,60 +4210,24 @@ httpd.serve_forever()
                     axum::Json(json!({"answer": format!("Resumed with: {msg}")}))
                 }),
             );
-        let kl = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let kurl = format!("http://{}", kl.local_addr().unwrap());
-        tokio::spawn(async move {
-            let _ = axum::serve(kl, mock_kageha).await;
-        });
+        let kurl = format!("http://{}", spawn_router(mock_kageha).await);
 
         let tmp = tempfile::tempdir().unwrap();
         let db = db::open(&tmp.path().join("yori.sqlite")).unwrap();
         {
             let conn = db.lock().unwrap();
             db::ensure_default_tenant(&conn, &kurl, "", "UTC", 22, 8).unwrap();
-            db::create_thread(
-                &conn,
-                db::DEFAULT_TENANT,
-                "desk",
-                "owner",
-                "sess_cont",
-                "AMD job",
-            )
-            .unwrap();
+            db::create_thread(&conn, db::DEFAULT_TENANT, "desk", "owner", "sess_cont", "AMD job").unwrap();
         }
         let mut cfg = Config::from_env();
         cfg.data_dir = tmp.path().to_path_buf();
         cfg.kageha_url = Some(kurl);
         let queues = Arc::new(ChannelQueues::default());
 
-        let mk = |text: &str, id: &str| channels::InboundMessage {
-            tenant_id: db::DEFAULT_TENANT.into(),
-            channel_id: "desk".into(),
-            peer_id: "owner".into(),
-            text: text.into(),
-            external_msg_id: Some(id.into()),
-            reply_to_external_id: None,
-            media: vec![],
-            received_at: db::now_ms(),
-            provider_account: String::new(),
-            sender_id: Some("owner".into()),
-            conversation_kind: "private".into(),
-        };
-
-        let more_reply = router::handle_inbound(
-            db.clone(),
-            Arc::new(cfg.clone()),
-            queues.clone(),
-            mk("more", "m-1"),
-        )
-        .await
-        .unwrap();
+        let more_reply = router::handle_inbound(db.clone(), Arc::new(cfg.clone()), queues.clone(), test_msg("desk", "owner", "more", Some("m-1"))).await.unwrap();
         assert!(more_reply.contains("no more text pending"));
 
-        let cont_reply =
-            router::handle_inbound(db, Arc::new(cfg), queues, mk("Continue", "m-2"))
-                .await
-                .unwrap();
+        let cont_reply = router::handle_inbound(db, Arc::new(cfg), queues, test_msg("desk", "owner", "Continue", Some("m-2"))).await.unwrap();
         assert_eq!(cont_reply, "Resumed with: Continue");
     }
 
@@ -4637,9 +4249,7 @@ httpd.serve_forever()
                 }
             }),
         );
-        let mail_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let mail_addr = mail_listener.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(mail_listener, mail_app).await.unwrap() });
+        let mail_addr = spawn_router(mail_app).await;
 
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = config::Config::from_env();
@@ -4651,22 +4261,7 @@ httpd.serve_forever()
             let conn = db.lock().unwrap();
             db::ensure_default_tenant(&conn, "http://127.0.0.1:1", "", "UTC", 22, 8).unwrap();
         }
-        let (events, _) = tokio::sync::broadcast::channel(32);
-        let state = api::AppState {
-            db: db.clone(),
-            cfg: cfg.clone(),
-            queues: Arc::new(router::ChannelQueues::default()),
-            http: reqwest::Client::new(),
-            local_bootstrap_token: "boot-email-tok".into(),
-            events,
-            tunnel: Arc::new(tunnel::TunnelManager::new()),
-            workers: Arc::new(kageha::WorkerPool::new()),
-            whatsapp: Arc::new(channels::whatsapp_qr::WhatsappSidecarManager::new()),
-        };
-        let app = api::build_router(state);
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let addr = spawn_yori(db.clone(), cfg.clone(), Arc::new(router::ChannelQueues::default()), "boot-email-tok").await;
         let base = format!("http://{addr}");
         let client = reqwest::Client::new();
 
@@ -4779,11 +4374,7 @@ httpd.serve_forever()
         let wa_msg = channels::whatsapp_qr::parse_webhook(&json!({"id": "wa-msg-1", "from": "15557778888@s.whatsapp.net", "text": "status", "reply_to_id": "wa-prev-0"}), "default").unwrap();
         let em_ok = channels::email::parse_webhook(&json!({"from": "owner@example.com", "to": "yori@example.com", "subject": "status", "message_id": "<m1@ex>", "dkim": "pass"}), "default", "yori@example.com").unwrap();
         assert!(channels::email::parse_webhook(&json!({"from": "owner@example.com", "to": "yori@example.com", "subject": "status", "dkim": "fail"}), "default", "yori@example.com").is_none());
-        let desk_msg = channels::InboundMessage {
-            tenant_id: "default".into(), channel_id: "desk".into(), peer_id: "owner".into(), text: "status".into(),
-            external_msg_id: Some("desk-send-contract-1".into()), reply_to_external_id: None, media: vec![],
-            received_at: db::now_ms(), provider_account: String::new(), sender_id: Some("owner".into()), conversation_kind: "private".into(),
-        };
+        let desk_msg = test_msg("desk", "owner", "status", Some("desk-send-contract-1"));
 
         let conn = db.lock().unwrap();
         for msg in [&linq_msg, &tg_msg, &tw_msg, &wa_msg, &em_ok, &desk_msg] {
@@ -4794,5 +4385,83 @@ httpd.serve_forever()
         let long_text = (1..=30).map(|i| format!("Line {i}: Important update for your upcoming trip.")).collect::<Vec<_>>().join("\n");
         let rendered = renderer::render_for_phone(&long_text);
         assert!(!rendered.chunks.is_empty() && rendered.chunks.iter().all(|c| c.len() <= 1450));
+    }
+
+    #[tokio::test]
+    async fn telegram_browser_handoff_bypasses_unrelated_busy_turn_and_preserves_pending_question() {
+        use axum::{extract::Path as AxPath, routing::{get, post}, Json, Router};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let chat_calls = Arc::new(AtomicUsize::new(0));
+        let chat_calls_c = chat_calls.clone();
+        let mock = Router::new()
+            .route("/api/decide", post(|Json(body): Json<Value>| async move {
+                let msg = body["input"]["message"].as_str().unwrap_or("").to_lowercase();
+                if msg.contains("browser") || msg.contains("cdp") || msg.contains("captcha") {
+                    let jobs_id = body["input"]["topics"].as_array()
+                        .and_then(|arr| arr.iter().find(|t| t["title"].as_str().unwrap_or("").contains("Job")))
+                        .and_then(|t| t["id"].as_str());
+                    Json(json!({"ok": true, "value": {"action": "browser_handoff", "thread_id": jobs_id}}))
+                } else {
+                    Json(json!({"ok": true, "value": {"action": "new", "title": "New task"}}))
+                }
+            }))
+            .route("/api/sessions/{sid}/browser", get(|AxPath(sid): AxPath<String>| async move {
+                if sid == "sess_jobs" {
+                    Json(json!({
+                        "connected": true,
+                        "tabs": [
+                            {"title": "Basis — Staff Software Engineer", "url": "https://jobs.ashbyhq.com/basis"},
+                            {"title": "Nexxa — Applied AI Engineer", "url": "https://jobs.ashbyhq.com/nexxa"}
+                        ],
+                        "manualHandoff": {"id": "hf-jobs-1", "reason": "Solve hCaptcha on Basis and reCAPTCHA on Nexxa"}
+                    }))
+                } else {
+                    Json(json!({"connected": false, "tabs": []}))
+                }
+            }))
+            .route("/api/chat/stream", post(move || {
+                let c = chat_calls_c.clone();
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    Json(json!({"turn_id": "unexpected", "answer": "should not run"}))
+                }
+            }));
+        let mock_addr = spawn_router(mock).await;
+
+        let db = db::open_memory().unwrap();
+        let mut cfg = Config::from_env();
+        cfg.public_url = "https://yori.example.com".into();
+        let cfg = Arc::new(cfg);
+        let queues = Arc::new(router::ChannelQueues::default());
+        let now = db::now_ms();
+
+        let thr_jobs_id = {
+            let mut conn = db.lock().unwrap();
+            let tenant = db::ensure_default_tenant(&conn, &format!("http://{mock_addr}"), "tok", "UTC", 22, 8).unwrap();
+            link_peer(&mut conn, &cfg.auth_secret, &tenant.id, "telegram", "tg_owner", "tg:owner");
+            let t_jobs = db::create_thread(&conn, &tenant.id, "telegram", "tg_owner", "sess_jobs", "Job applications").unwrap();
+            db::update_thread_state(&conn, &t_jobs.id, "waiting", Some("question:q_jobs"), Some("turn_jobs")).unwrap();
+            conn.execute("UPDATE threads SET last_owner_at=?1 WHERE id=?2", rusqlite::params![now - 120_000, t_jobs.id]).unwrap();
+            // Newer unrelated busy thread (simulating the 15-minute Instagram video run).
+            let t_ig = db::create_thread(&conn, &tenant.id, "telegram", "tg_owner", "sess_ig", "Instagram video").unwrap();
+            db::update_thread_state(&conn, &t_ig.id, "working", None, Some("turn_ig")).unwrap();
+            conn.execute("UPDATE threads SET last_owner_at=?1 WHERE id=?2", rusqlite::params![now - 30_000, t_ig.id]).unwrap();
+            t_jobs.id
+        };
+
+        for (eid, prompt) in [
+            ("tg_m1", "Send me browser I will solve captcha"),
+            ("tg_m2", "Send cdp handoff here"),
+            ("tg_m3", "/handoff"),
+        ] {
+            let reply = router::handle_inbound(db.clone(), cfg.clone(), queues.clone(), test_msg("telegram", "tg_owner", prompt, Some(eid))).await.unwrap();
+            assert!(reply.contains("https://yori.example.com/handoff/"), "missing signed handoff URL for {prompt}: {reply}");
+            assert!(reply.contains("Basis — Staff Software Engineer"), "missing observed tab title for {prompt}: {reply}");
+            assert!(!reply.contains("127.0.0.1"), "must never leak localhost CDP/URL for {prompt}: {reply}");
+        }
+        assert_eq!(chat_calls.load(Ordering::SeqCst), 0, "browser handoff must bypass busy turns with 0 /api/chat calls");
+        let jobs_after = db::get_thread(&db.lock().unwrap(), &thr_jobs_id).unwrap().unwrap();
+        assert_eq!(jobs_after.waiting_for.as_deref(), Some("question:q_jobs"), "pending question must stay intact");
     }
 }

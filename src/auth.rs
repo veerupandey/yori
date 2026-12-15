@@ -132,7 +132,7 @@ pub fn sign_handoff_token(
     format!("{payload_hex}.{sig}")
 }
 
-pub fn verify_handoff_token(secret: &str, token: &str) -> Option<(String, String, String)> {
+pub fn verify_handoff_token_with_exp(secret: &str, token: &str) -> Option<(String, String, String, i64)> {
     let (payload_hex, sig_hex) = token.trim().split_once('.')?;
     let expected = hmac_sha256_hex(secret, &[b"handoff:", payload_hex.as_bytes()])?;
     if !ct_eq(expected.as_bytes(), sig_hex.as_bytes()) {
@@ -141,7 +141,7 @@ pub fn verify_handoff_token(secret: &str, token: &str) -> Option<(String, String
     let raw = String::from_utf8(hex::decode(payload_hex).ok()?).ok()?;
     let mut parts = raw.splitn(4, '|');
     let (tid, sid, thr, exp) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?.parse::<i64>().ok()?);
-    (exp >= now_ms() && !tid.is_empty() && !sid.is_empty()).then(|| (tid.into(), sid.into(), thr.into()))
+    (exp >= now_ms() && !tid.is_empty() && !sid.is_empty()).then(|| (tid.into(), sid.into(), thr.into(), exp))
 }
 
 pub fn handoff_url(public_url: &str, secret: &str, tenant_id: &str, session_id: &str, thread_id: &str) -> String {

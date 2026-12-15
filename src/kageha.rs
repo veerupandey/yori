@@ -56,6 +56,20 @@ pub struct KagehaCapabilities {
     pub schedule_time_unit: Option<String>,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct BrowserSessionState {
+    pub connected: bool,
+    pub tabs: Vec<String>,
+    pub has_manual_handoff: bool,
+    pub handoff_reason: Option<String>,
+}
+
+impl BrowserSessionState {
+    pub fn is_viewable(&self) -> bool {
+        self.connected || !self.tabs.is_empty() || self.has_manual_handoff
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompatibilityReport {
     pub recovery_compatible: bool,
@@ -566,6 +580,20 @@ impl KagehaClient {
     pub async fn list_notifications(&self) -> Result<Value, String> { self.get_json("/api/notifications", 10).await }
     pub async fn mark_notification_read(&self, id: &str) -> Result<(), String> {
         self.post_ok(&format!("/api/notifications/{id}/read"), &json!({}), "mark_notification_read").await
+    }
+    pub async fn browser_state(&self, session_id: &str) -> Result<BrowserSessionState, String> {
+        let v = self.get_json(&format!("/api/sessions/{session_id}/browser"), 8).await?;
+        let non_empty = |obj: &Value, k: &str| obj[k].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        let mut tabs: Vec<String> = v["tabs"].as_array().into_iter().flatten()
+            .filter_map(|t| non_empty(t, "title").or_else(|| non_empty(t, "url")))
+            .collect();
+        if tabs.is_empty() {
+            if let Some(l) = non_empty(&v, "title").or_else(|| non_empty(&v, "url")) { tabs.push(l); }
+        }
+        let mh = v.get("manualHandoff").or_else(|| v.get("manual_handoff")).filter(|m| m.is_object());
+        let has_manual_handoff = mh.is_some() || v["tabs"].as_array().is_some_and(|a| a.iter().any(|t| t["handoff"].is_object()));
+        let handoff_reason = mh.and_then(|m| non_empty(m, "reason").or_else(|| non_empty(m, "summary")));
+        Ok(BrowserSessionState { connected: v["connected"].as_bool().unwrap_or(false), tabs, has_manual_handoff, handoff_reason })
     }
     pub async fn list_models(&self) -> Result<Value, String> { self.get_json("/api/models", 8).await }
     pub async fn list_mcp(&self) -> Result<Value, String> { self.get_json("/api/mcp", 8).await }

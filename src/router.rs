@@ -116,6 +116,7 @@ pub fn parse_control(text: &str) -> Option<ControlCommand> {
 pub enum RouteChoice {
     Existing(Box<ThreadRow>),
     New { title: String, message: String },
+    BrowserHandoff { thread_id: Option<String> },
 }
 
 fn strip_prefix_ci<'a>(trimmed: &'a str, lower: &str, prefixes: &[&str]) -> Option<&'a str> {
@@ -417,30 +418,26 @@ async fn handle_durable_inbound_leased(
             if let Some(reply) = execute_control(&cctx, cmd).await? {
                 let dedupe = format!("ctrl:{}:{}", tenant.id, req.id);
                 let conn = lock_db(&db)?;
-                finish_inbound(&conn, &req.id, Some(&tenant.id), "finished", "verified", &reply, db::now_ms());
-                if msg.channel_id == "desk" {
-                    let desk_thread = db::list_threads_for_tenant(&conn, &tenant.id, 1)
-                        .ok()
-                        .and_then(|mut v| v.pop());
-                    record_desk_exchange(&conn, &tenant, &msg, desk_thread.as_ref().or_else(|| threads.first()), &reply);
-                }
-                let rendered = renderer::render_for_phone(&reply);
-                enqueue_gated_chunks(
-                    &conn, &cfg, &tenant, &msg,
-                    (&msg.provider_account, active_link_id.as_deref(), Some(&dedupe)),
-                    MessageCategory::Reply,
-                    &rendered.chunks,
-                )?;
+                deliver_direct_reply(&conn, &cfg, &tenant, &msg, &req.id, active_link_id.as_deref(), &dedupe, &threads, &reply)?;
                 return Ok(reply);
             }
         }
 
-        // 2. Choose thread: quoted reply -> active question -> warm burst or `/api/decide`
+        // 2. Choose thread: quoted reply -> warm idle burst -> `/api/decide` (including natural browser handoff)
         let (new_topic_meta, existing_thread, raw_prompt_text) = match choose_thread(&db, &tenant, &kageha, &msg, &threads).await? {
             RouteChoice::Existing(t) => (None, Some(*t), msg.text.clone()),
             RouteChoice::New { title, message } => {
                 let session_id = create_kageha_session(&tenant, &kageha).await?;
                 (Some((session_id, title)), None, message)
+            }
+            RouteChoice::BrowserHandoff { thread_id } => {
+                let reply = crate::api::handoff::prepare_handoff_reply(
+                    &cfg, &tenant, &kageha, &threads, thread_id.as_deref(), msg.channel_id == "desk",
+                ).await;
+                let dedupe = format!("handoff:{}:{}", tenant.id, req.id);
+                let conn = lock_db(&db)?;
+                deliver_direct_reply(&conn, &cfg, &tenant, &msg, &req.id, active_link_id.as_deref(), &dedupe, &threads, &reply)?;
+                return Ok(reply);
             }
         };
 
@@ -807,16 +804,9 @@ async fn execute_control(ctx: &ControlCtx<'_>, cmd: ControlCommand) -> Result<Op
                 s["total_input_tokens"], s["total_output_tokens"]
             )))
         }
-        ControlCommand::Handoff => {
-            let Some(t) = threads.iter().find(|t| !t.kageha_session_id.is_empty()) else {
-                return Ok(Some("No active browser session yet — start a task first.".into()));
-            };
-            let link = crate::auth::handoff_url(
-                &db::effective_public_url(tenant, &cfg.public_url),
-                &cfg.auth_secret, &tenant.id, &t.kageha_session_id, &t.id,
-            );
-            Ok(Some(format!("Open live browser (15m one-time link):\n{link}\n\nClick \"Done — Hand Back\" when finished.")))
-        }
+        ControlCommand::Handoff => Ok(Some(
+            crate::api::handoff::prepare_handoff_reply(cfg, tenant, kageha, threads, None, msg.channel_id == "desk").await,
+        )),
     }
 }
 
@@ -984,7 +974,8 @@ async fn choose_thread(
             && head.last_turn_id.is_none()
             && head.title == "New topic"
             && recent(head);
-        let burst_eligible = matches!(head.state.as_str(), "active" | "working")
+        let burst_eligible = head.state == "active"
+            && msg.media.is_empty()
             && head.channel_id == msg.channel_id
             && head.peer_id == msg.peer_id
             && recent(head)
@@ -1050,14 +1041,14 @@ async fn choose_thread(
     let schema = json!({
         "type": "object",
         "properties": {
-            "action": { "type": "string", "enum": ["continue", "new"] },
+            "action": { "type": "string", "enum": ["continue", "new", "browser_handoff"] },
             "thread_id": { "type": ["string", "null"] },
             "title": { "type": ["string", "null"] }
         },
         "required": ["action"],
         "additionalProperties": false
     });
-    let instructions = "Continue topic 0 (is_current_focus=true) by default for short follow-ups, clarifications, choices, confirmations, and answers — especially when it has a pending question. Choose another topic only when the message clearly references it or answers its pending question, and choose 'new' only for a clearly unrelated task (or an unrelated ask while a topic is paused or waiting on approval/browser handoff).";
+    let instructions = "Choose 'browser_handoff' whenever the owner asks to view, open, or take over the live browser (e.g. CAPTCHA, login, CDP/handoff link), setting thread_id if a topic owns that browser. Choose 'new' for an unrelated task (especially new media or a fresh task while another topic is working, paused, or waiting). Otherwise choose 'continue' on topic 0 (is_current_focus=true) for follow-ups, clarifications, confirmations, and answers to a pending question (or another topic if clearly referenced).";
     let message_preview: String = msg.text.chars().take(300).collect();
     let input = json!({
         "message": message_preview,
@@ -1073,6 +1064,13 @@ async fn choose_thread(
         .and_then(|r| r.value)
     {
         match val["action"].as_str() {
+            Some("browser_handoff") => {
+                let tid = val["thread_id"]
+                    .as_str()
+                    .filter(|id| candidates.iter().any(|t| t.id == *id))
+                    .map(str::to_string);
+                return Ok(RouteChoice::BrowserHandoff { thread_id: tid });
+            }
             Some("new") => {
                 let title = val["title"]
                     .as_str()
@@ -1109,6 +1107,27 @@ fn excerpt_head_tail(s: &str, head: usize, tail: usize) -> String {
     let h: String = chars[..head].iter().collect();
     let t: String = chars[chars.len() - tail..].iter().collect();
     format!("{h} ... {t}")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn deliver_direct_reply(
+    conn: &rusqlite::Connection,
+    cfg: &Config,
+    tenant: &Tenant,
+    msg: &InboundMessage,
+    req_id: &str,
+    active_link_id: Option<&str>,
+    dedupe: &str,
+    threads: &[ThreadRow],
+    reply: &str,
+) -> Result<(), String> {
+    finish_inbound(conn, req_id, Some(&tenant.id), "finished", "verified", reply, db::now_ms());
+    if msg.channel_id == "desk" {
+        let desk_thread = db::list_threads_for_tenant(conn, &tenant.id, 1).ok().and_then(|mut v| v.pop());
+        record_desk_exchange(conn, tenant, msg, desk_thread.as_ref().or_else(|| threads.first()), reply);
+    }
+    let rendered = renderer::render_for_phone(reply);
+    enqueue_gated_chunks(conn, cfg, tenant, msg, (&msg.provider_account, active_link_id, Some(dedupe)), MessageCategory::Reply, &rendered.chunks)
 }
 
 fn enqueue_gated_chunks(
@@ -1270,7 +1289,7 @@ mod tests {
         let choice = choose_thread(&db, &tenant, &kageha, &msg, &threads).await.unwrap();
         match choice {
             RouteChoice::New { message, .. } => assert_eq!(message.len(), 10_240),
-            RouteChoice::Existing(_) => panic!("expected RouteChoice::New"),
+            _ => panic!("expected RouteChoice::New"),
         }
 
         let reqs = captured.lock().unwrap().clone();
@@ -1341,7 +1360,7 @@ mod tests {
         let active_ok = base_thread("t_ok", "telegram", "active", None, Some(45_000));
         match choose_thread(&db, &tenant, &kageha, &msg, &[active_ok]).await.unwrap() {
             RouteChoice::Existing(t) => assert_eq!(t.id, "t_ok"),
-            RouteChoice::New { .. } => panic!("expected warm-cache hit"),
+            _ => panic!("expected warm-cache hit"),
         }
         assert_eq!(decide_calls.load(Ordering::SeqCst), 0);
 
@@ -1354,7 +1373,7 @@ mod tests {
         let cross_ch = base_thread("t_desk", "desk", "active", None, Some(45_000));
         match choose_thread(&db, &tenant, &kageha, &msg, &[cross_ch]).await.unwrap() {
             RouteChoice::Existing(t) => assert_eq!(t.id, "t_desk"),
-            RouteChoice::New { .. } => panic!("expected cross-channel continuity on fallback"),
+            _ => panic!("expected cross-channel continuity on fallback"),
         }
         assert_eq!(decide_calls.load(Ordering::SeqCst), 2);
 
@@ -1362,7 +1381,7 @@ mod tests {
         let heavy = base_thread("t_heavy", "telegram", "active", None, Some(150_000));
         match choose_thread(&db, &tenant, &kageha, &msg, &[heavy]).await.unwrap() {
             RouteChoice::Existing(t) => assert_eq!(t.id, "t_heavy"),
-            RouteChoice::New { .. } => panic!("expected continuity on heavy active thread fallback"),
+            _ => panic!("expected continuity on heavy active thread fallback"),
         }
         assert_eq!(decide_calls.load(Ordering::SeqCst), 3);
 
@@ -1375,7 +1394,7 @@ mod tests {
         let wait_q = base_thread("t_wait_q", "telegram", "waiting", Some("question:q-1"), Some(45_000));
         match choose_thread(&db, &tenant, &kageha, &msg, &[wait_q]).await.unwrap() {
             RouteChoice::Existing(t) => assert_eq!(t.id, "t_wait_q"),
-            RouteChoice::New { .. } => panic!("expected fallback to continue waiting question thread"),
+            _ => panic!("expected fallback to continue waiting question thread"),
         }
         assert_eq!(decide_calls.load(Ordering::SeqCst), 5);
 
@@ -1385,7 +1404,7 @@ mod tests {
         let t_old_idle = base_thread("t_idle", "desk", "active", None, Some(10_000));
         match choose_thread(&db, &tenant, &kageha, &msg, &[t_b.clone(), t_old_idle]).await.unwrap() {
             RouteChoice::Existing(t) => assert_eq!(t.id, "t_b"),
-            RouteChoice::New { .. } => panic!("older idle active sibling must not break warm burst"),
+            _ => panic!("older idle active sibling must not break warm burst"),
         }
         assert_eq!(decide_calls.load(Ordering::SeqCst), 5);
 
@@ -1397,9 +1416,20 @@ mod tests {
         fresh.title = "New topic".into();
         match choose_thread(&db, &tenant, &kageha, &msg, &[fresh, t_a]).await.unwrap() {
             RouteChoice::Existing(t) => assert_eq!(t.id, "t_fresh"),
-            RouteChoice::New { .. } => panic!("expected fresh New topic to bind directly across channels"),
+            _ => panic!("expected fresh New topic to bind directly across channels"),
         }
         assert_eq!(decide_calls.load(Ordering::SeqCst), 6);
+
+        // 8. Working thread or inbound media bypasses warm burst so unrelated tasks / browser requests route via /api/decide.
+        let working_head = base_thread("t_work", "telegram", "working", None, Some(10_000));
+        let _ = choose_thread(&db, &tenant, &kageha, &msg, &[working_head]).await.unwrap();
+        assert_eq!(decide_calls.load(Ordering::SeqCst), 7);
+
+        let mut media_msg = make_inbound("telegram", "edit this video", now);
+        media_msg.media = vec![json!({"kind": "video", "url": "https://example.com/v.mp4", "mime": "video/mp4", "filename": "v.mp4"})];
+        let active_idle = base_thread("t_idle2", "telegram", "active", None, Some(10_000));
+        let _ = choose_thread(&db, &tenant, &kageha, &media_msg, &[active_idle]).await.unwrap();
+        assert_eq!(decide_calls.load(Ordering::SeqCst), 8);
     }
 
     #[test]
