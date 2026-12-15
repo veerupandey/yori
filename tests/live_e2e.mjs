@@ -13,69 +13,43 @@ import path from "node:path";
 import { execFileSync, spawn } from "node:child_process";
 
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
-const YORI_BIN =
-  process.env.YORI_BIN ||
-  (fs.existsSync(path.join(ROOT, "target/debug/yori"))
-    ? path.join(ROOT, "target/debug/yori")
-    : path.join(ROOT, "target/release/yori"));
-const KAGEHA_BIN =
-  process.env.KAGEHA_BIN ||
-  [
-    path.join(ROOT, "../kageha_rust/target/release/kageha-loop"),
-    path.join(ROOT, "../kageha_rust/target/debug/kageha-loop"),
-    path.join(os.homedir(), ".yori/kageha/bin/kageha-loop"),
-  ].find((p) => fs.existsSync(p)) ||
-  "";
-const RESOURCE_DIR =
-  process.env.KAGEHA_RESOURCE_DIR ||
-  [
-    path.join(ROOT, "../kageha_rust/resources"),
-    path.join(os.homedir(), ".yori/kageha/share/kageha"),
-  ].find((p) => fs.existsSync(p)) ||
-  "";
+const YORI_BIN = process.env.YORI_BIN || [path.join(ROOT, "target/debug/yori"), path.join(ROOT, "target/release/yori")].find((p) => fs.existsSync(p)) || path.join(ROOT, "target/release/yori");
+const KAGEHA_BIN = process.env.KAGEHA_BIN || [
+  path.join(ROOT, "../kageha_rust/target/release/kageha-loop"),
+  path.join(ROOT, "../kageha_rust/target/debug/kageha-loop"),
+  path.join(os.homedir(), ".yori/kageha/bin/kageha-loop"),
+].find((p) => fs.existsSync(p)) || "";
+const RESOURCE_DIR = process.env.KAGEHA_RESOURCE_DIR || [
+  path.join(ROOT, "../kageha_rust/resources"),
+  path.join(os.homedir(), ".yori/kageha/share/kageha"),
+].find((p) => fs.existsSync(p)) || "";
 
-if (!fs.existsSync(YORI_BIN)) {
-  console.error(`Yori binary not found at ${YORI_BIN}. Run \`cargo build\` first.`);
-  process.exit(1);
-}
-if (!KAGEHA_BIN || !fs.existsSync(KAGEHA_BIN)) {
-  console.error("kageha-loop binary not found. Set KAGEHA_BIN=/path/to/kageha-loop.");
-  process.exit(1);
-}
+if (!fs.existsSync(YORI_BIN)) { console.error(`Yori binary not found at ${YORI_BIN}. Run \`cargo build\` first.`); process.exit(1); }
+if (!KAGEHA_BIN || !fs.existsSync(KAGEHA_BIN)) { console.error("kageha-loop binary not found. Set KAGEHA_BIN=/path/to/kageha-loop."); process.exit(1); }
 
-const PORT_A = Number(process.env.YORI_TEST_PORT || 4219);
-const PORT_B = PORT_A + 1;
-
-function sleep(ms) {
-  return new Promise((r) => setTimeout(r, ms));
-}
-
-function sqlExec(dbPath, sql) {
-  return execFileSync("sqlite3", [dbPath, sql], { encoding: "utf8" }).trim();
-}
+const PORT_A = Number(process.env.YORI_TEST_PORT || 4219), PORT_B = PORT_A + 1;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const sqlExec = (dbPath, sql) => execFileSync("sqlite3", [dbPath, sql], { encoding: "utf8" }).trim();
 
 function makeClient(base) {
   let cookie = "";
+  const api = async (p, opts = {}) => {
+    const headers = { ...(opts.headers || {}) };
+    if (!(opts.body instanceof FormData) && !headers["content-type"]) headers["content-type"] = "application/json";
+    if (cookie) headers.cookie = cookie;
+    const res = await fetch(`${base}${p}`, { ...opts, headers });
+    const setCookie = res.headers.get("set-cookie");
+    if (setCookie) cookie = setCookie.split(";")[0];
+    const text = await res.text();
+    let json = null;
+    try { json = JSON.parse(text); } catch {}
+    return { status: res.status, json, text, headers: res.headers };
+  };
   return {
-    resetCookie() {
-      cookie = "";
-    },
-    async api(p, opts = {}) {
-      const headers = { ...(opts.headers || {}) };
-      if (!(opts.body instanceof FormData) && !headers["content-type"]) {
-        headers["content-type"] = "application/json";
-      }
-      if (cookie) headers.cookie = cookie;
-      const res = await fetch(`${base}${p}`, { ...opts, headers });
-      const setCookie = res.headers.get("set-cookie");
-      if (setCookie) cookie = setCookie.split(";")[0];
-      const text = await res.text();
-      let json = null;
-      try {
-        json = JSON.parse(text);
-      } catch {}
-      return { status: res.status, json, text, headers: res.headers };
-    },
+    resetCookie() { cookie = ""; },
+    api,
+    post: (p, body) => api(p, { method: "POST", body: JSON.stringify(body) }),
+    put: (p, body) => api(p, { method: "PUT", body: JSON.stringify(body) }),
   };
 }
 
@@ -83,14 +57,11 @@ async function waitHealthy(client, logPath, requireKageha = true) {
   for (let i = 0; i < 80; i++) {
     try {
       const r = await client.api("/health");
-      if (r.status === 200 && r.json?.ok && (!requireKageha || r.json?.kageha_reachable)) {
-        return r.json;
-      }
+      if (r.status === 200 && r.json?.ok && (!requireKageha || r.json?.kageha_reachable)) return r.json;
     } catch {}
     await sleep(250);
   }
-  const logs = fs.existsSync(logPath) ? fs.readFileSync(logPath, "utf8") : "(no logs)";
-  throw new Error(`Yori/Kageha did not become healthy.\nLogs:\n${logs}`);
+  throw new Error(`Yori/Kageha did not become healthy.\nLogs:\n${fs.existsSync(logPath) ? fs.readFileSync(logPath, "utf8") : "(no logs)"}`);
 }
 
 async function waitExit(proc, signal = "SIGTERM") {
@@ -98,10 +69,7 @@ async function waitExit(proc, signal = "SIGTERM") {
   const done = new Promise((resolve) => proc.once("exit", resolve));
   proc.kill(signal);
   await Promise.race([done, sleep(3000)]);
-  if (proc.exitCode === null) {
-    proc.kill("SIGKILL");
-    await Promise.race([done, sleep(1500)]);
-  }
+  if (proc.exitCode === null) { proc.kill("SIGKILL"); await Promise.race([done, sleep(1500)]); }
 }
 
 async function spawnStandaloneKageha(baseDir) {
@@ -186,13 +154,12 @@ async function startMockGateway() {
 function signLinq(secret, ts, bodyStr) {
   return crypto.createHmac("sha256", secret).update(`${ts}.${bodyStr}`).digest("hex");
 }
-
-function signHandoffToken(secret, tenantId, sessionId, threadId, ttlMs = 300_000) {
-  const exp = Date.now() + ttlMs;
-  const payloadHex = Buffer.from(`${tenantId}|${sessionId}|${threadId}|${exp}`, "utf8").toString("hex");
-  const sig = crypto.createHmac("sha256", secret).update(`handoff:${payloadHex}`).digest("hex");
-  return `${payloadHex}.${sig}`;
-}
+const signToken = (secret, domain, raw) => {
+  const hex = Buffer.from(raw, "utf8").toString("hex");
+  return `${hex}.${crypto.createHmac("sha256", secret).update(`${domain}${hex}`).digest("hex")}`;
+};
+const signHandoffToken = (s, t, sid, thr, ttl = 300_000) => signToken(s, "handoff:", `${t}|${sid}|${thr}|${Date.now() + ttl}`);
+const signSecretHandoffToken = (s, t, sid, thr, id, ttl = 300_000) => signToken(s, "secret-handoff:", `${t}|${sid}|${thr}|${id}|${crypto.randomBytes(16).toString("hex")}|${Date.now() + ttl}`);
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "yori-live-e2e-"));
 const procs = [];
@@ -233,58 +200,31 @@ try {
   const healthA = await waitHealthy(clientA, logA);
   console.log("PASS | [A1] Boot & auto-spawn kageha-loop:", JSON.stringify(healthA));
 
-  const loginA = await clientA.api("/api/auth/local", { method: "POST", body: "{}" });
-  assert.equal(loginA.status, 200);
+  assert.equal((await clientA.post("/api/auth/local", {})).status, 200);
 
   // A2. Owner Profile secret rejection + valid save + optimistic revision conflict
-  const badProf = await clientA.api("/api/desk/profile", {
-    method: "PUT",
-    body: JSON.stringify({ notes: "password = SECRET-E2E-CANARY-7711" }),
-  });
+  const badProf = await clientA.put("/api/desk/profile", { notes: "password = SECRET-E2E-CANARY-7711" });
   assert.ok(badProf.status >= 400 && !badProf.text.includes("SECRET-E2E-CANARY-7711"));
-  const goodProf = await clientA.api("/api/desk/profile", {
-    method: "PUT",
-    body: JSON.stringify({
-      name: "Alex",
-      timezone: "America/Toronto",
-      communication: "Concise bullet points",
-      notes: "Vegetarian; prefers window seats",
-    }),
-  });
-  assert.equal(goodProf.status, 200);
+  assert.equal((await clientA.put("/api/desk/profile", { name: "Alex", timezone: "America/Toronto", communication: "Concise bullet points", notes: "Vegetarian; prefers window seats" })).status, 200);
   const loadedProf = await clientA.api("/api/desk/profile");
-  assert.equal(loadedProf.status, 200);
-  assert.equal(loadedProf.json?.profile?.name, "Alex");
-  assert.match(loadedProf.json?.profile?.notes || "", /window seats/i);
-  const staleProf = await clientA.api("/api/desk/profile", {
-    method: "PUT",
-    body: JSON.stringify({ name: "StaleWrite", expected_revision: 0 }),
-  });
+  assert.ok(loadedProf.status === 200 && loadedProf.json?.profile?.name === "Alex" && /window seats/i.test(loadedProf.json?.profile?.notes || ""));
+  const staleProf = await clientA.put("/api/desk/profile", { name: "StaleWrite", expected_revision: 0 });
   assert.equal(staleProf.status, 409, `expected 409 on stale revision, got ${staleProf.status}: ${staleProf.text}`);
   console.log("PASS | [A2] Owner Profile secret guard, save & 409 optimistic concurrency");
 
   // A3. Capabilities & strict proxy allowlists (sessions / allowance mutation / voice mutation blocked)
   const intg = await clientA.api("/api/desk/integrations");
-  assert.equal(intg.status, 200);
-  assert.ok(intg.json?.providers?.gmail !== undefined);
-  assert.ok(intg.json?.models !== undefined);
+  assert.ok(intg.status === 200 && intg.json?.providers?.gmail !== undefined && intg.json?.models !== undefined);
   const setup = await clientA.api("/api/desk/kageha/provider-setup");
-  assert.equal(setup.status, 200);
-  assert.equal(setup.json?.ok, true);
-  assert.ok(Array.isArray(setup.json?.models));
+  assert.ok(setup.status === 200 && setup.json?.ok === true && Array.isArray(setup.json?.models));
   assert.equal((await clientA.api("/api/desk/kageha/sessions")).status, 403);
-  assert.equal((await clientA.api("/api/desk/kageha/allowance", { method: "POST", body: "{}" })).status, 403);
-  assert.equal((await clientA.api("/api/desk/kageha/voice/calls", { method: "POST", body: "{}" })).status, 403);
-  const meta = await clientA.api("/api/desk/kageha/meta");
-  assert.equal(meta.status, 200);
-  assert.equal(meta.json?.capabilities?.request_lookup, true);
-  assert.equal(meta.json?.capabilities?.replay_protection, true);
-  assert.equal(meta.json?.capabilities?.saved_turns, true);
-  assert.equal(meta.json?.capabilities?.provider_boundary_allowance, true);
-  assert.equal(meta.json?.capabilities?.allowance_resume, true);
-  assert.equal(typeof meta.json?.capabilities?.voice_media_streams, "boolean");
-  assert.equal(meta.json?.capabilities?.carrier_verified_takeover, true);
-  assert.equal(meta.json?.capabilities?.schedule_time_unit, "seconds");
+  assert.equal((await clientA.post("/api/desk/kageha/allowance", {})).status, 403);
+  assert.equal((await clientA.post("/api/desk/kageha/voice/calls", {})).status, 403);
+  const caps = (await clientA.api("/api/desk/kageha/meta")).json?.capabilities;
+  for (const k of ["request_lookup", "replay_protection", "saved_turns", "provider_boundary_allowance", "allowance_resume", "carrier_verified_takeover"]) {
+    assert.equal(caps?.[k], true, `missing capability ${k}`);
+  }
+  assert.ok(typeof caps?.voice_media_streams === "boolean" && caps?.schedule_time_unit === "seconds");
   console.log("PASS | [A3] Kageha capabilities & strict Desk proxy guardrails");
 
   // A4. Multipart file upload -> download -> delete
@@ -294,43 +234,24 @@ try {
   assert.equal(up.status, 200);
   const ftok = up.json.files[0].token;
   const dl = await clientA.api(`/api/desk/files/${ftok}`);
-  assert.equal(dl.status, 200);
-  assert.equal(dl.text, "hello from yori e2e");
+  assert.ok(dl.status === 200 && dl.text === "hello from yori e2e");
   assert.equal((await clientA.api(`/api/desk/files/${ftok}`, { method: "DELETE" })).status, 200);
   console.log("PASS | [A4] Files upload / download / delete");
 
   // A5. Deterministic controls, Desk client_send_id dedupe, PWA & usage endpoint
-  const ctrl1 = await clientA.api("/api/desk/send", {
-    method: "POST",
-    body: JSON.stringify({ text: "status", client_send_id: "e2e-status-1" }),
-  });
-  assert.equal(ctrl1.status, 200);
-  assert.match(ctrl1.json.reply, /All clear|Active topics/i);
-  const ctrl1Dup = await clientA.api("/api/desk/send", {
-    method: "POST",
-    body: JSON.stringify({ text: "status", client_send_id: "e2e-status-1" }),
-  });
-  assert.equal(ctrl1Dup.status, 200);
-  assert.equal(ctrl1Dup.json.reply, ctrl1.json.reply);
-
+  const ctrl1 = await clientA.post("/api/desk/send", { text: "status", client_send_id: "e2e-status-1" });
+  assert.ok(ctrl1.status === 200 && /All clear|Active topics/i.test(ctrl1.json.reply));
+  const ctrl1Dup = await clientA.post("/api/desk/send", { text: "status", client_send_id: "e2e-status-1" });
+  assert.ok(ctrl1Dup.status === 200 && ctrl1Dup.json.reply === ctrl1.json.reply);
   const desk = await clientA.api("/desk/");
-  assert.equal(desk.status, 200);
-  assert.match(desk.text, /Yori — (Owner|Personal) Desk/);
-  const usage = await clientA.api("/api/desk/usage?days=7");
-  assert.equal(usage.status, 200);
+  assert.ok(desk.status === 200 && /Yori — (Owner|Personal) Desk/.test(desk.text));
+  assert.equal((await clientA.api("/api/desk/usage?days=7")).status, 200);
   console.log("PASS | [A5] Controls, dedupe, embedded PWA & usage report");
 
   // A6. Optional live LLM recall (opt-in via YORI_E2E_LIVE_LLM=1 so CI/local runs stay deterministic & zero-token)
   if (process.env.YORI_E2E_LIVE_LLM === "1" && (intg.json.models?.ready?.length || 0) > 0) {
-    const turn = await clientA.api("/api/desk/send", {
-      method: "POST",
-      body: JSON.stringify({
-        text: "Do not ask questions. Reply in 2 short bullets stating my saved flight seat and lunch preference from my owner profile.",
-      }),
-    });
-    assert.equal(turn.status, 200);
-    assert.match(turn.json.reply, /window/i);
-    assert.match(turn.json.reply, /vegetarian/i);
+    const turn = await clientA.post("/api/desk/send", { text: "Do not ask questions. Reply in 2 short bullets stating my saved flight seat and lunch preference from my owner profile." });
+    assert.ok(turn.status === 200 && /window/i.test(turn.json.reply) && /vegetarian/i.test(turn.json.reply));
     console.log("PASS | [A6] Live LLM Owner Profile recall:", turn.json.reply.replace(/\n/g, " | "));
   } else {
     console.log("SKIP | [A6] Live LLM turn (set YORI_E2E_LIVE_LLM=1 to include live model recall)");
@@ -353,19 +274,13 @@ try {
   procs.push(kag.proc);
 
   const kagApi = async (p, opts = {}) => {
-    const headers = {
-      authorization: `Bearer ${kag.token}`,
-      "content-type": "application/json",
-      ...(opts.headers || {}),
-    };
-    const res = await fetch(`${kag.url}${p}`, { ...opts, headers });
+    const res = await fetch(`${kag.url}${p}`, { ...opts, headers: { authorization: `Bearer ${kag.token}`, "content-type": "application/json", ...(opts.headers || {}) } });
     const text = await res.text();
     let json = null;
-    try {
-      json = JSON.parse(text);
-    } catch {}
+    try { json = JSON.parse(text); } catch {}
     return { status: res.status, json, text };
   };
+  const postKag = (p, body) => kagApi(p, { method: "POST", body: JSON.stringify(body) });
 
   const linqSecret = "e2e-linq-webhook-secret";
   const tgSecret = "e2e-tg-webhook-secret";
@@ -400,86 +315,53 @@ try {
 
   let procB = spawnYoriB();
   const clientB = makeClient(baseB);
+  const postDesk = (p, body) => clientB.post(p, body);
   await waitHealthy(clientB, logB);
-  assert.equal((await clientB.api("/api/auth/local", { method: "POST", body: "{}" })).status, 200);
+  assert.equal((await postDesk("/api/auth/local", {})).status, 200);
   console.log("PASS | [B1] Paired standalone kageha-loop + Yori boot");
 
   // B2. Real Kageha rejected admission receipt + 409 payload_conflict + SIGKILL recovery (0 fake replies!)
-  const sessRej = await kagApi("/api/sessions", { method: "POST", body: JSON.stringify({ persona_id: "main" }) });
-  assert.equal(sessRej.status, 200);
-  const rejSid = sessRej.json.session_id || sessRej.json.id;
-  assert.ok(rejSid, `expected session_id from Kageha, got ${sessRej.text}`);
+  const sessRej = await postKag("/api/sessions", { persona_id: "main" });
+  const rejSid = sessRej.json?.session_id || sessRej.json?.id;
+  assert.ok(sessRej.status === 200 && rejSid, `expected session_id from Kageha, got ${sessRej.text}`);
   const rejReqId = "e2e-rej-req-1";
-  const chatRej = await kagApi("/api/chat/stream", {
-    method: "POST",
-    body: JSON.stringify({
-      session_id: rejSid,
-      client_request_id: rejReqId,
-      model: "nonexistent/e2e-rejected-model",
-      message: "Force deterministic Kageha admission rejection",
-      event_stream: "session",
-    }),
+  const chatRej = await postKag("/api/chat/stream", {
+    session_id: rejSid, client_request_id: rejReqId, model: "nonexistent/e2e-rejected-model",
+    message: "Force deterministic Kageha admission rejection", event_stream: "session",
   });
   assert.ok(chatRej.status >= 400, `expected rejection for invalid model, got ${chatRej.status}: ${chatRej.text}`);
   const realReceipt = await kagApi(`/api/sessions/${rejSid}/requests/${rejReqId}`);
-  assert.equal(realReceipt.status, 200, `expected persisted rejected receipt, got ${realReceipt.status}: ${realReceipt.text}`);
-  assert.equal(realReceipt.json?.receipt?.state, "rejected");
+  assert.ok(realReceipt.status === 200 && realReceipt.json?.receipt?.state === "rejected", `expected rejected receipt: ${realReceipt.text}`);
 
   // Seed an `uncertain` inbound_request pointing at that real Kageha rejected receipt
   const nowMs = Date.now();
-  sqlExec(
-    dbPathB,
-    `INSERT INTO threads(id, tenant_id, channel_id, peer_id, kageha_session_id, title, state, last_event_seq, updated_at)
+  sqlExec(dbPathB, `INSERT INTO threads(id, tenant_id, channel_id, peer_id, kageha_session_id, title, state, last_event_seq, updated_at)
      VALUES ('thr_rej', 'default', 'desk', 'owner', '${rejSid}', 'Rejected Turn', 'working', 0, ${nowMs});
      INSERT INTO inbound_requests(id, tenant_id, channel_id, provider_account, peer_id, client_request_id, thread_id, kageha_session_id, raw_text, admission_state, next_check_at, received_at, created_at, updated_at)
-     VALUES ('req_e2e_rej', 'default', 'desk', '', 'owner', '${rejReqId}', 'thr_rej', '${rejSid}', 'test', 'uncertain', 0, ${nowMs}, ${nowMs}, ${nowMs});`
-  );
+     VALUES ('req_e2e_rej', 'default', 'desk', '', 'owner', '${rejReqId}', 'thr_rej', '${rejSid}', 'test', 'uncertain', 0, ${nowMs}, ${nowMs}, ${nowMs});`);
 
   // B2. Verify TWO real external channels (Channel 1 = Linq iMessage, Channel 2 = Telegram)
-  const chLinq = await clientB.api("/api/desk/links/challenge", {
-    method: "POST",
-    body: JSON.stringify({ channel_id: "linq", peer_id: "+15550001111" }),
-  });
+  const chLinq = await postDesk("/api/desk/links/challenge", { channel_id: "linq", peer_id: "+15550001111" });
   assert.equal(chLinq.status, 200);
-  const linqCode = chLinq.json.code;
   const linqHookBody = JSON.stringify({
-    event_type: "message.received",
-    event_id: "evt-linq-verify-1",
-    data: {
-      chat_id: "chat-uuid-linq-1",
-      sender_handle: { handle: "+15550001111" },
-      to: "+12055550100",
-      parts: [{ type: "text", value: `verify ${linqCode}` }],
-    },
+    event_type: "message.received", event_id: "evt-linq-verify-1",
+    data: { chat_id: "chat-uuid-linq-1", sender_handle: { handle: "+15550001111" }, to: "+12055550100", parts: [{ type: "text", value: `verify ${chLinq.json.code}` }] },
   });
   const tsNow = String(Math.floor(Date.now() / 1000));
-  const linqVerifyRes = await fetch(`${baseB}/hooks/linq`, {
+  assert.equal((await fetch(`${baseB}/hooks/linq`, {
     method: "POST",
-    headers: {
-      "content-type": "application/json",
-      "x-webhook-timestamp": tsNow,
-      "x-webhook-signature": signLinq(linqSecret, tsNow, linqHookBody),
-    },
+    headers: { "content-type": "application/json", "x-webhook-timestamp": tsNow, "x-webhook-signature": signLinq(linqSecret, tsNow, linqHookBody) },
     body: linqHookBody,
-  });
-  assert.equal(linqVerifyRes.status, 200);
+  })).status, 200);
 
-  const chTg = await clientB.api("/api/desk/links/challenge", {
-    method: "POST",
-    body: JSON.stringify({ channel_id: "telegram", peer_id: "990011" }),
-  });
+  const chTg = await postDesk("/api/desk/links/challenge", { channel_id: "telegram", peer_id: "990011" });
   assert.equal(chTg.status, 200);
-  const tgCode = chTg.json.code;
   const telegramUpdate = (update_id, message_id, content) => fetch(`${baseB}/hooks/telegram`, {
     method: "POST",
     headers: { "content-type": "application/json", "x-telegram-bot-api-secret-token": tgSecret },
-    body: JSON.stringify({
-      update_id,
-      message: { message_id, chat: { id: 990011, type: "private" }, from: { id: 990011 }, ...content },
-    }),
+    body: JSON.stringify({ update_id, message: { message_id, chat: { id: 990011, type: "private" }, from: { id: 990011 }, ...content } }),
   });
-  const tgVerifyRes = await telegramUpdate(7001, 101, { text: `verify ${tgCode}` });
-  assert.equal(tgVerifyRes.status, 200);
+  assert.equal((await telegramUpdate(7001, 101, { text: `verify ${chTg.json.code}` })).status, 200);
 
   // Wait briefly for verified links to activate
   let ovLinks = [];
@@ -727,8 +609,6 @@ try {
     });
   });
   await new Promise((r) => mockLlm.listen(0, "127.0.0.1", r));
-  const postKag = (p, body) => kagApi(p, { method: "POST", body: JSON.stringify(body) });
-  const postDesk = (p, body) => clientB.api(p, { method: "POST", body: JSON.stringify(body) });
   const connProv = await postKag("/api/provider-setup/connect", {
     provider_name: "e2emock", base_url: `http://127.0.0.1:${mockLlm.address().port}/v1`, protocol: "openai_compat", api_key: "e2e-mock-api-key", model: "e2e-mock-model",
   });
@@ -787,6 +667,46 @@ try {
   assert.ok(skRev2.status === 200 && skRev2.json?.revision === 2);
   assert.equal((await postKag("/api/extensions/skills", { action: "restore_version", name: "hotel-checkout-e2e", expected_revision: 2, target_revision: 1 })).json?.revision, 3);
   assert.ok(((await postKag("/api/extensions/skills", { action: "versions", name: "hotel-checkout-e2e" })).json?.versions || []).length >= 3);
+
+  // B14. Real Wave 2 Engine Pairing: CAS Responsibilities + Factual Supersession + Blind Secret Handoff + Shadow Decisions
+  const respCreate = await postKag("/api/responsibilities", { origin_session_id: skSid, title: "Confirm refund", outcome: { target: "receipt" }, depends_on: ["dep-1"] });
+  assert.equal(respCreate.status, 200, `responsibility create failed: ${respCreate.text}`);
+  const rid = respCreate.json?.responsibility?.id || respCreate.json?.id;
+  const rRev = respCreate.json?.responsibility?.revision || respCreate.json?.revision || 1;
+  const val1 = await postKag("/api/notifications/validate", { items: [{ id: "notif_live_w2", responsibility_id: rid, revision: rRev }] });
+  assert.equal(val1.json?.items?.[0]?.disposition, "valid", `expected valid while open: ${val1.text}`);
+  assert.equal((await postKag(`/api/responsibilities/${rid}/transition`, { expected_revision: rRev + 9, state: "resolved" })).status, 409);
+  const trOk = await postKag(`/api/responsibilities/${rid}/transition`, { expected_revision: rRev, state: "resolved", outcome: { verified: true } });
+  assert.ok(trOk.status === 200 && trOk.json?.revision === rRev + 1, `expected CAS transition ok: ${trOk.text}`);
+  const val2 = await postKag("/api/notifications/validate", { items: [{ id: "notif_live_w2", responsibility_id: rid, revision: rRev }] });
+  assert.equal(val2.json?.items?.[0]?.disposition, "superseded", `expected superseded after resolve: ${val2.text}`);
+
+  const secCreate = await postKag("/api/secret-handoffs", { session_id: skSid, label: "Hotel PIN", purpose: "Check-in" });
+  assert.equal(secCreate.status, 200, `secret-handoff create failed: ${secCreate.text}`);
+  const secId = secCreate.json?.challenge_id;
+  const secTok = signSecretHandoffToken(authSecret, "default", skSid, "thr_secret_e2e", secId);
+  const secGet1 = await fetch(`${baseB}/handoff/secret/${secTok}`);
+  assert.ok(secGet1.status === 200 && (await secGet1.text()).includes("Hotel PIN"), "first secret GET must render form");
+  assert.equal((await fetch(`${baseB}/handoff/secret/${secTok}`)).status, 200, "second secret GET must remain non-consuming");
+  const canary = "CANARY-SECRET-PIN-994182";
+  const secPost = await fetch(`${baseB}/handoff/secret/${secTok}`, {
+    method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded" },
+    body: `secret=${encodeURIComponent(canary)}`,
+  });
+  const secPostJson = await secPost.json();
+  assert.ok(secPost.status === 200 && secPostJson.consumed === true, `secret redeem failed: ${secPost.status} ${JSON.stringify(secPostJson)}`);
+  assert.equal((await fetch(`${baseB}/handoff/secret/${secTok}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ secret: canary }) })).status, 410);
+  assert.equal((await fetch(`${baseB}/handoff/secret/${secTok}`)).status, 410);
+  const secMetaAfter = await kagApi(`/api/secret-handoffs/${secId}`);
+  assert.ok(secMetaAfter.status === 200 && secMetaAfter.json?.consumed === true && !secMetaAfter.text.includes(canary), `kageha meta must be consumed and secret-free: ${secMetaAfter.text}`);
+  assert.ok(!fs.readFileSync(dbPathB).includes(canary), "blind secret canary must NEVER appear in Yori SQLite");
+
+  assert.equal((await postKag("/api/grants/shadow-decisions", { approval_id: "ap_w2_1", action: "email_send", account: "default", recipient: "alice@example.com", prediction: "approve", owner_decision: "approve" })).status, 200);
+  assert.equal((await postKag("/api/grants/shadow-decisions", { approval_id: "ap_w2_bad", action: "email_send", account: "default", recipient: "alice@example.com", prediction: "bogus" })).status, 400);
+  const sugg = await kagApi("/api/grants/suggestions");
+  assert.ok(sugg.status === 200 && Array.isArray(sugg.json?.suggestions), `expected suggestions array: ${sugg.text}`);
+  console.log("PASS | [B14] Real Wave 2 engine pairing: CAS responsibilities, factual supersession, blind secret handoff (zero Yori plaintext) & shadow decisions");
 
   await waitExit(kag.proc, "SIGTERM");
   const kagRestarted = await spawnStandaloneKageha(path.join(dirB, "kageha"));
