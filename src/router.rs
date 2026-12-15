@@ -921,8 +921,13 @@ async fn choose_thread(
             && head.last_turn_id.is_none()
             && head.title == "New topic"
             && recent(head);
+        let handoff_cue = {
+            let l = msg.text.to_ascii_lowercase();
+            ["browser", "handoff", "captcha", "cdp", "takeover", "take over"].iter().any(|w| l.contains(w))
+        };
         let burst_eligible = head.state == "active"
             && msg.media.is_empty()
+            && !handoff_cue
             && head.channel_id == msg.channel_id
             && head.peer_id == msg.peer_id
             && recent(head)
@@ -995,7 +1000,7 @@ async fn choose_thread(
         "required": ["action"],
         "additionalProperties": false
     });
-    let instructions = "Choose 'browser_handoff' whenever the owner asks to view, open, or take over the live browser (e.g. CAPTCHA, login, CDP/handoff link), setting thread_id if a topic owns that browser. Choose 'new' for an unrelated task (especially new media or a fresh task while another topic is working, paused, or waiting). Otherwise choose 'continue' on topic 0 (is_current_focus=true) for follow-ups, clarifications, confirmations, and answers to a pending question (or another topic if clearly referenced).";
+    let instructions = "Choose 'browser_handoff' ONLY when the current `message` itself asks to view, control, or take over a live browser (e.g. CAPTCHA, login, CDP/handoff link) — never based on older topic text, setting thread_id if a topic owns that browser. Choose 'new' for an unrelated task (especially new media or a fresh task while another topic is working, paused, or waiting). Otherwise choose 'continue' on topic 0 (is_current_focus=true) for follow-ups, clarifications, confirmations, and answers to a pending question (or another topic if clearly referenced).";
     let message_preview: String = msg.text.chars().take(300).collect();
     let input = json!({
         "message": message_preview,
@@ -1329,11 +1334,17 @@ mod tests {
         // 1. Warm-cache burst hits for active, same-channel, recent, even with 45K context (0 /api/decide calls).
         let msg = make_inbound("telegram", "Go with recommended", now);
         let active_ok = base_thread("t_ok", "telegram", "active", None, Some(45_000));
-        match choose_thread(&db, &tenant, &kageha, &msg, &[active_ok]).await.unwrap() {
+        match choose_thread(&db, &tenant, &kageha, &msg, std::slice::from_ref(&active_ok)).await.unwrap() {
             RouteChoice::Existing(t) => assert_eq!(t.id, "t_ok"),
             _ => panic!("expected warm-cache hit"),
         }
         assert_eq!(decide_calls.load(Ordering::SeqCst), 0);
+
+        // 1b. Browser/handoff cues bypass the warm-cache shortcut so `/api/decide` can route BrowserHandoff.
+        let ho_msg = make_inbound("telegram", "send me browser handoff", now);
+        let _ = choose_thread(&db, &tenant, &kageha, &ho_msg, &[active_ok]).await.unwrap();
+        assert_eq!(decide_calls.load(Ordering::SeqCst), 1);
+        decide_calls.store(0, Ordering::SeqCst);
 
         // 2. Paused thread -> invokes /api/decide; fallback opens new topic (never hijacks paused).
         let paused = base_thread("t_paused", "telegram", "paused", None, Some(5_000));

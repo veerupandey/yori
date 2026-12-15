@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from "react";
 import {
-  Activity, Calendar, Check, CheckCircle2, Eye, Globe, HardDrive, Instagram,
-  KeyRound, Link2, Mail, MessageCircle, MessageSquare, Phone, PhoneCall, PhoneOff,
+  Calendar, Check, CheckCircle2, Eye, Globe, HardDrive, Instagram,
+  KeyRound, Link2, Mail, MessageCircle, MessageSquare, Phone,
   Plus, Send, Server, ShieldCheck, ShoppingBag, Smartphone, Star, Trash2, Unlink,
 } from "lucide-react";
 import { api, apiSend, channelLabel, useFields, useRun, VerifiedChannelLink } from "../api";
@@ -166,7 +166,6 @@ export function ConnectionsView({ mode, subTab, onSubTabChange, externalDrawer, 
   const [pingResult, setPingResult] = useState<Record<string, any>>({});
   const [tunnel, setTunnel] = useState<TunnelInfo | null>(null);
   const [bridgeToken, setBridgeToken] = useState<string | null>(null);
-  const [activeCall, setActiveCall] = useState<any | null>(null);
 
   const [linq, tg, wa, emailCh] = [channels.linq || {}, channels.telegram || {}, channels.whatsapp_qr || {}, channels.email || {}];
   const [gmail, emailCmd] = [integrations.providers?.gmail || {}, integrations.email_commands || {}];
@@ -188,19 +187,6 @@ export function ConnectionsView({ mode, subTab, onSubTabChange, externalDrawer, 
   useEffect(() => { if (externalDrawer) { setDrawer(externalDrawer); onClearExternalDrawer?.(); } }, [externalDrawer, onClearExternalDrawer]);
   useEffect(() => { if (drawer === "whatsapp_qr" && !wa.connected) { const id = window.setInterval(() => { void onUpdated(); }, 2500); return () => window.clearInterval(id); } }, [drawer, wa.connected, onUpdated]);
   useEffect(() => { if (mode === "local") api<TunnelInfo>("/api/desk/tunnel").then(setTunnel).catch(() => {}); }, [mode, publicUrl]);
-  useEffect(() => {
-    if (subTab !== "monitoring" || !kagehaReachable) return;
-    let alive = true;
-    const syncCalls = () => api<{ calls?: any[] }>("/api/desk/kageha/voice/calls").then((res) => {
-      if (!alive) return;
-      const calls = Array.isArray(res?.calls) ? res.calls : [];
-      const live = calls.find((c) => !["terminated", "disconnected"].includes(String(c?.call_status || "")));
-      setActiveCall((prev: any) => live || (prev?.id && calls.find((c) => c.id === prev.id)) || null);
-    }).catch(() => {});
-    syncCalls();
-    const id = window.setInterval(syncCalls, 2500);
-    return () => { alive = false; window.clearInterval(id); };
-  }, [subTab, kagehaReachable]);
 
   function openOAuth(res: any, signInPath: string, label: string) {
     if (res.connected) return onNotice(`Connected ${label}.`);
@@ -269,7 +255,7 @@ export function ConnectionsView({ mode, subTab, onSubTabChange, externalDrawer, 
         <TabBar label="Connections sections" active={subTab} onChange={onSubTabChange} items={[
           { id: "messaging", label: "Messaging", icon: <MessageCircle size={14} />, extra: activeLinks.length > 0 && <span className="pill ok" style={{ padding: "1px 6px" }}>{activeLinks.length}</span> },
           { id: "apps", label: "Apps & MCP", icon: <Link2 size={14} /> },
-          { id: "monitoring", label: "Monitoring & Voice", icon: <Eye size={14} /> },
+          { id: "monitoring", label: "Monitoring", icon: <Eye size={14} /> },
         ]} />
 
         {subTab === "messaging" && (
@@ -383,49 +369,6 @@ export function ConnectionsView({ mode, subTab, onSubTabChange, externalDrawer, 
                   </div>
                 );
               })}
-            </Card>
-
-            <Card title="Delegated Voice Calls" icon={<PhoneCall size={16} />} desc="Place delegated calls with automatic private-fact guards, spending holds, and instant owner takeover." right={<span className={`pill ${channels.twilio_sms?.configured ? "ok" : ""}`}>{channels.twilio_sms?.configured ? "Twilio Ready" : "Configure Twilio"}</span>}>
-              {activeCall && (
-                <div className="subcard stack" style={{ borderColor: "var(--accent)", marginBottom: 14, gap: 10 }}>
-                  <div className="between">
-                    <div className="row" style={{ flexWrap: "wrap", gap: 6 }}>
-                      <Activity size={15} style={{ color: "var(--accent)" }} /><strong>Active: {activeCall.counterparty || activeCall.destination}</strong>
-                      <span className="pill accent">Call: {activeCall.call_status || activeCall.state || "active"}</span>
-                      <span className="pill">Agreement: {activeCall.agreement_status || "none"}</span>
-                      <span className={`pill ${activeCall.external_action_status === "completed" ? "ok" : ""}`}>Action: {activeCall.external_action_status || "none"}{activeCall.external_receipt ? ` (${activeCall.external_receipt})` : ""}</span>
-                    </div>
-                    <span className="subtle mono">{activeCall.id}</span>
-                  </div>
-                  {activeCall.pending_offer && (
-                    <div className="subcard between" style={{ borderColor: "var(--warn)", gap: 10 }}>
-                      <div style={{ fontSize: 12.5 }}>
-                        <strong>Pending Offer: ${(activeCall.pending_offer.amount_cents / 100).toFixed(2)} {activeCall.pending_offer.currency}</strong>{activeCall.pending_offer.description ? ` — ${activeCall.pending_offer.description}` : ""}
-                        <div className="subtle mono" style={{ fontSize: 11 }}>Terms: {activeCall.pending_offer.terms_digest}</div>
-                      </div>
-                      <div className="row">{([true, false] as const).map((approved) => <button key={String(approved)} type="button" className={`btn sm ${approved ? "primary" : ""}`} disabled={busy !== null} onClick={() => run(`v_off_${approved}`, async () => { const res = await apiSend<any>(`/api/desk/voice/calls/${encodeURIComponent(activeCall.id)}/offers/${encodeURIComponent(activeCall.pending_offer.id)}/decide`, "POST", { approved, terms_digest: activeCall.pending_offer.terms_digest }); if (res.call) setActiveCall(res.call); onNotice(approved ? "Approved verbal offer terms." : "Declined offer terms."); })}>{approved ? "Approve" : "Decline"}</button>)}</div>
-                    </div>
-                  )}
-                  <div className="row">
-                    <input style={{ flex: 1, minWidth: 170 }} placeholder="Your verified phone (+1...) to bridge live" value={v("voiceOwner")} onChange={(e) => set("voiceOwner", e.target.value)} />
-                    <button type="button" className="btn primary sm" disabled={busy !== null} onClick={() => run("v_take", async () => { const res = await apiSend<any>(`/api/desk/voice/calls/${encodeURIComponent(activeCall.id)}/takeover`, "POST", { owner_phone: v("voiceOwner").trim() || undefined }); if (res.call) setActiveCall(res.call); if (res.transfer_error) onError(`Takeover transfer failed: ${res.transfer_error}`); else onNotice(res.takeover_completed ? "Owner takeover active — Yori is silenced." : "Takeover requested — Yori silenced while awaiting carrier join."); })}>Take Over</button>
-                    {activeCall.yori_silenced && <button type="button" className="btn sm" disabled={busy !== null} onClick={() => run("v_ret", async () => { const res = await apiSend<any>(`/api/desk/voice/calls/${encodeURIComponent(activeCall.id)}/return-control`, "POST"); if (res.call) setActiveCall(res.call); onNotice("Returned speaking control to Yori."); })}>Return Control</button>}
-                    <button type="button" className="btn danger sm" disabled={busy !== null} onClick={() => run("v_hang", async () => { await apiSend(`/api/desk/voice/calls/${encodeURIComponent(activeCall.id)}/hangup`, "POST"); setActiveCall(null); }, "Call ended.")}><PhoneOff size={14} /> Hang Up</button>
-                  </div>
-                </div>
-              )}
-              <form className="stack" onSubmit={submit(() => {
-                if (!v("voiceDest").trim() || !v("voicePurpose").trim()) return;
-                void run("v_start", async () => {
-                  const rawCap = v("voiceCap").trim(), cap = rawCap !== "" ? Math.round(Number(rawCap) * 100) : undefined;
-                  const res = await apiSend<any>("/api/desk/voice/calls", "POST", { destination: v("voiceDest").trim(), counterparty: v("voiceParty").trim() || v("voiceDest").trim(), purpose: v("voicePurpose").trim(), ...(cap !== undefined && !Number.isNaN(cap) ? { spending_ceiling_cents: cap, currency: "USD" } : {}) });
-                  setActiveCall(res.call || res);
-                  onNotice(res.dialed ? `Dialing ${v("voiceDest").trim()} via Twilio Voice.` : "Created delegated call session.");
-                });
-              })}>
-                <div className="grid-2"><FieldList f={f} set={set} specs={[{ k: "voiceDest", l: "Destination Phone", ph: "+15551234567" }, { k: "voiceParty", l: "Counterparty Name", ph: "Harbor Dental / Front Desk" }, { k: "voicePurpose", l: "Call Objective", ph: "Confirm Thursday 2 PM appointment" }, { k: "voiceCap", l: "Spending Cap (USD, optional)", t: "number", min: 0, ph: "e.g. 30" }]} /></div>
-                <div><button type="submit" className="btn primary" disabled={busy !== null || !v("voiceDest").trim() || !v("voicePurpose").trim()}><PhoneCall size={14} /> Start Delegated Call</button></div>
-              </form>
             </Card>
 
             <div className="card between">
