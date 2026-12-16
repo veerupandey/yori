@@ -2,6 +2,17 @@
 
 All notable changes to **Yori** are documented in this file.
 
+## [0.3.3] - 2026-12-16
+
+Lean autonomous harness release: Wave 1 & Wave 2 Kageha pairing, live interactive browser handoff, blind secret handoff, factual supersession, native Telegram 1-tap approvals, and −606 net LOC cleanup.
+
+### Highlights
+- **Native Live Browser Handoff & Burst-Safe Routing:** Probes live Kageha `kageha-browser` sessions concurrently, bypasses the warm-cache burst window for handoff requests, serves one-time HTTPS `/handoff/<token>` interactive WebSocket canvas links with single-use burn (`410 Gone`), guards `ResizeObserver` cleanup on handback, and auto-resumes turns after **Done — Hand Back**.
+- **Blind Secret Micro-Handoff (`/handoff/secret/<token>`):** Purpose-separated HMAC tokens with link-preview-safe `GET`, direct encrypted redeem into Kageha's credential vault (`POST /api/secret-handoffs/{id}/redeem`), single-use burn, exact continuation wakeup, and zero plaintext written to Yori SQLite or logs.
+- **Factual Supersession Gate & Mid-Turn Milestones:** Validates queued proactive notifications (local and Mac bridge claims) live against `POST /api/notifications/validate` outside SQLite locks so superseded/expired alerts are suppressed before dispatch; pushes mid-turn `owner_notify` milestones with shared dedupe.
+- **Native Telegram Inline Approvals & Causal `quoted_ref`:** Adds 34-byte action-specific HMAC inline approval buttons (`callback_query` polling/webhook + button cleanup), verified typing indicators, exact swipe-reply approval binding, and structured `quoted_ref` (`message_id`, `thread_id`, `turn_id`) across `/api/chat/stream` and `/api/chat/steer`.
+- **Reliability, Concurrency & Deliverable Polish:** 240s lease with 80s generation-checked renewal, opt-in async Desk sends (`HTTP 202`), unified authoritative `stop` cancellation, interactive FIFO anti-starvation, 8-slot per-destination concurrent dispatch, Desk/email Markdown preservation with internal `artifacts/` link stripping, bare deliverable path attachment (`outputs/*.pdf`), Kageha `work-inbox`/`continuity`/`eval` Desk proxy, and removal of stale Desk voice polling.
+
 ## [0.3.1] - 2026-12-08
 
 End-to-end iMessage hardening, full archive/video/document format support, managed local browser supervision, and unified reminders.
