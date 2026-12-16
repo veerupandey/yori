@@ -1132,29 +1132,19 @@ pub(crate) fn infer_mime_for_filename(filename: &str, reported_mime: &str) -> St
     if clean_reported.is_empty() { "application/octet-stream".into() } else { clean_reported }
 }
 
-/// Extracts relative session artifact/workspace paths linked in markdown (`[label](workspace/outputs/foo.ics)`).
-fn extract_linked_session_paths(answer: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut i = 0;
-    while let Some(rel) = answer[i..].find('[') {
-        let open = i + rel;
-        if let Some(rc) = answer[open + 1..].find(']') {
-            let close = open + 1 + rc;
-            if answer.as_bytes().get(close + 1) == Some(&b'(') {
-                if let Some(rp) = answer[close + 2..].find(')') {
-                    let target = answer[close + 2..close + 2 + rp].trim();
-                    if !target.contains("..")
-                        && ["workspace/", "artifacts/", "outputs/"].iter().any(|p| target.starts_with(p))
-                        && !out.iter().any(|p| p == target)
-                    {
-                        out.push(target.to_string());
-                    }
-                    i = close + 2 + rp + 1;
-                    continue;
-                }
-            }
-        }
-        i = open + 1;
+/// Extracts markdown-linked session paths (`optional=false`) and bare deliverable paths (`optional=true`).
+fn extract_linked_session_paths(answer: &str) -> Vec<(String, bool)> {
+    let valid = |p: &str| !p.contains("..") && ["workspace/", "artifacts/", "outputs/"].iter().any(|pre| p.starts_with(pre));
+    let mut out: Vec<(String, bool)> = Vec::new();
+    let mut push = |p: &str, opt: bool| if valid(p) && !out.iter().any(|(x, _)| x == p) { out.push((p.into(), opt)); };
+    let mut rest = answer;
+    while let Some(i) = rest.find("](") {
+        rest = &rest[i + 2..];
+        if let Some(rp) = rest.find(')') { push(rest[..rp].trim(), false); rest = &rest[rp + 1..]; }
+    }
+    for tok in answer.split_whitespace() {
+        let cand = tok.trim_matches(|c: char| "`'\"([{<.,;:!?)]}>*".contains(c));
+        if is_visual_or_deliverable(cand, "") { push(cand, true); }
     }
     out
 }
@@ -1177,71 +1167,40 @@ fn artifact_filename(item: &Value, kpath: &str) -> String {
 pub(crate) async fn stage_turn_artifacts(
     db: &Db, cfg: &Config, tenant: &Tenant, kageha: &KagehaClient, session: &str, raw_media: &[Value],
 ) -> (Vec<Value>, Vec<String>, usize) {
-    if raw_media.is_empty() {
-        return (Vec::new(), Vec::new(), 0);
-    }
-    let public_url = db::effective_public_url(tenant, &cfg.public_url);
-    let media_dir = cfg.media_dir();
+    if raw_media.is_empty() { return (Vec::new(), Vec::new(), 0); }
+    let (public_url, media_dir) = (db::effective_public_url(tenant, &cfg.public_url), cfg.media_dir());
     let _ = tokio::fs::create_dir_all(&media_dir).await;
-
     let mut ordered: Vec<&Value> = raw_media.iter().collect();
     ordered.sort_by_key(|item| {
         let name = artifact_filename(item, item["path"].as_str().unwrap_or(""));
-        (item["explicit"].as_bool() != Some(true), !is_visual_or_deliverable(&name, ""), name.to_ascii_lowercase())
+        (item["explicit"] != true, item["optional"] == true, !is_visual_or_deliverable(&name, ""), name.to_ascii_lowercase())
     });
-
     let (mut staged, mut missing) = (Vec::new(), Vec::new());
     let mut seen_hashes = std::collections::HashSet::<(String, String)>::new();
-    let omitted = ordered.iter().skip(MAX_OUTBOUND_ARTIFACTS).filter(|item| item["explicit"] == true).count();
+    let omitted = ordered.iter().skip(MAX_OUTBOUND_ARTIFACTS).filter(|i| i["explicit"] == true && i["optional"] != true).count();
     for item in ordered.into_iter().take(MAX_OUTBOUND_ARTIFACTS) {
-        if item["url"].as_str().is_some_and(is_http_url) {
-            staged.push(item.clone());
-            continue;
-        }
+        if item["url"].as_str().is_some_and(is_http_url) { staged.push(item.clone()); continue; }
         let Some(kpath) = item["path"].as_str().filter(|s| !s.is_empty()) else { continue };
-        let filename = artifact_filename(item, kpath);
-        let Ok((bytes, mime)) = kageha.download_session_file(session, kpath).await else {
-            missing.push(filename);
-            continue;
-        };
-        if bytes.is_empty() {
-            missing.push(filename);
-            continue;
-        }
+        let (filename, optional) = (artifact_filename(item, kpath), item["optional"] == true);
+        let Ok((bytes, mime)) = kageha.download_session_file(session, kpath).await else { if !optional { missing.push(filename); } continue; };
+        if bytes.is_empty() { if !optional { missing.push(filename); } continue; }
         use sha2::{Digest, Sha256};
-        if !seen_hashes.insert((filename.to_ascii_lowercase(), hex::encode(Sha256::digest(&bytes)))) {
-            continue;
-        }
-        let mime = infer_mime_for_filename(&filename, &mime);
-        let token = format!("fil_{}", auth::random_token(16));
+        if !seen_hashes.insert((filename.to_ascii_lowercase(), hex::encode(Sha256::digest(&bytes)))) { continue; }
+        let (mime, token) = (infer_mime_for_filename(&filename, &mime), format!("fil_{}", auth::random_token(16)));
         let disk_path = media_dir.join(&token);
-        if tokio::fs::write(&disk_path, &bytes).await.is_err() {
-            missing.push(filename);
-            continue;
-        }
-        let size_bytes = bytes.len() as i64;
-        let local_path = disk_path.to_string_lossy().to_string();
+        if tokio::fs::write(&disk_path, &bytes).await.is_err() { if !optional { missing.push(filename); } continue; }
+        let (size_bytes, local_path) = (bytes.len() as i64, disk_path.to_string_lossy().to_string());
         if !db.lock().is_ok_and(|conn| conn.execute(
-                "INSERT INTO media_blobs(token, tenant_id, filename, mime_type, path, size_bytes, expires_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![token, tenant.id, filename, mime, local_path, size_bytes, db::now_ms() + MEDIA_TTL_MS],
-            ).is_ok()) {
-            missing.push(filename);
-            continue;
-        }
+            "INSERT INTO media_blobs(token, tenant_id, filename, mime_type, path, size_bytes, expires_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![token, tenant.id, filename, mime, local_path, size_bytes, db::now_ms() + MEDIA_TTL_MS],
+        ).is_ok()) { if !optional { missing.push(filename); } continue; }
         let sig = auth::sign_media_token(&cfg.auth_secret, &token);
         let mut entry = json!({
-            "token": token,
-            "url": format!("{public_url}/api/media/{token}/{sig}/{filename}"),
-            "desk_url": format!("/api/desk/files/{token}"),
-            "local_path": local_path,
-            "kageha_path": kpath,
-            "mime_type": mime,
-            "name": filename,
-            "size_bytes": size_bytes,
+            "token": token, "url": format!("{public_url}/api/media/{token}/{sig}/{filename}"),
+            "desk_url": format!("/api/desk/files/{token}"), "local_path": local_path, "kageha_path": kpath,
+            "mime_type": mime, "name": filename, "size_bytes": size_bytes,
         });
-        if item["explicit"].as_bool() == Some(true) {
-            entry["explicit"] = json!(true);
-        }
+        if item["explicit"] == true { entry["explicit"] = json!(true); }
         staged.push(entry);
     }
     (staged, missing, omitted)
@@ -1254,9 +1213,10 @@ async fn reconcile_media_attachments(
     raw_media: &[Value],
 ) -> Result<(ReplyOrigin, Vec<Value>, Vec<Value>, String, bool), String> {
     let mut combined_raw: Vec<Value> = raw_media.to_vec();
-    let linked_paths = extract_linked_session_paths(answer);
-    for linked_path in &linked_paths {
-        push_unique_artifact(&mut combined_raw, linked_path, &json!({ "explicit": true }));
+    let linked = extract_linked_session_paths(answer);
+    let linked_paths: Vec<String> = linked.iter().map(|(p, _)| p.clone()).collect();
+    for (path, optional) in &linked {
+        push_unique_artifact(&mut combined_raw, path, &json!({ "explicit": true, "optional": optional }));
     }
     let (staged_media, missing_artifacts, omitted) = stage_turn_artifacts(
         ctx.db, ctx.cfg, ctx.tenant, ctx.kageha, &ctx.thread.kageha_session_id, &combined_raw,
@@ -2320,14 +2280,15 @@ mod tests {
 
     #[test]
     fn extracts_markdown_linked_session_paths_for_resends() {
-        let answer = "Here are the two missing files again:\n\n\
-            1. [Uji Tea Day calendar event](workspace/outputs/uji-tea-day.ics)\n\
-            2. [Three-day Kyoto itinerary](workspace/outputs/kyoto-itinerary.json)\n\
-            See also [Site](https://kageha.ca) and [Escape](../secret.txt).";
-        assert_eq!(
-            extract_linked_session_paths(answer),
-            vec!["workspace/outputs/uji-tea-day.ics".to_string(), "workspace/outputs/kyoto-itinerary.json".to_string()]
-        );
+        let answer = "Here are the files:\n\
+            1. [Uji Tea Day](workspace/outputs/uji-tea-day.ics)\n\
+            2. [Kyoto itinerary](workspace/outputs/kyoto-itinerary.json)\n\
+            Also bare `outputs/vocab-brief-2026-12-15.pdf`, script outputs/build.py, [Site](https://kageha.ca) and [Escape](../secret.txt).";
+        assert_eq!(extract_linked_session_paths(answer), vec![
+            ("workspace/outputs/uji-tea-day.ics".into(), false),
+            ("workspace/outputs/kyoto-itinerary.json".into(), false),
+            ("outputs/vocab-brief-2026-12-15.pdf".into(), true),
+        ]);
     }
 
     #[tokio::test]
