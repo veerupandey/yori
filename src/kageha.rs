@@ -315,11 +315,13 @@ impl KagehaClient {
         attachments: &[Value],
         personal_context: Option<Value>,
     ) -> Value {
+        // Persistent mode lets Kageha resume interrupted work after restarts and keeps the host awake while working.
         let mut payload = json!({
             "session_id": session_id,
             "client_request_id": client_request_id,
             "message": message,
             "event_stream": "session",
+            "execution_mode": "persistent",
         });
         let needs_media_model = attachments.iter().any(is_media_model_attachment);
         if let Some(first) = media_model
