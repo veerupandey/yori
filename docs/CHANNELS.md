@@ -59,4 +59,4 @@ YORI_WHATSAPP_QR_SECRET=change-me \
 npm --prefix sidecars/whatsapp-qr start
 ```
 
-Set `YORI_WHATSAPP_QR_ENABLED=1` and `YORI_WHATSAPP_QR_SECRET=change-me` in Yori's environment, then scan the QR code displayed in **Personal Desk → Connections** (or the sidecar terminal). Always block `/hooks/whatsapp-qr*` from the public internet in your reverse proxy (see `deploy/Caddyfile.example`).
+Set `YORI_WHATSAPP_QR_ENABLED=1` and `YORI_WHATSAPP_QR_SECRET=change-me` in Yori's environment, then scan the QR code displayed in **Personal Desk → Connections**. Always block `/hooks/whatsapp-qr*` from the public internet in your reverse proxy (see `deploy/Caddyfile.example`).

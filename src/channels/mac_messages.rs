@@ -10,39 +10,99 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::process::Command;
 
+pub fn probe_chat_db_access() -> Result<(), String> {
+    if !cfg!(target_os = "macos") {
+        return Err("macOS only".into());
+    }
+    let home = std::env::var("HOME").map_err(|_| "HOME not set".to_string())?;
+    let path = PathBuf::from(home).join("Library/Messages/chat.db");
+    read_max_rowid(&path).map(|_| ()).map_err(|e| {
+        format!("Full Disk Access required to read ~/Library/Messages/chat.db ({e})")
+    })
+}
+
+fn set_mac_rt(runtime: &std::sync::Mutex<crate::api::RuntimeDiagnostics>, state: &str, err: Option<String>) {
+    if let Ok(mut rt) = runtime.lock() {
+        rt.mac_messages_state = state.into();
+        rt.mac_messages_error = err;
+    }
+}
+
 /// In-process macOS Messages.app watcher for single-owner local mode (`YORI_MAC_MESSAGES=1`).
-pub fn spawn_local_watcher(db: Db, cfg: Arc<Config>, queues: Arc<ChannelQueues>) {
+/// Retries with backoff when Full Disk Access is missing so granting FDA recovers automatically.
+pub fn spawn_local_watcher(
+    db: Db,
+    cfg: Arc<Config>,
+    queues: Arc<ChannelQueues>,
+    runtime: Arc<std::sync::Mutex<crate::api::RuntimeDiagnostics>>,
+) {
     if !cfg!(target_os = "macos") || !cfg.mac_messages_local { return; }
     tokio::spawn(async move {
         let Ok(home) = std::env::var("HOME") else { return };
         let chat_db_path = PathBuf::from(home).join("Library/Messages/chat.db");
-        let mut last_rowid = match get_cursor(&db, "mac_imessage", "local").filter(|&id| id > 0) {
-            Some(id) => id,
-            None => match read_max_rowid(&chat_db_path) {
-                Ok(id) => { save_cursor(&db, "mac_imessage", "local", id); id }
-                Err(e) => { eprintln!("Mac Messages local watcher inactive (grant Full Disk Access to read chat.db): {e}"); return; }
-            },
-        };
-        eprintln!("Mac Messages local watcher active (starting at Messages ROWID {last_rowid})");
+        let mut last_rowid = get_cursor(&db, "mac_imessage", "local").filter(|&id| id > 0);
+        let mut logged_denied = false;
+        let mut logged_active = false;
         loop {
-            for row in read_new_messages(&chat_db_path, last_rowid).unwrap_or_default() {
-                if cfg.mac_allowed_handle.as_deref().is_some_and(|a| row.handle != a) || row.text.trim().is_empty() {
-                    last_rowid = last_rowid.max(row.rowid);
-                    save_cursor(&db, "mac_imessage", "local", last_rowid);
-                    continue;
+            let cur = match last_rowid {
+                Some(id) => id,
+                None => match read_max_rowid(&chat_db_path) {
+                    Ok(id) => {
+                        save_cursor(&db, "mac_imessage", "local", id);
+                        last_rowid = Some(id);
+                        id
+                    }
+                    Err(e) => {
+                        let msg = format!("Grant Full Disk Access in macOS System Settings -> Privacy & Security to read ~/Library/Messages/chat.db ({e})");
+                        set_mac_rt(&runtime, "permission_denied", Some(msg.clone()));
+                        if !logged_denied {
+                            eprintln!("Mac Messages local watcher waiting for Full Disk Access: {msg}");
+                            logged_denied = true;
+                        }
+                        tokio::time::sleep(Duration::from_secs(12)).await;
+                        continue;
+                    }
+                },
+            };
+            match read_new_messages(&chat_db_path, cur) {
+                Ok(rows) => {
+                    set_mac_rt(&runtime, "active", None);
+                    logged_denied = false;
+                    if !logged_active {
+                        eprintln!("Mac Messages local watcher active (starting at Messages ROWID {cur})");
+                        logged_active = true;
+                    }
+                    let mut cursor = cur;
+                    for row in rows {
+                        if cfg.mac_allowed_handle.as_deref().is_some_and(|a| row.handle != a) || row.text.trim().is_empty() {
+                            cursor = cursor.max(row.rowid);
+                            save_cursor(&db, "mac_imessage", "local", cursor);
+                            continue;
+                        }
+                        let is_group = row.is_group || row.handle.contains(";+;");
+                        let mut msg = InboundMessage::new(DEFAULT_TENANT, "mac_imessage", row.handle.clone(), row.text)
+                            .with_ids(Some(row.guid), row.reply_guid, Some(row.handle))
+                            .with_context("local", vec![], is_group);
+                        let Some(created) = intake_poller_msg(
+                            &db, &mut msg, false, None, Some(("mac_imessage", "local", &mut cursor, row.rowid)), "Mac Messages",
+                        ) else { break };
+                        if let Some(req_row) = created {
+                            spawn_poller_inbound(&db, &cfg, &queues, req_row, msg, "Mac Messages");
+                        }
+                    }
+                    last_rowid = Some(cursor);
+                    tokio::time::sleep(Duration::from_secs(2)).await;
                 }
-                let is_group = row.is_group || row.handle.contains(";+;");
-                let mut msg = InboundMessage::new(DEFAULT_TENANT, "mac_imessage", row.handle.clone(), row.text)
-                    .with_ids(Some(row.guid), row.reply_guid, Some(row.handle))
-                    .with_context("local", vec![], is_group);
-                let Some(created) = intake_poller_msg(
-                    &db, &mut msg, false, None, Some(("mac_imessage", "local", &mut last_rowid, row.rowid)), "Mac Messages",
-                ) else { break };
-                if let Some(req_row) = created {
-                    spawn_poller_inbound(&db, &cfg, &queues, req_row, msg, "Mac Messages");
+                Err(e) => {
+                    let msg = format!("Cannot read ~/Library/Messages/chat.db — grant Full Disk Access to the terminal or yori binary ({e})");
+                    set_mac_rt(&runtime, "permission_denied", Some(msg.clone()));
+                    if !logged_denied {
+                        eprintln!("Mac Messages local watcher paused: {msg}");
+                        logged_denied = true;
+                    }
+                    tokio::time::sleep(Duration::from_secs(12)).await;
                 }
             }
-            tokio::time::sleep(Duration::from_secs(2)).await;
         }
     });
 }
@@ -54,7 +114,11 @@ async fn send_imessage_item(peer_id: &str, payload: &str, expr: &str, label: &st
     let out = Command::new("osascript").args(["-e", &script, "--", peer_id, payload]).output().await
         .map_err(|e| format!("osascript {label} failed: {e}"))?;
     if !out.status.success() {
-        return Err(format!("Messages.app {label} failed: {}", String::from_utf8_lossy(&out.stderr)));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if stderr.contains("-1743") || stderr.to_ascii_lowercase().contains("not authorized") {
+            return Err(format!("Messages.app Automation permission denied (-1743). Enable Automation -> Messages in macOS System Settings -> Privacy & Security. ({stderr})"));
+        }
+        return Err(format!("Messages.app {label} failed: {stderr}"));
     }
     Ok(())
 }

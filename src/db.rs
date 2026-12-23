@@ -18,26 +18,74 @@ pub fn now_ms() -> i64 {
         .as_millis() as i64
 }
 
+#[cfg(unix)]
+fn tighten_sqlite_file_mode(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if !meta.file_type().is_symlink() && meta.is_file() && (meta.permissions().mode() & 0o077) != 0 {
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        }
+    }
+}
+
+#[cfg(unix)]
+fn prepare_private_sqlite_files(path: &Path) {
+    use std::os::unix::fs::OpenOptionsExt;
+    if !path.exists() {
+        let _ = std::fs::OpenOptions::new().create_new(true).write(true).mode(0o600).open(path);
+    }
+    // Tighten main DB and any existing WAL/SHM sidecars BEFORE init() enables WAL so SQLite inherits 0600.
+    tighten_sqlite_file_mode(path);
+    let base = path.as_os_str();
+    for suffix in ["-wal", "-shm"] {
+        let mut p = base.to_os_string();
+        p.push(suffix);
+        tighten_sqlite_file_mode(Path::new(&p));
+    }
+}
+
+fn snapshot_sqlite(conn: &Connection, dest_path: &Path) -> Result<(), String> {
+    if let Some(parent) = dest_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let tmp = dest_path.with_extension(format!("tmp.{}.{}", std::process::id(), now_ms()));
+    if tmp.exists() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    let tmp_str = tmp.to_str().ok_or("Backup path is not valid UTF-8")?;
+    if let Err(e) = conn.execute("VACUUM INTO ?1", params![tmp_str]) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("SQLite snapshot failed: {e}"));
+    }
+    #[cfg(unix)]
+    tighten_sqlite_file_mode(&tmp);
+    if let Err(e) = std::fs::rename(&tmp, dest_path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
+    Ok(())
+}
+
 pub fn open(path: &Path) -> rusqlite::Result<Db> {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
-        // Back up existing state before running additive schema migrations.
-        if path.exists() && std::fs::metadata(path).map(|m| m.len() > 0).unwrap_or(false) {
-            let backup_dir = parent.join("backups");
-            let _ = std::fs::create_dir_all(&backup_dir);
-            let backup_file = backup_dir.join(format!("yori-pre-v{}.sqlite", env!("CARGO_PKG_VERSION")));
+    }
+    let had_existing_data = path.exists() && std::fs::metadata(path).map(|m| m.len() > 0).unwrap_or(false);
+    #[cfg(unix)]
+    prepare_private_sqlite_files(path);
+    let conn = Connection::open(path)?;
+    let _ = conn.busy_timeout(std::time::Duration::from_millis(5000));
+    if had_existing_data {
+        if let Some(parent) = path.parent() {
+            let backup_file = parent.join("backups").join(format!("yori-pre-v{}.sqlite", env!("CARGO_PKG_VERSION")));
             if !backup_file.exists() {
-                let _ = std::fs::copy(path, &backup_file);
+                let _ = snapshot_sqlite(&conn, &backup_file);
             }
         }
     }
-    let conn = Connection::open(path)?;
     init(&conn)?;
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-    }
+    prepare_private_sqlite_files(path);
     Ok(Arc::new(Mutex::new(conn)))
 }
 
@@ -47,27 +95,14 @@ pub struct RestoreSummary {
     pub released_leases: usize,
 }
 
-/// Copies the SQLite database safely to `dest_path` using SQLite `VACUUM INTO` when possible,
-/// falling back to direct copy.
+/// Creates a WAL-safe, owner-only SQLite snapshot at `dest_path` using `VACUUM INTO`.
 pub fn backup_database(src_path: &Path, dest_path: &Path) -> Result<(), String> {
     if !src_path.exists() {
         return Err(format!("Database not found at {}", src_path.display()));
     }
-    if let Some(parent) = dest_path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    if dest_path.exists() {
-        std::fs::remove_file(dest_path).map_err(|e| e.to_string())?;
-    }
     let conn = Connection::open(src_path).map_err(|e| e.to_string())?;
-    let dest_sql = dest_path.to_string_lossy().replace('\'', "''");
-    if conn
-        .execute(&format!("VACUUM INTO '{dest_sql}'"), [])
-        .is_err()
-    {
-        std::fs::copy(src_path, dest_path).map_err(|e| e.to_string())?;
-    }
-    Ok(())
+    let _ = conn.busy_timeout(std::time::Duration::from_millis(5000));
+    snapshot_sqlite(&conn, dest_path)
 }
 
 /// Restores a backup database into `target_path` in isolation and reconciles ALL in-flight
@@ -77,21 +112,38 @@ pub fn restore_and_reconcile(backup_path: &Path, target_path: &Path) -> Result<R
     if !backup_path.exists() {
         return Err(format!("Backup file not found: {}", backup_path.display()));
     }
+    let src_conn = Connection::open(backup_path).map_err(|e| format!("Invalid SQLite backup: {e}"))?;
+    let check: String = src_conn
+        .query_row("PRAGMA quick_check(1)", [], |r| r.get(0))
+        .map_err(|e| format!("Invalid SQLite backup: {e}"))?;
+    if check != "ok" {
+        return Err(format!("Backup integrity check failed: {check}"));
+    }
     if let Some(parent) = target_path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    // Preserve current DB if it exists before overwriting.
-    if target_path.exists() {
+    // Preserve current DB (including any uncommitted WAL frames) before overwriting.
+    if target_path.exists() && std::fs::metadata(target_path).map(|m| m.len() > 0).unwrap_or(false) {
         let safety_copy = target_path.with_extension(format!("pre-restore-{}.sqlite", now_ms()));
-        let _ = std::fs::copy(target_path, &safety_copy);
+        backup_database(target_path, &safety_copy)?;
     }
-    std::fs::copy(backup_path, target_path).map_err(|e| e.to_string())?;
+    let staged = target_path.with_extension(format!("restore-stage.{}.sqlite", std::process::id()));
+    snapshot_sqlite(&src_conn, &staged)?;
+    drop(src_conn);
     let _ = std::fs::remove_file(format!("{}-wal", target_path.display()));
     let _ = std::fs::remove_file(format!("{}-shm", target_path.display()));
+    if let Err(e) = std::fs::rename(&staged, target_path) {
+        let _ = std::fs::remove_file(&staged);
+        return Err(e.to_string());
+    }
+    #[cfg(unix)]
+    prepare_private_sqlite_files(target_path);
 
     let conn = Connection::open(target_path).map_err(|e| e.to_string())?;
     invalidate_channel_config_cache_for_conn(&conn);
     init(&conn).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    prepare_private_sqlite_files(target_path);
     let now = now_ms();
     let reconciled_sending = crate::outbound_gate::reconcile_orphaned_sending(&conn, now, now)
         .map_err(|e| e.to_string())?;
@@ -178,6 +230,15 @@ fn init(conn: &Connection) -> rusqlite::Result<()> {
 
 // Version 1 databases also need these additive migrations on warm startup.
 fn ensure_delivery_columns(conn: &Connection) -> rusqlite::Result<()> {
+    let tenant_cols = ensure_columns(conn, "tenants", &[("kageha_source", "TEXT NOT NULL DEFAULT 'managed'")])?;
+    if !tenant_cols.iter().any(|c| c == "kageha_source") {
+        conn.execute_batch(
+            "UPDATE tenants SET kageha_source = 'configured'
+             WHERE TRIM(kageha_url) != ''
+               AND kageha_url NOT LIKE 'http://127.0.0.1:%'
+               AND kageha_url NOT LIKE 'http://localhost:%';",
+        )?;
+    }
     ensure_columns(conn, "outbox", &[
         ("message_id", "TEXT"), ("responsibility_id", "TEXT"),
         ("responsibility_revision", "INTEGER"), ("expires_at", "INTEGER"),
@@ -238,6 +299,8 @@ pub struct Tenant {
     pub slug: String,
     pub kageha_url: String,
     pub kageha_token: String,
+    #[serde(default = "default_kageha_source")]
+    pub kageha_source: String,
     pub timezone: String,
     pub quiet_start: u8,
     pub quiet_end: u8,
@@ -252,6 +315,10 @@ pub struct Tenant {
 
 fn default_active_status() -> String {
     "active".into()
+}
+
+fn default_kageha_source() -> String {
+    "managed".into()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -416,6 +483,7 @@ pub struct VerifiedChannelLink {
     pub sender_id: String,
 }
 
+#[cfg(test)]
 pub fn ensure_default_tenant(
     conn: &Connection,
     kageha_url: &str,
@@ -424,18 +492,56 @@ pub fn ensure_default_tenant(
     quiet_start: u8,
     quiet_end: u8,
 ) -> rusqlite::Result<Tenant> {
+    ensure_default_tenant_runtime(conn, kageha_url, kageha_token, "managed", timezone, quiet_start, quiet_end)
+}
+
+pub fn ensure_default_tenant_runtime(
+    conn: &Connection,
+    kageha_url: &str,
+    kageha_token: &str,
+    kageha_source: &str,
+    timezone: &str,
+    quiet_start: u8,
+    quiet_end: u8,
+) -> rusqlite::Result<Tenant> {
+    // Ephemeral `env` overrides never overwrite persisted DB URL/token/source on conflict.
+    if kageha_source == "env" {
+        conn.execute(
+            "INSERT OR IGNORE INTO tenants(id, slug, kageha_url, kageha_token, kageha_source, timezone, quiet_start, quiet_end, created_at)
+             VALUES (?1, ?1, '', '', 'unconfigured', ?2, ?3, ?4, ?5)",
+            params![DEFAULT_TENANT, timezone, quiet_start, quiet_end, now_ms()],
+        )?;
+        return get_tenant(conn, DEFAULT_TENANT)?
+            .ok_or(rusqlite::Error::QueryReturnedNoRows);
+    }
     conn.query_row(
-        &format!("INSERT INTO tenants(id, slug, kageha_url, kageha_token, timezone, quiet_start, quiet_end, created_at)
-                  VALUES (?1, ?1, ?2, ?3, ?4, ?5, ?6, ?7)
-                  ON CONFLICT(id) DO UPDATE SET kageha_url=excluded.kageha_url, kageha_token=excluded.kageha_token
+        &format!("INSERT INTO tenants(id, slug, kageha_url, kageha_token, kageha_source, timezone, quiet_start, quiet_end, created_at)
+                  VALUES (?1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                  ON CONFLICT(id) DO UPDATE SET
+                    kageha_url = CASE WHEN tenants.kageha_source = 'configured' AND excluded.kageha_source != 'configured' THEN tenants.kageha_url ELSE excluded.kageha_url END,
+                    kageha_token = CASE WHEN tenants.kageha_source = 'configured' AND excluded.kageha_source != 'configured' THEN tenants.kageha_token ELSE excluded.kageha_token END,
+                    kageha_source = CASE WHEN tenants.kageha_source = 'configured' AND excluded.kageha_source != 'configured' THEN tenants.kageha_source ELSE excluded.kageha_source END
                   RETURNING {TENANT_COLS}"),
-        params![DEFAULT_TENANT, kageha_url, kageha_token, timezone, quiet_start, quiet_end, now_ms()],
+        params![DEFAULT_TENANT, kageha_url, kageha_token, kageha_source, timezone, quiet_start, quiet_end, now_ms()],
         map_tenant,
     )
 }
 
+/// Resolves the effective `(kageha_url, kageha_token, kageha_source)` for a tenant, honoring
+/// ephemeral `KAGEHA_URL` environment overrides on the default tenant without mutating SQLite.
+pub fn effective_kageha<'a>(cfg: &'a crate::config::Config, tenant: &'a Tenant) -> (&'a str, &'a str, &'a str) {
+    if tenant.id == DEFAULT_TENANT {
+        if let Some(ref url) = cfg.kageha_url {
+            return (url.as_str(), cfg.kageha_token.as_deref().unwrap_or(""), "env");
+        }
+    }
+    (tenant.kageha_url.as_str(), tenant.kageha_token.as_str(), tenant.kageha_source.as_str())
+}
+
 sql_row!(map_tenant, TENANT_COLS, Tenant, |r, i|
-    id, slug, kageha_url, kageha_token, timezone,
+    id, slug, kageha_url, kageha_token,
+    kageha_source => r.get(i).unwrap_or_else(|_| "managed".into()),
+    timezone,
     quiet_start => r.get::<_, i64>(i)? as u8,
     quiet_end => r.get::<_, i64>(i)? as u8,
     digest_hour => r.get::<_, Option<i64>>(i)?.map(|h| h as u8),
@@ -1128,7 +1234,7 @@ pub fn record_inbound_request(
     )
 }
 
-fn find_inbound_by_event(
+pub(crate) fn find_inbound_by_event(
     conn: &Connection,
     tenant_id: &str,
     channel_id: &str,
@@ -1992,5 +2098,60 @@ mod tests {
             get_channel_config(&mconn, DEFAULT_TENANT, "telegram").unwrap(),
             Some(json!({"poll": false}))
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sqlite_main_wal_and_shm_files_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("yori.sqlite");
+        let db = open(&db_path).unwrap();
+        {
+            let conn = db.lock().unwrap();
+            ensure_default_tenant(&conn, "http://127.0.0.1:8787", "tok", "UTC", 22, 8).unwrap();
+            // Verify permissions while connection is open and WAL/SHM exist.
+            for suffix in ["", "-wal", "-shm"] {
+                let mut p = db_path.as_os_str().to_os_string();
+                p.push(suffix);
+                let path = Path::new(&p);
+                if path.exists() {
+                    let mode = std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+                    assert_eq!(mode & 0o077, 0, "expected owner-only mode for {}, got {:o}", path.display(), mode);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wal_safe_backup_and_restore_preserve_uncheckpointed_rows_and_0600_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let src_path = dir.path().join("yori.sqlite");
+        let backup_path = dir.path().join("snap'shot.sqlite");
+        let restored_path = dir.path().join("restored/yori.sqlite");
+
+        let db = open(&src_path).unwrap();
+        {
+            let conn = db.lock().unwrap();
+            // Keep WAL active without checkpointing while taking a live snapshot.
+            conn.execute_batch("PRAGMA wal_autocheckpoint = 0;").unwrap();
+            ensure_default_tenant(&conn, "http://127.0.0.1:8787", "tok", "UTC", 22, 8).unwrap();
+            upsert_channel_config(&conn, DEFAULT_TENANT, "wal_test", &json!({"v": "wal_only_value"})).unwrap();
+            backup_database(&src_path, &backup_path).unwrap();
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&backup_path).unwrap().permissions().mode() & 0o077, 0);
+        }
+        restore_and_reconcile(&backup_path, &restored_path).unwrap();
+        let restored = open(&restored_path).unwrap();
+        let rconn = restored.lock().unwrap();
+        assert_eq!(get_channel_config(&rconn, DEFAULT_TENANT, "wal_test").unwrap(), Some(json!({"v": "wal_only_value"})));
+        // Corrupt backup must be rejected without touching an existing valid target DB.
+        let corrupt = dir.path().join("corrupt.sqlite");
+        std::fs::write(&corrupt, b"not a sqlite database").unwrap();
+        assert!(restore_and_reconcile(&corrupt, &restored_path).is_err());
+        assert_eq!(get_channel_config(&rconn, DEFAULT_TENANT, "wal_test").unwrap(), Some(json!({"v": "wal_only_value"})));
     }
 }

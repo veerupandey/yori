@@ -17,12 +17,15 @@ jobs:
           - name: macos
             os: macos-latest
             targets: aarch64-apple-darwin x86_64-apple-darwin
+            bookworm: false
           - name: linux-x86_64
-            os: ubuntu-22.04
+            os: ubuntu-24.04
             targets: x86_64-unknown-linux-gnu
+            bookworm: true
           - name: linux-arm64
             os: ubuntu-24.04-arm
             targets: aarch64-unknown-linux-gnu
+            bookworm: true
 
     runs-on: ${{ matrix.os }}
     steps:
@@ -40,12 +43,15 @@ jobs:
           npm --prefix web run build
 
       - uses: dtolnay/rust-toolchain@stable
+        if: ${{ !matrix.bookworm }}
         with:
           targets: ${{ matrix.targets }}
 
       - uses: Swatinem/rust-cache@v2
+        if: ${{ !matrix.bookworm }}
 
-      - name: Build & package release binaries
+      - name: Build & package release binaries (macOS)
+        if: ${{ !matrix.bookworm }}
         run: |
           mkdir -p dist/out
           for target in ${{ matrix.targets }}; do
@@ -53,6 +59,22 @@ jobs:
             cp "target/$target/release/yori" dist/yori
             tar -czf "dist/out/yori-$target.tar.gz" -C dist yori
           done
+
+      - name: Build & verify release binary on Debian 12 glibc baseline (Linux)
+        if: ${{ matrix.bookworm }}
+        run: |
+          mkdir -p dist/out
+          docker run --rm -v "$PWD:/src" -w /src rust:1.90-slim-bookworm sh -ec '
+            apt-get update && apt-get install -y --no-install-recommends git pkg-config >/dev/null
+            git config --global --add safe.directory /src
+            cargo build --release --locked
+            cp target/release/yori dist/yori
+          '
+          tar -czf "dist/out/yori-${{ matrix.targets }}.tar.gz" -C dist yori
+          docker run --rm -v "$PWD/dist/out:/out:ro" debian:bookworm-slim sh -ec '
+            tar -xzf "/out/yori-${{ matrix.targets }}.tar.gz" -C /tmp
+            /tmp/yori --version
+          '
 
       - uses: actions/upload-artifact@v4
         with:

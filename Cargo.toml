@@ -2,7 +2,7 @@
 name = "yori"
 version = "0.3.3"
 edition = "2021"
-rust-version = "1.87"
+rust-version = "1.89"
 license = "MIT"
 description = "Yori — lean, single-binary Rust personal assistant runtime powered by Kageha"
 repository = "https://github.com/veerupandey/yori"

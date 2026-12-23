@@ -349,7 +349,7 @@ async fn poll_kageha_schedules(db: &Db, cfg: &Config) {
 }
 
 async fn poll_tenant(db: &Db, cfg: &Config, tenant: Tenant) {
-    let client = KagehaClient::new(&tenant.kageha_url, &tenant.kageha_token);
+    let client = KagehaClient::for_tenant(cfg, &tenant);
     let unit_hint = client
         .capabilities()
         .await

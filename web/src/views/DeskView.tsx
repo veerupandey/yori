@@ -1,30 +1,30 @@
 import React, { useEffect, useRef, useState } from "react";
 import {
-  Activity, ArrowUp, Check, CheckCircle2, Clock, ExternalLink, FileText,
-  PanelRight, Paperclip, Pause, Play, Sparkles, Square, X,
+  Activity, AlertTriangle, ArrowUp, Check, Clock, Cpu, ExternalLink, FileText,
+  Lock, PanelRight, Paperclip, Pause, Play, RefreshCw, Server, Square, X,
 } from "lucide-react";
-import { channelLabel, DeskMessage, FileItem, formatRelativeTime, formatTokens, formatUsd, friendlyDeliveryStatus, Overview, OwnerProfile, toMs } from "../api";
+import { channelLabel, DeskMessage, FileItem, formatRelativeTime, formatTokens, formatUsd, friendlyDeliveryStatus, Overview, OwnerProfile, PendingRequest, Readiness, toMs } from "../api";
 import { Drawer, Lightbox } from "../components/Drawer";
 import { MarkdownText } from "../components/MarkdownText";
 import { YoriMark } from "../components/YoriMark";
 
 interface Props {
-  overview: Overview | null; profile: OwnerProfile; responsibilities: any[];
-  activeModel: string | null; readyModelCount: number | null;
+  overview: Overview | null; readiness: Readiness | null; profile: OwnerProfile; responsibilities: any[];
+  activeModel: string | null; acceptedSends?: Array<{ requestId: string; clientSendId: string; text: string; createdAt: number }>;
   draft: string; setDraft: (v: string) => void; attachedFiles: FileItem[];
   onRemoveAttachment: (token: string) => void; onUploadAndAttach: (file: File) => Promise<void>;
   uploading: boolean; sending: boolean; onSend: (e?: React.FormEvent) => Promise<void>;
   onDecideApproval: (approvalId: string, decision: "approve" | "deny", sessionId: string, threadId: string) => Promise<void>;
   onAnswerQuestion: (questionId: string, sessionId: string, threadId: string, answer: string, skip?: boolean) => Promise<void>;
   onControlThread: (threadId: string, action: "pause" | "resume" | "stop") => Promise<void>;
-  onOpenModels: () => void; onOpenUsage: () => void; onGoConnections: () => void;
-  checklistDismissed: boolean; onDismissChecklist: () => void;
+  onOpenModels: () => void; onOpenRuntime: () => void; onUnlockVault: () => void; onRetryReadiness: () => void;
+  onOpenUsage: () => void; onGoConnections: () => void;
 }
 
 const STARTERS = [
-  "Summarize my active tasks and upcoming reminders",
-  "Draft a crisp follow-up email for my open thread",
-  "Check what needs my attention today",
+  "Help me plan my week",
+  "Turn these notes into a checklist",
+  "Help me draft a message",
 ];
 
 function greetingForNow(name?: string): string {
@@ -52,10 +52,10 @@ const InspectorSection = ({ label, title, right, card = true, empty, children }:
 );
 
 export function DeskView({
-  overview, profile, responsibilities, activeModel, readyModelCount, draft, setDraft, attachedFiles,
+  overview, readiness, profile, responsibilities, activeModel, acceptedSends = [], draft, setDraft, attachedFiles,
   onRemoveAttachment, onUploadAndAttach, uploading, sending, onSend,
-  onDecideApproval, onAnswerQuestion, onControlThread, onOpenModels, onOpenUsage, onGoConnections,
-  checklistDismissed, onDismissChecklist,
+  onDecideApproval, onAnswerQuestion, onControlThread, onOpenModels, onOpenRuntime, onUnlockVault,
+  onRetryReadiness, onOpenUsage, onGoConnections,
 }: Props) {
   const [qDrafts, setQDrafts] = useState<Record<string, string>>({});
   const [inspectorOpen, setInspectorOpen] = useState(false);
@@ -66,13 +66,31 @@ export function DeskView({
   const textareaRef = useRef<HTMLTextAreaElement>(null);
 
   const messages: DeskMessage[] = overview?.messages ? [...overview.messages].reverse() : [];
+  const pendingRequests: PendingRequest[] = overview?.pending_requests || [];
   const pendingDecisions = overview?.pending_decisions || [];
   const deliveries = overview?.deliveries || [];
   const threads = overview?.threads || [];
   const activeLinks = (overview?.links || []).filter((l) => l.status === "active");
-  const isWorking = threads.some((t) => t.state === "working") || sending;
+  const activePending = pendingRequests.filter((r) => r.admission_state !== "rejected");
+  const failedRequests = pendingRequests.filter((r) => r.admission_state === "rejected");
+  const messageIds = new Set(messages.map((m) => m.id));
+  const pendingReqIds = new Set(pendingRequests.map((r) => r.id));
+  const pendingClientIds = new Set(pendingRequests.map((r) => r.client_send_id).filter(Boolean));
+  const visiblePending = [
+    ...activePending.filter((r) => !r.local_message_id || !messageIds.has(r.local_message_id)),
+    ...acceptedSends
+      .filter((s) => !pendingReqIds.has(s.requestId) && !pendingClientIds.has(s.clientSendId))
+      .map((s) => ({ id: s.requestId, client_request_id: s.requestId, client_send_id: s.clientSendId, local_message_id: null, text: s.text, admission_state: "received", result_status: null, error_detail: null, created_at: s.createdAt, updated_at: s.createdAt })),
+  ];
+  const isWorking = threads.some((t) => t.state === "working") || sending || activePending.length > 0 || acceptedSends.length > 0;
+  const nextAction = readiness?.next_action;
+  const needsSetup = Boolean(readiness && nextAction !== "ready" && nextAction !== "unknown");
+  const isRuntimeBlocked = nextAction === "setup_runtime" || nextAction === "check_runtime" || nextAction === "update_runtime_credentials";
+  const isVaultBlocked = nextAction === "unlock_vault";
+  const isModelBlocked = nextAction === "configure_model" || nextAction === "choose_model";
+  const canSubmit = Boolean(draft.trim() || attachedFiles.length);
 
-  useEffect(() => { bottomRef.current?.scrollIntoView({ behavior: "smooth" }); }, [messages.length, isWorking]);
+  useEffect(() => { bottomRef.current?.scrollIntoView({ behavior: "smooth" }); }, [messages.length, visiblePending.length, isWorking]);
   useEffect(() => {
     const el = textareaRef.current;
     if (!el) return;
@@ -166,14 +184,32 @@ export function DeskView({
       {overview && overview.usage_today?.task_count > 0 && (
         <InspectorSection label="24h usage" title="Usage (24h)" card={false} right={<button type="button" className="btn ghost sm" onClick={onOpenUsage}>Details</button>}>
           <div className="inspector-card subtle tabular" style={{ fontSize: 12.5 }}>
-            {overview.usage_today.task_count} tasks · {formatTokens(overview.usage_today.total_input_tokens)} in · {overview.usage_today.cache_hit_rate_pct != null ? `${overview.usage_today.cache_hit_rate_pct.toFixed(0)}% cached` : "cache n/a"} · {formatUsd(overview.usage_today.total_cost_usd)}{overview.usage_today.total_cost_usd != null && overview.usage_today.unpriced_task_count > 0 ? ` (+${overview.usage_today.unpriced_task_count} unpriced)` : ""}
+            {overview.usage_today.task_count} {overview.usage_today.task_count === 1 ? "task" : "tasks"} · {formatTokens(overview.usage_today.total_input_tokens)} in · {overview.usage_today.cache_hit_rate_pct != null ? `${overview.usage_today.cache_hit_rate_pct.toFixed(0)}% cached` : "cache n/a"} · {formatUsd(overview.usage_today.total_cost_usd)}{overview.usage_today.total_cost_usd != null && overview.usage_today.unpriced_task_count > 0 ? ` (+${overview.usage_today.unpriced_task_count} unpriced)` : ""}
           </div>
         </InspectorSection>
       )}
     </div>
   );
 
-  const modelOk = Boolean(readyModelCount && readyModelCount > 0);
+  const readinessBanner = needsSetup && (
+    <div className="subcard between" style={{ marginBottom: 10, borderColor: isRuntimeBlocked || isVaultBlocked ? "var(--warn)" : "var(--border)" }}>
+      <span className="row" style={{ gap: 8, fontSize: 13 }}>
+        {isRuntimeBlocked ? <Server size={15} style={{ color: "var(--warn)" }} /> : isVaultBlocked ? <Lock size={15} style={{ color: "var(--warn)" }} /> : <Cpu size={15} style={{ color: "var(--accent)" }} />}
+        <span>
+          {isRuntimeBlocked
+            ? (nextAction === "update_runtime_credentials" ? "Kageha rejected authentication — update runtime credentials." : "Kageha isn't connected yet.")
+            : isVaultBlocked
+              ? "Kageha's credential vault is locked."
+              : "Connect an AI model to start chatting."}
+        </span>
+      </span>
+      <div className="row">
+        {isRuntimeBlocked && <><button type="button" className="btn sm" onClick={onRetryReadiness}><RefreshCw size={12} /> Retry</button><button type="button" className="btn primary sm" onClick={onOpenRuntime}>Set up Kageha</button></>}
+        {isVaultBlocked && <button type="button" className="btn primary sm" onClick={onUnlockVault}>Unlock Vault</button>}
+        {isModelBlocked && <button type="button" className="btn primary sm" onClick={onOpenModels}>{nextAction === "choose_model" ? "Choose Model" : "Connect a model"}</button>}
+      </div>
+    </div>
+  );
 
   return (
     <div className="desk-layout">
@@ -182,7 +218,7 @@ export function DeskView({
           <div>
             <h1 className="desk-greeting">{greetingForNow(profile.name)}</h1>
             <div className="desk-meta">
-              <span>{activeLinks.length > 0 ? `${activeLinks.length} verified channel${activeLinks.length > 1 ? "s" : ""}` : "No messaging channel linked yet"}</span>
+              {activeLinks.length > 0 ? <span>{activeLinks.length} verified channel{activeLinks.length > 1 ? "s" : ""}</span> : <button type="button" className="btn ghost sm" style={{ padding: "1px 6px", fontSize: 12 }} onClick={onGoConnections}>Optional: Link a messaging channel</button>}
               {activeModel && <><span>·</span><span className="mono" style={{ fontSize: 11.5 }}>{activeModel}</span></>}
             </div>
           </div>
@@ -194,69 +230,109 @@ export function DeskView({
 
         <div className="desk-stream">
           <div className="desk-stream-inner">
-            {!checklistDismissed && (readyModelCount === 0 || !messages.length || !activeLinks.length) && (
-              <div className="card" style={{ marginBottom: 4 }}>
-                <div className="between" style={{ marginBottom: 10 }}>
-                  <div className="card-title"><Sparkles size={16} style={{ color: "var(--accent)" }} /> Getting Started</div>
-                  <button type="button" className="btn ghost sm" onClick={onDismissChecklist}>Dismiss</button>
-                </div>
-                <div className="stack" style={{ gap: 8 }}>
-                  {[
-                    { ok: modelOk, text: "Connect an AI model", right: modelOk ? <span className="pill ok">Done</span> : <button type="button" className="btn primary sm" onClick={onOpenModels}>Set Up Model</button> },
-                    { ok: messages.length > 0, text: "Send your first message below", right: <span className={`pill ${messages.length ? "ok" : ""}`}>{messages.length ? "Done" : readyModelCount === 0 ? "Next" : "Ready"}</span> },
-                    { ok: activeLinks.length > 0, text: "Verify a private messaging channel", right: <button type="button" className="btn sm" onClick={onGoConnections}>{activeLinks.length ? "Manage" : "Link Channel"}</button> },
-                  ].map((step) => (
-                    <div className="between" key={step.text}>
-                      <span className="row" style={{ fontSize: 13 }}><CheckCircle2 size={15} style={{ color: step.ok ? "var(--success)" : "var(--ink-tertiary)" }} /> {step.text}</span>
-                      {step.right}
+            {!messages.length && !visiblePending.length ? (
+              <div className="empty-studio">
+                <YoriMark size={44} />
+                {isRuntimeBlocked ? (
+                  <>
+                    <div>
+                      <h2 style={{ margin: "0 0 6px", fontFamily: "var(--font-editorial)", fontSize: 22, fontWeight: 500 }}>Yori is running. Kageha isn’t connected yet.</h2>
+                      <p className="muted" style={{ margin: 0 }}>{readiness?.runtime.error || "Install the local runtime or connect one you already use."}</p>
                     </div>
-                  ))}
-                </div>
+                    <div className="row" style={{ gap: 10 }}>
+                      <button type="button" className="btn primary" onClick={onOpenRuntime}>Set up Kageha</button>
+                      <button type="button" className="btn" onClick={onRetryReadiness}><RefreshCw size={14} /> Retry connection</button>
+                    </div>
+                  </>
+                ) : isVaultBlocked ? (
+                  <>
+                    <div>
+                      <h2 style={{ margin: "0 0 6px", fontFamily: "var(--font-editorial)", fontSize: 22, fontWeight: 500 }}>Unlock your credential vault</h2>
+                      <p className="muted" style={{ margin: 0 }}>Kageha’s encrypted vault is locked. Unlock it to load your saved AI models.</p>
+                    </div>
+                    <div className="row" style={{ gap: 10 }}>
+                      <button type="button" className="btn primary" onClick={onUnlockVault}><Lock size={14} /> Unlock Vault</button>
+                      <button type="button" className="btn" onClick={onOpenModels}>AI Models</button>
+                    </div>
+                  </>
+                ) : isModelBlocked ? (
+                  <>
+                    <div>
+                      <h2 style={{ margin: "0 0 6px", fontFamily: "var(--font-editorial)", fontSize: 22, fontWeight: 500 }}>Welcome to Yori</h2>
+                      <p className="muted" style={{ margin: 0 }}>Connect an AI model to start chatting. Your conversations and preferences are managed through your Kageha runtime.</p>
+                    </div>
+                    <div className="row" style={{ gap: 10 }}>
+                      <button type="button" className="btn primary" onClick={onOpenModels}>Connect a model</button>
+                      <button type="button" className="btn" onClick={onOpenRuntime}>Runtime settings</button>
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <div>
+                      <h2 style={{ margin: "0 0 6px", fontFamily: "var(--font-editorial)", fontSize: 22, fontWeight: 500 }}>What can I help you with?</h2>
+                      <p className="muted" style={{ margin: 0 }}>Start a conversation here. You can connect messaging channels or apps anytime in Connections.</p>
+                    </div>
+                    <div className="starter-grid">{STARTERS.map((s) => <button key={s} type="button" className="starter-chip" onClick={() => { setDraft(s); textareaRef.current?.focus(); }}>{s}</button>)}</div>
+                  </>
+                )}
               </div>
-            )}
-
-            {!messages.length ? (
-            <div className="empty-studio">
-              <YoriMark size={44} />
-              <div>
-                <h2 style={{ margin: "0 0 6px", fontFamily: "var(--font-editorial)", fontSize: 22, fontWeight: 500 }}>What can I take off your plate?</h2>
-                <p className="muted" style={{ margin: 0 }}>Ask Yori to research, coordinate, draft messages, create files, or keep an eye on schedules.</p>
-              </div>
-              <div className="starter-grid">{STARTERS.map((s) => <button key={s} type="button" className="starter-chip" onClick={() => { setDraft(s); textareaRef.current?.focus(); }}>{s}</button>)}</div>
-            </div>
-            ) : messages.map((m, idx) => {
-              const bucket = dayBucket(m.created_at);
-              const showDate = bucket !== (idx > 0 ? dayBucket(messages[idx - 1].created_at) : null);
-              const isOwner = m.direction === "in";
-              return (
-                <React.Fragment key={m.id}>
-                  {showDate && <div className="date-divider">{bucket}</div>}
-                  <div className={`chat-row ${isOwner ? "in" : "out"}`}>
-                    {!isOwner && <div className="chat-avatar"><YoriMark size={26} /></div>}
-                    <div className="chat-bubble-wrap">
-                      <div className="chat-bubble">
-                        {m.body && (isOwner ? <div style={{ whiteSpace: "pre-wrap" }}>{m.body}</div> : <MarkdownText text={m.body} />)}
-                        {Array.isArray(m.media) && m.media.length > 0 && (
-                          <div className="msg-media">
-                            {m.media.map((item, mi) => {
-                              const src = item.desk_url || (item.token ? `/api/desk/files/${item.token}` : item.url || "");
-                              if (!src) return null;
-                              const name = item.name || "attachment";
-                              const mime = (item.mime_type || "").toLowerCase();
-                              const lower = name.toLowerCase();
-                              if (mime.startsWith("image/") || /\.(png|jpe?g|webp|gif)$/.test(lower)) return <img key={mi} className="msg-thumb" src={src} alt={name} loading="lazy" onClick={() => setLightbox({ src, name })} />;
-                              if (mime.startsWith("video/") || /\.(mp4|mov|webm)$/.test(lower)) return <video key={mi} className="msg-video" src={src} controls playsInline />;
-                              return <a key={mi} className="btn sm" href={src} target="_blank" rel="noreferrer"><FileText size={13} /> {name}</a>;
-                            })}
+            ) : (
+              <>
+                {messages.map((m, idx) => {
+                  const bucket = dayBucket(m.created_at);
+                  const showDate = bucket !== (idx > 0 ? dayBucket(messages[idx - 1].created_at) : null);
+                  const isOwner = m.direction === "in";
+                  return (
+                    <React.Fragment key={m.id}>
+                      {showDate && <div className="date-divider">{bucket}</div>}
+                      <div className={`chat-row ${isOwner ? "in" : "out"}`}>
+                        {!isOwner && <div className="chat-avatar"><YoriMark size={26} /></div>}
+                        <div className="chat-bubble-wrap">
+                          <div className="chat-bubble">
+                            {m.body && (isOwner ? <div style={{ whiteSpace: "pre-wrap" }}>{m.body}</div> : <MarkdownText text={m.body} />)}
+                            {Array.isArray(m.media) && m.media.length > 0 && (
+                              <div className="msg-media">
+                                {m.media.map((item, mi) => {
+                                  const src = item.desk_url || (item.token ? `/api/desk/files/${item.token}` : item.url || "");
+                                  if (!src) return null;
+                                  const name = item.name || "attachment";
+                                  const mime = (item.mime_type || "").toLowerCase();
+                                  const lower = name.toLowerCase();
+                                  if (mime.startsWith("image/") || /\.(png|jpe?g|webp|gif)$/.test(lower)) return <img key={mi} className="msg-thumb" src={src} alt={name} loading="lazy" onClick={() => setLightbox({ src, name })} />;
+                                  if (mime.startsWith("video/") || /\.(mp4|mov|webm)$/.test(lower)) return <video key={mi} className="msg-video" src={src} controls playsInline />;
+                                  return <a key={mi} className="btn sm" href={src} target="_blank" rel="noreferrer"><FileText size={13} /> {name}</a>;
+                                })}
+                              </div>
+                            )}
                           </div>
-                        )}
+                          <div className="chat-meta tabular"><span>{channelLabel(m.channel_id)}</span><span>·</span><span>{formatRelativeTime(m.created_at)}</span></div>
+                        </div>
                       </div>
-                      <div className="chat-meta tabular"><span>{channelLabel(m.channel_id)}</span><span>·</span><span>{formatRelativeTime(m.created_at)}</span></div>
+                    </React.Fragment>
+                  );
+                })}
+                {visiblePending.map((req) => (
+                  <div className="chat-row in" key={req.id}>
+                    <div className="chat-bubble-wrap">
+                      <div className="chat-bubble" style={{ opacity: 0.85 }}><div style={{ whiteSpace: "pre-wrap" }}>{req.text}</div></div>
+                      <div className="chat-meta tabular"><span>Desk</span><span>·</span><span>{req.admission_state === "uncertain" ? "Reconciling…" : "Queued…"}</span></div>
                     </div>
                   </div>
-                </React.Fragment>
-              );
-            })}
+                ))}
+              </>
+            )}
+
+            {failedRequests.map((req) => (
+              <div className="subcard between" role="alert" key={req.id} style={{ borderColor: "var(--warn)", gap: 10 }}>
+                <div className="row" style={{ gap: 8 }}>
+                  <AlertTriangle size={15} style={{ color: "var(--warn)", flexShrink: 0 }} />
+                  <div style={{ fontSize: 13 }}>
+                    <strong>Message could not be completed:</strong> {req.error_detail || "Runtime error"}
+                  </div>
+                </div>
+                <button type="button" className="btn sm" onClick={() => { setDraft(req.text); textareaRef.current?.focus(); }}>Restore Draft</button>
+              </div>
+            ))}
 
             {isWorking && (
               <div className="chat-row out">
@@ -269,8 +345,9 @@ export function DeskView({
         </div>
 
         <div className="composer-dock">
+          {(messages.length > 0 || visiblePending.length > 0) && readinessBanner}
           <form
-            className={`composer-box ${dragOver ? "drag-over" : ""}`} onSubmit={onSend}
+            className={`composer-box ${dragOver ? "drag-over" : ""}`} onSubmit={(e) => { if (!canSubmit) { e.preventDefault(); return; } void onSend(e); }}
             onDragOver={(e) => { e.preventDefault(); setDragOver(true); }} onDragLeave={() => setDragOver(false)}
             onDrop={(e) => { e.preventDefault(); setDragOver(false); const f = e.dataTransfer.files?.[0]; if (f) void onUploadAndAttach(f); }}
           >
@@ -279,7 +356,12 @@ export function DeskView({
                 {attachedFiles.map((f) => <span className="attach-chip" key={f.token}><Paperclip size={12} /><span>{f.filename}</span><button type="button" aria-label={`Remove ${f.filename}`} onClick={() => onRemoveAttachment(f.token)}><X size={12} /></button></span>)}
               </div>
             )}
-            <textarea ref={textareaRef} className="composer-textarea" rows={1} aria-label="Message Yori" value={draft} onChange={(e) => setDraft(e.target.value)} placeholder="Message Yori…" onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); void onSend(); } }} />
+            <textarea
+              ref={textareaRef} className="composer-textarea" rows={1} aria-label="Message Yori" value={draft}
+              onChange={(e) => setDraft(e.target.value)}
+              placeholder={needsSetup ? (isRuntimeBlocked ? "Connect Kageha above to start chatting…" : isVaultBlocked ? "Unlock Kageha vault above to start chatting…" : "Connect an AI model above to start chatting…") : "Message Yori…"}
+              onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); if (canSubmit) void onSend(); } }}
+            />
             <div className="composer-bar">
               <div className="row" style={{ gap: 10 }}>
                 <label className="btn ghost sm" style={{ cursor: uploading ? "wait" : "pointer" }}>
@@ -288,7 +370,7 @@ export function DeskView({
                 </label>
                 <span className="composer-hint">Shift + Enter for newline</span>
               </div>
-              <button type="submit" className="btn primary sm" style={{ borderRadius: "var(--radius-pill)", padding: "7px 14px" }} disabled={sending || (!draft.trim() && !attachedFiles.length)}>{sending ? "Sending…" : "Send"} <ArrowUp size={14} /></button>
+              <button type="submit" className="btn primary sm" style={{ borderRadius: "var(--radius-pill)", padding: "7px 14px" }} disabled={sending || !canSubmit}>{sending ? "Sending…" : "Send"} <ArrowUp size={14} /></button>
             </div>
           </form>
         </div>

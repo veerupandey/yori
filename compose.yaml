@@ -4,15 +4,18 @@ services:
     container_name: yori
     restart: unless-stopped
     ports:
-      - "4141:4141"
+      - "127.0.0.1:4141:4141"
     env_file:
       - path: .env
         required: false
     environment:
       YORI_BIND: 0.0.0.0:4141
       YORI_DATA_DIR: /data
-      # Reach Kageha running on the host (or replace with your Kageha container/URL)
-      KAGEHA_URL: ${KAGEHA_URL:-http://host.docker.internal:8787}
+      # Set YORI_BOOTSTRAP_TOKEN in .env (or read /data/bootstrap.token) to sign into Personal Desk from your host browser.
+      # To connect a Kageha server running on the host (listening on 0.0.0.0:8787), set KAGEHA_URL=http://host.docker.internal:8787
+      # in .env or configure it inside Personal Desk -> Settings -> Runtime (persists in /data/yori.sqlite).
+      YORI_BOOTSTRAP_TOKEN: ${YORI_BOOTSTRAP_TOKEN:-}
+      KAGEHA_URL: ${KAGEHA_URL:-}
       KAGEHA_TOKEN: ${KAGEHA_TOKEN:-}
     extra_hosts:
       - "host.docker.internal:host-gateway"

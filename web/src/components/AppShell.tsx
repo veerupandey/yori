@@ -8,12 +8,12 @@ import { YoriMark } from "./YoriMark";
 
 interface Props {
   space: NavSpace; onSelectSpace: (space: NavSpace) => void; mode: "local" | "hub";
-  liveConnected: boolean; syncing: boolean; onSync: () => void;
+  settingsSubTab?: string; liveConnected: boolean; syncing: boolean; onSync: () => void;
   theme: ThemeMode; onThemeChange: (mode: ThemeMode) => void;
   onOpenPalette: () => void; onOpenModels: () => void; onOpenDiagnostics: () => void;
   activeModel: string | null; readyModelCount: number | null;
   pendingCount: number; scheduleCount: number; fileCount: number;
-  staleScreen: boolean; kagehaReachable: boolean; vaultLocked: boolean;
+  streamOffline: boolean; kagehaReachable: boolean; vaultLocked: boolean;
   onUnlockVault: () => void; children: React.ReactNode;
 }
 
@@ -24,9 +24,9 @@ const THEMES = [
 ] as const;
 
 export function AppShell({
-  space, onSelectSpace, mode, liveConnected, syncing, onSync, theme, onThemeChange,
+  space, onSelectSpace, mode, settingsSubTab, liveConnected, syncing, onSync, theme, onThemeChange,
   onOpenPalette, onOpenModels, onOpenDiagnostics, activeModel, readyModelCount, pendingCount, scheduleCount,
-  fileCount, staleScreen, kagehaReachable, vaultLocked, onUnlockVault, children,
+  fileCount, streamOffline, kagehaReachable, vaultLocked, onUnlockVault, children,
 }: Props) {
   const navItems: Array<{ id: NavSpace; label: string; shortLabel: string; icon: React.ReactNode; badge?: number; alert?: boolean }> = [
     { id: "desk", label: "Desk", shortLabel: "Desk", icon: <MessageSquare size={17} />, badge: pendingCount || undefined, alert: pendingCount > 0 },
@@ -37,12 +37,20 @@ export function AppShell({
     { id: "settings", label: "Settings", shortLabel: "Settings", icon: <Settings size={17} /> },
   ];
 
+  const onRuntimeTab = space === "settings" && settingsSubTab === "runtime";
+  const onModelsTab = space === "settings" && settingsSubTab === "models";
   const banners = [
-    staleScreen && { key: "stale", icon: <AlertTriangle size={16} />, text: "Live stream interrupted — some items may be stale.", action: "Reconnect", primary: true, onClick: onSync },
-    !kagehaReachable && { key: "kageha", icon: <AlertTriangle size={16} />, text: "Kageha runtime is unreachable. Check runtime connection diagnostics.", action: "Diagnostics", primary: false, onClick: onOpenDiagnostics },
-    kagehaReachable && vaultLocked && { key: "vault", icon: <Lock size={16} />, text: "Kageha’s credential vault is locked. Unlock it so saved AI models can run.", action: "Unlock Vault", primary: true, onClick: onUnlockVault },
-    kagehaReachable && !vaultLocked && readyModelCount === 0 && { key: "no_model", icon: <Cpu size={16} />, text: "Connect an AI model to start chatting (OpenAI, Anthropic, Gemini, ChatGPT Codex, or local Ollama).", action: "Set Up Model", primary: true, onClick: onOpenModels },
+    streamOffline && { key: "stale", icon: <AlertTriangle size={16} />, text: "Live stream disconnected — reconnecting automatically.", action: "Sync Now", primary: true, onClick: onSync },
+    !kagehaReachable && !onRuntimeTab && space !== "desk" && { key: "kageha", icon: <AlertTriangle size={16} />, text: "Kageha runtime is not connected. Set up Kageha or check connection diagnostics.", action: "Runtime Settings", primary: true, onClick: onOpenDiagnostics },
+    kagehaReachable && vaultLocked && !onModelsTab && space !== "desk" && { key: "vault", icon: <Lock size={16} />, text: "Kageha’s credential vault is locked. Unlock it so saved AI models can run.", action: "Unlock Vault", primary: true, onClick: onUnlockVault },
+    kagehaReachable && !vaultLocked && readyModelCount === 0 && !onModelsTab && space !== "desk" && { key: "no_model", icon: <Cpu size={16} />, text: "Connect an AI model to start chatting (OpenAI, Anthropic, Gemini, ChatGPT Codex, or local Ollama).", action: "Connect Model", primary: true, onClick: onOpenModels },
   ].filter(Boolean) as Array<{ key: string; icon: React.ReactNode; text: string; action: string; primary: boolean; onClick: () => void }>;
+
+  const railModelLabel = !kagehaReachable
+    ? "Kageha offline"
+    : vaultLocked
+      ? "Vault locked"
+      : activeModel || (readyModelCount === 0 ? "No model set" : readyModelCount == null ? "Checking…" : "Auto model");
 
   return (
     <div className="shell">
@@ -72,9 +80,9 @@ export function AppShell({
         </nav>
 
         <div className="rail-footer">
-          <button type="button" className="rail-model-btn" onClick={onOpenModels} title="Configure AI models and providers">
-            <Cpu size={14} style={{ color: "var(--accent)", flexShrink: 0 }} />
-            <span className="rail-model-name">{activeModel || (readyModelCount === 0 ? "No model set" : "Auto model")}</span>
+          <button type="button" className="rail-model-btn" onClick={!kagehaReachable ? onOpenDiagnostics : onOpenModels} title="Configure AI models and runtime">
+            <Cpu size={14} style={{ color: !kagehaReachable || vaultLocked || readyModelCount === 0 ? "var(--warn)" : "var(--accent)", flexShrink: 0 }} />
+            <span className="rail-model-name">{railModelLabel}</span>
           </button>
           <div className="rail-footer-row">
             <div className="theme-toggle" role="group" aria-label="Color theme">

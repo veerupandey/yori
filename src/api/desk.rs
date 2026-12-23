@@ -57,9 +57,16 @@ where
 {
     let sess = extract_session(st, headers).map_err(IntoResponse::into_response)?;
     let mut conn = st.db.lock().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
-    let tenant = db::get_tenant(&conn, &sess.tenant_id)
+    let mut tenant = db::get_tenant(&conn, &sess.tenant_id)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?
         .ok_or_else(|| StatusCode::NOT_FOUND.into_response())?;
+    if tenant.id == db::DEFAULT_TENANT {
+        if let Some(ref url) = st.cfg.kageha_url {
+            tenant.kageha_url = url.clone();
+            tenant.kageha_token = st.cfg.kageha_token.clone().unwrap_or_default();
+            tenant.kageha_source = "env".into();
+        }
+    }
     f(&mut conn, tenant)
 }
 
@@ -90,10 +97,10 @@ fn trimmed_str<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
     v[key].as_str().map(str::trim).filter(|s| !s.is_empty())
 }
 fn validate_http_url(s: &str, field: &str) -> Result<(), Response> {
-    if s.starts_with("http://") || s.starts_with("https://") {
+    if crate::config::is_valid_http_url(s) {
         Ok(())
     } else {
-        Err(bad_req(format!("{field} must start with http:// or https://")))
+        Err(bad_req(format!("{field} must be a valid http:// or https:// URL")))
     }
 }
 fn with_field(mut v: Value, k: &str, val: Value) -> Value {
@@ -358,18 +365,73 @@ pub async fn overview(State(st): State<AppState>, headers: HeaderMap) -> Respons
             })),
         );
         let usage_today = db::query_usage_report(conn, &tenant.id, "today", Some(db::now_ms() - 86_400_000), 0).map(|r| r["summary"].clone()).unwrap_or(Value::Null);
+        let cutoff = db::now_ms() - 300_000;
+        let pending_requests: Vec<Value> = conn
+            .prepare(
+                "SELECT id, client_request_id, provider_event_id, local_message_id, raw_text, admission_state, result_status, error_detail, created_at, updated_at
+                 FROM inbound_requests
+                 WHERE tenant_id=?1 AND channel_id='desk'
+                   AND (admission_state IN ('received','routing','submitting','uncertain','accepted','waiting')
+                        OR (admission_state='rejected' AND updated_at > ?2))
+                 ORDER BY created_at DESC LIMIT 12",
+            )
+            .and_then(|mut s| {
+                s.query_map(params![tenant.id, cutoff], |r| Ok(json!({
+                    "id": r.get::<_, String>(0)?, "client_request_id": r.get::<_, String>(1)?,
+                    "client_send_id": r.get::<_, Option<String>>(2)?, "local_message_id": r.get::<_, Option<String>>(3)?,
+                    "text": r.get::<_, String>(4)?, "admission_state": r.get::<_, String>(5)?,
+                    "result_status": r.get::<_, Option<String>>(6)?, "error_detail": r.get::<_, Option<String>>(7)?,
+                    "created_at": r.get::<_, i64>(8)?, "updated_at": r.get::<_, i64>(9)?,
+                })))?.collect()
+            })
+            .unwrap_or_default();
         json_res!({
             "tenant": {
                 "id": tenant.id, "slug": tenant.slug, "timezone": tenant.timezone,
                 "quiet_start": tenant.quiet_start, "quiet_end": tenant.quiet_end,
                 "digest_hour": tenant.digest_hour, "autonomy": tenant.autonomy,
-                "kageha_url": tenant.kageha_url, "public_url": public_url,
+                "kageha_url": crate::config::redact_url_credentials(&tenant.kageha_url),
+                "kageha_url_has_credentials": crate::config::url_has_credentials(&tenant.kageha_url),
+                "kageha_source": tenant.kageha_source,
+                "public_url": crate::config::redact_url_credentials(&public_url),
             },
             "mode": st.cfg.mode, "threads": db::list_threads_for_tenant(conn, &tenant.id, 30).unwrap_or_default(),
             "reminders": [], "events": [], "messages": recent_messages, "pending_decisions": pending_decisions,
+            "pending_requests": pending_requests,
             "deliveries": deliveries, "links": db::list_verified_links(conn, &tenant.id).unwrap_or_default(),
             "preferred_link_id": db::get_preferred_link_id(conn, &tenant.id).ok().flatten(), "usage_today": usage_today,
         })
+    })
+}
+
+pub async fn readiness(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    let tenant = require_tenant!(st, headers);
+    let rt = if tenant.id == db::DEFAULT_TENANT {
+        st.runtime.lock().ok().map(|r| r.clone()).unwrap_or_default()
+    } else {
+        crate::api::RuntimeDiagnostics { kageha_source: tenant.kageha_source.clone(), ..Default::default() }
+    };
+    let env_keys = if st.cfg.mode == crate::config::Mode::Local && tenant.id == db::DEFAULT_TENANT {
+        crate::cli::detected_llm_env_keys()
+    } else {
+        Vec::new()
+    };
+    let pr = kageha_for(&tenant).evaluate_readiness(4, &rt.kageha_state, rt.kageha_error.clone()).await;
+    json_res!({
+        "runtime": {
+            "state": pr.runtime_state, "reachable": pr.reachable, "source": tenant.kageha_source,
+            "url": crate::config::redact_url_credentials(&tenant.kageha_url),
+            "has_credentials": crate::config::url_has_credentials(&tenant.kageha_url),
+            "error": pr.error,
+        },
+        "vault": { "state": pr.vault_state },
+        "chat": { "state": pr.chat_state, "default_model": pr.default_model, "ready_count": pr.ready_count },
+        "diagnostics": {
+            "kageha_bin_detected": rt.kageha_bin_detected, "browser_state": rt.browser_state,
+            "mac_messages_state": rt.mac_messages_state, "mac_messages_error": rt.mac_messages_error,
+            "detected_env_keys": env_keys, "channel_models": st.cfg.channel_models,
+        },
+        "next_action": pr.next_action,
     })
 }
 
@@ -378,10 +440,60 @@ pub async fn send_message(State(st): State<AppState>, headers: HeaderMap, Json(b
     let Some(text) = trimmed_str(&body, "text").map(str::to_string) else {
         return bad_req("text is required");
     };
+    let client_send_id = trimmed_str(&body, "client_send_id").or_else(|| trimmed_str(&body, "idempotency_key")).map(str::to_string);
+    // Check for an existing durable admission BEFORE repeating readiness preflight so retries remain idempotent.
+    if body["async"] == true {
+        if let Some(ref csid) = client_send_id {
+            let existing: Option<String> = st.db.lock().ok().and_then(|conn| {
+                db::find_inbound_by_event(&conn, &tenant.id, "desk", "", "owner", csid)
+                    .ok()
+                    .flatten()
+                    .map(|r| r.id)
+            });
+            if let Some(req_id) = existing {
+                return json_status(StatusCode::ACCEPTED, json!({"ok": true, "request_id": req_id}));
+            }
+        }
+    }
+    let is_local_ctrl = router::parse_control(&text).is_some();
+    if !is_local_ctrl {
+        if tenant.kageha_url.trim().is_empty() {
+            return json_status(StatusCode::SERVICE_UNAVAILABLE, json!({
+                "ok": false, "code": "kageha_unconfigured",
+                "error": "Kageha runtime isn't connected yet. Open Settings -> Runtime to install or connect Kageha."
+            }));
+        }
+        if body["async"] == true {
+            let pr = kageha_for(&tenant).evaluate_readiness(3, "unconfigured", None).await;
+            match pr.next_action {
+                "setup_runtime" | "check_runtime" => return json_status(StatusCode::SERVICE_UNAVAILABLE, json!({
+                    "ok": false, "code": "kageha_unreachable",
+                    "error": "Yori couldn't reach Kageha right now. Check Settings -> Runtime."
+                })),
+                "update_runtime_credentials" => return json_status(StatusCode::BAD_GATEWAY, json!({
+                    "ok": false, "code": "kageha_auth_rejected",
+                    "error": "Kageha rejected authentication. Update your runtime token in Settings -> Runtime."
+                })),
+                "unlock_vault" => return json_status(StatusCode::BAD_REQUEST, json!({
+                    "ok": false, "code": "vault_locked",
+                    "error": "Kageha's credential vault is locked. Unlock it to start chatting."
+                })),
+                "configure_model" => return json_status(StatusCode::BAD_REQUEST, json!({
+                    "ok": false, "code": "no_ready_model",
+                    "error": "No AI model is connected yet. Open Settings -> AI Models to connect one."
+                })),
+                "choose_model" => return json_status(StatusCode::BAD_REQUEST, json!({
+                    "ok": false, "code": "no_default_model",
+                    "error": "No valid default AI model is selected. Open Settings -> AI Models to pick a default model."
+                })),
+                _ => {}
+            }
+        }
+    }
     let tid = tenant.id.clone();
     let msg = InboundMessage {
         tenant_id: tenant.id, channel_id: "desk".into(), peer_id: "owner".into(), text,
-        external_msg_id: trimmed_str(&body, "client_send_id").or_else(|| trimmed_str(&body, "idempotency_key")).map(str::to_string),
+        external_msg_id: client_send_id,
         reply_to_external_id: body["reply_to"].as_str().map(str::to_string),
         media: body["media"].as_array().cloned().unwrap_or_default(),
         received_at: db::now_ms(), provider_account: String::new(), sender_id: Some("owner".into()), conversation_kind: "private".into(),
@@ -513,29 +625,56 @@ pub async fn delete_schedule(State(st): State<AppState>, headers: HeaderMap, Pat
 pub async fn channels_status(State(st): State<AppState>, headers: HeaderMap) -> Response {
     let tenant = require_tenant!(st, headers);
     let public_url = db::effective_public_url(&tenant, &st.cfg.public_url);
-    let ((linq_cfg, pending_senders), (tg_cfg, mut tg_username), (wa_cfg, wa_allow_self), email_cfg) = db_read_or(
+    let ((linq_cfg, pending_senders), (tg_cfg, mut tg_username), (wa_cfg, wa_allow_self), email_cfg, has_mac_bridge) = db_read_or(
         &st,
-        ((st.cfg.linq.clone(), Vec::new()), (st.cfg.telegram.clone(), None), (st.cfg.whatsapp_qr.clone(), true), email::EmailConfig::default()),
-        |conn| (
-            db::resolve_linq_config(conn, &tenant.id, &st.cfg.linq),
-            db::resolve_telegram_config(conn, &tenant.id, &st.cfg.telegram),
-            db::resolve_whatsapp_qr_config(conn, &tenant.id, &st.cfg.whatsapp_qr),
-            db::resolve_email_config(conn, &tenant.id),
-        ),
+        ((st.cfg.linq.clone(), Vec::new()), (st.cfg.telegram.clone(), None), (st.cfg.whatsapp_qr.clone(), true), email::EmailConfig::default(), false),
+        |conn| {
+            let has_bridge = conn
+                .query_row("SELECT bridge_token_hash IS NOT NULL FROM tenants WHERE id=?1", [&tenant.id], |r| r.get::<_, bool>(0))
+                .unwrap_or(false)
+                || db::list_verified_links(conn, &tenant.id).unwrap_or_default().iter().any(|l| l.channel_id == "mac_imessage" && l.status == "active");
+            (
+                db::resolve_linq_config(conn, &tenant.id, &st.cfg.linq),
+                db::resolve_telegram_config(conn, &tenant.id, &st.cfg.telegram),
+                db::resolve_whatsapp_qr_config(conn, &tenant.id, &st.cfg.whatsapp_qr),
+                db::resolve_email_config(conn, &tenant.id),
+                has_bridge,
+            )
+        },
     );
     resolve_tg_username(&st.http, &tg_cfg, &mut tg_username).await;
+    let wa_probe = whatsapp_qr::probe_sidecar(&st.cfg.data_dir);
     let mut wa = whatsapp_qr::status(&st.http, &wa_cfg).await;
     if let Some(obj) = wa.as_object_mut() {
         obj.insert("configured".into(), json!(wa_cfg.enabled));
         obj.insert("sidecar_url".into(), json!(wa_cfg.sidecar_url));
         obj.insert("allow_self".into(), json!(wa_allow_self));
         obj.insert("managed_running".into(), json!(st.whatsapp.is_running().await));
+        obj.insert("sidecar_available".into(), json!(wa_probe.is_ok()));
+        if let Err(e) = wa_probe {
+            obj.insert("sidecar_error".into(), json!(e));
+        }
     }
+    let (mac_fda_ok, mac_fda_error) = if st.cfg.mac_messages_local && cfg!(target_os = "macos") {
+        match crate::channels::mac_messages::probe_chat_db_access() {
+            Ok(()) => (Some(true), None),
+            Err(e) => (Some(false), Some(e)),
+        }
+    } else {
+        (None, None)
+    };
     json_res!({
         "public_url": public_url,
         "public_url_is_https": public_url.starts_with("https://"),
         "channels": {
-            "mac_imessage": { "configured": true, "local_enabled": st.cfg.mac_messages_local, "mode": if st.cfg.mac_messages_local { "local" } else { "bridge" } },
+            "mac_imessage": {
+                "configured": st.cfg.mac_messages_local || has_mac_bridge,
+                "local_enabled": st.cfg.mac_messages_local,
+                "supported_locally": cfg!(target_os = "macos"),
+                "fda_ok": mac_fda_ok,
+                "fda_error": mac_fda_error,
+                "mode": if st.cfg.mac_messages_local { "local" } else { "bridge" },
+            },
             "linq": with_field(linq_json(&linq_cfg, &pending_senders), "webhook_url", json!(format!("{public_url}/hooks/linq"))),
             "telegram": with_field(telegram_json(&tg_cfg, tg_username.as_deref()), "webhook_url", json!(format!("{public_url}/hooks/telegram"))),
             "email": with_field(email_json(&email_cfg), "webhook_url", json!(format!("{public_url}/hooks/email"))),
@@ -589,24 +728,50 @@ pub async fn update_whatsapp_channel(State(st): State<AppState>, headers: Header
 
 pub async fn start_whatsapp_sidecar(State(st): State<AppState>, headers: HeaderMap, body: Option<Json<Value>>) -> Response {
     let req_body = body.map(|b| b.0).unwrap_or_else(|| json!({}));
-    let (tenant, wa_cfg, allow_self) = try_res!(with_authed_tenant_result(&st, &headers, |conn, tenant| {
+    let (tenant, saved, wa_cfg, allow_self) = try_res!(with_authed_tenant_result(&st, &headers, |conn, tenant| {
+        if st.cfg.mode != crate::config::Mode::Local || tenant.id != db::DEFAULT_TENANT {
+            return Err(err_json(StatusCode::FORBIDDEN, "Managed WhatsApp QR sidecar is only available in local single-owner mode."));
+        }
         let mut saved = load_channel_cfg(conn, &tenant.id, "whatsapp_qr");
         saved["enabled"] = json!(true);
         if saved["sidecar_url"].as_str().is_none_or(str::is_empty) { saved["sidecar_url"] = json!("http://127.0.0.1:4143"); }
         if saved["shared_secret"].as_str().is_none_or(str::is_empty) { saved["shared_secret"] = json!(format!("wa_{}", auth::random_token(16))); }
         if let Some(v) = req_body["allow_self"].as_bool() { saved["allow_self"] = json!(v); } else if saved.get("allow_self").is_none() { saved["allow_self"] = json!(true); }
-        db::upsert_channel_config(conn, &tenant.id, "whatsapp_qr", &saved).map_err(db_err)?;
-        let (cfg, allow) = db::resolve_whatsapp_qr_config(conn, &tenant.id, &st.cfg.whatsapp_qr);
-        Ok((tenant, cfg, allow))
+        let wa_cfg = crate::config::WhatsappQrConfig {
+            enabled: true,
+            sidecar_url: saved["sidecar_url"].as_str().unwrap_or("http://127.0.0.1:4143").trim_end_matches('/').to_string(),
+            shared_secret: saved["shared_secret"].as_str().map(str::to_string),
+        };
+        let allow = saved["allow_self"].as_bool().unwrap_or(true);
+        Ok((tenant, saved, wa_cfg, allow))
     }));
     let port = wa_cfg.sidecar_url.rsplit_once(':').and_then(|(_, p)| p.split('/').next()).and_then(|p| p.parse::<u16>().ok()).unwrap_or(4143);
-    if req_body["restart"].as_bool() == Some(true) { st.whatsapp.stop().await; }
-    if let Err(e) = st.whatsapp.start(&st.cfg.data_dir, &st.cfg.bind, port, wa_cfg.shared_secret.as_deref(), allow_self).await { return bad_req(e); }
-    let mut status = json!({ "enabled": true, "connected": false });
+    let restart = req_body["restart"].as_bool() == Some(true);
+    let mut spawned = false;
+    if restart { st.whatsapp.stop().await; }
+    if restart || !whatsapp_qr::probe_running(&st.http, &wa_cfg).await {
+        if let Err(e) = st.whatsapp.start(&st.cfg.data_dir, &st.cfg.bind, port, wa_cfg.shared_secret.as_deref(), allow_self).await {
+            return bad_req(e);
+        }
+        spawned = true;
+    }
+    let mut status = json!({ "enabled": true, "connected": false, "error": "sidecar offline" });
+    let mut reachable = false;
     for _ in 0..10 {
-        tokio::time::sleep(Duration::from_millis(300)).await;
         status = whatsapp_qr::status(&st.http, &wa_cfg).await;
-        if status["connected"] == true || status["qrDataUrl"].is_string() { break; }
+        if status.get("error").is_none() {
+            reachable = true;
+            if status["connected"] == true || status["qrDataUrl"].is_string() { break; }
+        }
+        if spawned && !st.whatsapp.is_running().await { break; }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    if !reachable {
+        if spawned { st.whatsapp.stop().await; }
+        return bad_req("WhatsApp sidecar started but did not answer /status; previous configuration was preserved.");
+    }
+    if let Ok(conn) = st.db.lock() {
+        if let Err(e) = db::upsert_channel_config(&conn, &tenant.id, "whatsapp_qr", &saved) { return db_err(e); }
     }
     st.notify(&tenant.id, "update");
     json_res!({ "ok": true, "whatsapp_qr": status })
@@ -614,6 +779,9 @@ pub async fn start_whatsapp_sidecar(State(st): State<AppState>, headers: HeaderM
 
 pub async fn stop_whatsapp_sidecar(State(st): State<AppState>, headers: HeaderMap) -> Response {
     let tenant = require_tenant!(st, headers);
+    if st.cfg.mode != crate::config::Mode::Local || tenant.id != db::DEFAULT_TENANT {
+        return err_json(StatusCode::FORBIDDEN, "Managed WhatsApp QR sidecar is only available in local single-owner mode.");
+    }
     st.whatsapp.stop().await;
     if let Ok(conn) = st.db.lock() {
         let mut saved = load_channel_cfg(&conn, &tenant.id, "whatsapp_qr");
@@ -803,17 +971,70 @@ pub async fn update_kageha_connection(State(st): State<AppState>, headers: Heade
         let is_admin = st.cfg.admin_token.as_deref().is_some_and(|admin| bearer_token(&headers).is_some_and(|tok| auth::ct_eq(tok.as_bytes(), admin.as_bytes())));
         if !is_admin { return err_json(StatusCode::FORBIDDEN, "Only Hub administrators can change tenant Kageha URLs"); }
     }
-    let url = body["kageha_url"].as_str().map(|s| s.trim().trim_end_matches('/').to_string()).unwrap_or_default();
-    if let Err(r) = validate_http_url(&url, "kageha_url") { return r; }
-    let token = body["kageha_token"].as_str().map(str::trim).unwrap_or(&tenant.kageha_token).to_string();
-    let reachable = KagehaClient::new(&url, &token).health_check().await.is_ok();
+    if body["reset_to_managed"] == true {
+        let conn = lock_db!(st);
+        if let Err(e) = conn.execute("UPDATE tenants SET kageha_source='managed' WHERE id=?1", [&tenant.id]) {
+            return db_err(e);
+        }
+        drop(conn);
+        if tenant.id == db::DEFAULT_TENANT {
+            if let Ok(mut rt) = st.runtime.lock() { rt.kageha_source = "managed".into(); }
+        }
+        st.notify(&tenant.id, "update");
+        return json_res!({ "ok": true, "kageha_source": "managed", "restart_note": "Restart Yori to auto-spawn your local kageha-loop." });
+    }
+    let persisted = st.db.lock().ok().and_then(|c| db::get_tenant(&c, &tenant.id).ok().flatten());
+    let (prev_url, prev_tok, prev_src) = persisted
+        .map(|t| (t.kageha_url, t.kageha_token, t.kageha_source))
+        .unwrap_or_else(|| (tenant.kageha_url.clone(), tenant.kageha_token.clone(), tenant.kageha_source.clone()));
+    let submitted_url = body.get("kageha_url").and_then(Value::as_str).map(|s| s.trim().trim_end_matches('/').to_string()).filter(|s| !s.is_empty());
+    let url = match submitted_url {
+        Some(u) => {
+            if let Err(r) = validate_http_url(&u, "kageha_url") { return r; }
+            if crate::config::url_has_credentials(&u) {
+                return bad_req("Do not embed credentials in kageha_url; use kageha_token instead.");
+            }
+            u
+        }
+        None if !prev_url.trim().is_empty() => prev_url.clone(),
+        None => return bad_req("kageha_url must be a valid http:// or https:// URL"),
+    };
+    let clear_token = body["clear_token"].as_bool().unwrap_or(false);
+    let url_changed = url != prev_url;
+    let token = match body.get("kageha_token").and_then(Value::as_str).map(str::trim) {
+        Some(t) if !t.is_empty() => t.to_string(),
+        _ if clear_token || url_changed => String::new(),
+        _ => prev_tok.clone(),
+    };
+    let next_source = if prev_src == "managed" && !url_changed && token == prev_tok { "managed" } else { "configured" };
+    let probe = KagehaClient::new(&url, &token).health_check().await;
+    let (reachable, probe_error) = match probe {
+        Ok(_) => (true, None),
+        Err(e) => (false, Some(e)),
+    };
     let conn = lock_db!(st);
-    if let Err(e) = conn.execute("UPDATE tenants SET kageha_url=?1, kageha_token=?2 WHERE id=?3", params![url, token, tenant.id]) {
+    if let Err(e) = conn.execute(
+        "UPDATE tenants SET kageha_url=?1, kageha_token=?2, kageha_source=?3 WHERE id=?4",
+        params![url, token, next_source, tenant.id],
+    ) {
         return db_err(e);
     }
     drop(conn);
+    if tenant.id == db::DEFAULT_TENANT {
+        if let Ok(mut rt) = st.runtime.lock() {
+            rt.kageha_source = next_source.into();
+            rt.kageha_state = if reachable { next_source.into() } else { "unreachable".into() };
+            rt.kageha_error = probe_error.clone();
+        }
+    }
     st.notify(&tenant.id, "update");
-    json_res!({ "ok": true, "kageha_url": url, "kageha_reachable": reachable })
+    json_res!({
+        "ok": true,
+        "kageha_url": crate::config::redact_url_credentials(&url),
+        "kageha_source": next_source,
+        "kageha_reachable": reachable,
+        "probe_error": probe_error,
+    })
 }
 
 pub async fn get_allowance(State(st): State<AppState>, headers: HeaderMap) -> Response {
@@ -902,6 +1123,24 @@ pub async fn list_integrations(State(st): State<AppState>, headers: HeaderMap) -
     let tenant = require_tenant!(st, headers);
     let public_url = db::effective_public_url(&tenant, &st.cfg.public_url);
     let kageha = kageha_for(&tenant);
+    let oauth_defaults_available: serde_json::Map<String, Value> = ["gmail", "google-calendar", "google-drive", "instagram", "meta", "shopify", "github", "linkedin", "twitter"]
+        .into_iter().map(|k| (k.to_string(), json!(st.cfg.oauth_defaults.contains_key(k)))).collect();
+    if tenant.kageha_url.trim().is_empty() || kageha.health_check_timeout(3).await.is_err() {
+        let off = json!({ "connected": false, "available": false });
+        let unconf = json!({ "configured": false });
+        return json_res!({
+            "kageha_reachable": false,
+            "public_url": public_url,
+            "integration_callback_base": tenant_integration_base(st.cfg.mode, &public_url, &tenant.id),
+            "oauth_defaults_available": oauth_defaults_available,
+            "providers": { "gmail": off, "google-calendar": off, "google-drive": off, "github": off, "linkedin": off, "twitter": off },
+            "shopify": { "configured": false, "stores": [] }, "shopify_setup": unconf,
+            "social": { "accounts": [] }, "instagram": unconf, "instagram_setup": unconf, "meta": unconf, "meta_setup": unconf,
+            "email_commands": { "state": "unconfigured", "accounts": [] }, "mcp": { "servers": [] },
+            "media_providers": {},
+            "models": { "default": Value::Null, "credentials_locked": false, "ready": Value::Null, "channel_models": st.cfg.channel_models }
+        });
+    }
     let (gmail, cal, drive, github, linkedin, twitter, shopify, shopify_setup, social, instagram, instagram_setup, meta, meta_setup, email_commands, mcp, models, media_providers) = tokio::join!(
         kageha.integration_status("gmail"), kageha.integration_status("google-calendar"), kageha.integration_status("google-drive"),
         kageha.integration_status("github"), kageha.integration_status("linkedin"), kageha.integration_status("twitter"),
@@ -916,9 +1155,8 @@ pub async fn list_integrations(State(st): State<AppState>, headers: HeaderMap) -
     let ready_models: Vec<Value> = models_json["all"].as_array().map(|arr| {
         arr.iter().filter(|m| m["ready"] == true).map(|m| json!({ "id": m["id"], "display_name": m["display_name"], "provider": m["provider"], "capabilities": m["capabilities"] })).collect()
     }).unwrap_or_default();
-    let oauth_defaults_available: serde_json::Map<String, Value> = ["gmail", "google-calendar", "google-drive", "instagram", "meta", "shopify", "github", "linkedin", "twitter"]
-        .into_iter().map(|k| (k.to_string(), json!(st.cfg.oauth_defaults.contains_key(k)))).collect();
     json_res!({
+        "kageha_reachable": true,
         "public_url": public_url,
         "integration_callback_base": tenant_integration_base(st.cfg.mode, &public_url, &tenant.id),
         "oauth_defaults_available": oauth_defaults_available,

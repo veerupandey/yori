@@ -1,14 +1,14 @@
 import React, { useEffect, useState } from "react";
-import { BarChart3, Check, Cpu, KeyRound, Lock, Moon, RefreshCw, Server, Shield, Sliders, Sparkles, Zap } from "lucide-react";
-import { api, apiSend, formatTokens, formatUsd, Overview, useFields, useRun } from "../api";
-import { Card, FieldList, TabBar } from "../components/UiKit";
+import { ArrowRight, BarChart3, Check, Cpu, ExternalLink, KeyRound, Lock, Moon, RefreshCw, Server, Shield, Sliders, Sparkles, Zap } from "lucide-react";
+import { api, apiSend, formatTokens, formatUsd, Overview, Readiness, useFields, useRun } from "../api";
+import { Card, CopyRow, FieldList, TabBar } from "../components/UiKit";
 
 export type SettingsSubTab = "preferences" | "models" | "usage" | "runtime";
 
 interface ProviderSetup {
   credentials?: { locked?: boolean };
   connections?: Array<{ id: string; ready?: boolean }>;
-  models?: Array<{ id: string; display_name?: string; provider?: string; ready?: boolean }>;
+  models?: Array<{ id: string; display_name?: string; provider?: string; ready?: boolean; capabilities?: string[] }>;
   default_model?: string;
   roles?: { default?: string; planner?: string; worker?: string; route?: string };
   search?: { configured?: string; options?: Array<{ id: string; label: string; ready?: boolean }> };
@@ -18,9 +18,9 @@ interface ProviderSetup {
 interface Props {
   subTab: SettingsSubTab; onSubTabChange: (t: SettingsSubTab) => void;
   overview: Overview | null; setOverview: React.Dispatch<React.SetStateAction<Overview | null>>;
-  dirtySettings: React.MutableRefObject<boolean>; mode: "local" | "hub";
+  readiness: Readiness | null; dirtySettings: React.MutableRefObject<boolean>; mode: "local" | "hub";
   kagehaReachable: boolean; kagehaMeta: any; integrations: Record<string, any>;
-  onUpdated: () => Promise<void>; onNotice: (msg: string) => void; onError: (msg: string) => void;
+  onUpdated: () => Promise<void>; onGoDesk: () => void; onNotice: (msg: string) => void; onError: (msg: string) => void;
 }
 
 const AUTONOMY = [
@@ -29,48 +29,65 @@ const AUTONOMY = [
   { id: "ask" as const, title: "Ask First", badge: null, desc: "Requests confirmation before executing mutations or external actions.", icon: <Lock size={16} /> },
 ];
 const PROVIDERS = {
-  openai: { label: "OpenAI", placeholder: "sk-...", verify: true },
-  anthropic: { label: "Anthropic", placeholder: "sk-ant-...", verify: true },
-  gemini: { label: "Google Gemini", placeholder: "AIza...", verify: false },
+  openai: { label: "OpenAI", placeholder: "sk-...", consoleUrl: "https://platform.openai.com/api-keys", inlineVerify: true },
+  anthropic: { label: "Anthropic", placeholder: "sk-ant-...", consoleUrl: "https://console.anthropic.com/settings/keys", inlineVerify: true },
+  gemini: { label: "Google Gemini", placeholder: "AIza...", consoleUrl: "https://aistudio.google.com/apikey", inlineVerify: false },
 } as const;
 type BuiltinProvider = keyof typeof PROVIDERS;
 const PRESETS = [
-  { label: "Ollama (local)", provider: "ollama", url: "http://127.0.0.1:11434/v1", protocol: "openai_compat" },
-  { label: "OpenRouter", provider: "openrouter", url: "https://openrouter.ai/api/v1", protocol: "openai_compat" },
-  { label: "LM Studio", provider: "lmstudio", url: "http://127.0.0.1:1234/v1", protocol: "openai_compat" },
+  { label: "Ollama (local)", provider: "ollama", url: "http://127.0.0.1:11434/v1", protocol: "openai_compat", needsKey: false },
+  { label: "OpenRouter", provider: "openrouter", url: "https://openrouter.ai/api/v1", protocol: "openai_compat", needsKey: true },
+  { label: "LM Studio", provider: "lmstudio", url: "http://127.0.0.1:1234/v1", protocol: "openai_compat", needsKey: false },
 ] as const;
 
 const postSetup = <T = any>(path: string, body: unknown = {}) => apiSend<T>(`/api/desk/kageha/provider-setup/${path}`, "POST", body);
 const modelLabel = (m: { id: string; display_name?: string }) => (m.display_name?.trim() ? `${m.display_name} (${m.id})` : m.id);
 const isQuiet = (h: number, s: number, e: number) => (s === e ? false : s < e ? h >= s && h < e : h >= s || h < e);
+const runtimeStateLabel = (state?: string) => ({
+  missing_binary: "Missing binary",
+  spawn_failed: "Failed to start",
+  auth_rejected: "Auth rejected",
+  unreachable: "Unreachable",
+  unconfigured: "Not configured",
+  reachable: "Connected",
+  managed: "Connected",
+  configured: "Connected",
+}[state || ""] || (state ? state.replace(/_/g, " ") : "Unreachable"));
 
 export function SettingsView({
-  subTab, onSubTabChange, overview, setOverview, dirtySettings, mode,
-  kagehaReachable, kagehaMeta, integrations, onUpdated, onNotice, onError,
+  subTab, onSubTabChange, overview, setOverview, readiness, dirtySettings, mode,
+  kagehaReachable, kagehaMeta, integrations, onUpdated, onGoDesk, onNotice, onError,
 }: Props) {
   const { busy, run } = useRun(onNotice, onError);
   const { f, val, set, inp } = useFields({
-    kagehaUrl: overview?.tenant.kageha_url || "http://127.0.0.1:8787",
-    verifyKey: true, cProv: "ollama", cUrl: "http://127.0.0.1:11434/v1", cProto: "openai_compat", search: "auto",
+    kagehaUrl: overview?.tenant.kageha_url || "",
+    verifyKey: true, enableGeminiMedia: true, cProv: "ollama", cUrl: "http://127.0.0.1:11434/v1", cProto: "openai_compat", search: "auto",
   });
   const [setup, setSetup] = useState<ProviderSetup | null>(null);
-  const [vaultLocked, setVaultLocked] = useState(false);
+  const [localVaultLocked, setLocalVaultLocked] = useState(false);
   const [roles, setRoles] = useState({ default: "", planner: "", worker: "", route: "" });
   const [usage, setUsage] = useState<any>(null);
   const [allowance, setAllowance] = useState<any>(null);
   const [provider, setProvider] = useState<BuiltinProvider>("openai");
   const [discovered, setDiscovered] = useState<string[]>([]);
+  const [discFilter, setDiscFilter] = useState("");
   const [codexUrl, setCodexUrl] = useState<string | null>(null);
+  const [testReceipt, setTestReceipt] = useState<{ ok: boolean; model: string; detail: string; ms?: number } | null>(null);
+  const [keyResult, setKeyResult] = useState<Array<{ label: string; ok: boolean; detail?: string }> | null>(null);
+  const [runtimeProbeErr, setRuntimeProbeErr] = useState<string | null>(null);
+
+  const vaultLocked = Boolean(localVaultLocked || setup?.credentials?.locked || readiness?.vault.state === "locked");
 
   const setTenant = (patch: Partial<Overview["tenant"]>) => {
     dirtySettings.current = true;
     setOverview((prev) => (prev ? { ...prev, tenant: { ...prev.tenant, ...patch } } : prev));
   };
 
-  useEffect(() => { if (overview?.tenant.kageha_url) set("kagehaUrl", overview.tenant.kageha_url); }, [overview?.tenant.kageha_url]);
+  useEffect(() => { if (overview?.tenant.kageha_url !== undefined) set("kagehaUrl", overview.tenant.kageha_url); }, [overview?.tenant.kageha_url]);
 
   function applySetup(data: ProviderSetup) {
     setSetup(data);
+    setLocalVaultLocked(Boolean(data?.credentials?.locked));
     const def = data.roles?.default || data.default_model || "";
     setRoles({
       default: def,
@@ -86,10 +103,9 @@ export function SettingsView({
     await run("load", async () => {
       try {
         const data = await api<ProviderSetup>("/api/desk/kageha/provider-setup");
-        setVaultLocked(Boolean(data?.credentials?.locked));
         applySetup(data);
       } catch (err: any) {
-        if (/locked|keychain|-25293/i.test(String(err?.message || ""))) setVaultLocked(true);
+        if (/locked|keychain|-25293/i.test(String(err?.message || ""))) setLocalVaultLocked(true);
         else throw err;
       }
     });
@@ -104,23 +120,36 @@ export function SettingsView({
   useEffect(() => {
     if (subTab === "models" && kagehaReachable) void loadSetup();
     if (subTab === "usage") void loadUsage(false);
-  }, [subTab, kagehaReachable]);
+  }, [subTab, kagehaReachable, readiness?.vault.state]);
+
+  // Auto-refresh Codex models when returning to the tab after authorization.
+  useEffect(() => {
+    if (!codexUrl) return;
+    const onFocus = () => void postSetup<ProviderSetup>("codex/refresh").then((d) => { applySetup(d); void onUpdated(); }).catch(() => null);
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, [codexUrl, onUpdated]);
 
   const readyModels = (setup?.models || []).filter((m) => m.ready);
   const isReady = (id: string) => Boolean(setup?.connections?.some((c) => c.id === id && c.ready) || readyModels.some((m) => m.provider === id));
-  const channelModels: string[] = integrations?.models?.channel_models || [];
-  const mp = integrations?.models?.media_providers || {};
+  const channelModels: string[] = integrations?.models?.channel_models || readiness?.diagnostics?.channel_models || [];
+  const envKeys: string[] = readiness?.diagnostics?.detected_env_keys || [];
+  // Fixed data paths: media_providers is top-level on integrations; ready models are at integrations.models.ready.
+  const mp = integrations?.media_providers || {};
   const mpProviders = mp?.providers || mp || {};
   const hasMedia = (k: "image" | "video") => Array.isArray(mpProviders?.[k]) ? mpProviders[k].some((p: any) => p?.ready) : Boolean(mpProviders?.[k]?.ready);
   const geminiImg = Boolean(mp?.gemini_images?.ready || setup?.gemini_images?.ready || setup?.gemini_images?.configured);
   const imageReady = Boolean(hasMedia("image") || geminiImg || isReady("openai"));
   const videoReady = Boolean(hasMedia("video") || geminiImg);
-  const visionReady = Boolean((integrations?.models?.ready_models || []).some((m: any) => m.capabilities?.includes("vision")) || isReady("gemini") || isReady("openai") || isReady("anthropic"));
+  const readyList = Array.isArray(integrations?.models?.ready) ? integrations.models.ready : readyModels;
+  const visionReady = Boolean(readyList.some((m: any) => Array.isArray(m.capabilities) && m.capabilities.includes("vision")) || isReady("gemini") || isReady("openai") || isReady("anthropic"));
 
   const autonomy = overview?.tenant.autonomy || "full";
   const qStart = overview?.tenant.quiet_start ?? 22;
-  const qEnd = overview?.tenant.quiet_end ?? 7;
+  const qEnd = overview?.tenant.quiet_end ?? 8;
   const dHour = overview?.tenant.digest_hour ?? null;
+  const activePreset = PRESETS.find((p) => p.provider === val("cProv"));
+  const filteredDiscovered = discovered.filter((id) => !discFilter.trim() || id.toLowerCase().includes(discFilter.trim().toLowerCase()));
 
   const pillRow = (items: Array<[string, string] | false | null | undefined>, mb = 12) => (
     <div className="row tabular" style={{ gap: 8, flexWrap: "wrap", marginBottom: mb }}>
@@ -201,54 +230,74 @@ export function SettingsView({
         {subTab === "models" && (
           <div className="stack" style={{ gap: 16 }}>
             {!kagehaReachable ? (
-              <div className="card"><p className="muted" style={{ margin: 0 }}>Connect Kageha runtime first to configure AI models.</p></div>
+              <div className="card between" style={{ gap: 12 }}>
+                <div>
+                  <div className="card-title"><Server size={16} style={{ color: "var(--warn)" }} /> Kageha Runtime Required</div>
+                  <p className="muted" style={{ margin: "4px 0 0" }}>Connect your Kageha runtime first to add API keys, sign in with Codex, or configure local models.</p>
+                </div>
+                <button type="button" className="btn primary sm" onClick={() => onSubTabChange("runtime")}>Open Runtime Settings <ArrowRight size={13} /></button>
+              </div>
             ) : (
               <>
-                {(vaultLocked || setup?.credentials?.locked) && (
+                {vaultLocked && (
                   <div className="card between" style={{ borderColor: "var(--warn)" }}>
                     <div><div className="card-title"><Lock size={16} style={{ color: "var(--warn)" }} /> Kageha Vault Locked</div><div className="muted">Unlock Kageha's vault to load saved models &amp; keys.</div></div>
-                    <button type="button" className="btn primary" disabled={busy !== null} onClick={() => run("unlock", async () => { await postSetup("unlock"); setVaultLocked(false); await loadSetup(); await onUpdated(); }, "Vault unlocked.")}>Unlock Vault</button>
+                    <button type="button" className="btn primary" disabled={busy !== null} onClick={() => run("unlock", async () => { await postSetup("unlock"); setLocalVaultLocked(false); await loadSetup(); await onUpdated(); }, "Vault unlocked.")}>Unlock Vault</button>
                   </div>
                 )}
                 {channelModels.length > 0 && <div className="banner"><span><code>YORI_CHANNEL_MODELS={channelModels.join(",")}</code> overrides the default model for channel turns.</span></div>}
+                {envKeys.length > 0 && <div className="subcard subtle" style={{ fontSize: 12.5 }}>Environment keys detected for local runtime: <code>{envKeys.join(", ")}</code> (keys saved below are stored in Kageha’s encrypted vault).</div>}
 
-                <Card title="Active Model & Roles" icon={<Cpu size={16} />} right={(
+                <Card title="Active Model" icon={<Cpu size={16} />} right={(
                   <div className="row">
-                    <span className="pill ok tabular">{readyModels.length} ready</span>
+                    <span className={`pill ${readyModels.length ? "ok" : "warn"} tabular`}>{readyModels.length} ready</span>
+                    {readyModels.length > 0 && <button type="button" className="btn primary sm" onClick={onGoDesk}>Start Chatting <ArrowRight size={13} /></button>}
                     <button type="button" className="btn ghost sm" onClick={loadSetup} disabled={busy !== null}><RefreshCw size={13} className={busy === "load" ? "spin" : ""} /> Reload</button>
                   </div>
                 )}>
                   {!readyModels.length ? (
-                    <p className="muted" style={{ margin: 0 }}>No ready models yet. Connect an API key, Codex sign-in, or local endpoint below.</p>
+                    <p className="muted" style={{ margin: 0 }}>No ready models yet. Connect an API key, ChatGPT Codex sign-in, or local/OpenRouter endpoint below.</p>
                   ) : (
                     <form className="stack" onSubmit={(e) => { e.preventDefault(); void run("roles", async () => { await postSetup("roles", roles); await loadSetup(); await onUpdated(); }, "Saved model roles."); }}>
                       {roleSelect("default", "Default Model", "Auto (Kageha default ladder)")}
-                      <div className="grid-3">{roleSelect("planner", "Planner Role (optional)", "Same as default")}{roleSelect("worker", "Worker Role (optional)", "Same as default")}{roleSelect("route", "Router Role (cheap/fast)", "Same as default")}</div>
-                      <div className="between">
+                      <details>
+                        <summary className="subtle" style={{ cursor: "pointer", fontSize: 12.5 }}>Advanced role routing (Planner, Worker, Router)</summary>
+                        <div className="grid-3" style={{ marginTop: 10 }}>{roleSelect("planner", "Planner Role", "Same as default")}{roleSelect("worker", "Worker Role", "Same as default")}{roleSelect("route", "Router Role (fast)", "Same as default")}</div>
+                      </details>
+                      <div className="between" style={{ flexWrap: "wrap", gap: 10 }}>
                         <div className="row">
-                          <button type="submit" className="btn primary" disabled={busy !== null}>{busy === "roles" ? "Saving…" : "Save Roles"}</button>
+                          <button type="submit" className="btn primary" disabled={busy !== null}>{busy === "roles" ? "Saving…" : "Save Model Selection"}</button>
                           <button type="button" className="btn" disabled={busy !== null} onClick={() => run("test_m", async () => {
                             const target = roles.default || readyModels[0]?.id || "";
-                            const res = await postSetup("test", { model_id: target, make_default: Boolean(target) });
-                            onNotice(`Model OK: ${res.model_id || target} replied "${res.message || "OK"}".`);
-                            await loadSetup(); await onUpdated();
+                            const t0 = performance.now();
+                            const res = await postSetup("test", { model_id: target, make_default: false, detailed: true });
+                            const ms = Math.round(performance.now() - t0);
+                            const ok = res.ok === true;
+                            setTestReceipt({ ok, model: res.model_id || target, detail: ok ? (res.message || "OK") : (res.error || "Test did not confirm ok=true"), ms });
+                            (ok ? onNotice : onError)(ok ? `Model OK: ${res.model_id || target} (${ms}ms).` : `Model test failed: ${res.error || "check key"}`);
                           })}>{busy === "test_m" ? "Testing…" : "Test Live"}</button>
                         </div>
                         <div className="row">
-                          {([["Images", imageReady], ["Video", videoReady], ["Vision", visionReady]] as const).map(([lbl, ok]) => (
-                            <span key={lbl} className={`pill ${ok ? "ok" : "warn"}`}>{lbl}: {ok ? "Ready" : "Off"}</span>
+                          {([["Images", imageReady, "Requires OpenAI or Gemini media key"], ["Video", videoReady, "Requires Gemini media key"], ["Vision", visionReady, "Requires a vision-capable model"]] as const).map(([lbl, ok, tip]) => (
+                            <span key={lbl} title={tip} className={`pill ${ok ? "ok" : "warn"}`}>{lbl}: {ok ? "Ready" : "Off"}</span>
                           ))}
                         </div>
                       </div>
+                      {testReceipt && (
+                        <div className="subcard between" style={{ borderColor: testReceipt.ok ? "var(--success)" : "var(--warn)" }}>
+                          <span style={{ fontSize: 12.5 }}><strong>{testReceipt.ok ? "Verified" : "Test failed"}</strong> · <code>{testReceipt.model}</code>{testReceipt.ms ? ` (${testReceipt.ms}ms)` : ""}: {testReceipt.detail}</span>
+                          <button type="button" className="btn ghost sm" onClick={() => setTestReceipt(null)}>Dismiss</button>
+                        </div>
+                      )}
                     </form>
                   )}
                 </Card>
 
                 <div className="grid-2" style={{ alignItems: "start" }}>
-                  <Card title="Provider API Keys" icon={<KeyRound size={16} />}>
+                  <Card title="Provider API Keys" icon={<KeyRound size={16} />} right={<a className="btn ghost sm" href={PROVIDERS[provider].consoleUrl} target="_blank" rel="noreferrer">Get Key <ExternalLink size={12} /></a>}>
                     <div className="row" style={{ marginBottom: 12 }}>
                       {(Object.keys(PROVIDERS) as BuiltinProvider[]).map((id) => (
-                        <button key={id} type="button" className={`btn sm ${provider === id ? "primary" : ""}`} onClick={() => setProvider(id)}>
+                        <button key={id} type="button" className={`btn sm ${provider === id ? "primary" : ""}`} onClick={() => { setProvider(id); set("apiKey", ""); setKeyResult(null); }}>
                           {PROVIDERS[id].label}{isReady(id) && <Check size={12} />}
                         </button>
                       ))}
@@ -257,34 +306,97 @@ export function SettingsView({
                       e.preventDefault();
                       const key = val("apiKey").trim();
                       if (!key) return;
+                      setKeyResult(null);
                       void run("key", async () => {
-                        await postSetup("key", { provider, api_key: key, verify: Boolean(f.verifyKey) && PROVIDERS[provider].verify });
-                        if (provider === "gemini") await postSetup("gemini-images", { api_key: key }).catch(() => null);
-                        set("apiKey", ""); await loadSetup(); await onUpdated();
-                      }, `Saved ${PROVIDERS[provider].label} key in vault.`);
+                        const outcomes: Array<{ label: string; ok: boolean; detail?: string }> = [];
+                        const wantVerify = Boolean(f.verifyKey);
+                        const keyRes = await postSetup<{ ok?: boolean; verified?: boolean; ready?: boolean; error?: string }>("key", {
+                          provider, api_key: key, verify: wantVerify && PROVIDERS[provider].inlineVerify,
+                        });
+                        if (keyRes?.ok !== true) {
+                          throw new Error(keyRes?.error || `Kageha did not confirm saving ${PROVIDERS[provider].label} key`);
+                        }
+                        outcomes.push({ label: `${PROVIDERS[provider].label} key saved in vault`, ok: true });
+                        setKeyResult([...outcomes]);
+                        set("apiKey", "");
+                        let latest: ProviderSetup | null = null;
+                        try {
+                          latest = await api<ProviderSetup>("/api/desk/kageha/provider-setup");
+                          applySetup(latest);
+                        } catch (err: any) {
+                          outcomes.push({ label: "Provider setup refresh failed", ok: false, detail: err.message });
+                        }
+                        if (provider === "gemini") {
+                          if (wantVerify) {
+                            const gModel = (latest?.models || []).find((m) => m.provider === "gemini" && m.ready)?.id;
+                            if (gModel) {
+                              try {
+                                const tr = await postSetup("test", { model_id: gModel, make_default: false, detailed: true });
+                                outcomes.push(tr.ok === true
+                                  ? { label: `Chat verified (${gModel})`, ok: true }
+                                  : { label: "Chat verification failed", ok: false, detail: tr.error || "Key saved, but test did not confirm ok=true." });
+                              } catch (err: any) {
+                                outcomes.push({ label: "Chat verification failed", ok: false, detail: err.message });
+                              }
+                            } else {
+                              outcomes.push({ label: "Chat verification unavailable", ok: false, detail: "No ready Gemini chat model returned yet — test manually above." });
+                            }
+                          }
+                          if (f.enableGeminiMedia !== false) {
+                            try {
+                              await postSetup("gemini-images", { api_key: key });
+                              outcomes.push({ label: "Gemini image & video enabled", ok: true });
+                            } catch (err: any) {
+                              outcomes.push({ label: "Gemini media setup failed", ok: false, detail: err.message });
+                            }
+                          }
+                        } else if (wantVerify) {
+                          const confirmed = keyRes?.ok === true && keyRes?.verified !== false && (keyRes?.ready !== false);
+                          outcomes.push(confirmed
+                            ? { label: "Connection verified", ok: true }
+                            : { label: "Verification unconfirmed", ok: false, detail: keyRes?.error || "Provider response did not confirm ok=true; click Test Live above." });
+                        }
+                        setKeyResult([...outcomes]);
+                        await onUpdated();
+                      });
                     }}>
                       <FieldList f={f} set={set} specs={[
-                        { k: "apiKey", l: `${PROVIDERS[provider].label} API Key`, t: "password", ph: PROVIDERS[provider].placeholder },
-                        { k: "verifyKey", l: "Verify key and auto-select default", t: "checkbox", def: true, when: PROVIDERS[provider].verify },
+                        { k: "apiKey", l: `${PROVIDERS[provider].label} API Key`, t: "password", ph: PROVIDERS[provider].placeholder, saved: isReady(provider) },
+                        { k: "verifyKey", l: provider === "gemini" ? "Test live chat connection after saving" : "Verify key and auto-select default", t: "checkbox", def: true },
+                        { k: "enableGeminiMedia", l: "Also enable Gemini image & video generation", t: "checkbox", def: true, when: provider === "gemini" },
                       ]} />
-                      <button type="submit" className="btn primary sm" disabled={busy !== null || !val("apiKey").trim()}>Save {PROVIDERS[provider].label} Key</button>
+                      <button type="submit" className="btn primary sm" disabled={busy !== null || !val("apiKey").trim()}>
+                        {busy === "key" ? (f.verifyKey ? "Saving & Verifying…" : "Saving…") : `Save ${PROVIDERS[provider].label} Key`}
+                      </button>
                     </form>
+                    {keyResult && (
+                      <div className="subcard stack" style={{ marginTop: 10, gap: 4 }}>
+                        {keyResult.map((o) => (
+                          <div key={o.label} className="row" style={{ gap: 6, fontSize: 12.5 }}>
+                            <span className={`pill ${o.ok ? "ok" : "warn"}`}>{o.ok ? "OK" : "Check"}</span>
+                            <span>{o.label}{o.detail ? ` — ${o.detail}` : ""}</span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
                     <div className="subcard between" style={{ marginTop: 14 }}>
-                      <div><strong style={{ fontSize: 13 }}>ChatGPT Codex Sign-In</strong><div className="subtle">{isReady("openai-codex-app") ? "Connected" : "Subscription sign-in"}</div></div>
+                      <div><strong style={{ fontSize: 13 }}>ChatGPT Codex Sign-In</strong><div className="subtle">{isReady("openai-codex-app") ? "Connected via ChatGPT subscription" : "Use your ChatGPT Plus / Pro subscription"}</div></div>
                       <div className="row">
                         <button type="button" className="btn sm" disabled={busy !== null} onClick={() => run("codex_in", async () => {
                           const r = await postSetup<{ authorization_url?: string }>("codex/login");
                           if (r.authorization_url) { setCodexUrl(r.authorization_url); window.open(r.authorization_url, "_blank", "noopener,noreferrer"); }
-                        }, "Codex sign-in started. Click Refresh once done.")}>Sign In</button>
+                        }, "Codex sign-in opened. Return here or click Refresh once authorized.")}>Sign In</button>
                         <button type="button" className="btn sm" disabled={busy !== null} onClick={() => run("codex_ref", async () => { applySetup(await postSetup<ProviderSetup>("codex/refresh")); setCodexUrl(null); await onUpdated(); }, "Refreshed Codex models.")}>Refresh</button>
                       </div>
                     </div>
-                    {codexUrl && <div className="subtle" style={{ marginTop: 6 }}><a href={codexUrl} target="_blank" rel="noreferrer">Open Codex Authorization</a></div>}
+                    {codexUrl && <div className="subcard between" style={{ marginTop: 8 }}><span className="subtle">Popup blocked?</span><a className="btn sm" href={codexUrl} target="_blank" rel="noreferrer">Open Codex Sign-In <ExternalLink size={12} /></a></div>}
                   </Card>
 
                   <Card title="Local / Custom Endpoint" icon={<Server size={16} />}>
                     <div className="row" style={{ marginBottom: 10 }}>
-                      {PRESETS.map((p) => <button key={p.provider} type="button" className="btn sm" onClick={() => { set("cProv", p.provider); set("cUrl", p.url); set("cProto", p.protocol); setDiscovered([]); }}>{p.label}</button>)}
+                      {PRESETS.map((p) => (
+                        <button key={p.provider} type="button" className={`btn sm ${val("cProv") === p.provider ? "primary" : ""}`} onClick={() => { set("cProv", p.provider); set("cUrl", p.url); set("cProto", p.protocol); setDiscovered([]); setDiscFilter(""); }}>{p.label}</button>
+                      ))}
                     </div>
                     <form className="stack" onSubmit={(e) => {
                       e.preventDefault();
@@ -299,37 +411,42 @@ export function SettingsView({
                           { k: "cProv", l: "Provider", def: "ollama", ph: "Provider" },
                           { k: "cProto", l: "Protocol", t: "select", def: "openai_compat", opts: [["openai_compat", "OpenAI Chat"], ["openai_responses", "OpenAI Responses"], ["anthropic_compat", "Anthropic Messages"]] },
                           { k: "cUrl", l: "Base URL", ph: "http://127.0.0.1:11434/v1" },
-                          { k: "cKey", l: "API Key (optional)", t: "password", ph: "Optional for local" },
+                          { k: "cKey", l: activePreset?.needsKey ? "API Key (required)" : "API Key (optional for local)", t: "password", ph: activePreset?.needsKey ? "sk-or-v1-..." : "Optional for Ollama / LM Studio" },
                         ]} />
                       </div>
                       <div className="row">
-                        <input style={{ flex: 1 }} placeholder="Model ID" {...inp("cModel")} />
+                        <input style={{ flex: 1 }} placeholder="Model ID (or click Discover)" {...inp("cModel")} />
                         <button type="button" className="btn sm" disabled={busy !== null || !val("cUrl").trim()} onClick={() => run("disc", async () => {
                           const r = await postSetup<{ models?: Array<{ id: string }> }>("discover", { base_url: val("cUrl").trim(), api_key: val("cKey").trim(), protocol: val("cProto", "openai_compat") });
-                          const ids = (r.models || []).map((m) => m.id).slice(0, 16);
+                          const ids = (r.models || []).map((m) => m.id);
                           setDiscovered(ids);
                           if (ids.length && !val("cModel")) set("cModel", ids[0]);
-                          onNotice(ids.length ? `Discovered ${ids.length} model(s).` : "No models returned.");
+                          onNotice(ids.length ? `Discovered ${ids.length} model(s).` : val("cProv") === "ollama" ? "No models returned — ensure `ollama serve` is running and pull a model (`ollama pull llama3.2`)." : "No models returned.");
                         })}>Discover</button>
                       </div>
-                      {discovered.length > 0 && <div className="row">{discovered.slice(0, 8).map((id) => <button key={id} type="button" className={`btn sm ${val("cModel") === id ? "primary" : ""}`} onClick={() => set("cModel", id)}>{id}</button>)}</div>}
-                      <button type="submit" className="btn primary sm" disabled={busy !== null || !val("cModel").trim()}>Connect Endpoint</button>
+                      {discovered.length > 8 && <input placeholder={`Filter ${discovered.length} discovered models…`} value={discFilter} onChange={(e) => setDiscFilter(e.target.value)} />}
+                      {filteredDiscovered.length > 0 && <div className="row" style={{ flexWrap: "wrap" }}>{filteredDiscovered.slice(0, 12).map((id) => <button key={id} type="button" className={`btn sm ${val("cModel") === id ? "primary" : ""}`} onClick={() => set("cModel", id)}>{id}</button>)}</div>}
+                      <button type="submit" className="btn primary sm" disabled={busy !== null || !val("cModel").trim() || (Boolean(activePreset?.needsKey) && !val("cKey").trim())}>Connect Endpoint</button>
                     </form>
-                    {setup?.search?.options && (
-                      <div className="subcard stack" style={{ marginTop: 14 }}>
-                        <strong style={{ fontSize: 13 }}>Web Search &amp; Gemini Media</strong>
-                        <div className="row">
-                          <select style={{ flex: 1 }} {...inp("search", "auto")}>{setup.search.options.map((o) => <option key={o.id} value={o.id}>{o.label}{o.ready ? " ✓" : ""}</option>)}</select>
-                          <button type="button" className="btn sm" onClick={() => run("s_save", () => postSetup("search", { backend: val("search", "auto") }), "Saved search backend.")}>Save</button>
-                        </div>
-                        <div className="row">
-                          <input style={{ flex: 1 }} type="password" placeholder={setup?.gemini_images?.ready ? "Gemini media key connected" : "Optional Gemini Image/Video key"} {...inp("gImgKey")} />
-                          <button type="button" className="btn sm" disabled={!val("gImgKey").trim()} onClick={() => run("gimg", async () => { await postSetup("gemini-images", { api_key: val("gImgKey").trim() }); set("gImgKey", ""); await loadSetup(); }, "Saved Gemini Media key.")}>Save</button>
-                        </div>
-                      </div>
-                    )}
                   </Card>
                 </div>
+
+                {(setup?.search?.options || true) && (
+                  <Card title="Web Search & Media Generation" icon={<Sparkles size={16} />} desc="Optional web search backend and standalone Gemini key for image & video generation.">
+                    <div className="grid-2">
+                      {setup?.search?.options ? (
+                        <div className="row">
+                          <select style={{ flex: 1 }} {...inp("search", "auto")}>{setup.search.options.map((o) => <option key={o.id} value={o.id}>{o.label}{o.ready ? " ✓" : ""}</option>)}</select>
+                          <button type="button" className="btn sm" onClick={() => run("s_save", () => postSetup("search", { backend: val("search", "auto") }), "Saved search backend.")}>Save Search</button>
+                        </div>
+                      ) : <span className="subtle">Web search uses Kageha’s automatic default.</span>}
+                      <div className="row">
+                        <input style={{ flex: 1 }} type="password" placeholder={geminiImg ? "Gemini media key connected (paste to replace)" : "Optional Gemini Image/Video key"} {...inp("gImgKey")} />
+                        <button type="button" className="btn sm" disabled={!val("gImgKey").trim()} onClick={() => run("gimg", async () => { await postSetup("gemini-images", { api_key: val("gImgKey").trim() }); set("gImgKey", ""); await loadSetup(); await onUpdated(); }, "Saved Gemini Media key.")}>Save</button>
+                      </div>
+                    </div>
+                  </Card>
+                )}
               </>
             )}
           </div>
@@ -367,7 +484,7 @@ export function SettingsView({
               {usage?.summary ? (
                 <>
                   {pillRow([
-                    [`${usage.summary.task_count} tasks · ${usage.summary.total_model_calls} calls`, ""],
+                    [`${usage.summary.task_count} ${usage.summary.task_count === 1 ? "task" : "tasks"} · ${usage.summary.total_model_calls} ${usage.summary.total_model_calls === 1 ? "call" : "calls"}`, ""],
                     [`Avg ${formatTokens(usage.summary.avg_input_tokens_per_task)} in / ${formatTokens(usage.summary.avg_output_tokens_per_task)} out`, ""],
                     [`Cache ${usage.summary.cache_hit_rate_pct != null ? `${usage.summary.cache_hit_rate_pct.toFixed(1)}%` : "n/a"}`, "ok"],
                     [`Cost ${formatUsd(usage.summary.total_cost_usd)}${usage.summary.total_cost_usd != null && usage.summary.unpriced_task_count > 0 ? ` (+${usage.summary.unpriced_task_count} unpriced)` : ""}`, ""],
@@ -388,26 +505,68 @@ export function SettingsView({
         )}
 
         {subTab === "runtime" && (
-          <Card title="Kageha Runtime & Diagnostics" icon={<Server size={16} />} right={<span className={`pill ${kagehaReachable ? "ok" : "danger"}`}>{kagehaReachable ? "Connected" : "Unreachable"}</span>}>
-            {pillRow([
-              [`Mode: ${mode}`, ""],
-              kagehaMeta?.capabilities && [`Recovery API: ${kagehaMeta.capabilities.replay_protection ? "Active" : "Legacy"}`, kagehaMeta.capabilities.replay_protection ? "ok" : "warn"],
-              kagehaMeta?.capabilities?.voice_delegation && ["Voice Delegation", "ok"],
-              kagehaMeta?.capabilities?.disclosure_scoping && ["Disclosure Scoping", "ok"],
-            ], 16)}
-            <form className="stack" style={{ maxWidth: 520 }} onSubmit={(e) => {
-              e.preventDefault();
-              void run("k_conn", async () => {
-                const res = await apiSend<{ kageha_reachable: boolean }>("/api/desk/kageha", "PUT", { kageha_url: val("kagehaUrl").trim(), kageha_token: val("kagehaTok").trim() || undefined });
-                set("kagehaTok", "");
-                onNotice(res.kageha_reachable ? "Connected to Kageha runtime." : "Saved URL, but Kageha is unreachable.");
-                await onUpdated();
-              });
-            }}>
-              <FieldList f={f} set={set} specs={[{ k: "kagehaUrl", id: "rt-url", l: "Kageha URL" }, { k: "kagehaTok", id: "rt-tok", l: "Kageha Token (leave blank to keep current)", t: "password" }]} />
-              <div><button type="submit" className="btn primary" disabled={busy !== null}>Update Runtime Connection</button></div>
-            </form>
-          </Card>
+          <div className="stack" style={{ gap: 16 }}>
+            <Card title="Kageha Runtime & Diagnostics" icon={<Server size={16} />} right={(
+              <div className="row">
+                <span className={`pill ${kagehaReachable ? "ok" : "danger"}`}>{kagehaReachable ? "Connected" : runtimeStateLabel(readiness?.runtime.state)}</span>
+                <button type="button" className="btn sm" disabled={busy !== null} onClick={() => run("rt_retry", async () => { await onUpdated(); }, "Refreshed runtime status.")}><RefreshCw size={13} /> Retry</button>
+              </div>
+            )}>
+              {pillRow([
+                [`Mode: ${mode}`, ""],
+                readiness?.runtime.source && [`Source: ${readiness.runtime.source}`, ""],
+                readiness?.diagnostics?.browser_state && readiness.diagnostics.browser_state !== "n/a" && [`Browser: ${readiness.diagnostics.browser_state}`, readiness.diagnostics.browser_state === "running" ? "ok" : "warn"],
+                kagehaMeta?.capabilities && [`Recovery API: ${kagehaMeta.capabilities.replay_protection ? "Active" : "Legacy"}`, kagehaMeta.capabilities.replay_protection ? "ok" : "warn"],
+                kagehaMeta?.capabilities?.voice_delegation && ["Voice Delegation", "ok"],
+                kagehaMeta?.capabilities?.disclosure_scoping && ["Disclosure Scoping", "ok"],
+              ], 14)}
+              {(runtimeProbeErr || readiness?.runtime.error) && (
+                <div className="subcard" role="alert" style={{ borderColor: "var(--warn)", marginBottom: 14, fontSize: 12.5 }}>
+                  <strong>Connection detail:</strong> {runtimeProbeErr || readiness?.runtime.error}
+                </div>
+              )}
+              {!kagehaReachable && (
+                <div className="subcard stack" style={{ marginBottom: 16, gap: 8 }}>
+                  <strong style={{ fontSize: 13 }}>How to connect Kageha</strong>
+                  <p className="muted" style={{ margin: 0, fontSize: 12.5 }}>
+                    Yori delegates AI models, memory, and tool execution to <a href="https://github.com/veerupandey/kageha" target="_blank" rel="noreferrer">Kageha</a> over HTTP.
+                    {readiness?.diagnostics?.kageha_bin_detected ? " A local kageha-loop binary was detected — run diagnostics below to inspect why it did not start, or point to an existing Kageha URL." : " Install Kageha locally or enter the URL of an already-running Kageha server below."}
+                  </p>
+                  <CopyRow text="yori doctor" label="doctor command" onNotice={onNotice} />
+                </div>
+              )}
+              {mode === "hub" ? (
+                <p className="muted" style={{ margin: 0 }}>Runtime endpoints are managed by your Hub administrator.</p>
+              ) : (
+                <form className="stack" style={{ maxWidth: 520 }} onSubmit={(e) => {
+                  e.preventDefault();
+                  void run("k_conn", async () => {
+                    const submittedUrl = val("kagehaUrl").trim();
+                    const unchangedUrl = submittedUrl === (overview?.tenant.kageha_url || "").trim();
+                    const payload: Record<string, unknown> = { kageha_token: val("kagehaTok").trim() || undefined };
+                    if (!unchangedUrl || !overview?.tenant.kageha_url) payload.kageha_url = submittedUrl;
+                    const res = await apiSend<{ kageha_reachable: boolean; probe_error?: string | null }>("/api/desk/kageha", "PUT", payload);
+                    set("kagehaTok", "");
+                    setRuntimeProbeErr(res.probe_error || null);
+                    (res.kageha_reachable ? onNotice : onError)(res.kageha_reachable ? "Connected to Kageha runtime." : `Saved URL, but Kageha is unreachable${res.probe_error ? `: ${res.probe_error}` : "."}`);
+                    await onUpdated();
+                  });
+                }}>
+                  <FieldList f={f} set={set} specs={[{ k: "kagehaUrl", id: "rt-url", l: "Kageha URL", ph: "http://127.0.0.1:8787" }, { k: "kagehaTok", id: "rt-tok", l: "Kageha Bearer Token (blank keeps token for same URL; cleared when URL changes)", t: "password" }]} />
+                  <div className="row" style={{ flexWrap: "wrap" }}>
+                    <button type="submit" className="btn primary" disabled={busy !== null || !val("kagehaUrl").trim()}>Save &amp; Test Connection</button>
+                    {readiness?.runtime.source === "configured" && readiness?.diagnostics?.kageha_bin_detected && (
+                      <button type="button" className="btn" disabled={busy !== null} onClick={() => run("rt_reset", async () => {
+                        const r = await apiSend<{ restart_note?: string }>("/api/desk/kageha", "PUT", { reset_to_managed: true });
+                        onNotice(r.restart_note || "Switched back to local managed runtime.");
+                        await onUpdated();
+                      })}>Switch Back to Local Managed</button>
+                    )}
+                  </div>
+                </form>
+              )}
+            </Card>
+          </div>
         )}
       </div>
     </div>

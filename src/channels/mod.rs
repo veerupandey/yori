@@ -212,8 +212,9 @@ pub(crate) fn spawn_poller_inbound(
 ) {
     let (db_c, cfg_c, q_c) = (db.clone(), cfg.clone(), queues.clone());
     tokio::spawn(async move {
-        if let Err(e) = crate::router::handle_durable_inbound(db_c, cfg_c, q_c, req_row, msg).await {
+        if let Err(e) = crate::router::handle_durable_inbound(db_c.clone(), cfg_c.clone(), q_c, req_row, msg.clone()).await {
             eprintln!("{label} inbound error: {e}");
+            crate::api::enqueue_inbound_error(&db_c, &cfg_c, &msg, &e);
         }
     });
 }
@@ -253,7 +254,11 @@ impl From<Result<Option<String>, ChannelSendError>> for DispatchOutcome {
 
 /// Background worker that claims due outbox rows and dispatches them through the appropriate channel adapter.
 /// Note: `mac_imessage` rows are left queued for `yori mac-bridge` (or sent directly on macOS if `YORI_MAC_LOCAL_SEND=1`).
-pub fn spawn_outbox_dispatcher(db: Db, cfg: Arc<Config>) {
+pub fn spawn_outbox_dispatcher(
+    db: Db,
+    cfg: Arc<Config>,
+    events: Option<tokio::sync::broadcast::Sender<crate::api::DeskEvent>>,
+) {
     tokio::spawn(async move {
         let http = poller_http_client(45, "outbox http client");
         let local_mac_send = cfg.mac_messages_local
@@ -270,8 +275,13 @@ pub fn spawn_outbox_dispatcher(db: Db, cfg: Arc<Config>) {
                     &db, MAX_SENDS - sends.len(), cfg.proactive_cap_per_hour, local_mac_send, None,
                 ).await.unwrap_or_default();
                 for row in batch {
-                    let (http, db, cfg) = (http.clone(), db.clone(), cfg.clone());
-                    sends.spawn(async move { dispatch_claimed_row(&http, &db, &cfg, &row).await });
+                    let (http, db, cfg, events) = (http.clone(), db.clone(), cfg.clone(), events.clone());
+                    sends.spawn(async move {
+                        let _ = dispatch_claimed_row(&http, &db, &cfg, &row).await;
+                        if let Some(tx) = events {
+                            let _ = tx.send(crate::api::DeskEvent { tenant_id: row.tenant_id, kind: "update" });
+                        }
+                    });
                 }
             }
             tokio::select! {
@@ -346,6 +356,7 @@ async fn dispatch_one(http: &reqwest::Client, db: &Db, cfg: &Config, row: &Outbo
         }
         "mac_imessage" => match mac_messages::send_local_applescript(&row.peer_id, &row.body, &media).await {
             Ok(()) => DispatchOutcome::Accepted(None),
+            Err(e) if e.contains("-1743") || e.contains("Automation") => DispatchOutcome::Permanent(e),
             Err(e) => DispatchOutcome::Unconfirmed(e),
         },
         "desk" => DispatchOutcome::Accepted(None),

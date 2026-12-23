@@ -26,6 +26,23 @@ async fn main() {
 
     let rest = args.get(2..).unwrap_or_default();
     let flag = |long: &str, short: &str| args.iter().any(|a| a == long || a == short);
+    let sub_help = rest.iter().any(|a| matches!(a.as_str(), "-h" | "--help"));
+    if sub_help && !matches!(cmd, "help" | "--help" | "-h" | "models" | "llm") {
+        let usage = match cmd {
+            "serve" => "Usage: yori serve [--open|-o]\nStart Yori server (and optionally open Personal Desk).",
+            "init" => "Usage: yori init [--advanced|-a]\nInteractive configuration wizard (merges into ~/.yori/.env).",
+            "service" => "Usage: yori service [install | uninstall | status]\nManage macOS LaunchAgent or Linux user systemd service.",
+            "doctor" => "Usage: yori doctor [--json]\nCheck runtime health, Kageha connection, AI models, and channels.",
+            "usage" | "cost" => "Usage: yori usage [--sync] [--json]\nInspect token usage, cache hit rate, and estimated cost.",
+            "upgrade" => "Usage: yori upgrade\nUpgrade Yori (and bundled Kageha) to the latest release.",
+            "mac-bridge" => "Usage: YORI_HUB_URL=... YORI_BRIDGE_TOKEN=... yori mac-bridge\nRelay macOS Messages.app to a remote Yori Hub.",
+            "backup" => "Usage: yori backup [dest.sqlite]\nCreate a consistent SQLite backup of Yori state.",
+            "restore" => "Usage: yori restore <backup.sqlite>\nRestore a backup and reconcile in-flight state safely.",
+            _ => "Usage: yori [init | serve | models | service | doctor | usage | upgrade | backup | restore | version]",
+        };
+        println!("{usage}");
+        return;
+    }
     let result = match cmd {
         "serve" => run_serve(flag("--open", "-o")).await,
         "init" => cli::run_init(flag("--advanced", "-a")),
@@ -39,7 +56,7 @@ async fn main() {
                 Ok(t) if !t.trim().is_empty() => t,
                 _ => {
                     eprintln!(
-                        "YORI_BRIDGE_TOKEN is required (issue one via Owner Desk -> Channels or POST /api/hub/bridge/token)"
+                        "YORI_BRIDGE_TOKEN is required (issue one via Personal Desk -> Connections or POST /api/hub/bridge/token)"
                     );
                     std::process::exit(1);
                 }
@@ -49,7 +66,7 @@ async fn main() {
         }
         "models" | "llm" => cli::run_models(rest).await,
         "usage" | "cost" => cli::run_usage(rest).await,
-        "doctor" => return run_doctor().await,
+        "doctor" => return run_doctor(rest.iter().any(|a| a == "--json")).await,
         "backup" => {
             let cfg = Config::from_env();
             let dest = args.get(2).map(std::path::PathBuf::from).unwrap_or_else(|| {
@@ -79,23 +96,22 @@ async fn main() {
                 env!("CARGO_PKG_VERSION")
             );
             println!("Commands:");
-            println!("  yori init [--advanced]           Quick setup wizard (~/.yori/.env)");
-            println!("  yori serve [--open]              Start Yori server (optionally opens Owner Desk)");
-            println!(
-                "  yori models [list|set-default|set-key|test|unlock]  Configure & test AI models"
-            );
+            println!("  yori serve [--open]              Start Yori server (and open Personal Desk)");
+            println!("  yori init [--advanced]           Optional interactive setup wizard (~/.yori/.env)");
+            println!("  yori models [list|set-default|set-key|test|unlock]  Configure & test AI models");
+            println!("  yori doctor [--json]             Check runtime, Kageha, AI models, and channels");
             println!("  yori service [install|uninstall|status]  Manage macOS LaunchAgent / Linux systemd");
+            println!("  yori usage [--sync] [--json]     Inspect token usage, cache hits, and cost");
+            println!("  yori backup [path]               Back up Yori SQLite state");
+            println!("  yori restore <backup.sqlite>     Restore backup and reconcile in-flight state");
             println!("  yori upgrade                     Upgrade Yori to the latest release");
-            println!(
-                "  yori mac-bridge                  Relay macOS Messages.app to a remote Yori Hub"
-            );
-            println!("  yori doctor                      Check configuration, Kageha health, and channels");
+            println!("  yori mac-bridge                  Relay macOS Messages.app to a remote Yori Hub");
             println!("  yori version                     Show version and build SHA");
             return;
         }
         other => {
             eprintln!(
-                "Usage: yori [init | serve [--open] | models | service | mac-bridge | doctor | version]\nUnknown command: {other}"
+                "Usage: yori [serve [--open] | init | models | doctor | service | usage | backup | restore | upgrade | mac-bridge | version]\nUnknown command: {other}"
             );
             std::process::exit(2);
         }
@@ -111,59 +127,125 @@ async fn main() {
     }
 }
 
+fn data_dir_io_err(path: &std::path::Path, action: &str, err: impl std::fmt::Display) -> String {
+    format!(
+        "Cannot {action} `{}`: {err}. Ensure Yori's data directory is writable (the official Docker image runs as UID/GID 10001; check bind-mount ownership or read-only mounts).",
+        path.display()
+    )
+}
+
 async fn run_serve(open_browser: bool) -> Result<(), String> {
     let cfg = Arc::new(Config::from_env());
-    std::fs::create_dir_all(&cfg.data_dir).map_err(|e| e.to_string())?;
-    std::fs::create_dir_all(cfg.media_dir()).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&cfg.data_dir).map_err(|e| data_dir_io_err(&cfg.data_dir, "create data directory", e))?;
+    let media_dir = cfg.media_dir();
+    std::fs::create_dir_all(&media_dir).map_err(|e| data_dir_io_err(&media_dir, "create media directory", e))?;
 
-    let db = db::open(&cfg.db_path()).map_err(|e| e.to_string())?;
+    // Bind TCP listener FIRST before spawning any child processes or background workers.
+    let listener = match tokio::net::TcpListener::bind(&cfg.bind).await {
+        Ok(l) => l,
+        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+            let local_host = config::local_authority(&cfg.bind);
+            let already_yori = reqwest::Client::builder()
+                .timeout(Duration::from_millis(3000))
+                .build()
+                .ok()
+                .map(|c| c.get(format!("http://{local_host}/health")).send());
+            if let Some(fut) = already_yori {
+                if let Ok(resp) = fut.await {
+                    if resp.json::<serde_json::Value>().await.is_ok_and(|v| v["service"] == "yori") {
+                        let desk = format!("http://{local_host}/desk/");
+                        eprintln!("Yori is already running at {desk} (check `yori service status` or set YORI_BIND to run another instance).");
+                        if open_browser {
+                            cli::open_in_browser(&desk);
+                        }
+                        return Ok(());
+                    }
+                }
+            }
+            return Err(format!("Port {} is already in use ({e}). Stop the conflicting process or set YORI_BIND=127.0.0.1:4142.", cfg.bind));
+        }
+        Err(e) => return Err(format!("Failed to bind {}: {e}", cfg.bind)),
+    };
+    let bound = listener.local_addr().map_err(|e| e.to_string())?;
 
-    // Resolve Kageha URL/token: use configured KAGEHA_URL, or reattach to a surviving local
-    // kageha-loop after an abrupt crash (SIGKILL/OOM), or auto-spawn a fresh local kageha-loop.
-    // Never crash on startup if Kageha isn't installed yet — boot Owner Desk cleanly with guidance.
+    let db_path = cfg.db_path();
+    let db = db::open(&db_path).map_err(|e| data_dir_io_err(&db_path, "open Yori database", e))?;
+
+    // 5-tier runtime resolution:
+    // 1) Explicit KAGEHA_URL env override
+    // 2) User-configured DB runtime (`kageha_source == "configured"`), preserved even if offline
+    // 3) Surviving local managed kageha-loop (loopback + token + healthy)
+    // 4) Auto-spawn local kageha-loop binary
+    // 5) Setup mode (unconfigured)
     let mut supervisor: Option<KagehaSupervisor> = None;
-    let mut kageha_missing_hint = false;
-    let mut kageha_spawn_failed = false;
-    let mut connection = cfg.kageha_url.clone().map(|url| (url, cfg.kageha_token.clone().unwrap_or_default()));
-    if connection.is_none() && cfg.mode == Mode::Local {
-        let saved = db.lock().ok().and_then(|c| db::get_tenant(&c, db::DEFAULT_TENANT).ok().flatten());
-        if let Some(t) = saved.filter(|t| !t.kageha_token.trim().is_empty()
-            && (t.kageha_url.starts_with("http://127.0.0.1:") || t.kageha_url.starts_with("http://localhost:")))
-        {
+    let mut rt_diag = api::RuntimeDiagnostics {
+        kageha_bin_detected: cfg.kageha_bin.is_some(),
+        browser_state: "n/a".into(),
+        mac_messages_state: if !cfg!(target_os = "macos") { "unsupported".into() } else { "inactive".into() },
+        ..Default::default()
+    };
+    let saved_default = db.lock().ok().and_then(|c| db::get_tenant(&c, db::DEFAULT_TENANT).ok().flatten());
+    let (kageha_url, kageha_token, kageha_source) = if let Some(url) = cfg.kageha_url.clone() {
+        rt_diag.kageha_state = "configured".into();
+        rt_diag.kageha_source = "env".into();
+        (url, cfg.kageha_token.clone().unwrap_or_default(), "env".to_string())
+    } else if let Some(t) = saved_default.as_ref().filter(|t| t.kageha_source == "configured" && !t.kageha_url.trim().is_empty()) {
+        rt_diag.kageha_state = "configured".into();
+        rt_diag.kageha_source = "configured".into();
+        (t.kageha_url.clone(), t.kageha_token.clone(), "configured".to_string())
+    } else if cfg.mode == Mode::Local {
+        let mut resolved: Option<(String, String, String)> = None;
+        if let Some(t) = saved_default.as_ref().filter(|t| {
+            t.kageha_source == "managed"
+                && !t.kageha_token.trim().is_empty()
+                && (t.kageha_url.starts_with("http://127.0.0.1:") || t.kageha_url.starts_with("http://localhost:"))
+        }) {
             if KagehaClient::new(&t.kageha_url, &t.kageha_token).health_check().await.is_ok() {
                 eprintln!("Reattached to surviving local kageha-loop at {}", t.kageha_url);
-                connection = Some((t.kageha_url, t.kageha_token));
+                rt_diag.kageha_state = "reattached".into();
+                rt_diag.kageha_source = "managed".into();
+                resolved = Some((t.kageha_url.clone(), t.kageha_token.clone(), "managed".into()));
             }
         }
-        if connection.is_none() {
+        if resolved.is_none() {
             if let Some(bin) = cfg.kageha_bin.clone() {
                 eprintln!("Spawning local kageha-loop from {}...", bin.display());
                 match KagehaSupervisor::spawn(
                     bin, cfg.kageha_workspace.clone(), cfg.data_dir.clone(), cfg.kageha_resource_dir.clone(),
                 ).await {
                     Ok(sup) => {
-                        connection = Some((sup.url.clone(), sup.token.clone()));
+                        rt_diag.kageha_state = "running".into();
+                        rt_diag.kageha_source = "managed".into();
+                        rt_diag.browser_state = sup.browser_state.clone();
+                        resolved = Some((sup.url.clone(), sup.token.clone(), "managed".into()));
                         supervisor = Some(sup);
                     }
                     Err(e) => {
                         eprintln!("Warning: could not auto-spawn kageha-loop ({e}). Continuing in setup mode.");
-                        kageha_spawn_failed = true;
+                        rt_diag.kageha_state = "spawn_failed".into();
+                        rt_diag.kageha_source = "unconfigured".into();
+                        rt_diag.kageha_error = Some(e);
                     }
                 }
             } else {
-                kageha_missing_hint = true;
+                rt_diag.kageha_state = "missing_binary".into();
+                rt_diag.kageha_source = "unconfigured".into();
             }
         }
-    }
-    let (kageha_url, kageha_token) = connection
-        .unwrap_or_else(|| ("http://127.0.0.1:8787".into(), cfg.kageha_token.clone().unwrap_or_default()));
+        resolved.unwrap_or_else(|| (String::new(), String::new(), "unconfigured".into()))
+    } else {
+        rt_diag.kageha_state = "unconfigured".into();
+        rt_diag.kageha_source = "unconfigured".into();
+        (String::new(), String::new(), "unconfigured".into())
+    };
 
-    {
+    let default_autonomy = {
         let conn = db.lock().map_err(|_| "db poisoned".to_string())?;
-        let tenant = db::ensure_default_tenant(
+        let tenant = db::ensure_default_tenant_runtime(
             &conn,
             &kageha_url,
             &kageha_token,
+            &kageha_source,
             &cfg.timezone,
             cfg.quiet_start_hour,
             cfg.quiet_end_hour,
@@ -185,115 +267,122 @@ async fn run_serve(open_browser: bool) -> Result<(), String> {
                 "UPDATE tenants SET autonomy=?1 WHERE id=?2",
                 rusqlite::params![cfg.autonomy, db::DEFAULT_TENANT],
             );
+            cfg.autonomy.clone()
+        } else {
+            tenant.autonomy
         }
-    }
+    };
 
-    // Best-effort: if GEMINI_API_KEY/GOOGLE_API_KEY is in the environment, ensure Kageha's
-    // `media:gemini` credential is also registered so image & video generation work out of the box.
-    if let Some(gemini_key) = config::non_empty_env("GEMINI_API_KEY").or_else(|| config::non_empty_env("GOOGLE_API_KEY")) {
+    // Only apply automatic managed-local initialization (Gemini media & global permissions)
+    // to the local kageha-loop spawned by Yori — never mutate external/remote Kageha silently.
+    if supervisor.is_some() && !kageha_url.is_empty() {
         let client = KagehaClient::new(&kageha_url, &kageha_token);
+        let auto_mode = default_autonomy.clone();
+        let gemini_key = config::non_empty_env("GEMINI_API_KEY").or_else(|| config::non_empty_env("GOOGLE_API_KEY"));
         tokio::spawn(async move {
-            let already_ready = client.media_providers().await.ok().is_some_and(|v| {
-                media_provider_kind_ready(&v, "image") && media_provider_kind_ready(&v, "video")
-            });
-            if !already_ready {
-                let _ = client.connect_gemini_images(gemini_key.trim()).await;
+            let _ = client.set_global_permissions(&auto_mode).await;
+            if let Some(key) = gemini_key {
+                let already_ready = client.media_providers().await.ok().is_some_and(|v| {
+                    media_provider_kind_ready(&v, "image") && media_provider_kind_ready(&v, "video")
+                });
+                if !already_ready {
+                    let _ = client.connect_gemini_images(key.trim()).await;
+                }
             }
         });
     }
 
     let queues = Arc::new(ChannelQueues::default());
     let (local_bootstrap_token, bootstrap_token_path) = config::load_or_create_bootstrap_token(&cfg.data_dir);
+    let runtime = Arc::new(std::sync::Mutex::new(rt_diag.clone()));
 
-    // Sync active tenants' autonomy to Kageha's global /api/permissions on boot.
-    let db_sync = db.clone();
-    tokio::spawn(async move {
-        let tenants = db_sync.lock().ok().and_then(|c| db::list_tenants(&c).ok()).unwrap_or_default();
-        for t in tenants.into_iter().filter(|t| t.status == "active" && !t.kageha_url.is_empty()) {
-            let _ = KagehaClient::new(&t.kageha_url, &t.kageha_token).set_global_permissions(&t.autonomy).await;
-        }
-    });
+    let (events, _) = tokio::sync::broadcast::channel(128);
 
     // Start background workers
-    channels::spawn_outbox_dispatcher(db.clone(), cfg.clone());
+    channels::spawn_outbox_dispatcher(db.clone(), cfg.clone(), Some(events.clone()));
     turn_runner::spawn_recovery_loop(db.clone(), cfg.clone(), queues.clone());
     channels::telegram::spawn_poller(db.clone(), cfg.clone(), queues.clone());
     channels::email::spawn_poller(db.clone(), cfg.clone(), queues.clone());
-    channels::mac_messages::spawn_local_watcher(db.clone(), cfg.clone(), queues.clone());
+    channels::mac_messages::spawn_local_watcher(db.clone(), cfg.clone(), queues.clone(), runtime.clone());
     proactive::spawn_proactive_loop(db.clone(), cfg.clone());
 
-    let (events, _) = tokio::sync::broadcast::channel(128);
     let tunnel = Arc::new(tunnel::TunnelManager::new());
     let workers = Arc::new(kageha::WorkerPool::new());
     let whatsapp = Arc::new(channels::whatsapp_qr::WhatsappSidecarManager::new());
-    if let Ok(conn) = db.lock() {
-        let (wa_cfg, allow_self) = db::resolve_whatsapp_qr_config(&conn, db::DEFAULT_TENANT, &cfg.whatsapp_qr);
-        if wa_cfg.enabled {
-            let wa_mgr = whatsapp.clone();
-            let data_dir = cfg.data_dir.clone();
-            let bind = cfg.bind.clone();
-            let port = wa_cfg
-                .sidecar_url
-                .rsplit_once(':')
-                .and_then(|(_, p)| p.split('/').next())
-                .and_then(|p| p.parse::<u16>().ok())
-                .unwrap_or(4143);
-            let sec = wa_cfg.shared_secret.clone();
-            tokio::spawn(async move {
-                let _ = wa_mgr.start(&data_dir, &bind, port, sec.as_deref(), allow_self).await;
-            });
+    let http_client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .expect("app http client");
+    if cfg.mode == Mode::Local {
+        if let Ok(conn) = db.lock() {
+            let (wa_cfg, allow_self) = db::resolve_whatsapp_qr_config(&conn, db::DEFAULT_TENANT, &cfg.whatsapp_qr);
+            if wa_cfg.enabled {
+                let wa_mgr = whatsapp.clone();
+                let data_dir = cfg.data_dir.clone();
+                let bind = cfg.bind.clone();
+                let http_c = http_client.clone();
+                let port = wa_cfg
+                    .sidecar_url
+                    .rsplit_once(':')
+                    .and_then(|(_, p)| p.split('/').next())
+                    .and_then(|p| p.parse::<u16>().ok())
+                    .unwrap_or(4143);
+                tokio::spawn(async move {
+                    if channels::whatsapp_qr::probe_running(&http_c, &wa_cfg).await {
+                        return;
+                    }
+                    if let Err(e) = wa_mgr.start(&data_dir, &bind, port, wa_cfg.shared_secret.as_deref(), allow_self).await {
+                        eprintln!("Warning: WhatsApp QR sidecar did not start ({e}).");
+                    }
+                });
+            }
         }
     }
     let state = AppState {
         db,
         cfg: cfg.clone(),
         queues,
-        http: reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .build()
-            .expect("app http client"),
+        http: http_client,
         local_bootstrap_token: local_bootstrap_token.clone(),
         events,
         tunnel: tunnel.clone(),
         workers: workers.clone(),
         whatsapp: whatsapp.clone(),
+        runtime,
     };
 
     let app = api::build_router(state);
-    let listener = tokio::net::TcpListener::bind(&cfg.bind)
-        .await
-        .map_err(|e| format!("Failed to bind {}: {e}", cfg.bind))?;
-    let bound = listener.local_addr().map_err(|e| e.to_string())?;
+    let kageha_display = if kageha_url.is_empty() {
+        "not connected (setup mode)".to_string()
+    } else {
+        config::redact_url_credentials(&kageha_url)
+    };
     eprintln!(
         "Yori {} ({}) listening on http://{} [mode={:?}, kageha={}]",
         env!("CARGO_PKG_VERSION"),
         env!("YORI_GIT_SHA"),
         bound,
         cfg.mode,
-        kageha_url
+        kageha_display
     );
-    if kageha_missing_hint {
+    if rt_diag.kageha_state == "missing_binary" {
         eprintln!("Note: No local `kageha-loop` binary found and KAGEHA_URL is unset.");
         eprintln!("      Install Kageha (https://github.com/veerupandey/kageha) or connect a Kageha URL in Personal Desk -> Settings -> Runtime.");
-    } else if kageha_spawn_failed {
-        eprintln!("Note: Local `kageha-loop` failed to start. Check the warning above or configure KAGEHA_URL in Personal Desk -> Settings -> Runtime.");
+    } else if rt_diag.kageha_state == "spawn_failed" {
+        eprintln!("Note: Local `kageha-loop` failed to start. Run `yori doctor` or configure KAGEHA_URL in Personal Desk -> Settings -> Runtime.");
     }
     if cfg.mode == Mode::Local {
-        let magic = auth::sign_magic_token(&cfg.auth_secret, db::DEFAULT_TENANT, db::now_ms());
-        let local_host = if bound.ip().is_unspecified() {
-            format!("127.0.0.1:{}", bound.port())
-        } else {
-            bound.to_string()
-        };
-        let desk_url = format!("http://{local_host}/desk/#magic={magic}");
-        eprintln!("Owner Desk: {desk_url}");
+        let local_host = config::local_authority(&bound.to_string());
+        let desk_base = format!("http://{local_host}/desk/");
+        eprintln!("Personal Desk: {desk_base}");
         if let Some(ref tok_path) = bootstrap_token_path {
             eprintln!("Remote/tunnel sign-in bootstrap token file: {}", tok_path.display());
         } else {
             eprintln!("Remote/tunnel sign-in enabled via YORI_BOOTSTRAP_TOKEN.");
         }
         if open_browser {
-            cli::open_in_browser(&desk_url);
+            let magic = auth::sign_magic_token(&cfg.auth_secret, db::DEFAULT_TENANT, db::now_ms());
+            cli::open_in_browser(&format!("{desk_base}#magic={magic}"));
         }
     }
 
@@ -305,6 +394,7 @@ async fn run_serve(open_browser: bool) -> Result<(), String> {
     .await
     .map_err(|e| e.to_string())?;
 
+    whatsapp.stop().await;
     tunnel.stop().await;
     workers.shutdown_all().await;
     if let Some(sup) = supervisor {
@@ -320,7 +410,7 @@ fn media_provider_kind_ready(mp: &serde_json::Value, kind: &str) -> bool {
         }
     }
     mp[kind]["ready"].as_bool().unwrap_or(false)
-        || mp["gemini_images"]["ready"].as_bool().unwrap_or(false)
+        || (kind == "image" && mp["gemini_images"]["ready"].as_bool().unwrap_or(false))
 }
 
 async fn shutdown_signal() {
@@ -345,123 +435,179 @@ async fn shutdown_signal() {
     }
 }
 
-async fn run_doctor() {
+async fn run_doctor(as_json: bool) {
     let cfg = Config::from_env();
-    println!(
-        "Yori Doctor ({} / {})",
-        env!("CARGO_PKG_VERSION"),
-        env!("YORI_GIT_SHA")
-    );
+    let data_dir_writable = std::fs::create_dir_all(&cfg.data_dir).is_ok()
+        && std::fs::OpenOptions::new().create(true).write(true).truncate(true).open(cfg.data_dir.join(".write-test")).map(|_| {
+            let _ = std::fs::remove_file(cfg.data_dir.join(".write-test"));
+        }).is_ok();
+    let local_host = config::local_authority(&cfg.bind);
+    let yori_running = reqwest::Client::builder().timeout(Duration::from_millis(3000)).build().ok()
+        .map(|c| c.get(format!("http://{local_host}/health")).send());
+    let server_running = match yori_running {
+        Some(f) => f.await.ok().and_then(|r| r.status().is_success().then_some(true)).unwrap_or(false),
+        None => false,
+    };
+
     let mut effective_public_url = cfg.public_url.clone();
     let mut live_autonomy = cfg.autonomy.clone();
-    let mut live_linq_configured = cfg.linq.api_token.is_some();
+    let mut live_linq = cfg.linq.api_token.is_some();
+    let mut live_tg = cfg.telegram.bot_token.is_some();
+    let mut live_wa = cfg.whatsapp_qr.enabled;
+    let mut live_email = false;
+    let mut verified_links = 0usize;
     if let Some(db) = cfg.db_path().exists().then(|| db::open(&cfg.db_path()).ok()).flatten() {
         if let Ok(conn) = db.lock() {
             if let Ok(Some(t)) = db::get_tenant(&conn, db::DEFAULT_TENANT) {
                 effective_public_url = db::effective_public_url(&t, &cfg.public_url);
                 live_autonomy = t.autonomy;
             }
-            live_linq_configured = db::resolve_linq_config(&conn, db::DEFAULT_TENANT, &cfg.linq).0.api_token.is_some();
+            live_linq = db::resolve_linq_config(&conn, db::DEFAULT_TENANT, &cfg.linq).0.api_token.is_some();
+            live_tg = db::resolve_telegram_config(&conn, db::DEFAULT_TENANT, &cfg.telegram).0.bot_token.is_some();
+            live_wa = db::resolve_whatsapp_qr_config(&conn, db::DEFAULT_TENANT, &cfg.whatsapp_qr).0.enabled;
+            let ec = db::resolve_email_config(&conn, db::DEFAULT_TENANT);
+            live_email = ec.enabled && !ec.agent_email.is_empty();
+            verified_links = db::list_verified_links(&conn, db::DEFAULT_TENANT).unwrap_or_default().into_iter().filter(|l| l.status == "active").count();
         }
     }
-    println!("  Mode:          {:?}", cfg.mode);
-    println!("  Bind:          {}", cfg.bind);
-    println!("  Public URL:    {effective_public_url}");
-    println!("  Data Dir:      {}", cfg.data_dir.display());
-    println!("  Autonomy:      {live_autonomy}");
-    println!("  Timezone:      {}", cfg.timezone);
-    println!(
-        "  Quiet Hours:   {:02}:00 - {:02}:00",
-        cfg.quiet_start_hour, cfg.quiet_end_hour
-    );
-    if let Some(ref bin) = cfg.kageha_bin {
-        println!("  Kageha Binary: {}", bin.display());
+    let live_twilio = cfg.twilio.account_sid.is_some();
+    let mac_fda = if cfg.mac_messages_local && cfg!(target_os = "macos") {
+        Some(channels::mac_messages::probe_chat_db_access())
     } else {
-        println!("  Kageha Binary: not found on PATH (https://github.com/veerupandey/kageha)");
-    }
-    let (url, token) = cli::resolve_kageha_connection(&cfg);
+        None
+    };
+    let (url, token, kageha_source) = cli::resolve_kageha_connection(&cfg);
+    let safe_url = config::redact_url_credentials(&url);
     let client = KagehaClient::new(&url, &token);
     let env_llm_keys = cli::detected_llm_env_keys();
-    println!(
-        "  LLM Env Keys:  {}",
-        if env_llm_keys.is_empty() {
-            "none (use `yori models set-key` or Personal Desk -> Settings -> AI Models)".to_string()
-        } else {
-            env_llm_keys.join(", ")
+
+    let pr = client.evaluate_readiness(4, if cfg.kageha_bin.is_some() { "stopped" } else { "unconfigured" }, None).await;
+    let kageha_ok = pr.reachable;
+    let vault_locked = pr.vault_state == "locked";
+    let ready_models_count = pr.ready_count;
+    let default_model = pr.default_model.clone();
+    let vision_ready = pr.vision_ready;
+    let mut media_img = false;
+    let mut media_vid = false;
+    let mut compat_summary: Option<String> = None;
+    let mut compat_hints: Vec<String> = Vec::new();
+    let kageha_status = if kageha_ok {
+        if let Ok(caps) = client.capabilities().await {
+            let compat = caps.evaluate_compatibility();
+            compat_summary = Some(format!(
+                "{} (schedule_time_unit={})",
+                if compat.recovery_compatible { "safe-recovery ready" } else { "upgrade recommended" },
+                caps.schedule_time_unit.as_deref().unwrap_or("legacy")
+            ));
+            compat_hints = compat.upgrade_guidance;
         }
-    );
-    match client.health_check().await {
-        Ok(meta) => {
-            println!("  Kageha ({url}): OK (brand={})", meta["brand"]);
-            if let Ok(caps) = client.capabilities().await {
-                let compat = caps.evaluate_compatibility();
-                println!(
-                    "  Compatibility: {} (schedule_time_unit={})",
-                    if compat.recovery_compatible {
-                        "safe-recovery ready"
-                    } else {
-                        "upgrade recommended"
-                    },
-                    caps.schedule_time_unit.as_deref().unwrap_or("legacy")
-                );
-                for hint in &compat.upgrade_guidance {
-                    println!("    - {hint}");
-                }
-            }
-            if let Ok(models) = client.list_models().await {
-                let ready_arr: Vec<&serde_json::Value> = models["all"]
-                    .as_array()
-                    .map(|a| a.iter().filter(|m| m["ready"] == true).collect())
-                    .unwrap_or_default();
-                let vision_ready = ready_arr.iter().any(|m| {
-                    m["capabilities"]
-                        .as_array()
-                        .is_some_and(|c| c.iter().any(|x| x.as_str() == Some("vision")))
-                });
-                println!(
-                    "  AI Models:     {} ready (default={}, vision={})",
-                    ready_arr.len(),
-                    models["default"].as_str().unwrap_or("none"),
-                    if vision_ready { "ready" } else { "unavailable" }
-                );
-            }
-            if let Ok(mp) = client.media_providers().await {
-                let img = media_provider_kind_ready(&mp, "image");
-                let vid = media_provider_kind_ready(&mp, "video");
-                println!(
-                    "  Media Gen:     images={}, video={}",
-                    if img {
-                        "ready"
-                    } else {
-                        "needs Gemini/OpenAI API key"
-                    },
-                    if vid { "ready" } else { "needs Gemini API key" }
-                );
-            }
+        if let Ok(mp) = client.media_providers().await {
+            media_img = media_provider_kind_ready(&mp, "image");
+            media_vid = media_provider_kind_ready(&mp, "video");
         }
-        Err(e) => {
-            if cfg.kageha_url.is_none() && cfg.kageha_bin.is_some() {
-                println!(
-                    "  Kageha:        stopped (auto-started by `yori serve --open` or `yori service install`)"
-                );
-            } else {
-                println!("  Kageha ({url}): UNREACHABLE ({e})");
-            }
+        format!("connected ({kageha_source})")
+    } else if url.trim().is_empty() {
+        if cfg.kageha_bin.is_some() { "stopped (auto-started by `yori serve --open`)".into() } else { "not installed / unconfigured".into() }
+    } else if cfg.kageha_url.is_none() && kageha_source == "managed" && cfg.kageha_bin.is_some() {
+        "stopped (auto-started by `yori serve --open` or `yori service install`)".into()
+    } else {
+        format!("{} ({})", pr.runtime_state, pr.error.as_deref().unwrap_or("unreachable"))
+    };
+
+    let next_step = if !data_dir_writable {
+        format!("Fix write permissions on {}", cfg.data_dir.display())
+    } else if !kageha_ok && cfg.kageha_bin.is_none() && url.is_empty() {
+        "Install Kageha (https://github.com/veerupandey/kageha) or configure KAGEHA_URL in Personal Desk -> Settings -> Runtime".into()
+    } else if !server_running {
+        "Start Yori and open Personal Desk: yori serve --open".into()
+    } else if !kageha_ok {
+        format!("Check Kageha runtime in Personal Desk -> Settings -> Runtime (http://{local_host}/desk/#settings/runtime)")
+    } else if vault_locked {
+        "Unlock Kageha credential vault: yori models unlock (or click Unlock Vault in Personal Desk)".into()
+    } else if ready_models_count == Some(0) {
+        format!("Connect an AI model in Personal Desk -> Settings -> AI Models (http://{local_host}/desk/#settings/models) or run `yori models set-key openai`")
+    } else if pr.next_action == "choose_model" {
+        format!("Select an available default model in Personal Desk -> Settings -> AI Models (http://{local_host}/desk/#settings/models)")
+    } else if ready_models_count.is_some_and(|n| n > 0) {
+        format!("Ready — open Personal Desk at http://{local_host}/desk/")
+    } else {
+        format!("Kageha is reachable, but model readiness could not be confirmed — inspect http://{local_host}/desk/#settings/models")
+    };
+
+    if as_json {
+        let out = serde_json::json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "git_sha": env!("YORI_GIT_SHA"),
+            "mode": cfg.mode,
+            "bind": cfg.bind,
+            "public_url": config::redact_url_credentials(&effective_public_url),
+            "data_dir": cfg.data_dir.display().to_string(),
+            "data_dir_writable": data_dir_writable,
+            "server_running": server_running,
+            "autonomy": live_autonomy,
+            "timezone": cfg.timezone,
+            "kageha_bin": cfg.kageha_bin.as_ref().map(|p| p.display().to_string()),
+            "kageha_resource_dir": cfg.kageha_resource_dir.as_ref().map(|p| p.display().to_string()),
+            "kageha": { "url": safe_url, "source": kageha_source, "reachable": kageha_ok, "status": kageha_status },
+            "vault_locked": vault_locked,
+            "models": { "ready_count": ready_models_count, "default": default_model, "vision": vision_ready, "env_keys": env_llm_keys },
+            "media": { "image": media_img, "video": media_vid },
+            "channels": {
+                "verified_links": verified_links,
+                "mac_messages_local": cfg.mac_messages_local,
+                "mac_fda_ok": mac_fda.as_ref().map(|r| r.is_ok()),
+                "linq": live_linq, "telegram": live_tg, "twilio": live_twilio, "whatsapp_qr": live_wa, "email": live_email,
+            },
+            "next_step": next_step,
+        });
+        println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+        return;
+    }
+
+    println!("Yori {} ({})\n", env!("CARGO_PKG_VERSION"), env!("YORI_GIT_SHA"));
+    println!("  {} Data directory     {} ({})", if data_dir_writable { "✓" } else { "!" }, cfg.data_dir.display(), if data_dir_writable { "writable" } else { "NOT writable" });
+    println!("  {} Personal Desk      {}", if server_running { "✓" } else { "–" }, if server_running { format!("running at http://{local_host}/desk/") } else { format!("stopped (bind {})", cfg.bind) });
+    println!("  {} Kageha binary      {}", if cfg.kageha_bin.is_some() { "✓" } else { "–" }, cfg.kageha_bin.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "not found locally".into()));
+    if let Some(ref res) = cfg.kageha_resource_dir {
+        println!("  ✓ Kageha resources   {}", res.display());
+    }
+    println!("  {} Kageha runtime     {}{}", if kageha_ok { "✓" } else { "!" }, kageha_status, if !safe_url.is_empty() { format!(" [{safe_url}]") } else { String::new() });
+    if kageha_ok {
+        println!("  {} Credential vault   {}", if !vault_locked { "✓" } else { "!" }, if vault_locked { "LOCKED — run `yori models unlock`" } else { pr.vault_state });
+        let (m_mark, m_text) = match ready_models_count {
+            Some(n) if n > 0 => ("✓", format!("{n} ready (default={}, vision={})", default_model.as_deref().unwrap_or("auto"), if vision_ready { "ready" } else { "off" })),
+            Some(_) => ("!", "0 ready — connect an AI model".into()),
+            None => ("!", "unknown (provider-setup unavailable)".into()),
+        };
+        println!("  {m_mark} Chat models        {m_text}");
+        println!("  – Media generation   images={}, video={}", if media_img { "ready" } else { "off" }, if media_vid { "ready" } else { "off" });
+        if let Some(cs) = compat_summary {
+            println!("  – Compatibility      {cs}");
+            for h in compat_hints { println!("      {h}"); }
         }
     }
-    let state_word = |on: bool| if on { "configured" } else { "unconfigured" };
-    println!("  Channels:");
-    println!("    - Mac Messages:    {}", if cfg.mac_messages_local {
-        "built-in local watcher (YORI_MAC_MESSAGES=1)"
-    } else if cfg!(target_os = "macos") {
-        "ready via `yori mac-bridge` (or set YORI_MAC_MESSAGES=1 locally)"
-    } else {
-        "remote relay via `yori mac-bridge` on a Mac"
-    });
-    println!("    - Linq iMessage:   {}", state_word(live_linq_configured));
-    println!("    - Telegram:        {}", state_word(cfg.telegram.bot_token.is_some()));
-    println!("    - Twilio SMS/WA:   {}", state_word(cfg.twilio.account_sid.is_some()));
-    println!("    - WhatsApp QR:     {}", if cfg.whatsapp_qr.enabled { "enabled" } else { "disabled" });
+    if !env_llm_keys.is_empty() {
+        println!("  – LLM env keys       {} (inherited by local kageha-loop)", env_llm_keys.join(", "));
+    }
+    println!("  – Mode / Autonomy    {:?} · {} · TZ {} (quiet {:02}:00–{:02}:00)", cfg.mode, live_autonomy, cfg.timezone, cfg.quiet_start_hour, cfg.quiet_end_hour);
+    let active_chs: Vec<&str> = [
+        (cfg.mac_messages_local, "Mac Messages"), (live_tg, "Telegram"), (live_wa, "WhatsApp QR"),
+        (live_email, "Email"), (live_linq, "Linq iMessage"), (live_twilio, "Twilio"),
+    ].into_iter().filter_map(|(on, name)| on.then_some(name)).collect();
+    println!(
+        "  – Channels           {} ({} verified link{})",
+        if active_chs.is_empty() { "optional · none configured".to_string() } else { active_chs.join(", ") },
+        verified_links, if verified_links == 1 { "" } else { "s" }
+    );
+    if let Some(Err(e)) = mac_fda {
+        println!("  ! Mac Messages FDA   {e}");
+    }
+    if live_wa {
+        if let Err(e) = channels::whatsapp_qr::probe_sidecar(&cfg.data_dir) {
+            println!("  ! WhatsApp sidecar   {e}");
+        }
+    }
+    println!("\nNext step:\n  {next_step}");
 }
 
 #[cfg(test)]
@@ -510,6 +656,7 @@ mod integration_tests {
             tunnel: Arc::new(tunnel::TunnelManager::new()),
             workers: Arc::new(kageha::WorkerPool::new()),
             whatsapp: Arc::new(channels::whatsapp_qr::WhatsappSidecarManager::new()),
+            runtime: Arc::new(std::sync::Mutex::new(api::RuntimeDiagnostics::default())),
         }
     }
 
@@ -1423,7 +1570,7 @@ mod integration_tests {
         {
             let link = tmp.path().join("kageha-loop");
             std::os::unix::fs::symlink(&real_bin, &link).unwrap();
-            let found = config::discover_kageha_resources(&link).unwrap();
+            let found = config::discover_kageha_resources_in(&link, tmp.path()).unwrap();
             assert_eq!(
                 std::fs::canonicalize(found).unwrap(),
                 std::fs::canonicalize(bundle.join("share/kageha")).unwrap()
@@ -3843,5 +3990,156 @@ httpd.serve_forever()
         assert_eq!(chat_calls.load(Ordering::SeqCst), 0, "browser handoff must bypass busy turns with 0 /api/chat calls");
         let jobs_after = db::get_thread(&db.lock().unwrap(), &thr_jobs_id).unwrap().unwrap();
         assert_eq!(jobs_after.waiting_for.as_deref(), Some("question:q_jobs"), "pending question must stay intact");
+    }
+
+    #[tokio::test]
+    async fn cold_start_onboarding_readiness_persistence_preflight_recovery_and_gated_errors() {
+        use axum::response::IntoResponse;
+        use std::sync::atomic::{AtomicU8, Ordering};
+        // Mode: 0=vault_locked, 1=zero_models, 2=ready, 3=auth_rejected
+        let mode = Arc::new(AtomicU8::new(0));
+        let m_ps = mode.clone();
+        let mock_kageha = axum::Router::new()
+            .route("/api/meta", get(|| async { axum::Json(json!({"brand": "Kageha"})) }))
+            .route("/api/provider-setup", get(move || {
+                let m = m_ps.load(Ordering::SeqCst);
+                async move {
+                    match m {
+                        3 => (StatusCode::UNAUTHORIZED, axum::Json(json!({"error": "bad token"}))).into_response(),
+                        0 => axum::Json(json!({"credentials": {"locked": true}, "default_model": "", "models": []})).into_response(),
+                        1 => axum::Json(json!({"credentials": {"locked": false}, "default_model": "", "models": [{"id": "openai/gpt-5", "ready": false}]})).into_response(),
+                        _ => axum::Json(json!({"credentials": {"locked": false}, "default_model": "openai/gpt-5", "models": [{"id": "openai/gpt-5", "ready": true}]})).into_response(),
+                    }
+                }
+            }));
+        let kageha_url = format!("http://{}", spawn_router(mock_kageha).await);
+
+        let db = db::open_memory().unwrap();
+        let cfg = Arc::new(Config::from_env());
+        let queues = Arc::new(ChannelQueues::default());
+        {
+            let conn = db.lock().unwrap();
+            db::ensure_default_tenant_runtime(&conn, "", "", "unconfigured", "UTC", 22, 8).unwrap();
+        }
+        let yori = spawn_yori(db.clone(), cfg.clone(), queues.clone(), "boot-tok").await;
+        let client = reqwest::Client::new();
+        let get_desk = |p: &str| client.get(format!("http://{yori}/api/desk/{p}")).bearer_auth("boot-tok");
+        let post_desk = |p: &str| client.post(format!("http://{yori}/api/desk/{p}")).bearer_auth("boot-tok");
+        let put_desk = |p: &str| client.put(format!("http://{yori}/api/desk/{p}")).bearer_auth("boot-tok");
+
+        // 1. Unconfigured runtime -> setup_runtime; integrations short-circuits with ready=null; send preflight blocks cleanly.
+        let rd = get_desk("readiness").json_response().await;
+        assert_eq!(rd["next_action"], "setup_runtime");
+        let integ = get_desk("integrations").json_response().await;
+        assert_eq!(integ["kageha_reachable"], false);
+        assert!(integ["models"]["ready"].is_null());
+        let blocked = post_desk("send").json(&json!({"text": "hello", "async": true})).response().await;
+        assert_eq!(blocked.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(blocked.json::<Value>().await.unwrap()["code"], "kageha_unconfigured");
+
+        // 2. Desk saves remote/configured Kageha URL -> persisted as kageha_source='configured' and survives simulated restart & ephemeral env override!
+        let saved = put_desk("kageha").json(&json!({"kageha_url": kageha_url, "kageha_token": "tok-1"})).json_response().await;
+        assert_eq!(saved["kageha_reachable"], true);
+        {
+            let conn = db.lock().unwrap();
+            let after_restart = db::ensure_default_tenant_runtime(&conn, "", "", "unconfigured", "UTC", 22, 8).unwrap();
+            assert_eq!(after_restart.kageha_url, kageha_url, "configured Kageha URL must survive restart");
+            assert_eq!(after_restart.kageha_token, "tok-1");
+            assert_eq!(after_restart.kageha_source, "configured");
+            // Ephemeral env override must NOT clobber persisted configured URL/token/source!
+            let after_env = db::ensure_default_tenant_runtime(&conn, "http://127.0.0.1:9999", "env-tok", "env", "UTC", 22, 8).unwrap();
+            assert_eq!(after_env.kageha_url, kageha_url, "env override must be ephemeral and not overwrite configured URL");
+            assert_eq!(after_env.kageha_token, "tok-1");
+            assert_eq!(after_env.kageha_source, "configured");
+        }
+
+        // 3. Vault locked -> unlock_vault + send preflight returns 400 vault_locked without orphan messages.
+        assert_eq!(get_desk("readiness").json_response().await["next_action"], "unlock_vault");
+        let lock_res = post_desk("send").json(&json!({"text": "hello", "async": true})).response().await;
+        assert_eq!(lock_res.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(lock_res.json::<Value>().await.unwrap()["code"], "vault_locked");
+
+        // 4. Zero ready models -> configure_model + send preflight returns 400 no_ready_model, while local `status` still works!
+        mode.store(1, Ordering::SeqCst);
+        assert_eq!(get_desk("readiness").json_response().await["next_action"], "configure_model");
+        let nomod = post_desk("send").json(&json!({"text": "hello", "async": true})).response().await;
+        assert_eq!(nomod.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(nomod.json::<Value>().await.unwrap()["code"], "no_ready_model");
+        let st_first = post_desk("send").json(&json!({"text": "status", "async": true, "client_send_id": "idem-1"})).response().await;
+        assert_eq!(st_first.status(), StatusCode::ACCEPTED);
+        let st_req_id = st_first.json::<Value>().await.unwrap()["request_id"].as_str().unwrap().to_string();
+        // Retrying an existing client_send_id returns the exact same request_id even before preflight!
+        let st_retry = post_desk("send").json(&json!({"text": "status", "async": true, "client_send_id": "idem-1"})).response().await;
+        assert_eq!(st_retry.status(), StatusCode::ACCEPTED);
+        assert_eq!(st_retry.json::<Value>().await.unwrap()["request_id"], st_req_id);
+
+        // 5. Auth rejected -> update_runtime_credentials.
+        mode.store(3, Ordering::SeqCst);
+        assert_eq!(get_desk("readiness").json_response().await["next_action"], "update_runtime_credentials");
+
+        // 6. Ready -> ready.
+        mode.store(2, Ordering::SeqCst);
+        let ready_rd = get_desk("readiness").json_response().await;
+        assert_eq!(ready_rd["next_action"], "ready");
+        assert_eq!(ready_rd["chat"]["default_model"], "openai/gpt-5");
+
+        // 7. Managed-port preservation + reset_to_managed + switching URL clears old bearer token!
+        {
+            let conn = db.lock().unwrap();
+            conn.execute("UPDATE tenants SET kageha_source='managed' WHERE id=?1", [db::DEFAULT_TENANT]).unwrap();
+        }
+        let same_managed = put_desk("kageha").json(&json!({"kageha_url": kageha_url})).json_response().await;
+        assert_eq!(same_managed["kageha_source"], "managed", "testing unchanged managed endpoint must keep managed source");
+        let _ = put_desk("kageha").json(&json!({"kageha_url": "http://127.0.0.1:19999"})).json_response().await;
+        let t_switched = db::get_tenant(&db.lock().unwrap(), db::DEFAULT_TENANT).unwrap().unwrap();
+        assert_eq!(t_switched.kageha_token, "", "switching URL without new token must clear old token");
+        assert_eq!(t_switched.kageha_source, "configured");
+        let reset = put_desk("kageha").json(&json!({"reset_to_managed": true})).json_response().await;
+        assert_eq!(reset["kageha_source"], "managed");
+
+        // 8. Bounded pre-submit recovery: transient backs off (3s/10s/30s) and stops at attempt 3; deterministic stops immediately!
+        let (det_id, det_gen, tr_id, tr_gen) = {
+            let conn = db.lock().unwrap();
+            let det = match api::record_inbound(&conn, &test_msg("desk", "owner", "hi", Some("det-1"))).unwrap() {
+                db::IntakeOutcome::Created(r) => r, _ => panic!(),
+            };
+            let tr = match api::record_inbound(&conn, &test_msg("desk", "owner", "hi", Some("tr-1"))).unwrap() {
+                db::IntakeOutcome::Created(r) => r, _ => panic!(),
+            };
+            (det.id, det.lease_generation, tr.id, tr.lease_generation)
+        };
+        turn_runner::record_pre_submit_failure(&db, &det_id, det_gen, "no ready model configured");
+        assert_eq!(
+            db.lock().unwrap().query_row("SELECT admission_state FROM inbound_requests WHERE id=?1", [&det_id], |r| r.get::<_, String>(0)).unwrap(),
+            "rejected"
+        );
+        for expected in ["received", "received", "received", "rejected"] {
+            turn_runner::record_pre_submit_failure(&db, &tr_id, tr_gen, "connection refused");
+            assert_eq!(
+                db.lock().unwrap().query_row("SELECT admission_state FROM inbound_requests WHERE id=?1", [&tr_id], |r| r.get::<_, String>(0)).unwrap(),
+                expected
+            );
+        }
+
+        // 9. Verified external channel error reply passes provider_account + destination_link_id through outbound_gate (queued, not held!).
+        {
+            let mut conn = db.lock().unwrap();
+            let (code, _) = auth::issue_channel_link_challenge(&conn, &cfg.auth_secret, db::DEFAULT_TENANT, "telegram", "bot_42", "peer_9", "private", "owner", 600_000).unwrap();
+            auth::verify_channel_link_from_channel(&mut conn, &cfg.auth_secret, "telegram", "bot_42", "peer_9", "private", &code, "tg:peer_9").unwrap();
+        }
+        let msg = channels::InboundMessage::new(db::DEFAULT_TENANT, "telegram", "peer_9", "hi")
+            .with_ids(Some("ext_err_1".into()), None, Some("peer_9".into()))
+            .with_context("bot_42", vec![], false);
+        api::enqueue_inbound_error(&db, &cfg, &msg, "no ready model");
+        let stranger = channels::InboundMessage::new(db::DEFAULT_TENANT, "telegram", "stranger_99", "hi")
+            .with_context("bot_42", vec![], false);
+        api::enqueue_inbound_error(&db, &cfg, &stranger, "no ready model");
+        {
+            let conn = db.lock().unwrap();
+            let verified_state: String = conn.query_row("SELECT delivery_state FROM outbox WHERE peer_id='peer_9'", [], |r| r.get(0)).unwrap();
+            assert_eq!(verified_state, "queued", "verified peer error must queue cleanly via outbound_gate");
+            let stranger_count: i64 = conn.query_row("SELECT COUNT(*) FROM outbox WHERE peer_id='stranger_99'", [], |r| r.get(0)).unwrap();
+            assert_eq!(stranger_count, 0, "unverified stranger must never receive error replies");
+        }
     }
 }

@@ -38,6 +38,17 @@ pub struct DeskEvent {
     pub kind: &'static str,
 }
 
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct RuntimeDiagnostics {
+    pub kageha_state: String,
+    pub kageha_source: String,
+    pub kageha_error: Option<String>,
+    pub kageha_bin_detected: bool,
+    pub browser_state: String,
+    pub mac_messages_state: String,
+    pub mac_messages_error: Option<String>,
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub db: Db,
@@ -49,6 +60,7 @@ pub struct AppState {
     pub tunnel: Arc<crate::tunnel::TunnelManager>,
     pub workers: Arc<crate::kageha::WorkerPool>,
     pub whatsapp: Arc<whatsapp_qr::WhatsappSidecarManager>,
+    pub runtime: Arc<std::sync::Mutex<RuntimeDiagnostics>>,
 }
 
 impl AppState {
@@ -80,6 +92,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/handoff/{token}/ws", get(handoff::input_ws))
         // Owner Desk API
         .route("/api/desk/overview", get(desk::overview))
+        .route("/api/desk/readiness", get(desk::readiness))
         .route("/api/desk/usage", get(desk::usage_report))
         .route("/api/desk/allowance", get(desk::get_allowance))
         .route("/api/desk/allowance/consent", post(desk::set_allowance_consent))
@@ -167,9 +180,13 @@ pub fn build_router(state: AppState) -> Router {
 async fn health(State(st): State<AppState>) -> Json<Value> {
     let tenants = st.db.lock().ok().and_then(|c| db::list_tenants(&c).ok()).unwrap_or_default();
     let kageha_reachable = match tenants.iter().find(|t| t.id == db::DEFAULT_TENANT) {
-        Some(t) => KagehaClient::new(&t.kageha_url, &t.kageha_token).health_check().await.is_ok(),
+        Some(t) => {
+            let (url, token, _) = db::effective_kageha(&st.cfg, t);
+            !url.trim().is_empty() && KagehaClient::new(url, token).health_check_timeout(2).await.is_ok()
+        }
         None => false,
     };
+    let kageha_state = st.runtime.lock().ok().map(|r| r.kageha_state.clone()).unwrap_or_default();
     Json(json!({
         "ok": true,
         "service": "yori",
@@ -178,6 +195,7 @@ async fn health(State(st): State<AppState>) -> Json<Value> {
         "mode": st.cfg.mode,
         "tenants": tenants.len(),
         "kageha_reachable": kageha_reachable,
+        "kageha_state": kageha_state,
     }))
 }
 
@@ -244,10 +262,11 @@ fn is_loopback_host_str(host: &str) -> bool {
 }
 
 fn is_loopback_origin_url(val: &str) -> bool {
-    let t = val.trim();
-    t.strip_prefix("http://")
-        .or_else(|| t.strip_prefix("https://"))
-        .is_some_and(|rest| is_loopback_host_str(rest.split('/').next().unwrap_or("")))
+    let Ok(url) = reqwest::Url::parse(val.trim()) else { return false };
+    matches!(url.scheme(), "http" | "https")
+        && url.username().is_empty()
+        && url.password().is_none()
+        && matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "::1" | "[::1]"))
 }
 
 fn is_loopback_host(headers: &HeaderMap) -> bool {
@@ -267,27 +286,60 @@ fn is_tenant_active(conn: &rusqlite::Connection, tenant_id: &str) -> bool {
     db::get_tenant(conn, tenant_id).ok().flatten().is_some_and(|t| t.status == "active")
 }
 
-fn enqueue_inbound_error(db: &Db, cfg: &Config, msg: &crate::channels::InboundMessage, err: &str) {
-    let short: String = err.chars().take(180).collect();
-    let body = format!("Sorry, I hit a snag handling that ({short}). You can see the full details in Owner Desk.");
+pub(crate) fn safe_external_error_summary(err: &str) -> String {
+    let low = err.to_ascii_lowercase();
+    if low.contains("no ready model") || low.contains("default model") {
+        return "No AI model is connected yet. Open Personal Desk -> Settings -> AI Models to connect one.".into();
+    }
+    if low.contains("vault") && low.contains("lock") {
+        return "Kageha's credential vault is locked. Open Personal Desk to unlock it.".into();
+    }
+    if low.contains("error sending request") || low.contains("connection refused") || low.contains("unreachable") {
+        return "Yori couldn't reach Kageha right now. Check Personal Desk -> Settings -> Runtime.".into();
+    }
+    "Sorry, I hit a snag handling that. Check Personal Desk for details.".into()
+}
+
+pub(crate) fn enqueue_inbound_error(db: &Db, cfg: &Config, msg: &crate::channels::InboundMessage, err: &str) {
+    let body = safe_external_error_summary(err);
+    let now = db::now_ms();
     if let Ok(conn) = db.lock() {
-        if let Ok(Some(tenant)) = db::get_tenant(&conn, &msg.tenant_id) {
-            let _ = crate::outbound_gate::enqueue_gated(
-                &conn,
-                &crate::outbound_gate::OutboundRequest {
-                    tenant: &tenant,
-                    channel_id: &msg.channel_id,
-                    peer_id: &msg.peer_id,
-                    thread_id: None,
-                    category: crate::outbound_gate::MessageCategory::Reply,
-                    dedupe_key: None,
-                    body: &body,
-                    media: &[],
-                    source_due_at: None,
-                    proactive_cap_per_hour: cfg.proactive_cap_per_hour,
-                },
-                db::now_ms(),
-            );
+        let Ok(Some(tenant)) = db::get_tenant(&conn, &msg.tenant_id) else { return };
+        let Ok(Some(link)) = db::find_active_verified_link(&conn, &msg.channel_id, &msg.provider_account, &msg.peer_id, now) else {
+            eprintln!("Suppressed error reply for {} peer={} (unverified or revoked link)", msg.channel_id, msg.peer_id);
+            return;
+        };
+        if link.tenant_id != msg.tenant_id { return; }
+        let dedupe = msg.external_msg_id.as_deref().map(|id| format!("err:{}:{id}", msg.channel_id));
+        match crate::outbound_gate::enqueue_gated_with_meta(
+            &conn,
+            &crate::outbound_gate::OutboundRequest {
+                tenant: &tenant,
+                channel_id: &msg.channel_id,
+                peer_id: &msg.peer_id,
+                thread_id: None,
+                category: crate::outbound_gate::MessageCategory::Reply,
+                dedupe_key: dedupe.as_deref(),
+                body: &body,
+                media: &[],
+                source_due_at: None,
+                proactive_cap_per_hour: cfg.proactive_cap_per_hour,
+            },
+            &crate::outbound_gate::DeliveryMeta {
+                destination_link_id: Some(&link.id),
+                provider_account: &link.provider_account,
+                ..Default::default()
+            },
+            now,
+        ) {
+            Ok(Some(row)) if row.delivery_state != "queued" => {
+                eprintln!(
+                    "Held/suppressed error reply for {} peer={} via outbound_gate (state={}, reason={})",
+                    msg.channel_id, msg.peer_id, row.delivery_state, row.suppression_reason.as_deref().unwrap_or("none")
+                );
+            }
+            Err(e) => eprintln!("Failed to enqueue gated error reply for {}: {e}", msg.channel_id),
+            _ => {}
         }
     }
 }
@@ -1214,5 +1266,15 @@ mod tests {
             .get(format!("http://{addr}/api/media/tok_susp/{sig}/hello.txt"))
             .response().await;
         assert_eq!(media_res.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn loopback_origin_url_rejects_userinfo_spoof() {
+        assert!(is_loopback_origin_url("http://127.0.0.1:4141"));
+        assert!(is_loopback_origin_url("http://localhost:4141/desk/"));
+        assert!(is_loopback_origin_url("http://[::1]:4141"));
+        assert!(!is_loopback_origin_url("https://localhost:443@evil.com"));
+        assert!(!is_loopback_origin_url("http://127.0.0.1@evil.com/desk/"));
+        assert!(!is_loopback_origin_url("https://evil.com"));
     }
 }

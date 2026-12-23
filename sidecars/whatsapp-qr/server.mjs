@@ -11,7 +11,7 @@ import makeWASocket, {
 import QRCode from "qrcode";
 
 const PORT = Number(process.env.YORI_WHATSAPP_QR_PORT || 4143);
-const YORI_URL = (process.env.YORI_URL || "http://127.0.0.1:4142").replace(/\/+$/, "");
+const YORI_URL = (process.env.YORI_URL || "http://127.0.0.1:4141").replace(/\/+$/, "");
 const SECRET = process.env.YORI_WHATSAPP_QR_SECRET || "";
 const AUTH_DIR = process.env.YORI_WHATSAPP_AUTH_DIR || path.resolve("./auth_info");
 const ALLOW_SELF = ["1", "true", "yes"].includes(String(process.env.YORI_WHATSAPP_ALLOW_SELF || "1").toLowerCase());

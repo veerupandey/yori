@@ -104,21 +104,24 @@ impl Config {
             Ok("hub" | "HUB") => Mode::Hub,
             _ => Mode::Local,
         };
-        let bind = env::var("YORI_BIND").unwrap_or_else(|_| "127.0.0.1:4141".into());
+        let bind = non_empty_env("YORI_BIND").unwrap_or_else(|| "127.0.0.1:4141".into());
         let data_dir = data_dir_from_env();
-        let kageha_bin = non_empty_env("KAGEHA_BIN").map(PathBuf::from).or_else(discover_kageha_bin);
-        let kageha_workspace = non_empty_env("KAGEHA_WORKSPACE").map(PathBuf::from).unwrap_or_else(|| data_dir.join("workspace"));
-        let kageha_resource_dir = non_empty_env("KAGEHA_RESOURCE_DIR")
-            .map(PathBuf::from)
-            .or_else(|| kageha_bin.as_deref().and_then(discover_kageha_resources));
+        let kageha_bin = match non_empty_env("KAGEHA_BIN") {
+            Some(raw) => Some(expand_tilde(&raw)).filter(|p| is_executable_file(p)),
+            None => discover_kageha_bin_in(&data_dir),
+        };
+        let kageha_workspace = env_path("KAGEHA_WORKSPACE").unwrap_or_else(|| data_dir.join("workspace"));
+        let kageha_resource_dir = env_path("KAGEHA_RESOURCE_DIR")
+            .filter(|p| p.is_dir())
+            .or_else(|| kageha_bin.as_deref().and_then(|b| discover_kageha_resources_in(b, &data_dir)));
         let autonomy = crate::turn_runner::normalized_autonomy(&env::var("YORI_AUTONOMY").unwrap_or_default()).into();
         let auth_secret = non_empty_env("YORI_AUTH_SECRET").unwrap_or_else(|| load_or_create_auth_secret(&data_dir));
 
         Self {
             mode,
-            public_url: env_url("YORI_PUBLIC_URL", &format!("http://{bind}")),
+            public_url: env_url("YORI_PUBLIC_URL", &format!("http://{}", local_authority(&bind))),
             bind,
-            timezone: env::var("YORI_TIMEZONE").unwrap_or_else(|_| detect_system_tz()),
+            timezone: non_empty_env("YORI_TIMEZONE").unwrap_or_else(detect_system_tz),
             quiet_start_hour: env_u8("YORI_QUIET_START_HOUR", 22),
             quiet_end_hour: env_u8("YORI_QUIET_END_HOUR", 8),
             proactive_cap_per_hour: env::var("YORI_PROACTIVE_CAP_PER_HOUR").ok().and_then(|v| v.parse().ok()).unwrap_or(3),
@@ -174,8 +177,70 @@ impl Config {
     }
 }
 
+pub(crate) fn local_authority(bind: &str) -> String {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+    match bind.parse::<SocketAddr>() {
+        Ok(mut addr) if addr.ip().is_unspecified() => {
+            addr.set_ip(match addr.ip() {
+                IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::LOCALHOST),
+                IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::LOCALHOST),
+            });
+            addr.to_string()
+        }
+        _ => bind.to_owned(),
+    }
+}
+
 pub(crate) fn non_empty_env(name: &str) -> Option<String> {
     env::var(name).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+pub(crate) fn expand_tilde(raw: &str) -> PathBuf {
+    if raw == "~" || raw.starts_with("~/") {
+        if let Some(home) = non_empty_env("HOME") {
+            return if raw == "~" { PathBuf::from(home) } else { PathBuf::from(home).join(&raw[2..]) };
+        }
+    }
+    PathBuf::from(raw)
+}
+
+pub(crate) fn env_path(name: &str) -> Option<PathBuf> {
+    non_empty_env(name).map(|s| expand_tilde(&s))
+}
+
+pub(crate) fn is_valid_http_url(raw: &str) -> bool {
+    let has_authority = raw
+        .strip_prefix("http://")
+        .or_else(|| raw.strip_prefix("https://"))
+        .is_some_and(|rest| !rest.is_empty() && !rest.starts_with('/'));
+    has_authority
+        && reqwest::Url::parse(raw).ok().is_some_and(|u| {
+            matches!(u.scheme(), "http" | "https") && u.host_str().is_some_and(|h| !h.is_empty())
+        })
+}
+
+pub(crate) fn url_has_credentials(raw: &str) -> bool {
+    reqwest::Url::parse(raw)
+        .ok()
+        .is_some_and(|u| !u.username().is_empty() || u.password().is_some())
+}
+
+pub(crate) fn redact_url_credentials(raw: &str) -> String {
+    if let Ok(mut u) = reqwest::Url::parse(raw) {
+        if !u.username().is_empty() || u.password().is_some() {
+            let _ = u.set_username("");
+            let _ = u.set_password(None);
+            return u.to_string().trim_end_matches('/').to_string();
+        }
+        return raw.to_string();
+    }
+    if let Some((scheme, rest)) = raw.split_once("://") {
+        let auth_end = rest.find('/').unwrap_or(rest.len());
+        if let Some(at) = rest[..auth_end].rfind('@') {
+            return format!("{scheme}://{}", &rest[at + 1..]);
+        }
+    }
+    raw.to_string()
 }
 
 fn env_u8(name: &str, default: u8) -> u8 {
@@ -191,7 +256,7 @@ pub(crate) fn detect_system_tz() -> String {
 }
 
 pub(crate) fn data_dir_from_env() -> PathBuf {
-    env::var("YORI_DATA_DIR").map(PathBuf::from).unwrap_or_else(|_| default_data_dir())
+    env_path("YORI_DATA_DIR").unwrap_or_else(default_data_dir)
 }
 
 pub fn default_data_dir() -> PathBuf {
@@ -200,11 +265,14 @@ pub fn default_data_dir() -> PathBuf {
 
 pub fn load_dotenv_defaults() {
     // Precedence: explicit shell env > ./.env > $YORI_DATA_DIR/.env (or ~/.yori/.env)
+    let cwd_env = PathBuf::from(".env");
+    if cwd_env.is_file() {
+        load_dotenv_file(&cwd_env);
+    }
     let home_env = data_dir_from_env().join(".env");
-    for path in [PathBuf::from(".env"), home_env] {
-        if path.is_file() {
-            load_dotenv_file(&path);
-        }
+    let same = std::fs::canonicalize(&cwd_env).ok().zip(std::fs::canonicalize(&home_env).ok()).is_some_and(|(a, b)| a == b);
+    if !same && home_env.is_file() {
+        load_dotenv_file(&home_env);
     }
 }
 
@@ -257,16 +325,8 @@ pub fn load_or_create_bootstrap_token(data_dir: &std::path::Path) -> (String, Op
         }
     }
     let gen = format!("yori-boot-{}", crate::auth::random_token(20));
-    if std::fs::create_dir_all(data_dir).is_ok() {
-        let mut opts = std::fs::OpenOptions::new();
-        opts.create(true).write(true).truncate(true);
-        #[cfg(unix)] { use std::os::unix::fs::OpenOptionsExt; opts.mode(0o600); }
-        if let Ok(mut f) = opts.open(&path) {
-            use std::io::Write;
-            let _ = f.write_all(format!("{gen}\n").as_bytes());
-            #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)); }
-            return (gen, Some(path));
-        }
+    if std::fs::create_dir_all(data_dir).is_ok() && write_private_file(&path, format!("{gen}\n").as_bytes()).is_ok() {
+        return (gen, Some(path));
     }
     (gen, None)
 }
@@ -280,18 +340,48 @@ fn load_or_create_auth_secret(data_dir: &std::path::Path) -> String {
         }
     }
     let generated = format!("yori-{}", crate::auth::random_token(32));
-    if std::fs::create_dir_all(data_dir).is_ok() && std::fs::write(&secret_path, format!("{generated}\n")).is_ok() {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&secret_path, std::fs::Permissions::from_mode(0o600));
-        }
+    if std::fs::create_dir_all(data_dir).is_ok() {
+        let _ = write_private_file(&secret_path, format!("{generated}\n").as_bytes());
     }
     generated
 }
 
+pub(crate) fn write_private_file(path: &std::path::Path, content: &[u8]) -> std::io::Result<()> {
+    let tmp = path.with_extension(format!("tmp.{}.{}", std::process::id(), crate::auth::random_token(8)));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    use std::io::Write;
+    let res = (|| -> std::io::Result<()> {
+        let mut f = opts.open(&tmp)?;
+        f.write_all(content)?;
+        f.sync_all()?;
+        drop(f);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+        }
+        std::fs::rename(&tmp, path)
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
+}
+
 pub fn discover_kageha_bin() -> Option<PathBuf> {
+    discover_kageha_bin_in(&data_dir_from_env())
+}
+
+pub fn discover_kageha_bin_in(data_dir: &std::path::Path) -> Option<PathBuf> {
     let mut dirs: Vec<PathBuf> = env::var_os("PATH").map(|v| env::split_paths(&v).collect()).unwrap_or_default();
+    dirs.push(data_dir.join("kageha/bin"));
+    dirs.push(data_dir.join("bin"));
     if let Ok(home) = env::var("HOME") {
         let h = PathBuf::from(home);
         dirs.extend([".yori/kageha/bin", ".yori/bin", ".local/bin", ".cargo/bin", ".kageha/bin"].map(|r| h.join(r)));
@@ -303,7 +393,7 @@ pub fn discover_kageha_bin() -> Option<PathBuf> {
     dirs.into_iter().map(|d| d.join("kageha-loop")).find(|p| is_executable_file(p))
 }
 
-pub fn discover_kageha_resources(bin: &std::path::Path) -> Option<PathBuf> {
+pub fn discover_kageha_resources_in(bin: &std::path::Path, data_dir: &std::path::Path) -> Option<PathBuf> {
     let resolved = std::fs::canonicalize(bin).unwrap_or_else(|_| bin.to_path_buf());
     let mut dir = resolved.parent();
     for _ in 0..4 {
@@ -312,6 +402,9 @@ pub fn discover_kageha_resources(bin: &std::path::Path) -> Option<PathBuf> {
             return Some(res);
         }
         dir = d.parent();
+    }
+    if let Some(found) = [data_dir.join("kageha/share/kageha"), data_dir.join("resources")].into_iter().find(|c| c.join("skills").is_dir()) {
+        return Some(found);
     }
     env::var("HOME").ok().and_then(|h| {
         let base = PathBuf::from(h).join(".yori");
@@ -363,7 +456,7 @@ fn env_csv(key: &str) -> Vec<String> {
 }
 
 fn env_url(key: &str, default: &str) -> String {
-    env::var(key).unwrap_or_else(|_| default.into()).trim_end_matches('/').to_string()
+    non_empty_env(key).unwrap_or_else(|| default.into()).trim_end_matches('/').to_string()
 }
 
 fn is_executable_file(path: &std::path::Path) -> bool {
@@ -462,5 +555,33 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o077, 0);
         }
+    }
+
+    #[test]
+    fn tilde_expansion_url_validation_and_redaction() {
+        let home = env::var("HOME").unwrap_or_default();
+        if !home.is_empty() {
+            assert_eq!(expand_tilde("~"), PathBuf::from(&home));
+            assert_eq!(expand_tilde("~/.yori/data"), PathBuf::from(&home).join(".yori/data"));
+        }
+        assert_eq!(expand_tilde("~other/data"), PathBuf::from("~other/data"));
+        assert_eq!(expand_tilde("/tmp/a~b"), PathBuf::from("/tmp/a~b"));
+
+        assert!(is_valid_http_url("http://127.0.0.1:8787"));
+        assert!(is_valid_http_url("https://kageha.example.com/api"));
+        assert!(!is_valid_http_url("http://foo bar"));
+        assert!(!is_valid_http_url("http:///nohost"));
+        assert!(!is_valid_http_url("http://127.0.0.1:99999"));
+        assert!(!is_valid_http_url("ftp://example.com"));
+
+        assert!(url_has_credentials("http://u:p@127.0.0.1:8787"));
+        assert!(!url_has_credentials("http://127.0.0.1:8787"));
+        assert_eq!(redact_url_credentials("http://u:secret@127.0.0.1:8787"), "http://127.0.0.1:8787");
+        assert_eq!(redact_url_credentials("http://u:secret@bad host:99999/x"), "http://bad host:99999/x");
+
+        assert_eq!(local_authority("0.0.0.0:4141"), "127.0.0.1:4141");
+        assert_eq!(local_authority("[::]:4141"), "[::1]:4141");
+        assert_eq!(local_authority("192.168.1.10:4141"), "192.168.1.10:4141");
+        assert_eq!(local_authority("localhost:4141"), "localhost:4141");
     }
 }

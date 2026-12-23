@@ -1705,6 +1705,55 @@ async fn reconcile_leased_request(
     with_renewal(db, &id, req.lease_generation, reconcile_claim(db, cfg, queues, req)).await
 }
 
+/// Handles failures that occurred BEFORE a turn was submitted to Kageha (`received` / `routing`).
+/// Deterministic config/vault/model failures stop retrying immediately via `update_request_admission`
+/// (which also cleans up any `working` thread state); transient unreachable errors back off
+/// (`3s -> 10s -> 30s`) and transition to terminal `rejected`/`failed` after 3 attempts.
+pub(crate) fn record_pre_submit_failure(db: &Db, request_id: &str, lease_gen: i64, err: &str) {
+    let (state, attempts) = {
+        let Ok(conn) = db.lock() else { return };
+        let Ok(pair): rusqlite::Result<(String, i64)> = conn.query_row(
+            "SELECT admission_state, attempts FROM inbound_requests WHERE id=?1 AND lease_generation=?2",
+            params![request_id, lease_gen],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        ) else { return };
+        pair
+    };
+    if !matches!(state.as_str(), "received" | "routing") {
+        return;
+    }
+    let low = err.to_ascii_lowercase();
+    let deterministic = low.contains("ready model")
+        || low.contains("default model")
+        || (low.contains("vault") && low.contains("lock"))
+        || low.contains("http 401")
+        || low.contains("http 403")
+        || low.contains("invalid api key")
+        || low.contains("not configured");
+    let lease = RequestLease { request_id: request_id.to_string(), lease_generation: lease_gen };
+    if deterministic || attempts >= 3 {
+        if let Ok(conn) = db.lock() {
+            let _ = conn.execute("UPDATE inbound_requests SET attempts=attempts+1 WHERE id=?1 AND lease_generation=?2", params![request_id, lease_gen]);
+        }
+        update_request_admission(db, &lease, Some("rejected"), Some("failed"), Some(err), None);
+    } else {
+        let delay = match attempts {
+            0 => 3_000,
+            1 => 10_000,
+            _ => 30_000,
+        };
+        if let Ok(conn) = db.lock() {
+            let now = db::now_ms();
+            let _ = conn.execute(
+                "UPDATE inbound_requests SET error_detail=?1, attempts=attempts+1,
+                 lease_owner=NULL, lease_expires_at=0, next_check_at=?2, updated_at=?3
+                 WHERE id=?4 AND lease_generation=?5",
+                params![err, now + delay, now, request_id, lease_gen],
+            );
+        }
+    }
+}
+
 async fn reconcile_claim(
     db: &Db, cfg: &Config, queues: &Arc<crate::router::ChannelQueues>, req: InboundRequestRow,
 ) -> Result<Option<String>, String> {
@@ -1717,7 +1766,7 @@ async fn reconcile_claim(
         release_lease_after(db, &req.id, req.lease_generation, 30_000);
         return Ok(None);
     }
-    let kageha = KagehaClient::new(&tenant.kageha_url, &tenant.kageha_token);
+    let kageha = KagehaClient::for_tenant(cfg, &tenant);
 
     // Case 1: crashed right after durable intake before thread/session assignment
     if matches!(req.admission_state.as_str(), "received" | "routing") {
@@ -1764,7 +1813,9 @@ async fn reconcile_claim(
         let reply = Box::pin(crate::router::handle_durable_inbound_leased(
             db.clone(), Arc::new(cfg.clone()), queues.clone(), req, msg,
         )).await;
-        if reply.is_err() { release_lease_after(db, &lease.request_id, lease.lease_generation, 3_000); }
+        if let Err(ref e) = reply {
+            record_pre_submit_failure(db, &lease.request_id, lease.lease_generation, e);
+        }
         return reply.map(Some);
     }
 
@@ -1994,10 +2045,24 @@ async fn submit_or_reconcile_payload(
         SendChatOutcome::HttpError { status, message } if status < 500 => {
             let err = format!("HTTP {status}: {message}");
             update_request_admission(db, lease, Some("rejected"), Some("rejected"), Some(&err), None);
-            if !inline { return Ok(None); }
+            if !inline {
+                if req.channel_id != "desk" {
+                    let m = crate::channels::InboundMessage::new(&req.tenant_id, &req.channel_id, &req.peer_id, &req.raw_text)
+                        .with_ids(req.provider_message_id.clone().or_else(|| req.provider_event_id.clone()), None, None)
+                        .with_context(&req.provider_account, vec![], false);
+                    crate::api::enqueue_inbound_error(db, cfg, &m, &err);
+                }
+                return Ok(None);
+            }
             let lower = message.to_ascii_lowercase();
             if status == 400 && (lower.contains("ready model") || lower.contains("default model")) {
                 return Err("No AI model is configured yet. Open Settings -> AI Models to add an API key, sign in with ChatGPT Codex, or connect Ollama.".into());
+            }
+            if lower.contains("vault") && lower.contains("lock") {
+                return Err("Kageha's credential vault is locked. Open Personal Desk -> Settings -> AI Models to unlock it.".into());
+            }
+            if matches!(status, 401 | 403) {
+                return Err(format!("Kageha rejected authentication ({err}). Check Settings -> Runtime or AI Models."));
             }
             Err(format!("send_chat {err}"))
         }
@@ -2483,7 +2548,7 @@ mod tests {
     async fn stale_lease_generation_cannot_persist_usage_or_outbox() {
         let (_dir, db, cfg, tenant, thread) = test_env("http://127.0.0.1:8787", "linq", "chat-1", "sess_1", "T");
         seed_req(&db.lock().unwrap(), "req_stale", &thread, "cr-stale", "accepted", Some("turn_1"), None, None, 2);
-        let kageha = KagehaClient::new(&tenant.kageha_url, &tenant.kageha_token);
+        let kageha = KagehaClient::for_tenant(&cfg, &tenant);
         let ctx = TurnCtx { db: &db, cfg: &cfg, tenant: &tenant, kageha: &kageha, thread: &thread };
         let stale_lease = RequestLease { request_id: "req_stale".into(), lease_generation: 1 };
         let budget = json!({"used_model_calls": 1, "reported_input_tokens": 900});
@@ -2949,7 +3014,7 @@ mod tests {
             assert_eq!(updated.last_turn_id.as_deref(), Some("turn_recovered"));
         }
         // Completing req_old while req_new is still submitting/accepted must NOT reset thread state to active.
-        let kageha = KagehaClient::new(&tenant.kageha_url, &tenant.kageha_token);
+        let kageha = KagehaClient::for_tenant(&cfg, &tenant);
         let ctx = TurnCtx { db: &db, cfg: &cfg, tenant: &tenant, kageha: &kageha, thread: &thr };
         let _ = finish_turn(&ctx, Some(&lease_old), 1, "verified", "Old done", &[], None).await.unwrap();
         let after = db::get_thread(&db.lock().unwrap(), &thr.id).unwrap().unwrap();

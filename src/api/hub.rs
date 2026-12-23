@@ -89,15 +89,19 @@ pub async fn create_tenant(State(st): State<AppState>, headers: HeaderMap, Json(
     if slug.is_empty() || (kageha_url.is_empty() && !managed) {
         return json_err(StatusCode::BAD_REQUEST, "slug and kageha_url are required");
     }
+    if !kageha_url.is_empty() && !crate::config::is_valid_http_url(kageha_url) {
+        return json_err(StatusCode::BAD_REQUEST, "kageha_url must be a valid http:// or https:// URL");
+    }
     let status = if kageha_url.is_empty() { "provisioning" } else { "active" };
+    let kageha_source = if kageha_url.is_empty() { "managed" } else { "configured" };
     let id = format!("ten_{}", uuid::Uuid::new_v4().simple());
     let kageha_token = body["kageha_token"].as_str().unwrap_or("");
     let timezone = body["timezone"].as_str().unwrap_or(&st.cfg.timezone);
     let conn = try_res!(lock_db(&st));
     if let Err(e) = conn.execute(
-        "INSERT INTO tenants(id, slug, kageha_url, kageha_token, timezone, quiet_start, quiet_end, status, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, 22, 8, ?6, ?7)",
-        params![id, slug, kageha_url, kageha_token, timezone, status, db::now_ms()],
+        "INSERT INTO tenants(id, slug, kageha_url, kageha_token, kageha_source, timezone, quiet_start, quiet_end, status, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 22, 8, ?7, ?8)",
+        params![id, slug, kageha_url, kageha_token, kageha_source, timezone, status, db::now_ms()],
     ) {
         return json_err(StatusCode::CONFLICT, e.to_string());
     }
@@ -299,7 +303,7 @@ async fn advance_provisioning_op(st: &AppState, mut op: db::ProvisioningOpRow, s
         Err("No tenant runtime URL assigned yet".into())
     };
     let mut worker_spawned = false;
-    if health.is_err() && st.cfg.kageha_bin.is_some() {
+    if health.is_err() && st.cfg.kageha_bin.is_some() && tenant.kageha_source != "configured" {
         let worker_gw_token = st
             .db
             .lock()

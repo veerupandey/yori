@@ -248,10 +248,8 @@ async fn run_inline(
     let req_id = req.id.clone();
     let work = handle_durable_inbound_leased(db.clone(), cfg, queues, req, msg);
     let res = turn_runner::with_renewal(&db, &req_id, initial_gen, work).await;
-    if res.is_err() {
-        if let Ok(conn) = db.lock() {
-            let _ = db::release_inbound_request_lease(&conn, &req_id, initial_gen, db::now_ms() + 3_000);
-        }
+    if let Err(ref e) = res {
+        turn_runner::record_pre_submit_failure(&db, &req_id, initial_gen, e);
     }
     res
 }
@@ -372,7 +370,7 @@ pub(crate) async fn handle_durable_inbound_leased(
                 Err(rejected) => return Ok(rejected),
             }
         };
-        let kageha = KagehaClient::new(&tenant.kageha_url, &tenant.kageha_token);
+        let kageha = KagehaClient::for_tenant(&cfg, &tenant);
 
         // 1. Deterministic controls (no model call needed)
         let cctx = ControlCtx {
@@ -1571,7 +1569,7 @@ mod tests {
             let conn = db.lock().unwrap();
             db::ensure_default_tenant(&conn, &format!("http://{addr}"), "tok", "UTC", 22, 8).unwrap()
         };
-        let kageha = KagehaClient::new(&tenant.kageha_url, &tenant.kageha_token);
+        let kageha = KagehaClient::for_tenant(&cfg, &tenant);
         let msg = make_inbound("desk", "reminders", db::now_ms());
         let ctx = ControlCtx {
             db: &db,

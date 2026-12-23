@@ -59,17 +59,16 @@ impl TunnelManager {
         Ok(url)
     }
 
-    async fn spawn_cloudflared(&self, args: &[&str], stderr: Stdio) -> Result<Child, String> {
+    async fn spawn_cloudflared(&self, args: &[&str], token_env: Option<&str>, stderr: Stdio) -> Result<Child, String> {
         let bin = find_cloudflared()
             .ok_or_else(|| "cloudflared not found. Install via `brew install cloudflared`.".to_string())?;
         self.stop().await;
-        Command::new(&bin)
-            .args(args)
-            .stdout(Stdio::null())
-            .stderr(stderr)
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|e| format!("Failed to start cloudflared: {e}"))
+        let mut cmd = Command::new(&bin);
+        cmd.args(args).stdout(Stdio::null()).stderr(stderr).kill_on_drop(true);
+        if let Some(tok) = token_env {
+            cmd.env("TUNNEL_TOKEN", tok);
+        }
+        cmd.spawn().map_err(|e| format!("Failed to start cloudflared: {e}"))
     }
 
     async fn rollback_tailscale(&self, bin: &std::path::Path, prefix: String) -> Result<String, String> {
@@ -83,7 +82,7 @@ impl TunnelManager {
 
     pub async fn start_cloudflared_quick(&self, local_bind: &str) -> Result<String, String> {
         let target = format!("http://{local_bind}");
-        let mut child = self.spawn_cloudflared(&["tunnel", "--no-autoupdate", "--url", &target], Stdio::piped()).await?;
+        let mut child = self.spawn_cloudflared(&["tunnel", "--no-autoupdate", "--url", &target], None, Stdio::piped()).await?;
         let stderr = child.stderr.take().ok_or_else(|| "Failed to capture cloudflared output".to_string())?;
         match read_quick_url(stderr).await {
             Ok(url) => self.set_active(Some(child), "cloudflared_quick", url, false).await,
@@ -104,10 +103,25 @@ impl TunnelManager {
         if !url.starts_with("https://") {
             return Err("Enter your tunnel's public https:// URL.".into());
         }
-        let mut child = self.spawn_cloudflared(&["tunnel", "--no-autoupdate", "run", "--token", token], Stdio::null()).await?;
+        let mut child = self.spawn_cloudflared(&["tunnel", "--no-autoupdate", "run"], Some(token), Stdio::piped()).await?;
+        let stderr = child.stderr.take();
         tokio::time::sleep(Duration::from_millis(1200)).await;
         if let Ok(Some(exit)) = child.try_wait() {
-            return self.fail(format!("cloudflared exited immediately ({exit}). Verify your tunnel token.")).await;
+            let mut detail = String::new();
+            if let Some(s) = stderr {
+                let mut lines = BufReader::new(s).lines();
+                while let Ok(Ok(Some(l))) = tokio::time::timeout(Duration::from_millis(150), lines.next_line()).await {
+                    if !l.trim().is_empty() { detail = l; }
+                }
+            }
+            let suffix = if detail.is_empty() { "Verify your tunnel token.".into() } else { detail };
+            return self.fail(format!("cloudflared exited immediately ({exit}): {suffix}")).await;
+        }
+        if let Some(s) = stderr {
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(s).lines();
+                while let Ok(Some(_)) = lines.next_line().await {}
+            });
         }
         self.set_active(Some(child), "cloudflared_token", url, true).await
     }
@@ -123,11 +137,13 @@ impl TunnelManager {
             .await
             .map_err(|e| format!("Failed to run tailscale funnel: {e}"))?;
         if !out.status.success() {
-            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            let msg = if err.is_empty() {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let combined = [stderr, stdout].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" — ");
+            let msg = if combined.is_empty() {
                 "tailscale funnel failed. Ensure Funnel is enabled on your tailnet.".to_string()
             } else {
-                format!("tailscale funnel failed: {err}")
+                format!("tailscale funnel failed: {combined}")
             };
             return self.fail(msg).await;
         }
@@ -176,7 +192,8 @@ async fn read_quick_url(stderr: tokio::process::ChildStderr) -> Result<String, S
                     tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
                     return Ok(url);
                 }
-                if line.contains("ERR") || line.contains("failed") || line.contains("error") {
+                let low = line.to_ascii_lowercase();
+                if low.contains("err") || low.contains("fail") || low.contains("fatal") || low.contains("429") {
                     recent_err = line;
                 }
             }

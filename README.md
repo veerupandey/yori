@@ -39,8 +39,8 @@ export PATH="$HOME/.local/bin:$PATH"
 yori serve --open
 ```
 
-- **Zero toolchain required** — downloads prebuilt macOS (`arm64`/`x86_64`) or Linux (`x86_64`/`arm64`) Yori binaries (plus prebuilt Kageha bundles on macOS `arm64` & Linux `x86_64`) with SHA-256 verification and automatic source-build fallback. On Intel Mac or Linux `arm64`, install Kageha from source or connect an existing `KAGEHA_URL` in **Settings → Runtime**.
-- **Zero-ceremony local setup** — `yori serve --open` auto-starts `kageha-loop`, detects your timezone, and opens Personal Desk with a signed one-click session to connect your AI model and channels. Prefer terminal setup? Run `yori init` (or `yori init --advanced`).
+- **Zero toolchain required** — downloads prebuilt macOS (`arm64`/`x86_64`) or Linux (`x86_64`/`arm64`) Yori binaries (plus prebuilt Kageha bundles on macOS `arm64` & Linux `x86_64`) with SHA-256 verification and automatic source-build fallback. On Windows, run inside **WSL2** (Ubuntu) or Docker Compose. On Intel Mac or Linux `arm64`, install Kageha from source or connect an existing `KAGEHA_URL` in **Settings → Runtime**.
+- **Zero-ceremony local setup** — `yori serve --open` auto-starts `kageha-loop`, detects your timezone, and opens Personal Desk with a signed one-click session to connect your AI model and channels. Prefer terminal config? Run `yori init` (or `yori init --advanced`) — it merges cleanly into `~/.yori/.env` without overwriting existing settings.
 - **Always on in the background** — run `yori service install` to install a macOS LaunchAgent or Linux `systemd --user` service.
 
 ---
@@ -92,7 +92,7 @@ yori serve --open
 | **Proactive discipline** | **One Outbound Policy Gate**: TZ quiet hours, 3/hr cap, dedupe, missed-reminder honesty | None or noisy push alerts | Cron jobs that fire at 3 AM |
 | **Instant controls** | `stop`, `pause`, `resume`, `status`, `/new`, `more`, `approve`, `deny` in milliseconds | Waits on LLM round-trip | Rarely handled cleanly |
 | **Multi-channel routing** | Per-peer FIFO queue, quoted-reply binding, model-assisted `/api/decide` fallback | Single browser tab | Brittle regex trees |
-| **Deployment model** | **Hybrid**: zero-config local Mac/Linux default + `--mode hub` multi-tenant invites | Vendor-locked SaaS | Hard to share safely |
+| **Deployment model** | **Hybrid**: zero-config local Mac/Linux default + `YORI_MODE=hub` multi-tenant invites | Vendor-locked SaaS | Hard to share safely |
 
 ---
 
@@ -127,13 +127,12 @@ Yori separates **who you are** from **how to get things done** — without ever 
 
 Yori delegates model execution and encrypted API-key storage directly to Kageha — zero secrets are duplicated in Yori. Configure models in whichever way you prefer:
 
-- **Personal Desk → Settings → AI Models (recommended):** Connect **OpenAI**, **Anthropic**, or **Google Gemini** API keys straight into Kageha's encrypted vault, connect **Ollama / OpenRouter / LM Studio / vLLM** with live model discovery, sign in with **ChatGPT Codex**, choose `default` / `planner` / `worker` models, and run a 1-click live test.
-- **Interactive setup wizard:** `yori init` prompts for your preferred provider (`OpenAI`, `Anthropic`, `Google Gemini`, `OpenRouter`, `Ollama`, or `Codex` in Desk) with masked key entry and writes `0600` `~/.yori/.env`.
-- **Terminal CLI:**
+- **Personal Desk → Settings → AI Models (recommended):** Connect **OpenAI**, **Anthropic**, or **Google Gemini** API keys straight into Kageha's encrypted vault (with live verification), connect **Ollama / OpenRouter / LM Studio / vLLM** with live model discovery, sign in with **ChatGPT Codex**, choose `default` / `planner` / `worker` models, and run a 1-click live test.
+- **Terminal CLI (headless):**
   ```bash
-  yori models                             # List ready models & current default
-  yori models set-key openai sk-...       # Save & verify OpenAI key in Kageha's vault
-  yori models set-default gpt-6.1-terra   # Switch default model (or gemini-hydrogen)
+  yori models                             # List ready models & exact model IDs
+  yori models set-key openai              # Save & verify OpenAI key via masked prompt in Kageha's vault
+  yori models set-default <model_id>      # Switch default model (use an ID shown by `yori models`)
   yori models test                        # Run a live "OK" completion check
   ```
 - **Per-channel & media overrides:** Set `YORI_CHANNEL_MODELS` (comma-separated fallback list) or `YORI_MEDIA_MODEL` (vision/audio) in `~/.yori/.env`.
@@ -180,10 +179,14 @@ Send from any connected channel or directly inside Owner Desk — every command 
 ```bash
 git clone https://github.com/veerupandey/yori.git && cd yori
 cp .env.example .env
+# Set a bootstrap token for host-browser sign-in (and optionally KAGEHA_URL for your Kageha server):
+echo "YORI_BOOTSTRAP_TOKEN=$(openssl rand -hex 20)" >> .env
 docker compose up -d
 ```
 
-Multi-stage `Dockerfile` (Node 22 PWA builder → Rust 1.88 release builder → slim Debian runtime with built-in `/health` check).
+Open `http://127.0.0.1:4141/desk/` and sign in with `YORI_BOOTSTRAP_TOKEN` (or read `/data/bootstrap.token` inside the container). Connect an existing Kageha server in **Personal Desk → Settings → Runtime** (or set `KAGEHA_URL=http://host.docker.internal:8787` in `.env` when Kageha is listening on the host).
+
+Multi-stage `Dockerfile` (Node 22 PWA builder → Rust 1.88 release builder → slim Debian runtime with `/data` owned by `yori` and built-in `/health` check).
 
 </details>
 
@@ -227,11 +230,14 @@ Run multiple isolated workspaces with single-use invite links, per-tenant Kageha
 <summary><strong>CLI Reference &amp; Verification</strong></summary>
 
 ```bash
-yori init                                          # Interactive setup wizard (~/.yori/.env)
-yori serve [--open]                                # Start Yori (and open Owner Desk)
+yori serve [--open]                                # Start Yori (and open Personal Desk)
+yori init [--advanced]                             # Optional setup wizard (merges into ~/.yori/.env)
 yori models [list|set-default|set-key|test|unlock] # Configure & test AI models
+yori doctor [--json]                               # Check runtime, Kageha health, AI models, and channels
 yori service [install|uninstall|status]            # Manage macOS LaunchAgent / Linux systemd
-yori doctor                                        # Check Kageha health, AI models, and channels
+yori usage [--sync] [--json]                       # Inspect token usage, cache hits, and cost
+yori backup [path] · yori restore <backup.sqlite>  # Consistent SQLite backup & reconciled restore
+yori mac-bridge                                    # Relay macOS Messages.app to a remote Hub
 yori upgrade                                       # Upgrade to the latest release
 yori version                                       # Print version and embedded git SHA
 ```

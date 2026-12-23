@@ -32,15 +32,35 @@ export interface MediaItem { token?: string; url?: string; desk_url?: string; mi
 export interface FileItem { token: string; filename: string; mime_type: string; size_bytes: number; url?: string; created_at?: number; }
 export interface DeskMessage { id: string; thread_id: string; channel_id: string; direction: "in" | "out"; body: string; media?: MediaItem[]; created_at: number; }
 
+export interface PendingRequest {
+  id: string; client_request_id: string; client_send_id?: string | null; local_message_id?: string | null;
+  text: string; admission_state: string;
+  result_status: string | null; error_detail: string | null; created_at: number; updated_at: number;
+}
+
+export interface Readiness {
+  runtime: { state: string; reachable: boolean; source: string; url: string; error: string | null };
+  vault: { state: "locked" | "unlocked" | "unknown" };
+  chat: { state: string; default_model: string | null; ready_count: number | null };
+  diagnostics?: {
+    kageha_bin_detected?: boolean; browser_state?: string;
+    mac_messages_state?: string; mac_messages_error?: string | null;
+    detected_env_keys?: string[]; channel_models?: string[];
+  };
+  next_action: "setup_runtime" | "check_runtime" | "update_runtime_credentials" | "unlock_vault" | "configure_model" | "choose_model" | "ready" | "unknown";
+}
+
 export interface Overview {
   tenant: {
     id: string; slug: string; timezone: string; quiet_start: number; quiet_end: number;
-    digest_hour: number | null; autonomy?: "full" | "auto_review" | "ask"; kageha_url: string; public_url?: string;
+    digest_hour: number | null; autonomy?: "full" | "auto_review" | "ask"; kageha_url: string;
+    kageha_source?: string; public_url?: string;
   };
   mode: "local" | "hub";
   threads: Thread[];
   messages: DeskMessage[];
   pending_decisions?: PendingDecision[];
+  pending_requests?: PendingRequest[];
   deliveries?: DeliveryRecord[];
   links?: VerifiedChannelLink[];
   preferred_link_id?: string | null;

@@ -3,6 +3,7 @@ CREATE TABLE IF NOT EXISTS tenants (
     slug TEXT NOT NULL UNIQUE,
     kageha_url TEXT NOT NULL,
     kageha_token TEXT NOT NULL DEFAULT '',
+    kageha_source TEXT NOT NULL DEFAULT 'managed',
     timezone TEXT NOT NULL DEFAULT 'UTC',
     quiet_start INTEGER NOT NULL DEFAULT 22,
     quiet_end INTEGER NOT NULL DEFAULT 8,

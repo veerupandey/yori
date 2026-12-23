@@ -184,7 +184,25 @@ fn shared_no_redirect_http() -> &'static reqwest::Client {
     })
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct ProviderReadiness {
+    pub runtime_state: String,
+    pub reachable: bool,
+    pub error: Option<String>,
+    pub vault_state: &'static str,
+    pub chat_state: &'static str,
+    pub default_model: Option<String>,
+    pub ready_count: Option<usize>,
+    pub vision_ready: bool,
+    pub next_action: &'static str,
+}
+
 impl KagehaClient {
+    pub fn for_tenant(cfg: &crate::config::Config, tenant: &crate::db::Tenant) -> Self {
+        let (url, token, _) = crate::db::effective_kageha(cfg, tenant);
+        Self::new(url, token)
+    }
+
     pub fn new(base_url: impl Into<String>, token: impl Into<String>) -> Self {
         Self {
             base_url: base_url.into().trim_end_matches('/').to_string(),
@@ -251,6 +269,115 @@ impl KagehaClient {
     }
 
     pub async fn health_check(&self) -> Result<Value, String> { self.get_json("/api/meta", 5).await }
+
+    pub async fn health_check_timeout(&self, secs: u64) -> Result<Value, String> {
+        if self.base_url.trim().is_empty() {
+            return Err("Kageha URL is not configured".into());
+        }
+        self.get_json("/api/meta", secs).await
+    }
+
+    pub async fn probe_provider_setup(&self, secs: u64) -> Result<(u16, Value), String> {
+        if self.base_url.trim().is_empty() {
+            return Err("Kageha URL is not configured".into());
+        }
+        let req = self.req(Method::GET, "/api/provider-setup", Some(secs));
+        let (status, _, val) = self.exec_json(req, "provider_setup").await?;
+        Ok((status.as_u16(), val))
+    }
+
+    /// Single shared readiness evaluator used by Desk `/api/desk/readiness`, send preflight, and `yori doctor`.
+    /// Never reports `chat_state == "ready"` without positive evidence of at least one ready model.
+    pub async fn evaluate_readiness(&self, secs: u64, unconfigured_state: &str, startup_err: Option<String>) -> ProviderReadiness {
+        if self.base_url.trim().is_empty() {
+            return ProviderReadiness {
+                runtime_state: if unconfigured_state.is_empty() { "unconfigured".into() } else { unconfigured_state.into() },
+                reachable: false, error: startup_err, vault_state: "unknown", chat_state: "unavailable",
+                default_model: None, ready_count: None, vision_ready: false, next_action: "setup_runtime",
+            };
+        }
+        match self.probe_provider_setup(secs).await {
+            Err(e) => ProviderReadiness {
+                runtime_state: "unreachable".into(), reachable: false, error: Some(e),
+                vault_state: "unknown", chat_state: "unavailable", default_model: None,
+                ready_count: None, vision_ready: false, next_action: "check_runtime",
+            },
+            Ok((401 | 403, val)) => ProviderReadiness {
+                runtime_state: "auth_rejected".into(), reachable: false,
+                error: Some(val["error"].as_str().unwrap_or("Kageha rejected bearer token").into()),
+                vault_state: "unknown", chat_state: "unavailable", default_model: None,
+                ready_count: None, vision_ready: false, next_action: "update_runtime_credentials",
+            },
+            Ok((404, _)) => {
+                // Legacy or minimal Kageha without `/api/provider-setup`: check `/api/meta` + `/api/models` without guessing ready.
+                match self.health_check_timeout(secs).await {
+                    Err(e) => ProviderReadiness {
+                        runtime_state: "unreachable".into(), reachable: false, error: Some(e),
+                        vault_state: "unknown", chat_state: "unavailable", default_model: None,
+                        ready_count: None, vision_ready: false, next_action: "check_runtime",
+                    },
+                    Ok(_) => {
+                        if let Ok(m) = self.list_models().await {
+                            if let Some(arr) = m["all"].as_array() {
+                                let ready: Vec<&Value> = arr.iter().filter(|x| x["ready"] == true).collect();
+                                let default_model = m["default"].as_str().filter(|s| !s.trim().is_empty()).map(str::to_string);
+                                let vision_ready = ready.iter().any(|x| x["capabilities"].as_array().is_some_and(|c| c.iter().any(|v| v.as_str() == Some("vision"))));
+                                let (chat_state, next_action) = if ready.is_empty() { ("needs_model", "configure_model") } else { ("ready", "ready") };
+                                return ProviderReadiness {
+                                    runtime_state: "reachable".into(), reachable: true, error: None,
+                                    vault_state: "unknown", chat_state, default_model, ready_count: Some(ready.len()),
+                                    vision_ready, next_action,
+                                };
+                            }
+                        }
+                        ProviderReadiness {
+                            runtime_state: "reachable".into(), reachable: true, error: None,
+                            vault_state: "unknown", chat_state: "unknown", default_model: None,
+                            ready_count: None, vision_ready: false, next_action: "unknown",
+                        }
+                    }
+                }
+            }
+            Ok((status, val)) if status >= 400 => ProviderReadiness {
+                runtime_state: "unreachable".into(), reachable: false,
+                error: Some(val["error"].as_str().map(str::to_string).unwrap_or_else(|| format!("Kageha returned HTTP {status}"))),
+                vault_state: "unknown", chat_state: "unavailable", default_model: None,
+                ready_count: None, vision_ready: false, next_action: "check_runtime",
+            },
+            Ok((_, val)) => {
+                let locked = val["credentials"]["locked"].as_bool().unwrap_or(false);
+                let default_model = val["default_model"].as_str().filter(|s| !s.trim().is_empty())
+                    .or_else(|| val["roles"]["default"].as_str().filter(|s| !s.trim().is_empty()))
+                    .map(str::to_string);
+                let Some(arr) = val["models"].as_array() else {
+                    return ProviderReadiness {
+                        runtime_state: "reachable".into(), reachable: true, error: None,
+                        vault_state: if locked { "locked" } else { "unlocked" },
+                        chat_state: if locked { "vault_locked" } else { "unknown" },
+                        default_model, ready_count: None, vision_ready: false,
+                        next_action: if locked { "unlock_vault" } else { "unknown" },
+                    };
+                };
+                let ready: Vec<&Value> = arr.iter().filter(|m| m["ready"] == true).collect();
+                let ready_ids: Vec<&str> = ready.iter().filter_map(|m| m["id"].as_str()).collect();
+                let vision_ready = ready.iter().any(|m| m["capabilities"].as_array().is_some_and(|c| c.iter().any(|v| v.as_str() == Some("vision"))));
+                let (chat_state, next_action) = if locked {
+                    ("vault_locked", "unlock_vault")
+                } else if ready.is_empty() {
+                    ("needs_model", "configure_model")
+                } else if let Some(ref def) = default_model {
+                    if ready_ids.contains(&def.as_str()) { ("ready", "ready") } else { ("needs_default", "choose_model") }
+                } else {
+                    ("ready", "ready")
+                };
+                ProviderReadiness {
+                    runtime_state: "reachable".into(), reachable: true, error: None,
+                    vault_state: if locked { "locked" } else { "unlocked" },
+                    chat_state, default_model, ready_count: Some(ready.len()), vision_ready, next_action,
+                }
+            }
+        }
+    }
 
     pub async fn capabilities(&self) -> Result<KagehaCapabilities, String> {
         let meta = self.health_check().await?;
@@ -708,6 +835,7 @@ pub struct KagehaSupervisor {
     browser_child: Option<Child>,
     pub url: String,
     pub token: String,
+    pub browser_state: String,
 }
 
 fn first_file(env_var: &str, candidates: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
@@ -751,9 +879,44 @@ fn apply_managed_base_env(cmd: &mut Command, home: &Path, tmp: &Path) {
     copy_env_pairs(cmd, &[("LANG", "LANG"), ("LC_ALL", "LC_ALL"), ("SSL_CERT_FILE", "SSL_CERT_FILE"), ("SSL_CERT_DIR", "SSL_CERT_DIR"), ("TZ", "TZ")]);
 }
 
-async fn maybe_spawn_browser(loop_bin: &Path, data_dir: &Path, managed_isolated: bool) -> (Option<Child>, Option<PathBuf>) {
+/// Documented allowlist for local single-owner `kageha-loop` & `kageha-browser` child processes.
+/// Prevents Yori signing secrets (`YORI_*`), channel tokens (`TELEGRAM_*`, `LINQ_*`, `TWILIO_*`),
+/// tunnel tokens, and unrelated host credentials from leaking into agent shell tools.
+fn apply_local_child_env(cmd: &mut Command) {
+    cmd.env_clear();
+    let extra_allow: Vec<String> = non_empty_env("YORI_KAGEHA_ENV_ALLOW")
+        .map(|s| s.split(',').map(str::trim).filter(|k| !k.is_empty()).map(str::to_string).collect())
+        .unwrap_or_default();
+    const EXACT: &[&str] = &[
+        "PATH", "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "TMP", "TEMP",
+        "LANG", "LANGUAGE", "TZ", "TERM", "COLORTERM", "NO_COLOR", "DISPLAY", "WAYLAND_DISPLAY",
+        "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+        "http_proxy", "https_proxy", "all_proxy", "no_proxy",
+        "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS",
+        "OPENAI_API_KEY", "OPENAI_BASE_URL", "ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL",
+        "GEMINI_API_KEY", "GOOGLE_API_KEY", "OPENROUTER_API_KEY", "OLLAMA_HOST",
+        "BRAVE_API_KEY", "TAVILY_API_KEY", "EXA_API_KEY",
+    ];
+    for (k, v) in std::env::vars() {
+        let allowed = EXACT.contains(&k.as_str())
+            || k.starts_with("LC_")
+            || k.starts_with("XDG_")
+            || (k.starts_with("KAGEHA_") && !matches!(k.as_str(), "KAGEHA_TOKEN" | "KAGEHA_URL"))
+            || extra_allow.iter().any(|a| a == &k);
+        if allowed {
+            cmd.env(&k, &v);
+        }
+    }
+    if non_empty_env("GEMINI_API_KEY").is_none() {
+        if let Some(gk) = non_empty_env("GOOGLE_API_KEY") {
+            cmd.env("GEMINI_API_KEY", gk.trim());
+        }
+    }
+}
+
+async fn maybe_spawn_browser(loop_bin: &Path, data_dir: &Path, managed_isolated: bool) -> (Option<Child>, Option<PathBuf>, String) {
     if !managed_isolated && std::env::var_os("KAGEHA_BROWSER_STATE_DIR").is_some() {
-        return (None, None);
+        return (None, None, "external".into());
     }
     let canon = std::fs::canonicalize(loop_bin).ok();
     let Some(browser_bin) = first_file(
@@ -763,11 +926,11 @@ async fn maybe_spawn_browser(loop_bin: &Path, data_dir: &Path, managed_isolated:
             .flatten()
             .map(|d| d.join("kageha-browser")),
     ) else {
-        return (None, None);
+        return (None, None, "not_bundled".into());
     };
     let state_dir = data_dir.join("browser-standalone");
     if ensure_dir(&state_dir, true).is_err() {
-        return (None, None);
+        return (None, None, "spawn_failed".into());
     }
     let daemon_json = state_dir.join("daemon.json");
     let _ = std::fs::remove_file(&daemon_json);
@@ -775,13 +938,16 @@ async fn maybe_spawn_browser(loop_bin: &Path, data_dir: &Path, managed_isolated:
     let mut bcmd = Command::new(&browser_bin);
     if managed_isolated {
         apply_managed_base_env(&mut bcmd, &data_dir.join("home"), &data_dir.join("tmp"));
+    } else {
+        apply_local_child_env(&mut bcmd);
     }
     bcmd.arg("--state-dir")
         .arg(&state_dir)
         .args(["--instance-id", "yori", "--application-id", "yori", "--standalone", "on"])
         .stdout(Stdio::null())
+        .stderr(Stdio::piped())
         .kill_on_drop(true);
-    if let Some(chrome) = first_file(
+    let chrome = first_file(
         "KAGEHA_CHROMIUM_BIN",
         [
             "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
@@ -793,26 +959,46 @@ async fn maybe_spawn_browser(loop_bin: &Path, data_dir: &Path, managed_isolated:
         ]
         .into_iter()
         .map(PathBuf::from),
-    ) {
+    );
+    let has_chrome = chrome.is_some();
+    if let Some(chrome) = chrome {
         bcmd.arg("--chromium").arg(chrome);
     }
     if Path::new("/usr/bin/curl").is_file() {
         bcmd.args(["--curl", "/usr/bin/curl"]);
     }
 
-    let Ok(mut child) = bcmd.spawn() else { return (None, None); };
+    let Ok(mut child) = bcmd.spawn() else { return (None, None, "spawn_failed".into()); };
+    let last_err = Arc::new(StdMutex::new(None));
+    if let Some(stderr) = child.stderr.take() {
+        let err_slot = last_err.clone();
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(stderr).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let t = line.trim();
+                if !t.is_empty() {
+                    if let Ok(mut g) = err_slot.lock() { *g = Some(t.to_string()); }
+                }
+            }
+        });
+    }
     for _ in 0..40 {
         if daemon_json.is_file() {
-            return (Some(child), Some(state_dir));
+            return (Some(child), Some(state_dir), "running".into());
         }
         if let Ok(Some(_)) = child.try_wait() {
-            return (None, None);
+            let state = if has_chrome { "spawn_failed" } else { "missing_chromium" };
+            let detail = last_err.lock().ok().and_then(|g| g.clone()).unwrap_or_default();
+            if !detail.is_empty() {
+                eprintln!("[kageha-browser] exited early ({state}): {detail}");
+            }
+            return (None, None, state.into());
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     eprintln!("Warning: kageha-browser ({}) did not write daemon.json in time; continuing without managed browser.", browser_bin.display());
     let _ = child.kill().await;
-    (None, None)
+    (None, None, if has_chrome { "spawn_failed".into() } else { "missing_chromium".into() })
 }
 
 /// Ensures a private 32-byte `vault.key` (0600) for Kageha's `KAGEHA_CREDENTIAL_KEY_FILE`
@@ -832,17 +1018,18 @@ fn resolve_or_create_vault_key_inner(data_dir: &Path, state_dir: &Path, managed_
     }
     let key_path = data_dir.join("vault.key");
     if key_path.exists() {
-        if managed_strict {
-            let meta = std::fs::symlink_metadata(&key_path).map_err(|e| format!("Failed to inspect {}: {e}", key_path.display()))?;
-            if meta.file_type().is_symlink() || !meta.is_file() || meta.len() != 32 {
-                return Err(format!("Refusing unsafe managed vault key {}", key_path.display()));
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                if meta.permissions().mode() & 0o077 != 0 {
+        let meta = std::fs::symlink_metadata(&key_path).map_err(|e| format!("Failed to inspect {}: {e}", key_path.display()))?;
+        if meta.file_type().is_symlink() || !meta.is_file() || meta.len() != 32 {
+            return Err(format!("Refusing unsafe vault key {}", key_path.display()));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if meta.permissions().mode() & 0o077 != 0 {
+                if managed_strict {
                     return Err(format!("Refusing overly permissive managed vault key {}", key_path.display()));
                 }
+                let _ = std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600));
             }
         }
         return Ok(Some(key_path));
@@ -903,7 +1090,7 @@ where
                     if let Ok(mut g) = err_slot.lock() {
                         *g = Some(trimmed.to_string());
                     }
-                    eprintln!("{line}");
+                    eprintln!("[kageha] {line}");
                 }
             }
         }
@@ -957,7 +1144,7 @@ impl KagehaSupervisor {
         let ready_file = data_dir.join(format!("kageha-ready-{}.txt", crate::auth::random_token(6)));
         let _ = std::fs::remove_file(&ready_file);
 
-        let (mut browser_child, browser_state_dir) = maybe_spawn_browser(&bin, &data_dir, managed_isolated).await;
+        let (mut browser_child, browser_state_dir, browser_state) = maybe_spawn_browser(&bin, &data_dir, managed_isolated).await;
         let vault_key = resolve_or_create_vault_key_inner(&data_dir, &state_dir, managed_isolated)?;
         let mut cmd = Command::new(&bin);
         if managed_isolated {
@@ -970,10 +1157,8 @@ impl KagehaSupervisor {
             ]);
             if let Some(u) = gateway_url.filter(|s| !s.trim().is_empty()) { cmd.env("YORI_GATEWAY_URL", u); }
             if let Some(t) = gateway_token.filter(|s| !s.trim().is_empty()) { cmd.env("YORI_GATEWAY_TOKEN", t); }
-        } else if non_empty_env("GEMINI_API_KEY").is_none() {
-            if let Some(gk) = non_empty_env("GOOGLE_API_KEY") {
-                cmd.env("GEMINI_API_KEY", gk.trim());
-            }
+        } else {
+            apply_local_child_env(&mut cmd);
         }
         cmd.arg("serve")
             .arg(&workspace)
@@ -1000,8 +1185,8 @@ impl KagehaSupervisor {
             spawn_output_watcher(stderr, discovered.clone(), Some(last_err.clone()));
         }
 
-        // Wait up to 15s for KAGEHA_LOCAL_READY_FILE or `listening on <addr>` output
-        for _ in 0..150 {
+        // Wait up to 30s for KAGEHA_LOCAL_READY_FILE or `listening on <addr>` output (first-run macOS scans can take >10s).
+        for _ in 0..300 {
             let ready_url = std::fs::read_to_string(&ready_file)
                 .ok()
                 .map(|s| s.trim().to_string())
@@ -1012,15 +1197,18 @@ impl KagehaSupervisor {
                 })
                 .or_else(|| discovered.lock().ok().and_then(|g| g.clone()));
             if let Some(url) = ready_url {
-                return Ok(Self { child, browser_child, url, token });
+                let _ = std::fs::remove_file(&ready_file);
+                return Ok(Self { child, browser_child, url, token, browser_state });
             }
             if let Ok(Some(status)) = child.try_wait() {
+                let _ = std::fs::remove_file(&ready_file);
                 kill_opt_child(&mut browser_child).await;
                 let detail = last_err.lock().ok().and_then(|g| g.clone()).map(|l| format!(": {l}")).unwrap_or_default();
                 return Err(format!("local kageha-loop exited early ({status}){detail}"));
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+        let _ = std::fs::remove_file(&ready_file);
         kill_opt_child(&mut browser_child).await;
         Err("Timed out waiting for local kageha-loop to become ready".into())
     }

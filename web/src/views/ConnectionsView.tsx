@@ -71,10 +71,16 @@ const CHANNEL_FORMS: ChannelFormDef[] = [
     ],
     save: { tag: "tg_save", label: "Save & Activate Telegram", endpoint: "/api/desk/channels/telegram", clear: ["tgTok"], body: (v, f, d) => ({ bot_token: v("tgTok").trim() || undefined, allowed_chat_ids: v("tgAllowed"), poll: Boolean(f.tgPoll ?? d.tgPoll ?? true) }), okMsg: (r) => (r.bot_username ? `Connected @${r.bot_username} live (no restart needed).` : "Saved Telegram settings live.") },
     ping: { when: (ch) => Boolean(ch.configured), ph: "Telegram Chat ID (optional if set above)", ok: "Test ping sent via Telegram." },
+    verify: { when: (ch) => Boolean(ch.configured), label: "Step 2: Link Verified Telegram Chat →", channel: "telegram" },
   },
   {
     id: "whatsapp_qr", title: "WhatsApp", sub: "Scan live QR code, self-chat toggle, and test ping",
-    status: (ch) => [ch.connected ? `Connected${ch.me ? ` · ${ch.me.split(":")[0]}` : ""}` : ch.managed_running ? "Waiting for QR scan…" : "Sidecar stopped", ch.lastError || "WhatsApp → Settings → Linked Devices → Link a Device", ch.connected ? "Connected" : ch.managed_running ? "QR Ready" : "Off", ch.connected ? "ok" : ch.managed_running ? "warn" : ""],
+    status: (ch) => [
+      ch.connected ? `Connected${ch.me ? ` · ${ch.me.split(":")[0]}` : ""}` : ch.sidecar_available === false ? "Sidecar not installed" : ch.managed_running ? "Waiting for QR scan…" : "Sidecar stopped",
+      ch.sidecar_available === false ? "Optional Node sidecar required (see setup notice above)" : (ch.lastError || "WhatsApp → Settings → Linked Devices → Link a Device"),
+      ch.connected ? "Connected" : ch.sidecar_available === false ? "Unavailable" : ch.managed_running ? "QR Ready" : "Off",
+      ch.connected ? "ok" : ch.managed_running ? "warn" : "",
+    ],
     fields: () => [{ k: "waAllowSelf", l: 'Allow messaging yourself ("Message Yourself" self-chat, with echo-loop guard)', t: "checkbox" }],
     ping: { when: (ch) => Boolean(ch.connected), ph: "Phone (+15551234567) or JID", ok: "Test ping sent via WhatsApp." },
     verify: { when: (ch) => Boolean(ch.connected), label: "Link Verified WhatsApp Chat →", channel: "whatsapp_qr" },
@@ -142,7 +148,7 @@ function ChannelDrawer({ def, ch, publicUrl, f, set, defaults, v, busy, run, onN
       {def.id === "whatsapp_qr" && (
         <>
           <div className="row">
-            <button type="button" className="btn primary" disabled={busy !== null} onClick={() => run("wa_start", () => apiSend("/api/desk/channels/whatsapp/start", "POST", { allow_self: Boolean(f.waAllowSelf ?? defaults.waAllowSelf ?? true), restart: Boolean(ch.managed_running && !ch.connected) }), "WhatsApp sidecar started — scan QR below.")}>{ch.managed_running ? "Refresh QR / Restart" : "Start & Show QR"}</button>
+            <button type="button" className="btn primary" disabled={busy !== null || ch.sidecar_available === false} onClick={() => run("wa_start", () => apiSend("/api/desk/channels/whatsapp/start", "POST", { allow_self: Boolean(f.waAllowSelf ?? defaults.waAllowSelf ?? true), restart: Boolean(ch.managed_running && !ch.connected) }), "WhatsApp sidecar started — scan QR below.")}>{ch.managed_running ? "Refresh QR / Restart" : "Start & Show QR"}</button>
             {(ch.managed_running || ch.enabled) && <button type="button" className="btn danger sm" disabled={busy !== null} onClick={() => run("wa_stop", () => apiSend("/api/desk/channels/whatsapp/stop", "POST"), "Stopped WhatsApp sidecar.")}>Stop</button>}
           </div>
           {ch.qrDataUrl && !ch.connected && (
@@ -161,7 +167,7 @@ function ChannelDrawer({ def, ch, publicUrl, f, set, defaults, v, busy, run, onN
 export function ConnectionsView({ mode, subTab, onSubTabChange, externalDrawer, onClearExternalDrawer, links, preferredLinkId, monitors, channels, integrations, publicUrl, kagehaReachable, onUpdated, onNotice, onError }: Props) {
   const [drawer, setDrawer] = useState<string | null>(null);
   const { busy, run } = useRun(onNotice, onError, onUpdated);
-  const { f, set } = useFields({ vChannel: "linq", monEmail: "primary", monCal: "primary", gmailSend: true, igFeats: ["read", "publish", "comments", "messages"], shopScopes: ["read_products", "read_inventory", "read_orders"], mcpTransport: "http" });
+  const { f, set } = useFields({ monEmail: "primary", monCal: "primary", gmailSend: true, igFeats: ["read", "publish", "comments", "messages"], shopScopes: ["read_products", "read_inventory", "read_orders"], mcpTransport: "http" });
   const [challenge, setChallenge] = useState<{ code: string; instruction: string; expires_at: number; deep_link?: string | null } | null>(null);
   const [pingResult, setPingResult] = useState<Record<string, any>>({});
   const [tunnel, setTunnel] = useState<TunnelInfo | null>(null);
@@ -288,12 +294,12 @@ export function ConnectionsView({ mode, subTab, onSubTabChange, externalDrawer, 
               })}
             </Card>
             {renderTiles("channel", [
-              { id: "linq", name: "iMessage (Linq)", desc: linq.from_number ? `From ${linq.from_number}` : "Native iMessage webhook & allowlist", ready: Boolean(linq.configured), foot: pendingSenders.length > 0 ? <span className="pill warn">{pendingSenders.length} pending sender</span> : undefined, icon: <MessageCircle size={18} /> },
-              { id: "telegram", name: "Telegram", desc: tg.bot_username ? `@${tg.bot_username} · ${tg.polling ? "live polling" : "webhook"}` : "Private bot chat & instant commands", ready: Boolean(tg.configured || tg.connected), icon: <Send size={18} /> },
-              { id: "twilio_sms", name: "SMS & Voice (Twilio)", desc: "Programmable SMS & delegated voice", ready: Boolean(channels.twilio_sms?.configured || channels.twilio_sms?.connected), icon: <Phone size={18} /> },
-              { id: "whatsapp_qr", name: "WhatsApp", desc: wa.connected ? `Connected${wa.me ? ` (${wa.me.split(":")[0]})` : ""}` : "Linked-device QR bridge (no tunnel needed)", ready: Boolean(wa.connected || wa.configured), icon: <MessageSquare size={18} /> },
-              { id: "email", name: "Agent Email", desc: emailCh.agent_email || "Email Yori to execute tasks & schedules", ready: Boolean(emailCh.configured), icon: <Mail size={18} /> },
-              { id: "mac_bridge", name: "Mac Messages Bridge", desc: "Relay Messages.app from macOS", ready: Boolean(channels.mac_imessage?.local_enabled || channels.mac_imessage?.configured), icon: <Smartphone size={18} /> },
+              { id: "telegram", name: "Telegram", desc: tg.bot_username ? `@${tg.bot_username} · ${tg.polling ? "live polling" : "webhook"}` : "Easiest · BotFather + 1-tap verify (zero tunnel)", ready: Boolean(tg.configured || tg.connected), foot: !tg.configured ? <span className="pill">Zero tunnel</span> : undefined, icon: <Send size={18} /> },
+              { id: "whatsapp_qr", name: "WhatsApp", desc: wa.connected ? `Connected${wa.me ? ` (${wa.me.split(":")[0]})` : ""}` : wa.sidecar_available === false ? "Optional Node sidecar not installed" : "Linked-device QR bridge (zero tunnel)", ready: Boolean(wa.connected), foot: wa.sidecar_available === false ? <span className="pill warn">Sidecar needed</span> : <span className="pill">Zero tunnel</span>, icon: <MessageSquare size={18} /> },
+              { id: "email", name: "Agent Email", desc: emailCh.agent_email || "Email Yori tasks & schedules (AgentMail or Resend)", ready: Boolean(emailCh.configured), foot: !emailCh.configured ? <span className="pill">Zero tunnel</span> : undefined, icon: <Mail size={18} /> },
+              { id: "mac_bridge", name: "Mac Messages", desc: channels.mac_imessage?.fda_ok === false ? "Full Disk Access needed in macOS Settings" : channels.mac_imessage?.local_enabled ? "Built-in local Messages.app watcher" : "Relay Messages.app on macOS", ready: Boolean(channels.mac_imessage?.configured && channels.mac_imessage?.fda_ok !== false), foot: channels.mac_imessage?.fda_ok === false ? <span className="pill warn">Needs FDA</span> : <span className="pill">macOS</span>, icon: <Smartphone size={18} /> },
+              { id: "linq", name: "iMessage (Linq)", desc: linq.from_number ? `From ${linq.from_number}` : "Native iMessage webhook & allowlist", ready: Boolean(linq.configured), foot: pendingSenders.length > 0 ? <span className="pill warn">{pendingSenders.length} pending sender</span> : <span className="pill">HTTPS tunnel</span>, icon: <MessageCircle size={18} /> },
+              { id: "twilio_sms", name: "SMS & Voice (Twilio)", desc: "Programmable SMS & delegated voice", ready: Boolean(channels.twilio_sms?.configured || channels.twilio_sms?.connected), foot: <span className="pill">Env + HTTPS</span>, icon: <Phone size={18} /> },
             ])}
           </div>
         )}
@@ -383,39 +389,97 @@ export function ConnectionsView({ mode, subTab, onSubTabChange, externalDrawer, 
       </div>
 
       <Drawer open={drawer !== null} title={drawerTitle} subtitle={drawerSub} onClose={() => setDrawer(null)}>
-        {activeChannelForm && <ChannelDrawer def={activeChannelForm} ch={channels[activeChannelForm.id] || {}} publicUrl={publicUrl} f={f} set={set} defaults={defaults} v={v} busy={busy} run={run} onNotice={onNotice} pendingSenders={pendingSenders} onStartVerify={(chId, acct) => { set("vChannel", chId); if (acct) set("vAcct", acct); setDrawer("verify_link"); }} />}
-
-        {drawer === "verify_link" && (
-          <div className="stack">
-            <form className="stack" onSubmit={submit(() => { if (!v("vPeer").trim()) return onError("Enter your phone number or chat ID."); void run("challenge", async () => { const res = await apiSend<any>("/api/desk/links/challenge", "POST", { channel_id: v("vChannel", "linq"), provider_account: v("vAcct").trim(), peer_id: v("vPeer").trim(), conversation_kind: "private" }); setChallenge(res); onNotice(res.instruction); }); })}>
-              <FieldList f={f} set={set} specs={[{ k: "vChannel", l: "Channel", t: "select", def: "linq", opts: [["linq", "iMessage (Linq)"], ["telegram", "Telegram"], ["whatsapp_qr", "WhatsApp"], ["email", "Email (Dedicated Agent Address)"], ["twilio_sms", "SMS (Twilio)"], ["mac_imessage", "Mac Messages Bridge"]] }, { k: "vPeer", l: "Phone Number or Chat ID", ph: "+15551234567" }, { k: "vAcct", l: "Bot / Number Account (optional)", ph: "Leave blank to match automatically" }]} />
-              <button type="submit" className="btn primary" disabled={busy !== null}>Generate Verification Code</button>
-            </form>
-            {challenge && (
-              <div className="subcard stack" style={{ borderColor: "var(--accent)", gap: 8 }}>
-                {challenge.deep_link && <a className="btn primary" href={challenge.deep_link} target="_blank" rel="noreferrer" style={{ justifyContent: "center" }}><Send size={14} /> Open in Telegram (1-Tap Verify)</a>}
-                <div className="subtle">Or reply from your private chat:</div>
-                <CopyRow text={`verify ${challenge.code}`} label="verification command" strong onNotice={onNotice} />
-                <div className="subtle">Single-use · expires {new Date(challenge.expires_at).toLocaleTimeString()}</div>
+        {activeChannelForm && (
+          <>
+            {activeChannelForm.id === "whatsapp_qr" && wa.sidecar_available === false && (
+              <div className="subcard stack" style={{ marginBottom: 12, borderColor: "var(--warn)", gap: 6 }}>
+                <strong style={{ fontSize: 13 }}>WhatsApp QR Sidecar Not Installed</strong>
+                <p className="muted" style={{ margin: 0, fontSize: 12.5 }}>{wa.sidecar_error}</p>
+                <CopyRow text="npm --prefix sidecars/whatsapp-qr install" label="install command" onNotice={onNotice} />
               </div>
             )}
-          </div>
+            {activeChannelForm.id === "twilio_sms" && !channels.twilio_sms?.configured && (
+              <div className="subcard stack" style={{ marginBottom: 12, gap: 6 }}>
+                <strong style={{ fontSize: 13 }}>Configure Twilio via Environment</strong>
+                <p className="muted" style={{ margin: 0, fontSize: 12.5 }}>Set <code>TWILIO_ACCOUNT_SID</code>, <code>TWILIO_AUTH_TOKEN</code>, and <code>TWILIO_SMS_FROM</code> in <code>~/.yori/.env</code> and point your Twilio webhook to:</p>
+                <CopyRow text={`${publicUrl}/hooks/twilio/sms`} label="Twilio SMS webhook" onNotice={onNotice} />
+              </div>
+            )}
+            <ChannelDrawer def={activeChannelForm} ch={channels[activeChannelForm.id] || {}} publicUrl={publicUrl} f={f} set={set} defaults={defaults} v={v} busy={busy} run={run} onNotice={onNotice} pendingSenders={pendingSenders} onStartVerify={(chId, acct) => {
+              set("vChannel", chId);
+              if (acct) set("vAcct", acct);
+              if (chId === "telegram" && Array.isArray(tg.allowed_chat_ids) && tg.allowed_chat_ids[0]) set("vPeer", String(tg.allowed_chat_ids[0]));
+              if (chId === "whatsapp_qr" && wa.me) set("vPeer", `+${String(wa.me).split(":")[0].replace(/^\+/, "")}`);
+              setDrawer("verify_link");
+            }} />
+          </>
         )}
+
+        {drawer === "verify_link" && (() => {
+          const configuredDefault = tg.configured ? "telegram" : wa.connected ? "whatsapp_qr" : emailCh.configured ? "email" : channels.mac_imessage?.configured ? "mac_imessage" : linq.configured ? "linq" : "telegram";
+          const sel = v("vChannel", configuredDefault);
+          const peerMeta: Record<string, [string, string, string]> = {
+            telegram: ["Your Numeric Telegram Chat ID", "e.g. 6747089457", "Message @userinfobot on Telegram to get your numeric chat ID (not @username)."],
+            email: ["Your Personal Email Address", "you@example.com", "Must match the sender address you email your Yori inbox from."],
+            whatsapp_qr: ["Your WhatsApp Phone Number", "+15551234567", "Include country code (e.g. +1…). For self-chat, use your own WhatsApp number."],
+            linq: ["Your iMessage Phone or Apple ID", "+15551234567", "The phone number or iCloud email you will text your Linq number from."],
+            twilio_sms: ["Your Mobile Phone Number", "+15551234567", "E.164 format including country code."],
+            mac_imessage: ["Your iMessage Handle", "+15551234567 or you@icloud.com", "The handle used in macOS Messages.app."],
+          };
+          const [peerLabel, peerPh, peerTip] = peerMeta[sel] || ["Phone Number or Chat ID", "+15551234567", ""];
+          const selConfigured = sel === "telegram" ? Boolean(tg.configured) : sel === "whatsapp_qr" ? Boolean(wa.connected) : sel === "email" ? Boolean(emailCh.configured) : sel === "linq" ? Boolean(linq.configured) : sel === "mac_imessage" ? Boolean(channels.mac_imessage?.configured) : Boolean(channels.twilio_sms?.configured);
+          return (
+            <div className="stack">
+              {!selConfigured && (
+                <div className="subcard between" style={{ borderColor: "var(--warn)", gap: 8 }}>
+                  <span style={{ fontSize: 12.5 }}>Configure <strong>{channelLabel(sel)}</strong> first before generating a verification code.</span>
+                  <button type="button" className="btn sm primary" onClick={() => setDrawer(sel === "mac_imessage" ? "mac_bridge" : sel)}>Configure</button>
+                </div>
+              )}
+              <form className="stack" onSubmit={submit(() => { if (!v("vPeer").trim()) return onError("Enter your phone number, email, or chat ID."); void run("challenge", async () => { const res = await apiSend<any>("/api/desk/links/challenge", "POST", { channel_id: sel, provider_account: v("vAcct").trim(), peer_id: v("vPeer").trim(), conversation_kind: "private" }); setChallenge(res); onNotice(res.instruction); }); })}>
+                <FieldList f={f} set={set} specs={[
+                  { k: "vChannel", l: "Channel", t: "select", def: configuredDefault, opts: [["telegram", "Telegram"], ["whatsapp_qr", "WhatsApp"], ["email", "Email (Dedicated Agent Address)"], ["mac_imessage", "Mac Messages"], ["linq", "iMessage (Linq)"], ["twilio_sms", "SMS (Twilio)"]] },
+                  { k: "vPeer", l: peerLabel, ph: peerPh },
+                  { k: "vAcct", l: "Bot / Number Account (optional)", ph: "Leave blank to match automatically" },
+                ]} />
+                {peerTip && <div className="subtle" style={{ fontSize: 12 }}>{peerTip}</div>}
+                <button type="submit" className="btn primary" disabled={busy !== null}>Generate Verification Code</button>
+              </form>
+              {challenge && (
+                <div className="subcard stack" style={{ borderColor: "var(--accent)", gap: 8 }}>
+                  {challenge.deep_link && <a className="btn primary" href={challenge.deep_link} target="_blank" rel="noreferrer" style={{ justifyContent: "center" }}><Send size={14} /> Open in Telegram (1-Tap Verify)</a>}
+                  <div className="subtle">Or reply from your private chat:</div>
+                  <CopyRow text={`verify ${challenge.code}`} label="verification command" strong onNotice={onNotice} />
+                  <div className="subtle">Single-use · expires {new Date(challenge.expires_at).toLocaleTimeString()}</div>
+                </div>
+              )}
+            </div>
+          );
+        })()}
 
         {drawer === "tunnel" && (
           <div className="stack">
             {mode === "local" && (
               <div className="subcard stack">
-                <div className="row">
-                  {tunnel?.active ? <button type="button" className="btn danger" disabled={busy !== null} onClick={() => run("t_stop", async () => { setTunnel((await apiSend<any>("/api/desk/tunnel/stop", "POST")).tunnel); }, "Stopped HTTPS tunnel.")}>Stop Tunnel</button> : (
-                    <>
-                      {tunnel?.available?.tailscale && <button type="button" className="btn primary" disabled={busy !== null} onClick={() => run("t_ts", async () => { const r = await apiSend<any>("/api/desk/tunnel/start", "POST", { provider: "tailscale_funnel" }); setTunnel(r.tunnel); onNotice(`Tunnel active: ${r.url}`); })}>Tailscale Funnel</button>}
-                      {tunnel?.available?.cloudflared && <button type="button" className="btn" disabled={busy !== null} onClick={() => run("t_cf", async () => { const r = await apiSend<any>("/api/desk/tunnel/start", "POST", { provider: "cloudflared_quick" }); setTunnel(r.tunnel); onNotice(`Tunnel active: ${r.url}`); })}>Cloudflare Quick</button>}
-                    </>
-                  )}
-                </div>
+                {!tunnel?.active && !tunnel?.available?.tailscale && !tunnel?.available?.cloudflared ? (
+                  <div className="stack" style={{ gap: 8 }}>
+                    <strong style={{ fontSize: 13 }}>No tunnel binary detected</strong>
+                    <p className="muted" style={{ margin: 0, fontSize: 12.5 }}>Install <code>cloudflared</code> or enable Tailscale Funnel for 1-click HTTPS webhooks (Telegram polling &amp; Google OAuth do not need a tunnel):</p>
+                    <CopyRow text="brew install cloudflared" label="install cloudflared" onNotice={onNotice} />
+                  </div>
+                ) : (
+                  <div className="row">
+                    {tunnel?.active ? <button type="button" className="btn danger" disabled={busy !== null} onClick={() => run("t_stop", async () => { setTunnel((await apiSend<any>("/api/desk/tunnel/stop", "POST")).tunnel); }, "Stopped HTTPS tunnel.")}>Stop Tunnel</button> : (
+                      <>
+                        {tunnel?.available?.tailscale && <button type="button" className="btn primary" disabled={busy !== null} onClick={() => run("t_ts", async () => { const r = await apiSend<any>("/api/desk/tunnel/start", "POST", { provider: "tailscale_funnel" }); setTunnel(r.tunnel); onNotice(`Tunnel active: ${r.url}`); })}>Tailscale Funnel (Stable)</button>}
+                        {tunnel?.available?.cloudflared && <button type="button" className="btn" disabled={busy !== null} onClick={() => run("t_cf", async () => { const r = await apiSend<any>("/api/desk/tunnel/start", "POST", { provider: "cloudflared_quick" }); setTunnel(r.tunnel); onNotice(`Tunnel active: ${r.url}`); })}>Cloudflare Quick (Ephemeral)</button>}
+                      </>
+                    )}
+                  </div>
+                )}
                 {!tunnel?.active && tunnel?.available?.cloudflared && (
                   <div className="stack" style={{ paddingTop: 8, borderTop: "1px solid var(--border)" }}>
+                    <span className="subtle" style={{ fontSize: 12 }}>Quick Tunnel URLs reset on Yori restart. Use a Named Tunnel or Tailscale Funnel for a permanent webhook URL.</span>
                     <FieldList f={f} set={set} specs={[{ k: "cfToken", l: "Cloudflare Tunnel Token", t: "password", ph: "Named Cloudflare Tunnel Token" }, { k: "cfDomain", l: "Assigned HTTPS URL", ph: "https://yori.yourdomain.com" }]} />
                     <button type="button" className="btn sm" disabled={busy !== null || !v("cfToken").trim() || !v("cfDomain").trim()} onClick={() => run("t_cfn", async () => { const r = await apiSend<any>("/api/desk/tunnel/start", "POST", { provider: "cloudflared_token", token: v("cfToken"), public_url: v("cfDomain") }); setTunnel(r.tunnel); onNotice(`Named tunnel active: ${r.url}`); })}>Start Named Tunnel</button>
                   </div>
@@ -431,9 +495,21 @@ export function ConnectionsView({ mode, subTab, onSubTabChange, externalDrawer, 
 
         {drawer === "mac_bridge" && (
           <div className="stack">
-            <p className="muted" style={{ marginTop: 0 }}>Relay macOS Messages.app to a remote Yori Hub (for local Mac, set <code>YORI_MAC_MESSAGES=1</code>).</p>
-            <button type="button" className="btn primary" disabled={busy !== null} onClick={() => run("bridge", async () => { const r = await apiSend<any>("/api/hub/bridge/token", "POST"); setBridgeToken(`YORI_HUB_URL=${r.hub_url} YORI_BRIDGE_TOKEN=${r.bridge_token} yori mac-bridge`); })}>Generate Bridge Command</button>
-            {bridgeToken && <CopyRow text={bridgeToken} label="bridge command" onNotice={onNotice} />}
+            {mode === "local" && (
+              <div className="subcard stack" style={{ gap: 8 }}>
+                <strong style={{ fontSize: 13 }}>Local macOS Messages.app (Recommended)</strong>
+                {channels.mac_imessage?.fda_ok === false && <div className="subtle" style={{ color: "var(--warn)" }}>{channels.mac_imessage.fda_error}</div>}
+                <p className="muted" style={{ margin: 0, fontSize: 12.5 }}>Add <code>YORI_MAC_MESSAGES=1</code> to <code>~/.yori/.env</code> (or run <code>yori init</code>), restart Yori, and grant <strong>Full Disk Access</strong> + <strong>Automation → Messages</strong> in macOS System Settings → Privacy &amp; Security.</p>
+                <CopyRow text="YORI_MAC_MESSAGES=1" label="env setting" onNotice={onNotice} />
+              </div>
+            )}
+            <details open={mode === "hub"}>
+              <summary className="subtle" style={{ cursor: "pointer", fontSize: 12.5 }}>Remote Hub relay (<code>yori mac-bridge</code>)</summary>
+              <div className="stack" style={{ marginTop: 10 }}>
+                <button type="button" className="btn primary" disabled={busy !== null} onClick={() => run("bridge", async () => { const r = await apiSend<any>("/api/hub/bridge/token", "POST"); setBridgeToken(`YORI_HUB_URL=${r.hub_url} YORI_BRIDGE_TOKEN=${r.bridge_token} yori mac-bridge`); })}>Generate Bridge Command</button>
+                {bridgeToken && <CopyRow text={bridgeToken} label="bridge command" onNotice={onNotice} />}
+              </div>
+            </details>
           </div>
         )}
 
@@ -464,7 +540,14 @@ export function ConnectionsView({ mode, subTab, onSubTabChange, externalDrawer, 
               </div>
             )}
             <div className="subcard stack">
-              <div className="between"><strong style={{ fontSize: 13 }}>Google OAuth Client</strong>{defaultsAvail.gmail && <button type="button" className="btn sm" onClick={() => run("def_gm", () => apiSend("/api/desk/integrations/gmail/apply-defaults", "POST"), "Applied Google OAuth defaults.")}>Use Defaults</button>}</div>
+              <div className="between">
+                <strong style={{ fontSize: 13 }}>Google OAuth Client</strong>
+                <div className="row">
+                  <a className="btn ghost sm" href="https://console.cloud.google.com/apis/credentials" target="_blank" rel="noreferrer">Google Console</a>
+                  {defaultsAvail.gmail && <button type="button" className="btn sm" onClick={() => run("def_gm", () => apiSend("/api/desk/integrations/gmail/apply-defaults", "POST"), "Applied Google OAuth defaults.")}>Use Defaults</button>}
+                </div>
+              </div>
+              <div className="subtle" style={{ fontSize: 12 }}>Google OAuth works directly on <code>http://127.0.0.1:4141</code> without an HTTPS tunnel.</div>
               <CopyRow text={`${integrationBase}/gmail/callback`} label="Redirect URI" onNotice={onNotice} />
               {oauthSetupCard("", "gm_s", "gmail/setup", [{ k: "gmCid", l: "Google Client ID", ph: "Google Client ID" }, { k: "gmSec", l: "Google Client Secret", t: "password", ph: "Google Client Secret" }], "gmSec", () => ({ client_id: v("gmCid").trim(), client_secret: v("gmSec").trim(), redirect_uri: `${integrationBase}/gmail/callback` }), "Saved Google OAuth setup.", "Save Google OAuth", true, undefined, !v("gmCid").trim())}
             </div>
