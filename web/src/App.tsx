@@ -3,13 +3,18 @@ import {
   Brain, CalendarClock, Cpu, FolderOpen, Globe, Mail, MessageCircle,
   MessageSquare, Moon, PhoneCall, Plug, RefreshCw, Settings, Sun,
 } from "lucide-react";
-import { api, ApiError, apiSend, FileItem, NavSpace, Overview, OwnerProfile, Readiness, ThemeMode } from "./api";
+import {
+  api, ApiError, apiSend, DeskMessage, FileItem, LivePlan, MessageCursor,
+  MessagesPage, NavSpace, Overview, OwnerProfile, PendingDecision, Readiness,
+  ThemeMode, WorkInbox,
+} from "./api";
 import { AppShell } from "./components/AppShell";
 import { AuthScreen } from "./components/AuthScreen";
 import { CommandAction, CommandPalette } from "./components/CommandPalette";
+import { ApprovalResult, DecisionUiState } from "./components/DecisionCard";
 import { ToastItem, ToastStack } from "./components/Toast";
 import { ConnectionsSubTab, ConnectionsView } from "./views/ConnectionsView";
-import { DeskView } from "./views/DeskView";
+import { DeskView, WorkInboxStatus } from "./views/DeskView";
 import { FilesView } from "./views/FilesView";
 import { MemoryView } from "./views/MemoryView";
 import { ScheduleView } from "./views/ScheduleView";
@@ -82,6 +87,7 @@ function AuthenticatedDesk({ tenantId, mode, onSessionExpired, onTenantChanged }
   tenantId: string; mode: "local" | "hub"; onSessionExpired: () => void; onTenantChanged: (nextId: string) => void;
 }) {
   const [space, setSpace] = useState<NavSpace>("desk");
+  const [activeThreadId, setActiveThreadId] = useState<string | null>(null);
   const [connSubTab, setConnSubTab] = useState<ConnectionsSubTab>("messaging");
   const [connDrawer, setConnDrawer] = useState<string | null>(null);
   const [settingsSubTab, setSettingsSubTab] = useState<SettingsSubTab>("preferences");
@@ -101,6 +107,19 @@ function AuthenticatedDesk({ tenantId, mode, onSessionExpired, onTenantChanged }
   const [skills, setSkills] = useState<any[]>([]);
   const [kagehaMeta, setKagehaMeta] = useState<any>(null);
   const [integrations, setIntegrations] = useState<Record<string, any>>({});
+  const [workInbox, setWorkInbox] = useState<WorkInbox | null>(null);
+  const [workInboxStatus, setWorkInboxStatus] = useState<WorkInboxStatus>("loading");
+  const [livePlans, setLivePlans] = useState<Record<string, LivePlan>>({});
+  const [steeringStates, setSteeringStates] = useState<Record<string, "queued" | "applied" | "unconfirmed">>({});
+  const [decisionUi, setDecisionUi] = useState<Record<string, DecisionUiState>>({});
+
+  // Deduplicated message store for the current thread generation (preserves loaded history across head refreshes).
+  const [messageMap, setMessageMap] = useState<Record<string, DeskMessage>>({});
+  const [earlierLoadSeq, setEarlierLoadSeq] = useState(0);
+  const [hasMoreMessages, setHasMoreMessages] = useState(false);
+  const [nextBefore, setNextBefore] = useState<MessageCursor | null>(null);
+  const [loadingEarlier, setLoadingEarlier] = useState(false);
+
   const [publicUrl, setPublicUrl] = useState(window.location.origin);
   const [liveConnected, setLiveConnected] = useState(false);
   const [streamOffline, setStreamOffline] = useState(false);
@@ -111,16 +130,22 @@ function AuthenticatedDesk({ tenantId, mode, onSessionExpired, onTenantChanged }
   const [uploading, setUploading] = useState(false);
   const [sending, setSending] = useState(false);
   const [acceptedSends, setAcceptedSends] = useState<Array<{ requestId: string; clientSendId: string; text: string; createdAt: number }>>([]);
+
   const dirtyProfile = useRef(false);
   const dirtySettings = useRef(false);
   const coreSeq = useRef(0);
   const ovSeq = useRef(0);
   const spaceSeq = useRef(0);
+  const threadGenRef = useRef(0);
+  const activeThreadRef = useRef<string | null>(null);
+  const hasLoadedOlderRef = useRef(false);
   const draftKeyRef = useRef<{ sig: string; id: string } | null>(null);
   const draftRef = useRef(draft);
   const attachedRef = useRef(attachedFiles);
+  activeThreadRef.current = activeThreadId;
   draftRef.current = draft;
   attachedRef.current = attachedFiles;
+
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const toastSeq = useRef(1);
 
@@ -136,26 +161,22 @@ function AuthenticatedDesk({ tenantId, mode, onSessionExpired, onTenantChanged }
   const kagehaReachable = readiness ? readiness.runtime.reachable : true;
   const vaultLocked = readiness?.vault.state === "locked";
 
+  const mergedMessages = useMemo(
+    () => Object.values(messageMap).sort((a, b) => (a.created_at - b.created_at) || a.id.localeCompare(b.id)),
+    [messageMap],
+  );
+
   useEffect(() => { document.documentElement.setAttribute("data-theme", theme); localStorage.setItem("yori_theme", theme); }, [theme]);
 
-  useEffect(() => {
-    const applyHash = () => {
-      const raw = window.location.hash.replace(/^#/, "").trim();
-      if (!raw || raw.includes("=")) return;
-      const [head, sub, third] = raw.split("/").filter(Boolean);
-      if (head === "desk" || head === "schedule" || head === "files" || head === "memory") setSpace(head);
-      else if (head === "connections") {
-        setSpace("connections");
-        if (sub === "messaging" || sub === "apps" || sub === "monitoring") setConnSubTab(sub);
-        else if (sub === "mcp" && third) { setConnSubTab("apps"); setConnDrawer(`mcp_keys:${decodeURIComponent(third)}`); }
-      } else if (head === "settings") {
-        setSpace("settings");
-        if (sub === "preferences" || sub === "models" || sub === "usage" || sub === "runtime") setSettingsSubTab(sub);
-      }
-    };
-    applyHash();
-    window.addEventListener("hashchange", applyHash);
-    return () => window.removeEventListener("hashchange", applyHash);
+  const resetForThread = useCallback((nextTid: string | null) => {
+    threadGenRef.current += 1;
+    setActiveThreadId(nextTid);
+    activeThreadRef.current = nextTid;
+    hasLoadedOlderRef.current = false;
+    setMessageMap({});
+    setHasMoreMessages(false);
+    setNextBefore(null);
+    setLoadingEarlier(false);
   }, []);
 
   useEffect(() => {
@@ -164,19 +185,60 @@ function AuthenticatedDesk({ tenantId, mode, onSessionExpired, onTenantChanged }
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
-  const applyOverview = useCallback((ov: Overview) => {
-    // Guard against cross-tab Hub session switches: remount cleanly before rendering another tenant's data.
+  const overviewUrl = useCallback((tid: string | null) => {
+    const params = new URLSearchParams({ limit: "40" });
+    if (tid) params.set("thread_id", tid);
+    return `/api/desk/overview?${params.toString()}`;
+  }, []);
+
+  const applyOverview = useCallback((ov: Overview, gen: number) => {
+    if (gen !== threadGenRef.current) return false;
     if (ov.tenant?.id && ov.tenant.id !== tenantId) {
       onTenantChanged(ov.tenant.id);
       return false;
     }
     setOverview((prev) => (dirtySettings.current && prev ? { ...ov, tenant: prev.tenant } : ov));
     if (ov.tenant?.public_url) setPublicUrl(ov.tenant.public_url);
+
+    // Merge head page into deduplicated map so older loaded messages and displaced head messages are preserved.
+    const headMsgs = Array.isArray(ov.messages) ? ov.messages : [];
+    setMessageMap((prev) => {
+      const next = { ...prev };
+      for (const m of headMsgs) next[m.id] = m;
+      return next;
+    });
+
+    if (!hasLoadedOlderRef.current) {
+      setHasMoreMessages(Boolean(ov.has_more_messages));
+      setNextBefore(ov.next_before || null);
+    }
+
+    // Prune lifted decision UI state for decisions that are no longer pending.
+    const activeDecIds = new Set((ov.pending_decisions || []).map((d) => d.id));
+    setDecisionUi((prev) => {
+      let changed = false;
+      const next: Record<string, DecisionUiState> = {};
+      for (const [id, st] of Object.entries(prev)) {
+        if (activeDecIds.has(id)) next[id] = st;
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+
+    if (ov.live_plans) {
+      setLivePlans((prev) => {
+        const next: Record<string, LivePlan> = {};
+        for (const [tid, plan] of Object.entries(ov.live_plans || {})) {
+          const cur = prev[tid];
+          next[tid] = !cur || cur.turn_id !== plan.turn_id || plan.revision >= cur.revision ? plan : cur;
+        }
+        return next;
+      });
+    }
     const knownReqIds = new Set((ov.pending_requests || []).map((r) => r.id));
     const knownClientIds = new Set((ov.pending_requests || []).map((r) => r.client_send_id).filter(Boolean));
-    const settledInMsgs = (ov.messages || []).filter((m) => m.direction === "in" && m.channel_id === "desk");
+    const settledInMsgs = headMsgs.filter((m) => m.direction === "in" && m.channel_id === "desk");
     const now = Date.now();
-    // Drop optimistic entries once authoritative overview reflects the request or settled inbound message.
     setAcceptedSends((prev) => prev.filter((s) =>
       !knownReqIds.has(s.requestId)
       && !knownClientIds.has(s.clientSendId)
@@ -188,75 +250,184 @@ function AuthenticatedDesk({ tenantId, mode, onSessionExpired, onTenantChanged }
 
   const refreshSpace = useCallback(async (target: NavSpace, reachable: boolean) => {
     const seq = ++spaceSeq.current;
-    const tasks: Array<[string, (d: any) => void]> = [];
+    const tasks: Array<Promise<void>> = [];
+    const fetchAndApply = (path: string, apply: (d: any) => void) =>
+      api<any>(path).then((d) => { if (seq === spaceSeq.current) apply(d); }).catch(() => {});
+
     if (target === "desk") {
+      tasks.push(fetchAndApply("/api/desk/channels", (d) => { setChannels(d.channels || {}); if (d.public_url) setPublicUrl(d.public_url); }));
       if (reachable) {
-        tasks.push(["/api/desk/profile", (d) => { if (d.profile && !dirtyProfile.current) setProfile(d.profile); }]);
-        tasks.push(["/api/desk/kageha/responsibilities", (d) => setResponsibilities(d.responsibilities || [])]);
+        tasks.push(fetchAndApply("/api/desk/profile", (d) => { if (d.profile && !dirtyProfile.current) setProfile(d.profile); }));
+        tasks.push(fetchAndApply("/api/desk/kageha/responsibilities", (d) => setResponsibilities(d.responsibilities || [])));
+        tasks.push(
+          api<WorkInbox>("/api/desk/kageha/work-inbox")
+            .then((d) => {
+              if (seq !== spaceSeq.current) return;
+              const valid = Boolean(
+                d
+                && Array.isArray(d.attention)
+                && Array.isArray(d.results)
+                && Array.isArray(d.surfaces)
+                && typeof d.phone_available === "boolean",
+              );
+              if (valid) {
+                setWorkInbox(d);
+                setWorkInboxStatus("ok");
+              } else {
+                setWorkInbox(null);
+                setWorkInboxStatus("unsupported");
+              }
+            })
+            .catch((err: any) => {
+              if (seq !== spaceSeq.current) return;
+              setWorkInbox(null);
+              if (err instanceof ApiError && err.status === 404) setWorkInboxStatus("unsupported");
+              else setWorkInboxStatus("error");
+            }),
+        );
+      } else {
+        setWorkInbox(null);
+        setWorkInboxStatus("unavailable");
       }
     } else if (target === "schedule") {
-      if (reachable) tasks.push(["/api/desk/schedules", (d) => setSchedules(Array.isArray(d) ? d : d.jobs || d.schedules || [])]);
+      if (reachable) tasks.push(fetchAndApply("/api/desk/schedules", (d) => setSchedules(Array.isArray(d) ? d : d.jobs || d.schedules || [])));
     } else if (target === "files") {
-      tasks.push(["/api/desk/files", (d) => setFiles(d.files || [])]);
+      tasks.push(fetchAndApply("/api/desk/files", (d) => setFiles(d.files || [])));
     } else if (target === "connections") {
-      tasks.push(["/api/desk/channels", (d) => { setChannels(d.channels || {}); if (d.public_url) setPublicUrl(d.public_url); }]);
+      tasks.push(fetchAndApply("/api/desk/channels", (d) => { setChannels(d.channels || {}); if (d.public_url) setPublicUrl(d.public_url); }));
       if (reachable) {
-        tasks.push(["/api/desk/integrations", (d) => { setIntegrations(d || {}); if (d?.public_url) setPublicUrl(d.public_url); }]);
-        tasks.push(["/api/desk/kageha/monitoring", (d) => setMonitors(d.monitors || [])]);
+        tasks.push(fetchAndApply("/api/desk/integrations", (d) => { setIntegrations(d || {}); if (d?.public_url) setPublicUrl(d.public_url); }));
+        tasks.push(fetchAndApply("/api/desk/kageha/monitoring", (d) => setMonitors(d.monitors || [])));
       }
     } else if (target === "memory") {
       if (reachable) {
-        tasks.push(["/api/desk/profile", (d) => { if (d.profile && !dirtyProfile.current) setProfile(d.profile); }]);
-        tasks.push(["/api/desk/kageha/grants", (d) => setGrants(d.grants || [])]);
-        tasks.push(["/api/desk/kageha/grants/suggestions", (d) => setSuggestions(d.suggestions || [])]);
-        tasks.push(["/api/desk/kageha/extensions/skills", (d) => setSkills(d.skills || [])]);
+        tasks.push(fetchAndApply("/api/desk/profile", (d) => { if (d.profile && !dirtyProfile.current) setProfile(d.profile); }));
+        tasks.push(fetchAndApply("/api/desk/kageha/grants", (d) => setGrants(d.grants || [])));
+        tasks.push(fetchAndApply("/api/desk/kageha/grants/suggestions", (d) => setSuggestions(d.suggestions || [])));
+        tasks.push(fetchAndApply("/api/desk/kageha/extensions/skills", (d) => setSkills(d.skills || [])));
       }
     } else if (target === "settings") {
       if (reachable) {
-        tasks.push(["/api/desk/integrations", (d) => { setIntegrations(d || {}); if (d?.public_url) setPublicUrl(d.public_url); }]);
-        tasks.push(["/api/desk/kageha/meta", (d) => setKagehaMeta(d || null)]);
+        tasks.push(fetchAndApply("/api/desk/integrations", (d) => { setIntegrations(d || {}); if (d?.public_url) setPublicUrl(d.public_url); }));
+        tasks.push(fetchAndApply("/api/desk/kageha/meta", (d) => setKagehaMeta(d || null)));
       }
     }
-    await Promise.allSettled(tasks.map(([path, apply]) => api<any>(path).then((d) => { if (seq === spaceSeq.current) apply(d); })));
+    await Promise.allSettled(tasks);
   }, []);
 
-  // Fast SQLite-only overview refresh (never blocked by Kageha's 4s readiness probe).
-  const refreshOverviewOnly = useCallback(async () => {
+  const refreshOverviewOnly = useCallback(async (overrideTid?: string | null) => {
     const seq = ++ovSeq.current;
+    const gen = threadGenRef.current;
+    const tid = overrideTid !== undefined ? overrideTid : activeThreadRef.current;
     try {
-      const ov = await api<Overview>("/api/desk/overview");
-      if (seq !== ovSeq.current) return;
-      applyOverview(ov);
+      const ov = await api<Overview>(overviewUrl(tid));
+      if (seq !== ovSeq.current || gen !== threadGenRef.current) return false;
+      return applyOverview(ov, gen);
     } catch (e: any) {
       if (e instanceof ApiError && e.status === 401) onSessionExpired();
+      return false;
     }
-  }, [applyOverview, onSessionExpired]);
+  }, [applyOverview, onSessionExpired, overviewUrl]);
 
-  const refreshCore = useCallback(async (alsoLoadSpace?: NavSpace) => {
+  const refreshCore = useCallback(async (alsoLoadSpace?: NavSpace): Promise<boolean> => {
     const seq = ++coreSeq.current;
     const oSeq = ++ovSeq.current;
+    const gen = threadGenRef.current;
     setSyncing(true);
     try {
-      const ovP = api<Overview>("/api/desk/overview").then((ov) => (oSeq === ovSeq.current ? applyOverview(ov) : true));
+      const ovP = api<Overview>(overviewUrl(activeThreadRef.current)).then((ov) => (oSeq === ovSeq.current && gen === threadGenRef.current ? applyOverview(ov, gen) : true));
       const rdP = api<Readiness>("/api/desk/readiness");
       const [ovOk, rd] = await Promise.all([ovP, rdP]);
-      if (seq !== coreSeq.current || !ovOk) return;
+      if (seq !== coreSeq.current || !ovOk) return false;
       setReadiness(rd);
-      if (alsoLoadSpace) void refreshSpace(alsoLoadSpace, rd.runtime.reachable);
+      if (alsoLoadSpace) await refreshSpace(alsoLoadSpace, rd.runtime.reachable);
+      return true;
     } catch (e: any) {
       if (e instanceof ApiError && e.status === 401) onSessionExpired();
       else onError(e.message || "Failed to sync state");
+      return false;
     } finally {
       if (seq === coreSeq.current) setSyncing(false);
     }
-  }, [applyOverview, onError, onSessionExpired, refreshSpace]);
+  }, [applyOverview, onError, onSessionExpired, overviewUrl, refreshSpace]);
 
   const refreshAll = useCallback(async () => { await refreshCore(space); }, [refreshCore, space]);
+
+  useEffect(() => {
+    const applyHash = (fromEvent: boolean) => {
+      const raw = window.location.hash.replace(/^#/, "").trim();
+      if (!raw || raw.includes("=")) return;
+      const [head, sub, third] = raw.split("/").filter(Boolean);
+      if (head === "desk") {
+        setSpace("desk");
+        const nextTid = sub === "t" && third ? decodeURIComponent(third) : null;
+        if (nextTid !== activeThreadRef.current) {
+          resetForThread(nextTid);
+          if (fromEvent) void refreshOverviewOnly(nextTid);
+        }
+      } else if (head === "schedule" || head === "files" || head === "memory") {
+        setSpace(head);
+      } else if (head === "connections") {
+        setSpace("connections");
+        if (sub === "messaging" || sub === "apps" || sub === "monitoring") setConnSubTab(sub);
+        else if (sub === "mcp" && third) { setConnSubTab("apps"); setConnDrawer(`mcp_keys:${decodeURIComponent(third)}`); }
+      } else if (head === "settings") {
+        setSpace("settings");
+        if (sub === "preferences" || sub === "models" || sub === "usage" || sub === "runtime") setSettingsSubTab(sub);
+      }
+    };
+    applyHash(false);
+    const onHash = () => applyHash(true);
+    window.addEventListener("hashchange", onHash);
+    return () => window.removeEventListener("hashchange", onHash);
+  }, [refreshOverviewOnly, resetForThread]);
 
   useEffect(() => { void refreshCore("desk"); }, [refreshCore]);
   useEffect(() => {
     if (readiness) void refreshSpace(space, readiness.runtime.reachable);
   }, [space, readiness?.runtime.reachable, refreshSpace]);
+
+  const selectThread = useCallback((tid: string | null) => {
+    resetForThread(tid);
+    const targetHash = tid ? `#desk/t/${encodeURIComponent(tid)}` : "#desk";
+    if (window.location.hash !== targetHash) {
+      window.history.replaceState(null, "", `${window.location.pathname}${targetHash}`);
+    }
+    void refreshOverviewOnly(tid);
+  }, [refreshOverviewOnly, resetForThread]);
+
+  const loadEarlierMessages = useCallback(async () => {
+    if (!nextBefore || loadingEarlier) return;
+    const gen = threadGenRef.current;
+    const tid = activeThreadRef.current;
+    setLoadingEarlier(true);
+    try {
+      const params = new URLSearchParams({
+        limit: "40",
+        before_ts: String(nextBefore.created_at),
+        before_id: nextBefore.id,
+      });
+      if (tid) params.set("thread_id", tid);
+      const page = await api<MessagesPage>(`/api/desk/messages?${params.toString()}`);
+      if (gen !== threadGenRef.current) return;
+      const batch = Array.isArray(page.messages) ? page.messages : [];
+      hasLoadedOlderRef.current = true;
+      setMessageMap((prev) => {
+        const next = { ...prev };
+        for (const m of batch) {
+          if (!next[m.id]) next[m.id] = m;
+        }
+        return next;
+      });
+      setEarlierLoadSeq((s) => s + 1);
+      setHasMoreMessages(Boolean(page.has_more));
+      setNextBefore(page.next_before || null);
+    } catch (err: any) {
+      if (gen === threadGenRef.current) onError(err.message || "Failed to load earlier messages");
+    } finally {
+      if (gen === threadGenRef.current) setLoadingEarlier(false);
+    }
+  }, [loadingEarlier, nextBefore, onError]);
 
   useEffect(() => {
     let timer: ReturnType<typeof setTimeout> | null = null;
@@ -265,17 +436,42 @@ function AuthenticatedDesk({ tenantId, mode, onSessionExpired, onTenantChanged }
       timer = setTimeout(() => { timer = null; void refreshOverviewOnly(); }, 180);
     };
     const es = new EventSource("/api/desk/stream", { withCredentials: true });
-    // Always sync authoritative state on SSE ready (initial connect or reconnect after drop).
-    es.addEventListener("ready", () => { setLiveConnected(true); setStreamOffline(false); void refreshCore(); });
+    es.addEventListener("ready", () => { setLiveConnected(true); setStreamOffline(false); void refreshCore(space); });
     es.addEventListener("inbound", scheduleRefresh);
     es.addEventListener("update", scheduleRefresh);
+    es.addEventListener("task_plan", (ev: MessageEvent) => {
+      try {
+        const payload = JSON.parse(ev.data) as LivePlan;
+        if (!payload?.thread_id) return;
+        setLivePlans((prev) => {
+          const next = { ...prev };
+          if (payload.cleared) {
+            delete next[payload.thread_id];
+            return next;
+          }
+          const cur = prev[payload.thread_id];
+          if (!cur || cur.turn_id !== payload.turn_id || (payload.revision ?? 0) >= (cur.revision ?? 0)) {
+            next[payload.thread_id] = payload;
+          }
+          return next;
+        });
+      } catch { /* ignore malformed SSE payload */ }
+    });
+    es.addEventListener("steering", (ev: MessageEvent) => {
+      try {
+        const payload = JSON.parse(ev.data) as { thread_id?: string; request_id?: string; state?: "queued" | "applied" | "unconfirmed" };
+        if (payload?.request_id && payload.state) {
+          setSteeringStates((prev) => ({ ...prev, [payload.request_id!]: payload.state! }));
+          scheduleRefresh();
+        }
+      } catch { /* ignore malformed SSE payload */ }
+    });
     es.onerror = () => { setLiveConnected(false); setStreamOffline(true); };
     const onOnline = () => void refreshCore(space);
     window.addEventListener("online", onOnline);
     return () => { if (timer) clearTimeout(timer); window.removeEventListener("online", onOnline); es.close(); setLiveConnected(false); };
   }, [refreshCore, refreshOverviewOnly, space]);
 
-  // Non-overlapping bounded overview polling while any Desk request or in-flight Desk delivery is settling.
   const hasPendingSend = acceptedSends.length > 0
     || Boolean((overview?.pending_requests || []).some((r) => r.admission_state !== "rejected"))
     || Boolean((overview?.deliveries || []).slice(0, 6).some((d) => d.channel_id === "desk" && (d.delivery_state === "queued" || d.delivery_state === "sending")));
@@ -311,7 +507,7 @@ function AuthenticatedDesk({ tenantId, mode, onSessionExpired, onTenantChanged }
     const text = draft.trim() || (attachedFiles.length ? "(attached file)" : "");
     if (!text || sending) return;
     const filesSnap = [...attachedFiles];
-    const sig = `${text}::${filesSnap.map((f) => f.token).join(",")}`;
+    const sig = `${activeThreadId || ""}::${text}::${filesSnap.map((f) => f.token).join(",")}`;
     if (!draftKeyRef.current || draftKeyRef.current.sig !== sig) {
       draftKeyRef.current = { sig, id: `desk-${Date.now()}-${Math.random().toString(36).slice(2, 8)}` };
     }
@@ -320,6 +516,7 @@ function AuthenticatedDesk({ tenantId, mode, onSessionExpired, onTenantChanged }
     try {
       const res = await apiSend<{ ok?: boolean; request_id?: string }>("/api/desk/send", "POST", {
         text, async: true, client_send_id: clientSendId,
+        ...(activeThreadId ? { thread_id: activeThreadId } : {}),
         media: filesSnap.map((f) => ({ token: f.token })),
       });
       draftKeyRef.current = null;
@@ -344,27 +541,118 @@ function AuthenticatedDesk({ tenantId, mode, onSessionExpired, onTenantChanged }
     try { await fn(); if (okMsg) onNotice(okMsg); await refreshAll(); } catch (err: any) { onError(err.message); }
   }
 
+  async function decideApproval(d: PendingDecision, decision: "approve" | "deny"): Promise<ApprovalResult> {
+    setDecisionUi((p) => ({ ...p, [d.id]: { busy: decision } }));
+    try {
+      await apiSend("/api/desk/approvals", "POST", {
+        approval_id: d.decision_id,
+        decision,
+        ...(d.expected_revision != null ? { expected_revision: d.expected_revision } : {}),
+        scope: "once",
+        session_id: d.kageha_session_id,
+        thread_id: d.thread_id,
+      });
+      setDecisionUi((p) => { const next = { ...p }; delete next[d.id]; return next; });
+      onNotice(decision === "approve" ? "Approved." : "Denied.");
+      await refreshAll();
+      return { ok: true };
+    } catch (err: any) {
+      if (err instanceof ApiError && err.status === 409) {
+        const msg = err.message || "Updated elsewhere — refresh to see latest.";
+        setDecisionUi((p) => ({ ...p, [d.id]: { conflict: msg } }));
+        return { ok: false, conflict: true, error: msg };
+      }
+      setDecisionUi((p) => { const next = { ...p }; delete next[d.id]; return next; });
+      onError(err.message || "Approval failed");
+      return { ok: false, error: err.message };
+    }
+  }
+
+  async function answerQuestion(d: PendingDecision, answer: string, skip = false): Promise<boolean> {
+    setDecisionUi((p) => ({ ...p, [d.id]: { ...p[d.id], busy: skip ? "skip" : "reply" } }));
+    try {
+      await apiSend("/api/desk/questions", "POST", {
+        question_id: d.decision_id,
+        session_id: d.kageha_session_id,
+        thread_id: d.thread_id,
+        answer: skip ? undefined : answer,
+        skip,
+      });
+      setDecisionUi((p) => { const next = { ...p }; delete next[d.id]; return next; });
+      onNotice(skip ? "Skipped question." : "Answer sent.");
+      await refreshAll();
+      return true;
+    } catch (err: any) {
+      setDecisionUi((p) => ({ ...p, [d.id]: { ...p[d.id], busy: undefined } }));
+      onError(err.message || "Failed to send answer");
+      return false;
+    }
+  }
+
+  async function resumeBrowserHandoff(d: PendingDecision): Promise<boolean> {
+    setDecisionUi((p) => ({ ...p, [d.id]: { ...p[d.id], busy: "resume" } }));
+    try {
+      await apiSend(`/api/desk/threads/${encodeURIComponent(d.thread_id)}/control`, "POST", { action: "resume" });
+      setDecisionUi((p) => { const next = { ...p }; delete next[d.id]; return next; });
+      onNotice("Resumed task after browser handoff.");
+      await refreshAll();
+      return true;
+    } catch (err: any) {
+      setDecisionUi((p) => ({ ...p, [d.id]: { ...p[d.id], busy: undefined } }));
+      onError(err.message || "Failed to resume thread");
+      return false;
+    }
+  }
+
+  async function refreshDecision(decisionId?: string): Promise<boolean> {
+    if (decisionId) {
+      setDecisionUi((p) => ({ ...p, [decisionId]: { ...p[decisionId], busy: "refresh" } }));
+    }
+    const ok = await refreshCore("desk");
+    if (decisionId) {
+      setDecisionUi((p) => {
+        const cur = p[decisionId];
+        if (!cur) return p;
+        if (ok) {
+          const next = { ...p };
+          delete next[decisionId];
+          return next;
+        }
+        return { ...p, [decisionId]: { ...cur, busy: undefined } };
+      });
+    }
+    return ok;
+  }
+
   const activeModel: string | null = readiness?.chat.default_model || integrations?.models?.default || null;
   const readyModelCount: number | null = readiness ? readiness.chat.ready_count : null;
+  const delegatedVoiceReady = channels?.twilio_voice?.delegated_voice_ready === true;
   const openSettings = (tab: SettingsSubTab) => { setSpace("settings"); setSettingsSubTab(tab); };
   const openConn = (tab: ConnectionsSubTab, drawer?: string) => { setSpace("connections"); setConnSubTab(tab); if (drawer) setConnDrawer(drawer); };
 
-  const commandActions: CommandAction[] = useMemo(() => ([
-    ["n-desk", "Go to Desk", "Navigate", <MessageSquare size={15} />, () => setSpace("desk")],
-    ["n-sched", "Go to Schedule & Routines", "Navigate", <CalendarClock size={15} />, () => setSpace("schedule")],
-    ["n-files", "Go to Files & Deliverables", "Navigate", <FolderOpen size={15} />, () => setSpace("files")],
-    ["n-conn", "Go to Connections", "Navigate", <Plug size={15} />, () => setSpace("connections")],
-    ["n-mem", "Go to Memory & Boundaries", "Navigate", <Brain size={15} />, () => setSpace("memory")],
-    ["n-mod", "Configure AI Models & Providers", "Settings", <Cpu size={15} />, () => openSettings("models")],
-    ["n-pref", "Quiet Hours & Autonomy Settings", "Settings", <Settings size={15} />, () => openSettings("preferences")],
-    ["a-link", "Connect or Verify a Messaging Channel", "Action", <MessageCircle size={15} />, () => openConn("messaging")],
-    ["a-gm", "Connect or Manage Gmail", "Action", <Mail size={15} />, () => openConn("apps", "gmail")],
-    ["a-vc", "Start a Delegated Voice Call", "Action", <PhoneCall size={15} />, () => openConn("monitoring")],
-    ["a-tun", "Manage Public HTTPS Tunnel", "Action", <Globe size={15} />, () => { setSpace("connections"); setConnDrawer("tunnel"); }],
-    ["a-sync", "Sync State Now", "Action", <RefreshCw size={15} />, () => void refreshAll()],
-    ["t-dark", "Switch to Sumi Dark Theme", "Appearance", <Moon size={15} />, () => setTheme("dark")],
-    ["t-light", "Switch to Washi Light Theme", "Appearance", <Sun size={15} />, () => setTheme("light")],
-  ] as Array<[string, string, string, React.ReactNode, () => void]>).map(([id, label, group, icon, run]) => ({ id, label, group, icon, run })), [refreshAll]);
+  const commandActions: CommandAction[] = useMemo(() => {
+    const items: Array<[string, string, string, React.ReactNode, () => void]> = [
+      ["n-desk", "Go to Desk", "Navigate", <MessageSquare size={15} />, () => setSpace("desk")],
+      ["n-sched", "Go to Schedule & Routines", "Navigate", <CalendarClock size={15} />, () => setSpace("schedule")],
+      ["n-files", "Go to Files & Deliverables", "Navigate", <FolderOpen size={15} />, () => setSpace("files")],
+      ["n-conn", "Go to Connections", "Navigate", <Plug size={15} />, () => setSpace("connections")],
+      ["n-mem", "Go to Memory & Boundaries", "Navigate", <Brain size={15} />, () => setSpace("memory")],
+      ["n-mod", "Configure AI Models & Providers", "Settings", <Cpu size={15} />, () => openSettings("models")],
+      ["n-pref", "Quiet Hours & Autonomy Settings", "Settings", <Settings size={15} />, () => openSettings("preferences")],
+      ["a-link", "Connect or Verify a Messaging Channel", "Action", <MessageCircle size={15} />, () => openConn("messaging")],
+      ["a-gm", "Connect or Manage Gmail", "Action", <Mail size={15} />, () => openConn("apps", "gmail")],
+    ];
+    if (delegatedVoiceReady) {
+      items.push(["a-vc", "Start a Delegated Voice Call", "Action", <PhoneCall size={15} />, () => openConn("monitoring")]);
+    }
+    items.push(
+      ["a-tun", "Manage Public HTTPS Tunnel", "Action", <Globe size={15} />, () => { setSpace("connections"); setConnDrawer("tunnel"); }],
+      ["a-sync", "Sync State Now", "Action", <RefreshCw size={15} />, () => void refreshAll()],
+      ["t-dark", "Switch to Sumi Dark Theme", "Appearance", <Moon size={15} />, () => setTheme("dark")],
+      ["t-light", "Switch to Washi Light Theme", "Appearance", <Sun size={15} />, () => setTheme("light")],
+    );
+    return items.map(([id, label, group, icon, run]) => ({ id, label, group, icon, run }));
+  }, [delegatedVoiceReady, refreshAll]);
 
   return (
     <>
@@ -379,13 +667,19 @@ function AuthenticatedDesk({ tenantId, mode, onSessionExpired, onTenantChanged }
       >
         {space === "desk" && (
           <DeskView
-            overview={overview} readiness={readiness} profile={profile} responsibilities={responsibilities} activeModel={activeModel}
-            acceptedSends={acceptedSends} draft={draft} setDraft={setDraft} attachedFiles={attachedFiles}
+            overview={overview} readiness={readiness} profile={profile} responsibilities={responsibilities}
+            activeModel={activeModel} acceptedSends={acceptedSends} kagehaReachable={kagehaReachable}
+            workInbox={workInbox} workInboxStatus={workInboxStatus} livePlans={livePlans} steeringStates={steeringStates}
+            decisionUi={decisionUi}
+            activeThreadId={activeThreadId} onSelectThread={selectThread}
+            messages={mergedMessages} earlierLoadSeq={earlierLoadSeq} hasMoreMessages={hasMoreMessages} loadingEarlier={loadingEarlier}
+            onLoadEarlierMessages={loadEarlierMessages}
+            draft={draft} setDraft={setDraft} attachedFiles={attachedFiles}
             onRemoveAttachment={(tok) => setAttachedFiles((p) => p.filter((f) => f.token !== tok))}
             onUploadAndAttach={async (file) => { const up = await uploadFile(file); if (up) setAttachedFiles((p) => (p.some((f) => f.token === up.token) ? p : [...p, up])); }}
             uploading={uploading} sending={sending} onSend={sendDeskMessage}
-            onDecideApproval={(id, decision, sid, tid) => runAction(() => apiSend("/api/desk/approvals", "POST", { approval_id: id, decision, session_id: sid, thread_id: tid }), decision === "approve" ? "Approved." : "Denied.")}
-            onAnswerQuestion={(id, sid, tid, answer, skip = false) => runAction(() => apiSend("/api/desk/questions", "POST", { question_id: id, session_id: sid, thread_id: tid, answer: skip ? undefined : answer, skip }), skip ? "Skipped question." : "Answer sent.")}
+            onDecideApproval={decideApproval} onAnswerQuestion={answerQuestion} onResumeBrowser={resumeBrowserHandoff}
+            onRefreshDesk={refreshDecision}
             onControlThread={(tid, action) => runAction(() => apiSend(`/api/desk/threads/${tid}/control`, "POST", { action }))}
             onOpenModels={() => openSettings("models")} onOpenRuntime={() => openSettings("runtime")}
             onUnlockVault={() => void runAction(() => apiSend("/api/desk/kageha/provider-setup/unlock", "POST"), "Kageha credential vault unlocked.")}

@@ -279,7 +279,7 @@ pub fn spawn_outbox_dispatcher(
                     sends.spawn(async move {
                         let _ = dispatch_claimed_row(&http, &db, &cfg, &row).await;
                         if let Some(tx) = events {
-                            let _ = tx.send(crate::api::DeskEvent { tenant_id: row.tenant_id, kind: "update" });
+                            let _ = tx.send(crate::api::DeskEvent::simple(row.tenant_id, "update"));
                         }
                     });
                 }

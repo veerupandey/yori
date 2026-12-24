@@ -1,21 +1,39 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
-  Activity, AlertTriangle, ArrowUp, Check, Clock, Cpu, ExternalLink, FileText,
+  Activity, AlertTriangle, ArrowUp, Check, Clock, CornerDownLeft, Cpu, FileText,
   Lock, PanelRight, Paperclip, Pause, Play, RefreshCw, Server, Square, X,
 } from "lucide-react";
-import { channelLabel, DeskMessage, FileItem, formatRelativeTime, formatTokens, formatUsd, friendlyDeliveryStatus, Overview, OwnerProfile, PendingRequest, Readiness, toMs } from "../api";
+import {
+  channelLabel, DeskMessage, FileItem, formatRelativeTime, formatTokens, formatUsd,
+  friendlyDeliveryStatus, LivePlan, Overview, OwnerProfile, PendingDecision,
+  PendingRequest, Readiness, toMs, WorkInbox, WorkInboxItem,
+} from "../api";
+import { ApprovalResult, DecisionCard, DecisionOutcome, DecisionOutcomeStrip, DecisionUiState } from "../components/DecisionCard";
 import { Drawer, Lightbox } from "../components/Drawer";
+import { LivePlanCard } from "../components/LivePlanCard";
 import { MarkdownText } from "../components/MarkdownText";
 import { YoriMark } from "../components/YoriMark";
 
+export type WorkInboxStatus = "loading" | "ok" | "unsupported" | "error" | "unavailable";
+type InspectorTab = "needs" | "active" | "upcoming" | "done";
+
 interface Props {
   overview: Overview | null; readiness: Readiness | null; profile: OwnerProfile; responsibilities: any[];
-  activeModel: string | null; acceptedSends?: Array<{ requestId: string; clientSendId: string; text: string; createdAt: number }>;
+  activeModel: string | null; kagehaReachable: boolean;
+  workInbox: WorkInbox | null; workInboxStatus: WorkInboxStatus;
+  livePlans: Record<string, LivePlan>; steeringStates: Record<string, "queued" | "applied" | "unconfirmed">;
+  decisionUi: Record<string, DecisionUiState>;
+  activeThreadId: string | null; onSelectThread: (threadId: string | null) => void;
+  messages: DeskMessage[]; earlierLoadSeq: number; hasMoreMessages: boolean; loadingEarlier: boolean;
+  onLoadEarlierMessages: () => Promise<void>;
+  acceptedSends?: Array<{ requestId: string; clientSendId: string; text: string; createdAt: number }>;
   draft: string; setDraft: (v: string) => void; attachedFiles: FileItem[];
   onRemoveAttachment: (token: string) => void; onUploadAndAttach: (file: File) => Promise<void>;
   uploading: boolean; sending: boolean; onSend: (e?: React.FormEvent) => Promise<void>;
-  onDecideApproval: (approvalId: string, decision: "approve" | "deny", sessionId: string, threadId: string) => Promise<void>;
-  onAnswerQuestion: (questionId: string, sessionId: string, threadId: string, answer: string, skip?: boolean) => Promise<void>;
+  onDecideApproval: (d: PendingDecision, decision: "approve" | "deny") => Promise<ApprovalResult>;
+  onAnswerQuestion: (d: PendingDecision, answer: string, skip?: boolean) => Promise<boolean>;
+  onResumeBrowser: (d: PendingDecision) => Promise<boolean>;
+  onRefreshDesk: (decisionId?: string) => Promise<boolean>;
   onControlThread: (threadId: string, action: "pause" | "resume" | "stop") => Promise<void>;
   onOpenModels: () => void; onOpenRuntime: () => void; onUnlockVault: () => void; onRetryReadiness: () => void;
   onOpenUsage: () => void; onGoConnections: () => void;
@@ -42,32 +60,60 @@ function dayBucket(ts: number): string {
   return d.toLocaleDateString([], { weekday: "short", month: "short", day: "numeric" });
 }
 
-const InspectorSection = ({ label, title, right, card = true, empty, children }: {
-  label: string; title: string; right: React.ReactNode; card?: boolean; empty?: string; children: React.ReactNode;
-}) => (
-  <section className="inspector-section" aria-label={label}>
-    <div className="inspector-title"><span>{title}</span>{right}</div>
-    {card ? <div className="inspector-card">{empty ? <div className="muted" style={{ fontSize: 12.5 }}>{empty}</div> : children}</div> : children}
-  </section>
-);
+function proofMeta(state: string, channel?: string | null): { label: string; tone: "ok" | "warn" | "danger" } {
+  const ch = channel && channel !== "desk" && channel !== "web" ? channelLabel(channel) : null;
+  switch (state) {
+    case "delivered": return { label: ch ? `✓ Sent via ${ch}` : "✓ Delivered", tone: "ok" };
+    case "accepted":
+    case "sent": return { label: ch ? `✓ Sent via ${ch}` : "✓ Sent", tone: "ok" };
+    case "held": return { label: "⏱ Held", tone: "warn" };
+    case "queued":
+    case "sending": return { label: "⏱ Sending", tone: "warn" };
+    case "unconfirmed": return { label: "⚠ Unconfirmed", tone: "warn" };
+    default: return { label: `⚠ ${state || "Failed"}`, tone: "danger" };
+  }
+}
+
+function steeringTag(state?: "queued" | "applied" | "unconfirmed" | null): React.ReactNode {
+  if (!state) return null;
+  if (state === "applied") return <span className="steer-tag applied">Steered · applied</span>;
+  if (state === "unconfirmed") return <span className="steer-tag warn">⚠ Steer unconfirmed</span>;
+  return <span className="steer-tag">Steered · queued</span>;
+}
+
+function formatInboxTs(raw?: number | string | null): string | null {
+  if (raw == null) return null;
+  if (typeof raw === "number") return new Date(toMs(raw)).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+  const parsed = Date.parse(raw);
+  return Number.isNaN(parsed) ? String(raw) : new Date(parsed).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+}
 
 export function DeskView({
-  overview, readiness, profile, responsibilities, activeModel, acceptedSends = [], draft, setDraft, attachedFiles,
+  overview, readiness, profile, responsibilities, activeModel, kagehaReachable,
+  workInbox, workInboxStatus, livePlans, steeringStates, decisionUi,
+  activeThreadId, onSelectThread, messages, earlierLoadSeq, hasMoreMessages, loadingEarlier, onLoadEarlierMessages,
+  acceptedSends = [], draft, setDraft, attachedFiles,
   onRemoveAttachment, onUploadAndAttach, uploading, sending, onSend,
-  onDecideApproval, onAnswerQuestion, onControlThread, onOpenModels, onOpenRuntime, onUnlockVault,
+  onDecideApproval, onAnswerQuestion, onResumeBrowser, onRefreshDesk,
+  onControlThread, onOpenModels, onOpenRuntime, onUnlockVault,
   onRetryReadiness, onOpenUsage, onGoConnections,
 }: Props) {
-  const [qDrafts, setQDrafts] = useState<Record<string, string>>({});
+  const [inspectorTab, setInspectorTab] = useState<InspectorTab>("needs");
   const [inspectorOpen, setInspectorOpen] = useState(false);
   const [dragOver, setDragOver] = useState(false);
   const [lightbox, setLightbox] = useState<{ src: string; name: string } | null>(null);
   const [expandedReceipt, setExpandedReceipt] = useState<string | null>(null);
+  const [expandedMsgProof, setExpandedMsgProof] = useState<string | null>(null);
+  const [settledOutcomes, setSettledOutcomes] = useState<DecisionOutcome[]>([]);
+
+  const streamRef = useRef<HTMLDivElement>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const scrollAnchorRef = useRef<{ scrollHeight: number; scrollTop: number } | null>(null);
+  const prevNewestKeyRef = useRef<string>("");
 
-  const messages: DeskMessage[] = overview?.messages ? [...overview.messages].reverse() : [];
   const pendingRequests: PendingRequest[] = overview?.pending_requests || [];
-  const pendingDecisions = overview?.pending_decisions || [];
+  const pendingDecisions: PendingDecision[] = overview?.pending_decisions || [];
   const deliveries = overview?.deliveries || [];
   const threads = overview?.threads || [];
   const activeLinks = (overview?.links || []).filter((l) => l.status === "active");
@@ -80,9 +126,92 @@ export function DeskView({
     ...activePending.filter((r) => !r.local_message_id || !messageIds.has(r.local_message_id)),
     ...acceptedSends
       .filter((s) => !pendingReqIds.has(s.requestId) && !pendingClientIds.has(s.clientSendId))
-      .map((s) => ({ id: s.requestId, client_request_id: s.requestId, client_send_id: s.clientSendId, local_message_id: null, text: s.text, admission_state: "received", result_status: null, error_detail: null, created_at: s.createdAt, updated_at: s.createdAt })),
+      .map((s) => ({
+        id: s.requestId, client_request_id: s.requestId, client_send_id: s.clientSendId,
+        local_message_id: null, text: s.text, admission_state: "received",
+        result_status: null, error_detail: null, created_at: s.createdAt, updated_at: s.createdAt,
+      })),
   ];
-  const isWorking = threads.some((t) => t.state === "working") || sending || activePending.length > 0 || acceptedSends.length > 0;
+
+  // Consume Kageha's canonical Work Inbox snapshot ({ attention, results, surfaces, phone_available }).
+  const inboxNeedsRaw: WorkInboxItem[] = useMemo(
+    () => (Array.isArray(workInbox?.attention) ? workInbox!.attention : []),
+    [workInbox],
+  );
+  const doneInboxItems: WorkInboxItem[] = useMemo(
+    () => (Array.isArray(workInbox?.results) ? workInbox!.results : []),
+    [workInbox],
+  );
+  const inboxSurfaces = useMemo(() => (Array.isArray(workInbox?.surfaces) ? workInbox!.surfaces : []), [workInbox]);
+
+  const localDecisionIds = useMemo(() => {
+    const s = new Set<string>();
+    for (const d of pendingDecisions) {
+      if (d.id) s.add(d.id);
+      if (d.decision_id) s.add(d.decision_id);
+    }
+    return s;
+  }, [pendingDecisions]);
+
+  const extraInboxNeeds: WorkInboxItem[] = useMemo(
+    () => inboxNeedsRaw.filter((it) => !localDecisionIds.has(it.id) && (!it.decision_id || !localDecisionIds.has(it.decision_id)) && (!it.approval_id || !localDecisionIds.has(it.approval_id))),
+    [inboxNeedsRaw, localDecisionIds],
+  );
+
+  const localActiveKeys = useMemo(() => {
+    const s = new Set<string>();
+    for (const t of threads) { s.add(t.id); if (t.kageha_session_id) s.add(t.kageha_session_id); }
+    for (const r of responsibilities) { if (r.id) s.add(String(r.id)); }
+    return s;
+  }, [threads, responsibilities]);
+
+  const extraInboxActive: WorkInboxItem[] = useMemo(
+    () => (Array.isArray(workInbox?.active) ? workInbox!.active : []).filter((it) => !localActiveKeys.has(it.id) && (!it.thread_id || !localActiveKeys.has(it.thread_id)) && (!it.session_id || !localActiveKeys.has(it.session_id))),
+    [workInbox?.active, localActiveKeys],
+  );
+
+  const upcomingItems: WorkInboxItem[] = useMemo(() => {
+    const seen = new Set<string>();
+    const out: WorkInboxItem[] = [];
+    for (const it of (Array.isArray(workInbox?.upcoming) ? workInbox!.upcoming : [])) {
+      if (it.id) seen.add(it.id);
+      out.push(it);
+    }
+    for (const r of responsibilities) {
+      if (r.wakeup_at && !seen.has(String(r.id))) {
+        seen.add(String(r.id));
+        out.push({ id: String(r.id), title: r.title, status: r.state, next_run_at: r.wakeup_at });
+      }
+    }
+    return out;
+  }, [workInbox?.upcoming, responsibilities]);
+
+  const needsYouCount = pendingDecisions.length + extraInboxNeeds.length;
+  const workingThreads = threads.filter((t) => t.state === "working" || t.state === "waiting");
+  const inFlightCount = workingThreads.length + responsibilities.length + extraInboxActive.length;
+  const upcomingCount = upcomingItems.length;
+
+  // Show "Nothing needs you" ONLY when Kageha is reachable AND Work Inbox validated cleanly with zero pending items.
+  const authoritativeZero = Boolean(overview && readiness?.runtime.reachable)
+    && kagehaReachable
+    && workInboxStatus === "ok"
+    && needsYouCount === 0;
+  const inboxOffline = !kagehaReachable || workInboxStatus === "unavailable" || workInboxStatus === "error";
+
+  const activeThread = activeThreadId ? threads.find((t) => t.id === activeThreadId) || null : null;
+  const isWorking = (activeThread ? activeThread.state === "working" : threads.some((t) => t.state === "working")) || sending || activePending.length > 0 || acceptedSends.length > 0;
+  const isSteering = Boolean(activeThread ? activeThread.state === "working" : threads.some((t) => t.state === "working"));
+
+  const visibleDecisions = useMemo(
+    () => activeThreadId ? pendingDecisions.filter((d) => d.thread_id === activeThreadId) : pendingDecisions,
+    [activeThreadId, pendingDecisions],
+  );
+
+  const visiblePlans = useMemo(() => {
+    const entries = Object.values(livePlans).filter((p) => !p.cleared && Array.isArray(p.steps) && p.steps.length > 0);
+    return activeThreadId ? entries.filter((p) => p.thread_id === activeThreadId) : entries;
+  }, [activeThreadId, livePlans]);
+
   const nextAction = readiness?.next_action;
   const needsSetup = Boolean(readiness && nextAction !== "ready" && nextAction !== "unknown");
   const isRuntimeBlocked = nextAction === "setup_runtime" || nextAction === "check_runtime" || nextAction === "update_runtime_credentials";
@@ -90,7 +219,25 @@ export function DeskView({
   const isModelBlocked = nextAction === "configure_model" || nextAction === "choose_model";
   const canSubmit = Boolean(draft.trim() || attachedFiles.length);
 
-  useEffect(() => { bottomRef.current?.scrollIntoView({ behavior: "smooth" }); }, [messages.length, visiblePending.length, isWorking]);
+  // Preserve scroll position when prepending earlier history messages.
+  useLayoutEffect(() => {
+    const anchor = scrollAnchorRef.current;
+    const el = streamRef.current;
+    if (anchor && el) {
+      el.scrollTop = anchor.scrollTop + (el.scrollHeight - anchor.scrollHeight);
+      scrollAnchorRef.current = null;
+    }
+  }, [earlierLoadSeq]);
+
+  // Auto-scroll to bottom only when new latest messages/decisions arrive (not when loading history).
+  const newestKey = `${messages[messages.length - 1]?.id || ""}:${visiblePending.length}:${visibleDecisions.length}:${isWorking}:${activeThreadId || ""}`;
+  useEffect(() => {
+    if (newestKey !== prevNewestKeyRef.current) {
+      prevNewestKeyRef.current = newestKey;
+      bottomRef.current?.scrollIntoView({ behavior: "smooth" });
+    }
+  }, [newestKey]);
+
   useEffect(() => {
     const el = textareaRef.current;
     if (!el) return;
@@ -98,95 +245,213 @@ export function DeskView({
     el.style.height = `${Math.min(el.scrollHeight, 180)}px`;
   }, [draft]);
 
+  const handleLoadEarlier = () => {
+    const el = streamRef.current;
+    if (el) scrollAnchorRef.current = { scrollHeight: el.scrollHeight, scrollTop: el.scrollTop };
+    void onLoadEarlierMessages();
+  };
+
+  const recordSettled = (outcome: DecisionOutcome) => {
+    setSettledOutcomes((prev) => [...prev.filter((x) => x.id !== outcome.id).slice(-3), outcome]);
+  };
+
+  const openInspectorTo = (tab: InspectorTab) => {
+    setInspectorTab(tab);
+    if (window.innerWidth <= 1200) setInspectorOpen(true);
+  };
+
   const inspectorContent = (
-    <div className="stack" style={{ gap: 16 }}>
-      {pendingDecisions.length > 0 && (
-        <InspectorSection label="Needs your input" title="Needs Your Input" card={false} right={<span className="pill warn tabular">{pendingDecisions.length}</span>}>
-          {pendingDecisions.map((d: any) => {
-            const exp = d.expires_at ? new Date(toMs(d.expires_at)).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }) : null;
-            const terms = [d.action && `Action: ${d.action}`, d.account && `Account: ${d.account}`, d.recipient && `Recipient: ${d.recipient}`, d.amount_cents ? `Amount: $${(d.amount_cents / 100).toFixed(2)} ${d.currency || ""}`.trim() : null].filter(Boolean);
-            return (
-              <div className="inspector-card attention" key={d.id}>
-                <div className="between" style={{ marginBottom: 6 }}>
-                  <strong style={{ fontSize: 13 }}>{d.kind === "approval" ? "Approval Requested" : d.kind === "browser_handoff" ? "Verification Handoff" : "Quick Question"}</strong>
-                  {exp && <span className="pill warn">Until {exp}</span>}
-                </div>
-                {terms.length > 0 && <div className="subtle" style={{ marginBottom: 6, fontSize: 12 }}>{terms.join(" · ")}</div>}
-                <p style={{ margin: "0 0 10px", fontSize: 13, color: "var(--ink-secondary)" }}>{d.detail || "Review details before continuing."}</p>
-                {d.kind === "approval" && (
-                  <div className="row">
-                    {(["approve", "deny"] as const).map((dec) => (
-                      <button key={dec} type="button" className={`btn ${dec === "approve" ? "primary" : "danger"} sm`} onClick={() => onDecideApproval(d.decision_id, dec, d.kageha_session_id, d.thread_id)}>
-                        {dec === "approve" ? <><Check size={14} /> Approve</> : "Deny"}
-                      </button>
-                    ))}
-                  </div>
-                )}
-                {d.kind === "browser_handoff" && overview && (
-                  <a className="btn primary sm" href={d.handoff_url || `${overview.tenant.kageha_url}/?session=${d.kageha_session_id}&focus=browser&surface=browser`} target="_blank" rel="noreferrer">Open Handoff <ExternalLink size={13} /></a>
-                )}
-                {d.kind === "question" && (
-                  <div className="stack" style={{ gap: 6 }}>
-                    <input aria-label="Reply to question" value={qDrafts[d.thread_id] || ""} onChange={(e) => setQDrafts((p) => ({ ...p, [d.thread_id]: e.target.value }))} placeholder="Type your answer…" />
-                    <div className="row">
-                      <button type="button" className="btn primary sm" onClick={() => { const ans = (qDrafts[d.thread_id] || "").trim(); if (!ans) return; void onAnswerQuestion(d.decision_id, d.kageha_session_id, d.thread_id, ans, false); setQDrafts((p) => ({ ...p, [d.thread_id]: "" })); }}>Reply</button>
-                      <button type="button" className="btn sm" onClick={() => onAnswerQuestion(d.decision_id, d.kageha_session_id, d.thread_id, "", true)}>Skip</button>
-                    </div>
-                  </div>
-                )}
+    <div className="stack" style={{ gap: 12 }}>
+      <div className="inspector-tabs" role="tablist" aria-label="Work Inbox">
+        {([
+          ["needs", "Needs You", needsYouCount],
+          ["active", "Active", threads.length + responsibilities.length + extraInboxActive.length],
+          ["upcoming", "Upcoming", upcomingCount],
+          ["done", "Done", doneInboxItems.length + Math.min(deliveries.length, 6)],
+        ] as Array<[InspectorTab, string, number]>).map(([id, label, count]) => (
+          <button
+            key={id} type="button" role="tab" aria-selected={inspectorTab === id}
+            className={`inspector-tab ${inspectorTab === id ? "active" : ""}`}
+            onClick={() => setInspectorTab(id)}
+          >
+            <span>{label}</span>
+            {count > 0 && <span className={`inspector-tab-count ${id === "needs" ? "warn" : ""}`}>{count}</span>}
+          </button>
+        ))}
+      </div>
+
+      {inspectorTab === "needs" && (
+        <div className="stack" style={{ gap: 10 }}>
+          {pendingDecisions.map((d) => (
+            <DecisionCard
+              key={d.id} decision={d} kagehaUrl={overview?.tenant.kageha_url} variant="inspector"
+              uiState={decisionUi[d.id]}
+              onDecideApproval={onDecideApproval} onAnswerQuestion={onAnswerQuestion}
+              onResumeBrowser={onResumeBrowser} onRefresh={onRefreshDesk} onSettled={recordSettled}
+            />
+          ))}
+          {extraInboxNeeds.map((it) => (
+            <div className="inspector-card attention" key={it.id}>
+              <div className="between" style={{ marginBottom: 4 }}>
+                <strong style={{ fontSize: 13 }}>{it.title || it.kind || "Needs attention"}</strong>
+                {it.status && <span className="pill warn">{it.status}</span>}
               </div>
-            );
-          })}
-        </InspectorSection>
+              {(it.summary || it.detail) && <p className="muted" style={{ margin: 0, fontSize: 12.5 }}>{it.summary || it.detail}</p>}
+            </div>
+          ))}
+          {needsYouCount === 0 && (
+            <div className="inspector-card">
+              <div className="muted" style={{ fontSize: 12.5 }}>
+                {inboxOffline
+                  ? "Kageha runtime is unreachable — unable to verify pending items."
+                  : workInboxStatus === "loading"
+                    ? "Checking Work Inbox…"
+                    : workInboxStatus === "unsupported"
+                      ? "No local pending decisions (Work Inbox not available on this runtime)."
+                      : "Nothing needs you right now."}
+              </div>
+            </div>
+          )}
+        </div>
       )}
 
-      <InspectorSection label="Active work and follow-ups" title="Active Work" right={<span className="tabular">{threads.length + responsibilities.length}</span>} empty={!threads.length && !responsibilities.length ? "Quiet right now. Start a conversation to give Yori a task." : undefined}>
-        <div className="stack" style={{ gap: 0 }}>
-          {threads.map((t) => (
-            <div className="list-item" key={t.id}>
-              <div className="between" style={{ marginBottom: 4 }}>
-                <strong style={{ fontSize: 13 }}>{t.title || "Active Thread"}</strong>
-                <span className={`pill ${t.state === "working" ? "accent" : t.state === "waiting" ? "warn" : ""}`}>{t.state}</span>
+      {inspectorTab === "active" && (
+        <div className="stack" style={{ gap: 10 }}>
+          <div className="inspector-card">
+            {!threads.length && !responsibilities.length && !extraInboxActive.length ? (
+              <div className="muted" style={{ fontSize: 12.5 }}>Quiet right now. Start a conversation to give Yori a task.</div>
+            ) : (
+              <div className="stack" style={{ gap: 0 }}>
+                {threads.map((t) => {
+                  const selected = activeThreadId === t.id;
+                  return (
+                    <div className={`list-item thread-row ${selected ? "selected" : ""}`} key={t.id}>
+                      <div className="between" style={{ marginBottom: 4 }}>
+                        <button
+                          type="button"
+                          className="thread-pick-btn"
+                          onClick={() => { onSelectThread(selected ? null : t.id); setInspectorOpen(false); }}
+                          title={selected ? "Show all threads" : "Filter Desk to this thread"}
+                        >
+                          {t.title || "Active Thread"}
+                        </button>
+                        <span className={`pill ${t.state === "working" ? "accent" : t.state === "waiting" ? "warn" : ""}`}>{t.state}</span>
+                      </div>
+                      <div className="between">
+                        <span className="subtle tabular">{channelLabel(t.channel_id)}{t.last_context_tokens ? ` · ${formatTokens(t.last_context_tokens)} ctx` : ""}</span>
+                        <div className="row" style={{ gap: 4 }}>
+                          <button type="button" className="btn ghost icon-only" title={t.state === "paused" ? "Resume thread" : "Pause thread"} onClick={() => onControlThread(t.id, t.state === "paused" ? "resume" : "pause")}>{t.state === "paused" ? <Play size={13} /> : <Pause size={13} />}</button>
+                          <button type="button" className="btn ghost icon-only" title="Stop thread" onClick={() => onControlThread(t.id, "stop")}><Square size={12} /></button>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+                {responsibilities.map((r: any) => (
+                  <div className="list-item" key={r.id}>
+                    <div className="between"><strong style={{ fontSize: 13 }}>{r.title}</strong><span className="pill accent">{r.state}</span></div>
+                    <div className="subtle" style={{ marginTop: 3 }}><Clock size={11} style={{ verticalAlign: "-1px", marginRight: 4 }} />{r.wakeup_at ? `Next check ${new Date(r.wakeup_at * 1000).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })}` : "Watching for events"}</div>
+                  </div>
+                ))}
+                {extraInboxActive.map((it) => (
+                  <div className="list-item" key={it.id}>
+                    <div className="between"><strong style={{ fontSize: 13 }}>{it.title || it.kind || "Active task"}</strong><span className="pill accent">{it.state || it.status || "active"}</span></div>
+                    {it.summary && <div className="subtle" style={{ marginTop: 2 }}>{it.summary}</div>}
+                  </div>
+                ))}
               </div>
-              <div className="between">
-                <span className="subtle tabular">{channelLabel(t.channel_id)}{t.last_context_tokens ? ` · ${formatTokens(t.last_context_tokens)} ctx` : ""}</span>
-                <div className="row" style={{ gap: 4 }}>
-                  <button type="button" className="btn ghost icon-only" title={t.state === "paused" ? "Resume thread" : "Pause thread"} onClick={() => onControlThread(t.id, t.state === "paused" ? "resume" : "pause")}>{t.state === "paused" ? <Play size={13} /> : <Pause size={13} />}</button>
-                  <button type="button" className="btn ghost icon-only" title="Stop thread" onClick={() => onControlThread(t.id, "stop")}><Square size={12} /></button>
-                </div>
-              </div>
-            </div>
-          ))}
-          {responsibilities.map((r: any) => (
-            <div className="list-item" key={r.id}>
-              <div className="between"><strong style={{ fontSize: 13 }}>{r.title}</strong><span className="pill accent">{r.state}</span></div>
-              <div className="subtle" style={{ marginTop: 3 }}><Clock size={11} style={{ verticalAlign: "-1px", marginRight: 4 }} />{r.wakeup_at ? `Next check ${new Date(r.wakeup_at * 1000).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })}` : "Watching for events"}</div>
-            </div>
-          ))}
-        </div>
-      </InspectorSection>
-
-      <InspectorSection label="Channel delivery receipts" title="Recent Deliveries" right={<span className="tabular">{Math.min(deliveries.length, 6)}</span>} empty={!deliveries.length ? "Confirmed channel receipts appear here separately from task progress." : undefined}>
-        <div className="stack" style={{ gap: 0 }}>
-          {deliveries.slice(0, 6).map((d) => {
-            const [st, isOpen] = [friendlyDeliveryStatus(d.delivery_state), expandedReceipt === d.id];
-            return (
-              <div className="list-item" key={d.id} style={{ cursor: d.provider_receipt ? "pointer" : "default" }} onClick={() => d.provider_receipt && setExpandedReceipt(isOpen ? null : d.id)}>
-                <div className="between"><span style={{ fontSize: 13, fontWeight: 600 }}>{channelLabel(d.channel_id)}</span><span className={`pill ${st.tone}`}>{st.label}</span></div>
-                <div className="subtle tabular" style={{ marginTop: 2 }}>{formatRelativeTime(d.created_at)}{d.suppression_reason ? ` · ${d.suppression_reason}` : ""}</div>
-                {isOpen && d.provider_receipt && <div className="subtle mono" style={{ marginTop: 4, fontSize: 11, wordBreak: "break-all" }}>Receipt: {d.provider_receipt}</div>}
-              </div>
-            );
-          })}
-        </div>
-      </InspectorSection>
-
-      {overview && overview.usage_today?.task_count > 0 && (
-        <InspectorSection label="24h usage" title="Usage (24h)" card={false} right={<button type="button" className="btn ghost sm" onClick={onOpenUsage}>Details</button>}>
-          <div className="inspector-card subtle tabular" style={{ fontSize: 12.5 }}>
-            {overview.usage_today.task_count} {overview.usage_today.task_count === 1 ? "task" : "tasks"} · {formatTokens(overview.usage_today.total_input_tokens)} in · {overview.usage_today.cache_hit_rate_pct != null ? `${overview.usage_today.cache_hit_rate_pct.toFixed(0)}% cached` : "cache n/a"} · {formatUsd(overview.usage_today.total_cost_usd)}{overview.usage_today.total_cost_usd != null && overview.usage_today.unpriced_task_count > 0 ? ` (+${overview.usage_today.unpriced_task_count} unpriced)` : ""}
+            )}
           </div>
-        </InspectorSection>
+          {inboxSurfaces.length > 0 && (
+            <div className="inspector-card">
+              <div className="inspector-title" style={{ padding: 0, marginBottom: 8 }}><span>Active Surfaces</span><span className="tabular">{inboxSurfaces.length}</span></div>
+              <div className="stack" style={{ gap: 0 }}>
+                {inboxSurfaces.map((s, idx) => (
+                  <div className="list-item between" key={s.id || s.label || idx} style={{ padding: "6px 0" }}>
+                    <span style={{ fontSize: 12.5, fontWeight: 500 }}>{s.label || s.title || s.kind || "Surface"}</span>
+                    {(s.status || s.state) && <span className="pill">{s.status || s.state}</span>}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {inspectorTab === "upcoming" && (
+        <div className="inspector-card">
+          {!upcomingItems.length ? (
+            <div className="muted" style={{ fontSize: 12.5 }}>
+              {inboxOffline ? "Connect Kageha runtime to view upcoming items." : "No upcoming follow-ups or scheduled checks."}
+            </div>
+          ) : (
+            <div className="stack" style={{ gap: 0 }}>
+              {upcomingItems.map((it) => {
+                const when = formatInboxTs(it.next_run_at ?? it.scheduled_at);
+                return (
+                  <div className="list-item" key={it.id}>
+                    <div className="between">
+                      <strong style={{ fontSize: 13 }}>{it.title || it.kind || "Scheduled item"}</strong>
+                      {it.status && <span className="pill">{it.status}</span>}
+                    </div>
+                    {when && <div className="subtle tabular" style={{ marginTop: 3 }}><Clock size={11} style={{ verticalAlign: "-1px", marginRight: 4 }} />{when}</div>}
+                    {it.summary && <div className="subtle" style={{ marginTop: 2 }}>{it.summary}</div>}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+
+      {inspectorTab === "done" && (
+        <div className="stack" style={{ gap: 12 }}>
+          {doneInboxItems.length > 0 && (
+            <div className="inspector-card">
+              <div className="inspector-title" style={{ padding: 0, marginBottom: 8 }}><span>Completed Work</span><span className="tabular">{doneInboxItems.length}</span></div>
+              <div className="stack" style={{ gap: 0 }}>
+                {doneInboxItems.slice(0, 8).map((it) => (
+                  <div className="list-item" key={it.id}>
+                    <div className="between"><strong style={{ fontSize: 13 }}>{it.title || it.kind || "Completed"}</strong><span className="pill ok">{it.status || "Done"}</span></div>
+                    {(it.summary || it.detail) && <div className="subtle" style={{ marginTop: 2 }}>{it.summary || it.detail}</div>}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          <div className="inspector-card">
+            <div className="inspector-title" style={{ padding: 0, marginBottom: 8 }}><span>Recent Deliveries</span><span className="tabular">{Math.min(deliveries.length, 6)}</span></div>
+            {!deliveries.length ? (
+              <div className="muted" style={{ fontSize: 12.5 }}>Confirmed channel receipts appear here separately from task progress.</div>
+            ) : (
+              <div className="stack" style={{ gap: 0 }}>
+                {deliveries.slice(0, 6).map((d) => {
+                  const [st, isOpen] = [friendlyDeliveryStatus(d.delivery_state), expandedReceipt === d.id];
+                  return (
+                    <div className="list-item" key={d.id} style={{ cursor: d.provider_receipt ? "pointer" : "default" }} onClick={() => d.provider_receipt && setExpandedReceipt(isOpen ? null : d.id)}>
+                      <div className="between"><span style={{ fontSize: 13, fontWeight: 600 }}>{channelLabel(d.channel_id)}</span><span className={`pill ${st.tone}`}>{st.label}</span></div>
+                      <div className="subtle tabular" style={{ marginTop: 2 }}>{formatRelativeTime(d.created_at)}{d.suppression_reason ? ` · ${d.suppression_reason}` : ""}</div>
+                      {isOpen && d.provider_receipt && <div className="subtle mono" style={{ marginTop: 4, fontSize: 11, wordBreak: "break-all" }}>Receipt: {d.provider_receipt}</div>}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          {overview && overview.usage_today?.task_count > 0 && (
+            <div className="inspector-card">
+              <div className="between" style={{ marginBottom: 6 }}>
+                <span className="inspector-title" style={{ padding: 0 }}>Usage (24h)</span>
+                <button type="button" className="btn ghost sm" onClick={onOpenUsage}>Details</button>
+              </div>
+              <div className="subtle tabular" style={{ fontSize: 12.5 }}>
+                {overview.usage_today.task_count} {overview.usage_today.task_count === 1 ? "task" : "tasks"} · {formatTokens(overview.usage_today.total_input_tokens)} in · {overview.usage_today.cache_hit_rate_pct != null ? `${overview.usage_today.cache_hit_rate_pct.toFixed(0)}% cached` : "cache n/a"} · {formatUsd(overview.usage_today.total_cost_usd)}{overview.usage_today.total_cost_usd != null && overview.usage_today.unpriced_task_count > 0 ? ` (+${overview.usage_today.unpriced_task_count} unpriced)` : ""}
+              </div>
+            </div>
+          )}
+        </div>
       )}
     </div>
   );
@@ -215,22 +480,80 @@ export function DeskView({
     <div className="desk-layout">
       <main className="desk-main" aria-label="Personal Desk">
         <div className="desk-header">
-          <div>
+          <div style={{ minWidth: 0 }}>
             <h1 className="desk-greeting">{greetingForNow(profile.name)}</h1>
             <div className="desk-meta">
               {activeLinks.length > 0 ? <span>{activeLinks.length} verified channel{activeLinks.length > 1 ? "s" : ""}</span> : <button type="button" className="btn ghost sm" style={{ padding: "1px 6px", fontSize: 12 }} onClick={onGoConnections}>Optional: Link a messaging channel</button>}
               {activeModel && <><span>·</span><span className="mono" style={{ fontSize: 11.5 }}>{activeModel}</span></>}
             </div>
+            <div className="desk-counts" role="group" aria-label="Workspace summary">
+              {authoritativeZero ? (
+                <button type="button" className="desk-count-pill ok" onClick={() => openInspectorTo("needs")}>
+                  <Check size={12} /> Nothing needs you
+                </button>
+              ) : inboxOffline ? (
+                <span className="desk-count-pill warn">
+                  <AlertTriangle size={12} /> Status offline
+                </span>
+              ) : workInboxStatus === "loading" && needsYouCount === 0 ? (
+                <span className="desk-count-pill">Checking inbox…</span>
+              ) : (
+                <button type="button" className={`desk-count-pill ${needsYouCount > 0 ? "warn" : ""}`} onClick={() => openInspectorTo("needs")}>
+                  Needs you <strong className="tabular">{needsYouCount}</strong>
+                </button>
+              )}
+              <button type="button" className={`desk-count-pill ${inFlightCount > 0 ? "accent" : ""}`} onClick={() => openInspectorTo("active")}>
+                In flight <strong className="tabular">{inFlightCount}</strong>
+              </button>
+              <button type="button" className="desk-count-pill" onClick={() => openInspectorTo("upcoming")}>
+                Coming up <strong className="tabular">{upcomingCount}</strong>
+              </button>
+            </div>
           </div>
           <button type="button" className="btn sm inspector-toggle-btn" onClick={() => setInspectorOpen(true)}>
             <PanelRight size={15} /> Activity
-            {pendingDecisions.length > 0 && <span className="pill warn" style={{ padding: "1px 6px" }}>{pendingDecisions.length}</span>}
+            {needsYouCount > 0 && <span className="pill warn" style={{ padding: "1px 6px" }}>{needsYouCount}</span>}
           </button>
         </div>
 
-        <div className="desk-stream">
+        {activeThreadId && (
+          <div className="thread-filter-bar" role="region" aria-label="Active thread filter">
+            <div className="row" style={{ gap: 8, minWidth: 0 }}>
+              <span className="subtle" style={{ fontWeight: 600 }}>Thread:</span>
+              <strong style={{ fontSize: 13, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                {activeThread?.title || activeThreadId}
+              </strong>
+              {activeThread?.state && <span className={`pill ${activeThread.state === "working" ? "accent" : activeThread.state === "waiting" ? "warn" : ""}`}>{activeThread.state}</span>}
+            </div>
+            <div className="row" style={{ gap: 6 }}>
+              {activeThread && (
+                <>
+                  <button type="button" className="btn ghost sm" onClick={() => onControlThread(activeThread.id, activeThread.state === "paused" ? "resume" : "pause")}>
+                    {activeThread.state === "paused" ? <><Play size={12} /> Resume</> : <><Pause size={12} /> Pause</>}
+                  </button>
+                  <button type="button" className="btn ghost sm" onClick={() => onControlThread(activeThread.id, "stop")}>
+                    <Square size={11} /> Stop
+                  </button>
+                </>
+              )}
+              <button type="button" className="btn sm" onClick={() => onSelectThread(null)}>
+                Show All <X size={12} />
+              </button>
+            </div>
+          </div>
+        )}
+
+        <div className="desk-stream" ref={streamRef}>
           <div className="desk-stream-inner">
-            {!messages.length && !visiblePending.length ? (
+            {hasMoreMessages && (
+              <div className="load-earlier-wrap">
+                <button type="button" className="btn sm" disabled={loadingEarlier} onClick={handleLoadEarlier}>
+                  {loadingEarlier ? "Loading earlier messages…" : "Load earlier messages"}
+                </button>
+              </div>
+            )}
+
+            {!messages.length && !visiblePending.length && !visibleDecisions.length && !visiblePlans.length ? (
               <div className="empty-studio">
                 <YoriMark size={44} />
                 {isRuntimeBlocked ? (
@@ -282,6 +605,8 @@ export function DeskView({
                   const bucket = dayBucket(m.created_at);
                   const showDate = bucket !== (idx > 0 ? dayBucket(messages[idx - 1].created_at) : null);
                   const isOwner = m.direction === "in";
+                  const proof = m.delivery_state ? proofMeta(m.delivery_state, m.delivery_channel || m.channel_id) : null;
+                  const proofOpen = expandedMsgProof === m.id;
                   return (
                     <React.Fragment key={m.id}>
                       {showDate && <div className="date-divider">{bucket}</div>}
@@ -299,28 +624,81 @@ export function DeskView({
                                   const mime = (item.mime_type || "").toLowerCase();
                                   const lower = name.toLowerCase();
                                   if (mime.startsWith("image/") || /\.(png|jpe?g|webp|gif)$/.test(lower)) return <img key={mi} className="msg-thumb" src={src} alt={name} loading="lazy" onClick={() => setLightbox({ src, name })} />;
+                                  if (mime.startsWith("audio/") || (!mime.startsWith("video/") && /\.(mp3|wav|m4a|ogg|oga|opus|aac|flac)$/.test(lower))) return <audio key={mi} className="msg-audio" controls preload="metadata" src={src} />;
                                   if (mime.startsWith("video/") || /\.(mp4|mov|webm)$/.test(lower)) return <video key={mi} className="msg-video" src={src} controls playsInline />;
                                   return <a key={mi} className="btn sm" href={src} target="_blank" rel="noreferrer"><FileText size={13} /> {name}</a>;
                                 })}
                               </div>
                             )}
                           </div>
-                          <div className="chat-meta tabular"><span>{channelLabel(m.channel_id)}</span><span>·</span><span>{formatRelativeTime(m.created_at)}</span></div>
+                          <div className="chat-meta tabular">
+                            <span>{channelLabel(m.channel_id)}</span>
+                            <span>·</span>
+                            <span>{formatRelativeTime(m.created_at)}</span>
+                            {steeringTag(m.steering_state)}
+                            {proof && (
+                              <button
+                                type="button"
+                                className={`proof-pill ${proof.tone}`}
+                                aria-expanded={proofOpen}
+                                onClick={() => setExpandedMsgProof(proofOpen ? null : m.id)}
+                              >
+                                {proof.label}
+                              </button>
+                            )}
+                          </div>
+                          {proof && proofOpen && (
+                            <div className="proof-detail mono">
+                              <div><strong>Channel:</strong> {channelLabel(m.delivery_channel || m.channel_id)} · <strong>Status:</strong> {m.delivery_state}</div>
+                              <div><strong>Receipt:</strong> {m.provider_receipt || "No provider receipt recorded"}</div>
+                            </div>
+                          )}
                         </div>
                       </div>
                     </React.Fragment>
                   );
                 })}
-                {visiblePending.map((req) => (
-                  <div className="chat-row in" key={req.id}>
-                    <div className="chat-bubble-wrap">
-                      <div className="chat-bubble" style={{ opacity: 0.85 }}><div style={{ whiteSpace: "pre-wrap" }}>{req.text}</div></div>
-                      <div className="chat-meta tabular"><span>Desk</span><span>·</span><span>{req.admission_state === "uncertain" ? "Reconciling…" : "Queued…"}</span></div>
+                {visiblePending.map((req) => {
+                  const st = steeringStates[req.id] || null;
+                  return (
+                    <div className="chat-row in" key={req.id}>
+                      <div className="chat-bubble-wrap">
+                        <div className="chat-bubble" style={{ opacity: 0.85 }}><div style={{ whiteSpace: "pre-wrap" }}>{req.text}</div></div>
+                        <div className="chat-meta tabular">
+                          <span>Desk</span><span>·</span><span>{req.admission_state === "uncertain" ? "Reconciling…" : "Queued…"}</span>
+                          {steeringTag(st)}
+                        </div>
+                      </div>
                     </div>
-                  </div>
-                ))}
+                  );
+                })}
               </>
             )}
+
+            {visiblePlans.map((plan) => (
+              <LivePlanCard
+                key={`${plan.thread_id}:${plan.turn_id}`}
+                plan={plan}
+                threadTitle={!activeThreadId ? threads.find((t) => t.id === plan.thread_id)?.title : undefined}
+              />
+            ))}
+
+            {settledOutcomes.map((o) => (
+              <DecisionOutcomeStrip
+                key={o.id}
+                outcome={o}
+                onDismiss={() => setSettledOutcomes((prev) => prev.filter((x) => x.id !== o.id))}
+              />
+            ))}
+
+            {visibleDecisions.map((d) => (
+              <DecisionCard
+                key={d.id} decision={d} kagehaUrl={overview?.tenant.kageha_url} variant="inline"
+                uiState={decisionUi[d.id]}
+                onDecideApproval={onDecideApproval} onAnswerQuestion={onAnswerQuestion}
+                onResumeBrowser={onResumeBrowser} onRefresh={onRefreshDesk} onSettled={recordSettled}
+              />
+            ))}
 
             {failedRequests.map((req) => (
               <div className="subcard between" role="alert" key={req.id} style={{ borderColor: "var(--warn)", gap: 10 }}>
@@ -357,9 +735,15 @@ export function DeskView({
               </div>
             )}
             <textarea
-              ref={textareaRef} className="composer-textarea" rows={1} aria-label="Message Yori" value={draft}
+              ref={textareaRef} className="composer-textarea" rows={1} aria-label={isSteering ? "Steer running task" : "Message Yori"} value={draft}
               onChange={(e) => setDraft(e.target.value)}
-              placeholder={needsSetup ? (isRuntimeBlocked ? "Connect Kageha above to start chatting…" : isVaultBlocked ? "Unlock Kageha vault above to start chatting…" : "Connect an AI model above to start chatting…") : "Message Yori…"}
+              placeholder={
+                needsSetup
+                  ? (isRuntimeBlocked ? "Connect Kageha above to start chatting…" : isVaultBlocked ? "Unlock Kageha vault above to start chatting…" : "Connect an AI model above to start chatting…")
+                  : isSteering
+                    ? "Add a direction to this running task…"
+                    : "Message Yori…"
+              }
               onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); if (canSubmit) void onSend(); } }}
             />
             <div className="composer-bar">
@@ -368,16 +752,18 @@ export function DeskView({
                   <Paperclip size={14} /> {uploading ? "Uploading…" : "Attach"}
                   <input type="file" disabled={uploading} style={{ display: "none" }} onChange={(e) => { const f = e.target.files?.[0]; if (f) void onUploadAndAttach(f); e.target.value = ""; }} />
                 </label>
-                <span className="composer-hint">Shift + Enter for newline</span>
+                <span className="composer-hint">{isSteering ? "Steers active task" : "Shift + Enter for newline"}</span>
               </div>
-              <button type="submit" className="btn primary sm" style={{ borderRadius: "var(--radius-pill)", padding: "7px 14px" }} disabled={sending || !canSubmit}>{sending ? "Sending…" : "Send"} <ArrowUp size={14} /></button>
+              <button type="submit" className="btn primary sm" style={{ borderRadius: "var(--radius-pill)", padding: "7px 14px" }} disabled={sending || !canSubmit}>
+                {sending ? "Sending…" : isSteering ? <>Steer <CornerDownLeft size={13} /></> : <>Send <ArrowUp size={14} /></>}
+              </button>
             </div>
           </form>
         </div>
       </main>
 
-      <aside className="inspector" aria-label="Activity and context">{inspectorContent}</aside>
-      <Drawer open={inspectorOpen} title="Activity & Receipts" subtitle="Decisions, running work, and confirmed deliveries" onClose={() => setInspectorOpen(false)}>{inspectorContent}</Drawer>
+      <aside className="inspector" aria-label="Activity and Work Inbox">{inspectorContent}</aside>
+      <Drawer open={inspectorOpen} title="Work Inbox & Receipts" subtitle="Needs you, active threads, upcoming, and deliveries" onClose={() => setInspectorOpen(false)}>{inspectorContent}</Drawer>
       <Lightbox item={lightbox} downloadLabel={lightbox ? `Download ${lightbox.name}` : undefined} onClose={() => setLightbox(null)} />
     </div>
   );

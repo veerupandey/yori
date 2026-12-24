@@ -24,10 +24,24 @@ pub fn legacy_status_for(delivery_state: &str) -> &'static str {
     }
 }
 
-pub(crate) fn approval_id(row: &OutboxRow) -> Option<&str> {
+pub(crate) fn approval_dedupe_key(tenant_id: &str, approval_id: &str, revision: Option<i64>) -> String {
+    match revision {
+        Some(rev) => format!("approval_r:{tenant_id}:{rev}:{approval_id}"),
+        None => format!("approval:{tenant_id}:{approval_id}"),
+    }
+}
+
+pub(crate) fn approval_ref(row: &OutboxRow) -> Option<(&str, Option<i64>)> {
     if row.category != "approval" { return None; }
-    row.dedupe_key.as_deref()?.strip_prefix(&format!("approval:{}:", row.tenant_id))
+    let key = row.dedupe_key.as_deref()?;
+    if let Some(rest) = key.strip_prefix(&format!("approval_r:{}:", row.tenant_id)) {
+        let (rev_s, id) = rest.split_once(':')?;
+        let rev = rev_s.parse::<i64>().ok()?;
+        return (!matches!(id.trim(), "" | "pending")).then_some((id, Some(rev)));
+    }
+    key.strip_prefix(&format!("approval:{}:", row.tenant_id))
         .filter(|id| !matches!(id.trim(), "" | "pending"))
+        .map(|id| (id, None))
 }
 
 /// Shared dedupe + insert helper for both held and gated outbox rows.

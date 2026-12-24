@@ -151,8 +151,9 @@ async fn post_telegram_file(
 // Telegram assigns message_id after send. Sign the unique outbox identity and
 // verify its recorded receipt before treating a tap as a quoted owner control.
 fn callback_data(secret: &str, row: &OutboxRow, action: &str) -> Option<String> {
-    let id = crate::outbound_gate::approval_id(row)?;
-    let binding = json!([action, row.id, row.tenant_id, row.provider_account, row.peer_id, row.destination_link_id, id]);
+    let (id, rev) = crate::outbound_gate::approval_ref(row)?;
+    let rev = rev?;
+    let binding = json!([action, row.id, row.tenant_id, row.provider_account, row.peer_id, row.destination_link_id, id, rev]);
     let mac = crate::auth::hmac_sha256_hex(secret, &[b"tg-approval:", binding.to_string().as_bytes()])?;
     Some(format!("{action}:{}", &mac[..32]))
 }
@@ -407,8 +408,20 @@ mod tests {
         let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
         let addr = crate::integration_tests::spawn_router(Router::new().route("/{*path}", post(
             move |axum::extract::Path(path): axum::extract::Path<String>, Json(body): Json<Value>| {
-                sent.send((path, body)).unwrap();
-                async { Json(json!({"ok":true, "result":{"message_id":101}})) }
+                let is_approval = path == "api/approvals";
+                sent.send((path, body.clone())).unwrap();
+                async move {
+                    if is_approval {
+                        Json(json!({
+                            "ok": true,
+                            "approval_id": body["approval_id"],
+                            "approved": body["approved"],
+                            "scope": body["scope"]
+                        }))
+                    } else {
+                        Json(json!({"ok": true, "result": {"message_id": 101}}))
+                    }
+                }
             }))).await;
         let base = format!("http://{addr}");
         let db = db::open_memory().unwrap();
@@ -426,11 +439,11 @@ mod tests {
         };
         let enqueue = |id: &str| {
             let conn = db.lock().unwrap();
-            db::upsert_pending_decision(&conn, "default", None, &thread.id, "s", None, "approval", id, "Send?", None).unwrap();
+            db::upsert_pending_decision(&conn, "default", None, &thread.id, "s", None, "approval", id, "Send?", None, Some(1), None).unwrap();
             let mid = db::record_message(&conn, "default", &thread.id, "telegram", None, "out", "Send?", &[], None).unwrap();
             let meta = DeliveryMeta { destination_link_id: Some("tg"), provider_account: "7", message_id: Some(&mid), ..Default::default() };
             gate::enqueue_parts(&conn, &cfg, &tenant, ("telegram", "42", Some(&thread.id)), meta,
-                MessageCategory::Approval, &[(Some(format!("approval:default:{id}")), "Send?", &[])]).unwrap();
+                MessageCategory::Approval, &[(Some(gate::approval_dedupe_key("default", id, Some(1))), "Send?", &[])]).unwrap();
             gate::claim_batch(&conn, None, None, 1, 3, Some(false)).unwrap().pop().unwrap()
         };
         let first = enqueue(&long_id);
@@ -472,7 +485,7 @@ mod tests {
         assert!(one.1 && replay.1 && one.0 != replay.0);
         assert!([one.0, replay.0].contains(&"Approval recorded."));
         assert_eq!(received.try_recv().unwrap(), ("api/approvals".into(),
-            json!({"approval_id":long_id,"approved":true,"scope":"once","session_id":"s"})));
+            json!({"approval_id":long_id,"approved":true,"expected_revision":1,"scope":"once","session_id":"s"})));
         send_feedback(&http, &base, &q, "tap", one.0, one.1).await;
         assert_eq!(received.try_recv().unwrap(), ("answerCallbackQuery".into(), json!({"callback_query_id":"tap","text":one.0})));
         assert_eq!(received.try_recv().unwrap(), ("editMessageReplyMarkup".into(),
@@ -482,6 +495,41 @@ mod tests {
         db.lock().unwrap().execute("UPDATE pending_decisions SET expires_at=1 WHERE decision_id='new'", []).unwrap();
         assert_eq!(callback_response(&db, &cfg, &queues, &tg, None, &q).await.0, "This approval is no longer available.");
         assert!(received.try_recv().is_err());
+
+        // Revision TOCTOU: moving an approval from rev 1 to rev 2 enqueues a distinct `approval_r:` key
+        // and invalidates the rev 1 button HMAC/lookup so it can NEVER silently approve rev 2!
+        let (r1_row, r2_row) = {
+            let conn = db.lock().unwrap();
+            db::upsert_pending_decision(&conn, "default", None, &thread.id, "s", None, "approval", "rev_aid", "Wire $10", None, Some(1), None).unwrap();
+            let mid1 = db::record_message(&conn, "default", &thread.id, "telegram", None, "out", "Wire $10", &[], None).unwrap();
+            let meta1 = DeliveryMeta { destination_link_id: Some("tg"), provider_account: "7", message_id: Some(&mid1), ..Default::default() };
+            gate::enqueue_parts(&conn, &cfg, &tenant, ("telegram", "42", Some(&thread.id)), meta1,
+                MessageCategory::Approval, &[(Some(gate::approval_dedupe_key("default", "rev_aid", Some(1))), "Wire $10", &[])]).unwrap();
+            let r1 = gate::claim_batch(&conn, None, None, 1, 3, Some(false)).unwrap().pop().unwrap();
+            gate::mark_accepted(&conn, &r1, Some("201")).unwrap();
+
+            db::upsert_pending_decision(&conn, "default", None, &thread.id, "s", None, "approval", "rev_aid", "Wire $1000", None, Some(2), None).unwrap();
+            let mid2 = db::record_message(&conn, "default", &thread.id, "telegram", None, "out", "Wire $1000", &[], None).unwrap();
+            let meta2 = DeliveryMeta { destination_link_id: Some("tg"), provider_account: "7", message_id: Some(&mid2), ..Default::default() };
+            gate::enqueue_parts(&conn, &cfg, &tenant, ("telegram", "42", Some(&thread.id)), meta2,
+                MessageCategory::Approval, &[(Some(gate::approval_dedupe_key("default", "rev_aid", Some(2))), "Wire $1000", &[])]).unwrap();
+            let r2 = gate::claim_batch(&conn, None, None, 1, 3, Some(false)).unwrap().pop().unwrap();
+            gate::mark_accepted(&conn, &r2, Some("202")).unwrap();
+            (r1, r2)
+        };
+        let r1_btn = approval_markup(&cfg.auth_secret, &r1_row).unwrap()["inline_keyboard"][0][0]["callback_data"].clone();
+        let r2_btn = approval_markup(&cfg.auth_secret, &r2_row).unwrap()["inline_keyboard"][0][0]["callback_data"].clone();
+        assert_ne!(r1_btn, r2_btn);
+        let stale_tap = json!({"id":"stale","from":{"id":42},"data":r1_btn,"message":{"chat":{"type":"private","id":42},"message_id":201}});
+        let (stale_txt, stale_clear) = callback_response(&db, &cfg, &queues, &tg, Some("default"), &stale_tap).await;
+        assert_eq!(stale_txt, "This approval is no longer available.");
+        assert!(stale_clear);
+        assert!(received.try_recv().is_err(), "stale rev-1 button must NEVER submit approval for rev-2");
+
+        // Legacy un-revisioned outbox key never produces inline buttons
+        let mut legacy = r1_row.clone();
+        legacy.dedupe_key = Some("approval:default:rev_aid".into());
+        assert!(approval_markup(&cfg.auth_secret, &legacy).is_none());
     }
 
     #[tokio::test]

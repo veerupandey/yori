@@ -6,7 +6,8 @@
       "request_lookup",
       "replay_protection",
       "saved_turns",
-      "structured_conflicts"
+      "structured_conflicts",
+      "approval_cas"
     ],
     "optional_with_guidance": {
       "responsibilities": "Upgrade Kageha to enable event-driven follow-up wakeups and silent checks.",
@@ -19,10 +20,42 @@
       "allowance_resume": "Upgrade Kageha to enable durable blocked-work tracking and ready-to-resume continuation signaling after capacity is restored.",
       "voice_delegation": "Upgrade Kageha to enable delegated voice calls, live approvals, and verified owner takeover.",
       "voice_media_streams": "Upgrade Kageha to enable live bidirectional Twilio Media Streams and instant barge-in clearing.",
-      "carrier_verified_takeover": "Upgrade Kageha to enable transfer-pending silencing and carrier-verified owner leg takeover."
+      "carrier_verified_takeover": "Upgrade Kageha to enable transfer-pending silencing and carrier-verified owner leg takeover.",
+      "task_plan_live": "Upgrade Kageha to stream live task plan progress snapshots in Owner Desk.",
+      "continuity_etag": "Upgrade Kageha to enable revision-safe memory.md editing with conflict detection.",
+      "monitoring_honest_status": "Upgrade Kageha to surface honest monitor support status instead of silent empty lists."
     },
     "expected_schedule_time_unit": "seconds"
   },
+  "sse_event_allowlist": [
+    "ready",
+    "inbound",
+    "update",
+    "task_plan",
+    "steering"
+  ],
+  "kageha_proxy_exact": [
+    "meta",
+    "email-commands",
+    "permissions",
+    "extensions/skills",
+    "work-inbox",
+    "eval/summary",
+    "eval/insights"
+  ],
+  "kageha_proxy_prefixes": [
+    "mcp",
+    "models",
+    "provider-setup",
+    "integrations",
+    "grants",
+    "responsibilities",
+    "monitoring",
+    "continuity",
+    "allowance",
+    "voice",
+    "media-providers"
+  ],
   "supported_targets": [
     "aarch64-apple-darwin",
     "x86_64-apple-darwin",

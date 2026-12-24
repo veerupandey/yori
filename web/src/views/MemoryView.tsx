@@ -1,6 +1,9 @@
-import React, { useState } from "react";
-import { AlertTriangle, BookOpen, Check, History, Lock, Plus, RotateCcw, Shield, Sparkles, User } from "lucide-react";
-import { ApiError, apiSend, OwnerProfile, useRun } from "../api";
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import {
+  AlertTriangle, BookOpen, Check, FileText, History, Lock, Plus, RefreshCw,
+  RotateCcw, Shield, Sparkles, User, Users, X,
+} from "lucide-react";
+import { api, ApiError, apiSend, ContinuityMemory, OwnerProfile, useRun } from "../api";
 import { Card, FieldList, Switch } from "../components/UiKit";
 
 interface Props {
@@ -9,11 +12,189 @@ interface Props {
   onUpdated: () => Promise<void>; onNotice: (msg: string) => void; onError: (msg: string) => void;
 }
 
+interface ContactEntry {
+  name: string;
+  role?: string;
+  contact?: string;
+  email?: string;
+  phone?: string;
+  relation?: string;
+  notes?: string;
+}
+
+function readPreferences(raw: unknown): Array<[string, string]> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return [];
+  return Object.entries(raw as Record<string, unknown>)
+    .filter(([k]) => k.trim().length > 0)
+    .map(([k, v]) => [k, typeof v === "string" ? v : v == null ? "" : JSON.stringify(v)]);
+}
+
+function readContacts(raw: unknown): ContactEntry[] {
+  if (Array.isArray(raw)) {
+    return raw.map((item) => {
+      if (typeof item === "string") return { name: item };
+      if (item && typeof item === "object") {
+        const o = item as Record<string, unknown>;
+        return {
+          name: String(o.name || o.label || "Contact"),
+          role: o.role ? String(o.role) : o.relation ? String(o.relation) : undefined,
+          contact: o.contact ? String(o.contact) : [o.email, o.phone].filter(Boolean).map(String).join(" · ") || undefined,
+          email: o.email ? String(o.email) : undefined,
+          phone: o.phone ? String(o.phone) : undefined,
+          notes: o.notes ? String(o.notes) : undefined,
+        };
+      }
+      return { name: String(item) };
+    });
+  }
+  if (raw && typeof raw === "object") {
+    return Object.entries(raw as Record<string, unknown>).map(([name, val]) => ({
+      name,
+      contact: typeof val === "string" ? val : JSON.stringify(val),
+    }));
+  }
+  return [];
+}
+
+function extractMemState(d: ContinuityMemory | null | undefined): { content: string | undefined; revision: string | null } {
+  const content = typeof d?.global_memory === "string" ? d.global_memory : undefined;
+  const revision = typeof d?.global_revision === "string" && d.global_revision.length > 0 ? d.global_revision : null;
+  return { content, revision };
+}
+
 export function MemoryView({ profile, setProfile, dirtyProfile, grants, suggestions, skills, kagehaReachable, onUpdated, onNotice, onError }: Props) {
   const [conflict, setConflict] = useState<{ current_revision: number; current_profile: OwnerProfile } | null>(null);
   const [skillVersions, setSkillVersions] = useState<Record<string, any[]>>({});
   const [ruleDraft, setRuleDraft] = useState<Record<string, any> | null>(null);
+
+  // Active Memory (memory.md) CAS state
+  const [memDraft, setMemDraft] = useState("");
+  const [memServerContent, setMemServerContent] = useState("");
+  const [memRevision, setMemRevision] = useState<string | null>(null);
+  const [memLoaded, setMemLoaded] = useState(false);
+  const [memPayloadValid, setMemPayloadValid] = useState(false);
+  const [memUnavailable, setMemUnavailable] = useState(false);
+  const [memConflict, setMemConflict] = useState<{ content: string | undefined; revision: string | null } | null>(null);
+
+  // Inline preference & contact draft inputs
+  const [prefKey, setPrefKey] = useState("");
+  const [prefVal, setPrefVal] = useState("");
+  const [contactName, setContactName] = useState("");
+  const [contactRole, setContactRole] = useState("");
+  const [contactInfo, setContactInfo] = useState("");
+
   const { busy, setBusy, run } = useRun(onNotice, onError);
+
+  const memDirty = memDraft !== memServerContent;
+  const memReadOnly = memLoaded && !memUnavailable && (!memPayloadValid || memRevision === null);
+  const memDirtyRef = useRef(memDirty);
+  const memRevisionRef = useRef(memRevision);
+  memDirtyRef.current = memDirty;
+  memRevisionRef.current = memRevision;
+
+  const loadMemory = useCallback(async (forceReplace = false) => {
+    if (!kagehaReachable) return;
+    try {
+      const data = await api<ContinuityMemory>("/api/desk/kageha/continuity/memory");
+      const { content, revision } = extractMemState(data);
+      setMemUnavailable(false);
+      setMemLoaded(true);
+      if (content === undefined) {
+        setMemPayloadValid(false);
+        return;
+      }
+      setMemPayloadValid(true);
+      if (forceReplace || !memDirtyRef.current) {
+        setMemDraft(content);
+        setMemServerContent(content);
+        setMemRevision(revision);
+        setMemConflict(null);
+      } else if (revision && revision !== memRevisionRef.current) {
+        setMemConflict({ content, revision });
+      }
+    } catch (err: any) {
+      if (err instanceof ApiError && err.status === 404) {
+        setMemUnavailable(true);
+        setMemLoaded(true);
+      }
+    }
+  }, [kagehaReachable]);
+
+  useEffect(() => {
+    if (kagehaReachable) void loadMemory(false);
+  }, [kagehaReachable, loadMemory]);
+
+  async function saveMemory(e: React.FormEvent) {
+    e.preventDefault();
+    if (memReadOnly || memUnavailable || !memPayloadValid || !memRevision) return;
+    setBusy("mem_save");
+    setMemConflict(null);
+    try {
+      const res = await apiSend<ContinuityMemory & { ok?: boolean }>("/api/desk/kageha/continuity/memory", "PUT", {
+        scope: "global",
+        content: memDraft,
+        expected_revision: memRevision,
+      });
+      const next = extractMemState(res);
+      if (next.content !== undefined && next.revision !== null) {
+        setMemServerContent(next.content);
+        setMemDraft(next.content);
+        setMemRevision(next.revision);
+      } else {
+        await loadMemory(true);
+      }
+      onNotice("Active memory saved.");
+    } catch (err: any) {
+      if (err instanceof ApiError && err.status === 409) {
+        const cur = extractMemState(err.data?.current);
+        setMemConflict(cur);
+        onError("Active memory was updated elsewhere. Your draft is preserved.");
+      } else {
+        onError(err.message || "Failed to save active memory");
+      }
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function consolidateMemory() {
+    setBusy("mem_consolidate");
+    try {
+      const res = await apiSend<any>("/api/desk/kageha/continuity/consolidate", "POST", {});
+      if (res?.busy === true) {
+        onNotice("Consolidation is already running — try again shortly.");
+      } else if (Array.isArray(res?.consolidated)) {
+        const entries: any[] = res.consolidated;
+        const errors = entries.filter((x) => x?.error || x?.status === "error");
+        const conflicts = entries.filter((x) => x?.skipped_conflict || x?.status === "skipped_conflict");
+        const updated = entries.filter((x) => !x?.error && x?.status !== "error" && !x?.skipped_conflict && x?.status !== "skipped_conflict" && x?.status !== "skipped" && x?.status !== "unchanged" && x?.updated !== false);
+        if (errors.length > 0) {
+          onError(`Consolidation failed for ${errors.length} scope(s): ${errors[0]?.error || "error"}`);
+        } else if (updated.length > 0 && conflicts.length > 0) {
+          onNotice(`Consolidated ${updated.length} scope(s); ${conflicts.length} skipped due to concurrent edit.`);
+        } else if (updated.length > 0) {
+          onNotice("Active memory consolidated.");
+        } else if (conflicts.length > 0) {
+          onNotice("Consolidation skipped due to a concurrent memory edit.");
+        } else {
+          onNotice("Nothing new to consolidate.");
+        }
+      } else if (res?.skipped_conflict) {
+        onNotice("Consolidation skipped due to a concurrent memory edit.");
+      } else if (res?.error) {
+        onError(String(res.error));
+      } else if (res?.updated === false || res?.consolidated === 0) {
+        onNotice("Nothing new to consolidate.");
+      } else {
+        onNotice("Memory consolidation finished.");
+      }
+      await loadMemory(false);
+    } catch (err: any) {
+      onError(err.message || "Consolidation failed");
+    } finally {
+      setBusy(null);
+    }
+  }
 
   const openRuleDraft = (s?: any) => setRuleDraft({
     action: s?.action || "gmail.send", account: s?.account || "primary", recipient: s?.recipient || "",
@@ -42,6 +223,43 @@ export function MemoryView({ profile, setProfile, dirtyProfile, grants, suggesti
   }
 
   const updateField = (k: string, v: any) => { dirtyProfile.current = true; setProfile({ ...profile, [k]: v }); };
+
+  const prefs = readPreferences(profile.preferences);
+  const contacts = readContacts(profile.contacts);
+
+  const addPreference = () => {
+    const k = prefKey.trim();
+    const v = prefVal.trim();
+    if (!k || !v) return;
+    const next: Record<string, string> = Object.fromEntries(prefs);
+    next[k] = v;
+    updateField("preferences", next);
+    setPrefKey("");
+    setPrefVal("");
+  };
+
+  const removePreference = (keyToRemove: string) => {
+    const next: Record<string, string> = Object.fromEntries(prefs.filter(([k]) => k !== keyToRemove));
+    updateField("preferences", next);
+  };
+
+  const addContact = () => {
+    const name = contactName.trim();
+    if (!name) return;
+    const entry: ContactEntry = {
+      name,
+      ...(contactRole.trim() ? { role: contactRole.trim() } : {}),
+      ...(contactInfo.trim() ? { contact: contactInfo.trim() } : {}),
+    };
+    updateField("contacts", [...contacts, entry]);
+    setContactName("");
+    setContactRole("");
+    setContactInfo("");
+  };
+
+  const removeContact = (idx: number) => {
+    updateField("contacts", contacts.filter((_, i) => i !== idx));
+  };
 
   async function saveProfile(e: React.FormEvent) {
     e.preventDefault(); setBusy("profile"); setConflict(null);
@@ -73,31 +291,171 @@ export function MemoryView({ profile, setProfile, dirtyProfile, grants, suggesti
     <div className="view-scroll">
       <div className="view-container">
         <div className="view-header">
-          <div><h1 className="view-title">Memory &amp; Boundaries</h1><p className="view-subtitle">What Yori remembers about you, scoped standing rules, and private learned skills.</p></div>
+          <div><h1 className="view-title">Memory &amp; Boundaries</h1><p className="view-subtitle">What Yori remembers about you, active working memory, scoped standing rules, and private learned skills.</p></div>
           <span className="pill tabular">Profile Rev {profile.revision ?? 0}</span>
         </div>
 
         <div className="grid-2" style={{ alignItems: "start" }}>
-          <Card title="About You" icon={<User size={16} />} right={<span className="pill accent"><Lock size={11} /> Disclosure-protected</span>} desc="Durable preferences and private context—guarded from leaking in external messages, emails, or calls. Never store API keys here.">
-            {conflict && (
-              <div className="banner" role="alert" style={{ marginBottom: 14 }}>
-                <div className="banner-left"><AlertTriangle size={16} /><span>Newer version found (Rev {conflict.current_revision}). Load latest before saving.</span></div>
-                <button type="button" className="btn primary sm" onClick={() => { dirtyProfile.current = false; setProfile({ ...conflict.current_profile, revision: conflict.current_revision }); setConflict(null); onNotice("Loaded latest facts."); }}>Load Latest</button>
-              </div>
-            )}
-            <form className="stack" onSubmit={saveProfile}>
-              <FieldList f={profile as Record<string, any>} set={updateField} specs={[
-                { k: "name", id: "p-name", l: "Your Name", ph: "How Yori should address you" },
-                { k: "timezone", id: "p-tz", l: "Home Timezone", ph: "America/Toronto" },
-                { k: "communication", id: "p-comm", l: "Communication Style", ph: "Concise, direct, zero filler" },
-                { k: "notes", id: "p-notes", l: "Durable Preferences & Private Context (private by default)", t: "textarea", ph: "Travel preferences, VIP contacts, personal notes…" },
-              ]} />
-              <div className="row">
-                <button className="btn primary" type="submit" disabled={busy !== null}>{busy === "profile" ? "Saving…" : "Save Facts"}</button>
-                <button type="button" className="btn ghost" disabled={busy !== null} onClick={() => { if (window.confirm("Clear all remembered owner facts?")) void run("clr", async () => { await apiSend("/api/desk/profile", "DELETE"); dirtyProfile.current = false; setProfile({}); setConflict(null); }, "Owner memory cleared."); }}>Clear All</button>
-              </div>
-            </form>
-          </Card>
+          <div className="stack" style={{ gap: 16 }}>
+            <Card title="About You" icon={<User size={16} />} right={<span className="pill accent"><Lock size={11} /> Disclosure-protected</span>} desc="Durable preferences, contacts, and private context—guarded from leaking in external messages, emails, or calls. Never store API keys here.">
+              {conflict && (
+                <div className="banner" role="alert" style={{ marginBottom: 14 }}>
+                  <div className="banner-left"><AlertTriangle size={16} /><span>Newer version found (Rev {conflict.current_revision}). Load latest before saving.</span></div>
+                  <button type="button" className="btn primary sm" onClick={() => { dirtyProfile.current = false; setProfile({ ...conflict.current_profile, revision: conflict.current_revision }); setConflict(null); onNotice("Loaded latest facts."); }}>Load Latest</button>
+                </div>
+              )}
+              <form className="stack" onSubmit={saveProfile}>
+                <FieldList f={profile as Record<string, any>} set={updateField} specs={[
+                  { k: "name", id: "p-name", l: "Your Name", ph: "How Yori should address you" },
+                  { k: "timezone", id: "p-tz", l: "Home Timezone", ph: "America/Toronto" },
+                  { k: "communication", id: "p-comm", l: "Communication Style", ph: "Concise, direct, zero filler" },
+                ]} />
+
+                <div className="field">
+                  <label>Preferences</label>
+                  {prefs.length > 0 && (
+                    <div className="row" style={{ gap: 6, marginBottom: 8 }}>
+                      {prefs.map(([k, v]) => (
+                        <span className="pref-chip" key={k}>
+                          <span className="pref-chip-k">{k}:</span>
+                          <span>{v}</span>
+                          <button type="button" aria-label={`Remove preference ${k}`} onClick={() => removePreference(k)}><X size={11} /></button>
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                  <div className="row" style={{ gap: 6 }}>
+                    <input style={{ flex: 1, minWidth: 100 }} aria-label="Preference key" placeholder="Key (e.g. airline)" value={prefKey} onChange={(e) => setPrefKey(e.target.value)} />
+                    <input style={{ flex: 1.4, minWidth: 120 }} aria-label="Preference value" placeholder="Value (e.g. window seat)" value={prefVal} onChange={(e) => setPrefVal(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); addPreference(); } }} />
+                    <button type="button" className="btn sm" disabled={!prefKey.trim() || !prefVal.trim()} onClick={addPreference}><Plus size={12} /> Add</button>
+                  </div>
+                </div>
+
+                <div className="field">
+                  <label><span className="row" style={{ gap: 5 }}><Users size={12} /> Key Contacts</span><span className="subtle tabular">{contacts.length}</span></label>
+                  {contacts.length > 0 && (
+                    <div className="subcard" style={{ marginTop: 0, marginBottom: 8, padding: "8px 10px" }}>
+                      {contacts.map((c, idx) => (
+                        <div className="list-item between" key={`${c.name}-${idx}`} style={{ padding: "6px 0" }}>
+                          <div style={{ minWidth: 0 }}>
+                            <strong style={{ fontSize: 13 }}>{c.name}</strong>
+                            {c.role && <span className="subtle"> · {c.role}</span>}
+                            {(c.contact || c.notes) && <div className="subtle" style={{ marginTop: 1 }}>{[c.contact, c.notes].filter(Boolean).join(" · ")}</div>}
+                          </div>
+                          <button type="button" className="btn ghost icon-only" style={{ width: 24, height: 24, padding: 3 }} aria-label={`Remove contact ${c.name}`} onClick={() => removeContact(idx)}><X size={12} /></button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  <div className="row" style={{ gap: 6 }}>
+                    <input style={{ flex: 1, minWidth: 96 }} aria-label="Contact name" placeholder="Name" value={contactName} onChange={(e) => setContactName(e.target.value)} />
+                    <input style={{ flex: 0.9, minWidth: 90 }} aria-label="Contact role" placeholder="Role (optional)" value={contactRole} onChange={(e) => setContactRole(e.target.value)} />
+                    <input style={{ flex: 1.2, minWidth: 110 }} aria-label="Contact details" placeholder="Email / phone" value={contactInfo} onChange={(e) => setContactInfo(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); addContact(); } }} />
+                    <button type="button" className="btn sm" disabled={!contactName.trim()} onClick={addContact}><Plus size={12} /> Add</button>
+                  </div>
+                </div>
+
+                <div className="field">
+                  <label htmlFor="p-notes">
+                    <span>Private Notes</span>
+                    <span className="pill"><Lock size={10} /> Never auto-disclosed</span>
+                  </label>
+                  <textarea
+                    id="p-notes"
+                    value={profile.notes || ""}
+                    placeholder="Travel preferences, VIP context, personal notes…"
+                    onChange={(e) => updateField("notes", e.target.value)}
+                  />
+                </div>
+
+                <div className="row">
+                  <button className="btn primary" type="submit" disabled={busy !== null}>{busy === "profile" ? "Saving…" : "Save Facts"}</button>
+                  <button type="button" className="btn ghost" disabled={busy !== null} onClick={() => { if (window.confirm("Clear all remembered owner facts?")) void run("clr", async () => { await apiSend("/api/desk/profile", "DELETE"); dirtyProfile.current = false; setProfile({}); setConflict(null); }, "Owner memory cleared."); }}>Clear All</button>
+                </div>
+              </form>
+            </Card>
+
+            <Card
+              title={<>Active Memory <code style={{ fontSize: 12, fontWeight: 500 }}>memory.md</code></>}
+              icon={<FileText size={16} />}
+              right={
+                kagehaReachable && !memUnavailable && (
+                  <div className="row" style={{ gap: 6 }}>
+                    {memReadOnly && <span className="pill">Read-only</span>}
+                    {memRevision && <span className="pill tabular" title={memRevision}>Rev {memRevision.slice(0, 7)}</span>}
+                    <button type="button" className="btn sm" disabled={busy !== null} onClick={() => void consolidateMemory()}>
+                      <Sparkles size={12} /> {busy === "mem_consolidate" ? "Consolidating…" : "Consolidate"}
+                    </button>
+                  </div>
+                )
+              }
+              desc="Consolidated working notes maintained by Kageha across sessions. Optimistic revision checks prevent overwriting concurrent updates."
+            >
+              {!kagehaReachable ? (
+                <p className="muted" style={{ margin: 0 }}>Connect Kageha runtime to view and edit active memory.</p>
+              ) : memUnavailable ? (
+                <p className="muted" style={{ margin: 0 }}>Active memory endpoint is not available on this Kageha runtime version.</p>
+              ) : (
+                <form className="stack" onSubmit={saveMemory}>
+                  {memConflict && (
+                    <div className="banner" role="alert">
+                      <div className="banner-left">
+                        <AlertTriangle size={15} />
+                        <span>Active memory changed elsewhere. Your draft is preserved—reload latest before saving.</span>
+                      </div>
+                      <button
+                        type="button" className="btn primary sm"
+                        onClick={() => {
+                          if (memConflict.content !== undefined && memConflict.revision !== null) {
+                            setMemDraft(memConflict.content);
+                            setMemServerContent(memConflict.content);
+                            setMemRevision(memConflict.revision);
+                            setMemPayloadValid(true);
+                            setMemConflict(null);
+                            onNotice("Reloaded latest active memory.");
+                          } else {
+                            void loadMemory(true);
+                          }
+                        }}
+                      >
+                        <RefreshCw size={12} /> Reload Latest
+                      </button>
+                    </div>
+                  )}
+                  <textarea
+                    aria-label="Active memory markdown"
+                    className="mono"
+                    style={{ minHeight: 160, fontSize: 12.5 }}
+                    value={memDraft}
+                    readOnly={memReadOnly}
+                    placeholder={memLoaded ? "No active memory notes yet." : "Loading active memory…"}
+                    onChange={(e) => setMemDraft(e.target.value)}
+                  />
+                  {memReadOnly ? (
+                    <div className="subtle">
+                      {!memPayloadValid
+                        ? "Editing disabled: Kageha did not return a valid global_memory field."
+                        : "Read-only on this Kageha runtime (revision CAS not advertised)."}
+                    </div>
+                  ) : (
+                    <div className="between">
+                      <span className="subtle">{memDirty ? "Unsaved changes" : "In sync with Kageha"}</span>
+                      <div className="row">
+                        {memDirty && (
+                          <button type="button" className="btn ghost sm" disabled={busy !== null} onClick={() => { setMemDraft(memServerContent); setMemConflict(null); }}>
+                            Discard
+                          </button>
+                        )}
+                        <button type="submit" className="btn primary sm" disabled={busy !== null || !memDirty || Boolean(memConflict)}>
+                          {busy === "mem_save" ? "Saving…" : "Save Memory"}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </form>
+              )}
+            </Card>
+          </div>
 
           <div className="stack" style={{ gap: 16 }}>
             <Card

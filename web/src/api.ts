@@ -9,11 +9,33 @@ export interface Thread {
   updated_at: number; last_context_tokens?: number | null;
 }
 
+export interface PendingDecisionMeta {
+  action?: string;
+  risk_class?: string;
+  binding?: string;
+  resource?: string;
+  input_digest?: string;
+  eligible_scopes?: string[];
+  restricted?: boolean;
+  label?: string;
+  purpose?: string;
+  account?: string;
+  recipient?: string;
+  amount_cents?: number;
+  currency?: string;
+}
+
 export interface PendingDecision {
   id: string; tenant_id: string; request_id: string | null; thread_id: string;
-  kageha_session_id: string; turn_id: string | null; kind: string; decision_id: string;
-  detail: string; status: string; handoff_url?: string; expires_at: number | null;
-  created_at: number; updated_at: number;
+  kageha_session_id: string; turn_id: string | null;
+  kind: "approval" | "question" | "browser_handoff" | "secret_handoff" | string;
+  decision_id: string; detail: string; status: string;
+  expected_revision?: number | null;
+  title?: string | null;
+  purpose?: string | null;
+  handoff_url?: string | null;
+  meta?: PendingDecisionMeta;
+  expires_at: number | null; created_at: number; updated_at: number;
 }
 
 export interface DeliveryRecord {
@@ -30,7 +52,78 @@ export interface VerifiedChannelLink {
 
 export interface MediaItem { token?: string; url?: string; desk_url?: string; mime_type?: string; name?: string; size_bytes?: number; }
 export interface FileItem { token: string; filename: string; mime_type: string; size_bytes: number; url?: string; created_at?: number; }
-export interface DeskMessage { id: string; thread_id: string; channel_id: string; direction: "in" | "out"; body: string; media?: MediaItem[]; created_at: number; }
+export interface DeskMessage {
+  id: string; thread_id: string; channel_id: string; direction: "in" | "out";
+  body: string; media?: MediaItem[]; created_at: number;
+  steering_state?: "queued" | "applied" | "unconfirmed" | null;
+  delivery_state?: string | null;
+  provider_receipt?: string | null;
+  delivery_channel?: string | null;
+}
+
+export interface LivePlanStep { title: string; status: string; }
+export interface LivePlan {
+  thread_id: string; session_id: string; turn_id: string; revision: number;
+  focus?: string | null; done: number; total: number; steps: LivePlanStep[];
+  updated_ms?: number | null; finished_ms?: number | null;
+  cleared?: boolean;
+}
+
+export interface MessageCursor { created_at: number; id: string; }
+export interface MessagesPage {
+  messages: DeskMessage[];
+  has_more: boolean;
+  next_before: MessageCursor | null;
+}
+
+export interface WorkInboxItem {
+  id: string;
+  kind?: string;
+  title?: string;
+  summary?: string;
+  detail?: string;
+  status?: string;
+  state?: string;
+  session_id?: string;
+  thread_id?: string;
+  decision_id?: string;
+  approval_id?: string;
+  updated_at?: number | string | null;
+  next_run_at?: number | string | null;
+  scheduled_at?: number | string | null;
+  expires_at?: number | null;
+}
+
+export interface WorkInboxSurface {
+  id?: string;
+  kind?: string;
+  label?: string;
+  status?: string;
+  state?: string;
+  title?: string;
+  summary?: string;
+}
+
+export interface WorkInbox {
+  attention?: WorkInboxItem[];
+  results?: WorkInboxItem[];
+  surfaces?: WorkInboxSurface[];
+  phone_available?: boolean;
+  needs_you?: WorkInboxItem[];
+  active?: WorkInboxItem[];
+  upcoming?: WorkInboxItem[];
+  done?: WorkInboxItem[];
+  updated_at?: number | string;
+}
+
+export interface ContinuityMemory {
+  global_memory?: string;
+  session_memory?: string;
+  global_revision?: string | null;
+  session_revision?: string | null;
+  updated_at?: number | string | null;
+  path?: string | null;
+}
 
 export interface PendingRequest {
   id: string; client_request_id: string; client_send_id?: string | null; local_message_id?: string | null;
@@ -65,6 +158,9 @@ export interface Overview {
   links?: VerifiedChannelLink[];
   preferred_link_id?: string | null;
   usage_today?: any;
+  live_plans?: Record<string, LivePlan>;
+  has_more_messages?: boolean;
+  next_before?: MessageCursor | null;
 }
 
 export interface OwnerProfile {
@@ -120,7 +216,8 @@ export function copyText(text: string, label: string, onNotice: (msg: string) =>
 
 const CHANNEL_LABELS: Record<string, string> = {
   linq: "iMessage", mac_imessage: "Mac Messages", desk: "Desk", web: "Desk",
-  telegram: "Telegram", twilio_sms: "SMS", twilio_voice: "Voice", whatsapp_qr: "WhatsApp", email: "Email",
+  telegram: "Telegram", twilio_sms: "SMS", twilio_voice: "Voice", whatsapp_qr: "WhatsApp",
+  email: "Email", gmail: "Gmail",
 };
 export const channelLabel = (channelId: string) => CHANNEL_LABELS[channelId] || channelId || "Desk";
 

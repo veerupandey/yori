@@ -418,6 +418,7 @@ pub async fn suspend_tenant(State(st): State<AppState>, headers: HeaderMap, Path
     }
     crate::api::handoff::revoke_tenant_relays(&tenant_id);
     crate::api::voice_ws::close_tenant_streams(&tenant_id);
+    st.queues.clear_live_plans_for_tenant(&tenant_id);
     let worker_stopped = st.workers.stop_worker(&tenant_id).await;
     Json(json!({ "ok": true, "tenant_id": tenant_id, "status": "suspended", "worker_stopped": worker_stopped })).into_response()
 }
@@ -428,6 +429,7 @@ pub async fn teardown_tenant(State(st): State<AppState>, headers: HeaderMap, Pat
     let _lifecycle_guard = lifecycle.lock().await;
     crate::api::handoff::revoke_tenant_relays(&tenant_id);
     crate::api::voice_ws::close_tenant_streams(&tenant_id);
+    st.queues.clear_live_plans_for_tenant(&tenant_id);
     let worker_stopped = st.workers.stop_worker(&tenant_id).await;
     let held_rows = {
         let mut conn = try_res!(lock_db(&st));
@@ -542,11 +544,6 @@ pub async fn gateway_deliver(State(st): State<AppState>, headers: HeaderMap, Jso
 
 pub async fn shared_email_inbound(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
     try_res!(require_admin(&st, &headers));
-    let (to_addr, from_addr) = (req_str(&body, "to").to_ascii_lowercase(), req_str(&body, "from").to_ascii_lowercase());
-    let text = body["body"].as_str().or_else(|| body["text"].as_str()).unwrap_or("").trim().to_string();
-    if to_addr.is_empty() || from_addr.is_empty() || text.is_empty() {
-        return json_err(StatusCode::BAD_REQUEST, "to, from, and body are required");
-    }
     if let Some(obj) = body.as_object() {
         if obj.contains_key("personal_fallback_consent") {
             return json_err(
@@ -555,6 +552,9 @@ pub async fn shared_email_inbound(State(st): State<AppState>, headers: HeaderMap
             );
         }
     }
+    let Some(to_addr) = crate::channels::email::extract_to_addr(&body) else {
+        return json_err(StatusCode::BAD_REQUEST, "to, from, and body are required");
+    };
     let tenant = {
         let conn = try_res!(lock_db(&st));
         match db::get_tenant_by_email(&conn, &to_addr) {
@@ -564,12 +564,23 @@ pub async fn shared_email_inbound(State(st): State<AppState>, headers: HeaderMap
             Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         }
     };
-    let msg = InboundMessage::new(&tenant.id, "email", from_addr.clone(), text)
-        .with_ids(body["message_id"].as_str().map(str::to_string),
-            body["in_reply_to"].as_str().map(str::to_string), Some(from_addr))
-        .with_context(to_addr, vec![], false);
-    match router::handle_inbound(st.db.clone(), st.cfg.clone(), st.queues.clone(), msg).await {
-        Ok(reply) => Json(json!({ "ok": true, "reply": reply })).into_response(),
-        Err(e) => json_err(StatusCode::BAD_GATEWAY, e),
+    let Some(mut msg) = crate::channels::email::parse_webhook(&body, &tenant.id, &to_addr) else {
+        return json_err(StatusCode::BAD_REQUEST, "Email rejected by authentication/validation checks or missing required fields");
+    };
+    if msg.peer_id == to_addr {
+        return Json(json!({ "ok": true, "ignored": true })).into_response();
+    }
+    match crate::channels::email::admit_inbound_email(&st.db, &st.cfg, &mut msg, None, true) {
+        Ok(db::IntakeOutcome::Created(req_row)) => {
+            match router::handle_durable_inbound(st.db.clone(), st.cfg.clone(), st.queues.clone(), req_row, msg).await {
+                Ok(reply) => Json(json!({ "ok": true, "reply": reply })).into_response(),
+                Err(e) => json_err(StatusCode::BAD_GATEWAY, e),
+            }
+        }
+        Ok(db::IntakeOutcome::Duplicate(row)) => {
+            Json(json!({ "ok": true, "reply": row.result_summary.unwrap_or_default(), "deduped": true })).into_response()
+        }
+        Err(StatusCode::FORBIDDEN) => json_err(StatusCode::FORBIDDEN, "Destination assistant is suspended or torn down"),
+        Err(code) => code.into_response(),
     }
 }

@@ -32,10 +32,24 @@ use tokio::sync::broadcast;
 
 include!(concat!(env!("OUT_DIR"), "/web_assets.rs"));
 
+pub const SSE_EVENT_ALLOWLIST: &[&str] = &["ready", "inbound", "update", "task_plan", "steering"];
+const EMAIL_WEBHOOK_BODY_LIMIT: usize = 24 * 1024 * 1024;
+
 #[derive(Debug, Clone)]
 pub struct DeskEvent {
     pub tenant_id: String,
     pub kind: &'static str,
+    pub payload: Option<String>,
+}
+
+impl DeskEvent {
+    pub fn simple(tenant_id: impl Into<String>, kind: &'static str) -> Self {
+        Self { tenant_id: tenant_id.into(), kind, payload: None }
+    }
+
+    pub fn with_json(tenant_id: impl Into<String>, kind: &'static str, payload: &Value) -> Self {
+        Self { tenant_id: tenant_id.into(), kind, payload: Some(payload.to_string()) }
+    }
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize)]
@@ -65,10 +79,7 @@ pub struct AppState {
 
 impl AppState {
     pub fn notify(&self, tenant_id: impl Into<String>, kind: &'static str) {
-        let _ = self.events.send(DeskEvent {
-            tenant_id: tenant_id.into(),
-            kind,
-        });
+        let _ = self.events.send(DeskEvent::simple(tenant_id, kind));
     }
 }
 
@@ -92,6 +103,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/handoff/{token}/ws", get(handoff::input_ws))
         // Owner Desk API
         .route("/api/desk/overview", get(desk::overview))
+        .route("/api/desk/messages", get(desk::list_messages))
         .route("/api/desk/readiness", get(desk::readiness))
         .route("/api/desk/usage", get(desk::usage_report))
         .route("/api/desk/allowance", get(desk::get_allowance))
@@ -151,7 +163,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/hub/provision/{id}/retry", post(hub::provision_retry))
         .route("/api/hub/provision/reap", post(hub::provision_reap))
         .route("/api/hub/gateway/deliver", post(hub::gateway_deliver))
-        .route("/api/hub/email/inbound", post(hub::shared_email_inbound))
+        .route(
+            "/api/hub/email/inbound",
+            post(hub::shared_email_inbound).layer(axum::extract::DefaultBodyLimit::max(EMAIL_WEBHOOK_BODY_LIMIT)),
+        )
         .route("/api/hub/bridge/token", post(hub::issue_bridge_token))
         .route("/api/hub/bridge/inbound", post(hub::bridge_inbound))
         .route("/api/hub/bridge/outbox", get(hub::bridge_outbox))
@@ -167,7 +182,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/hooks/twilio/voice/owner-leg/{call_id}", post(hook_twilio_voice_owner_leg))
         .route("/ws/twilio/media/{call_id}", get(voice_ws::twilio_media_ws))
         .route("/hooks/whatsapp-qr", post(hook_whatsapp_qr))
-        .route("/hooks/email", post(hook_email))
+        .route(
+            "/hooks/email",
+            post(hook_email).layer(axum::extract::DefaultBodyLimit::max(EMAIL_WEBHOOK_BODY_LIMIT)),
+        )
         // Embedded Owner Desk PWA
         .route("/", get(serve_desk_index))
         .route("/desk", get(serve_desk_index))
@@ -444,6 +462,30 @@ pub(crate) fn record_inbound(
     record_inbound_event(conn, msg, None)
 }
 
+pub(crate) fn record_inbound_with_thread(
+    conn: &rusqlite::Connection,
+    msg: &crate::channels::InboundMessage,
+    thread_binding: Option<(&str, &str)>,
+) -> Result<db::IntakeOutcome, StatusCode> {
+    db::record_inbound_request_with_thread(
+        conn,
+        &msg.tenant_id,
+        &msg.channel_id,
+        &msg.provider_account,
+        &msg.peer_id,
+        msg.sender_id.as_deref().unwrap_or(""),
+        &msg.conversation_kind,
+        msg.external_msg_id.as_deref(),
+        None,
+        &msg.text,
+        &msg.media,
+        msg.reply_to_external_id.as_deref(),
+        msg.received_at,
+        thread_binding,
+    )
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+}
+
 pub(crate) fn record_inbound_event(
     conn: &rusqlite::Connection, msg: &crate::channels::InboundMessage, event_id: Option<&str>,
 ) -> Result<db::IntakeOutcome, StatusCode> {
@@ -475,14 +517,14 @@ pub(crate) fn spawn_durable_inbound(
         st.db.clone(), st.cfg.clone(), st.queues.clone(), st.events.clone(), msg.tenant_id.clone(),
     );
     tokio::spawn(async move {
-        let _ = events.send(DeskEvent { tenant_id: tid.clone(), kind: "inbound" });
+        let _ = events.send(DeskEvent::simple(tid.clone(), "inbound"));
         if let Err(e) = router::handle_durable_inbound(db.clone(), cfg.clone(), queues, req_row, msg.clone()).await {
             eprintln!("{} hook error: {e}", msg.channel_id);
             if reply_on_err {
                 enqueue_inbound_error(&db, &cfg, &msg, &e);
             }
         }
-        let _ = events.send(DeskEvent { tenant_id: tid, kind: "update" });
+        let _ = events.send(DeskEvent::simple(tid, "update"));
     });
 }
 
@@ -495,16 +537,17 @@ fn persist_webhook_event(
     if msg.provider_account.is_empty() {
         msg.provider_account = provider_account.to_string();
     }
+    // Resolve authoritative tenant BEFORE durable intake.
+    if msg.channel_id != "desk" {
+        let conn = st.db.lock().map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        if let Ok(Some(link)) = db::find_active_verified_link(
+            &conn, &msg.channel_id, &msg.provider_account, &msg.peer_id, db::now_ms(),
+        ) {
+            msg.tenant_id = link.tenant_id;
+        }
+    }
     let intake = {
         let conn = st.db.lock().map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        // Resolve authoritative tenant BEFORE durable intake so crash recovery always loads the right owner.
-        if msg.channel_id != "desk" {
-            if let Ok(Some(link)) = db::find_active_verified_link(
-                &conn, &msg.channel_id, &msg.provider_account, &msg.peer_id, db::now_ms(),
-            ) {
-                msg.tenant_id = link.tenant_id;
-            }
-        }
         if !is_tenant_active(&conn, &msg.tenant_id) {
             return Err(StatusCode::FORBIDDEN);
         }
@@ -997,12 +1040,17 @@ async fn hook_email(
     if let Err(code) = check_webhook_secret(&st, tenant_id, email_cfg.webhook_secret.as_deref(), provided) {
         return code;
     }
-    if let Some(msg) = email::parse_webhook(&payload, tenant_id, &email_cfg.agent_email) {
+    if let Some(mut msg) = email::parse_webhook(&payload, tenant_id, &email_cfg.agent_email) {
         if !email_cfg.agent_email.is_empty() && msg.peer_id == email_cfg.agent_email {
             return StatusCode::OK;
         }
-        if let Err(code) = persist_webhook_inbound(&st, msg, &email_cfg.agent_email) {
-            return code;
+        if msg.provider_account.is_empty() {
+            msg.provider_account = email_cfg.agent_email.clone();
+        }
+        match email::admit_inbound_email(&st.db, &st.cfg, &mut msg, None, true) {
+            Ok(db::IntakeOutcome::Created(req_row)) => spawn_durable_inbound(&st, req_row, msg, true),
+            Ok(db::IntakeOutcome::Duplicate(_)) => {}
+            Err(code) => return code,
         }
     }
     StatusCode::OK

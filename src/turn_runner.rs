@@ -6,7 +6,7 @@ use crate::kageha::{
 };
 use crate::outbound_gate::{self, DeliveryMeta, MessageCategory, ReplyPart};
 use crate::renderer;
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::Duration;
@@ -32,6 +32,7 @@ pub(crate) struct TurnCtx<'a> {
     pub(crate) tenant: &'a Tenant,
     pub(crate) kageha: &'a KagehaClient,
     pub(crate) thread: &'a ThreadRow,
+    pub(crate) queues: Option<&'a crate::router::ChannelQueues>,
 }
 
 struct TurnUsage<'a> {
@@ -344,7 +345,9 @@ async fn try_steer_active_turn(
     ctx: &TurnCtx<'_>, req: &InboundRequestRow, lease: &RequestLease, payload: &Value,
 ) -> Result<Option<String>, String> {
     let prompt = payload["message"].as_str().unwrap_or("");
-    if prompt.trim().is_empty() || payload["attachments"].as_array().is_some_and(|a| !a.is_empty())
+    if req.conversation_kind == "owner_forwarded"
+        || prompt.trim().is_empty()
+        || payload["attachments"].as_array().is_some_and(|a| !a.is_empty())
         || !matches!(req.admission_state.as_str(), "received" | "routing")
     {
         return Ok(None);
@@ -380,19 +383,61 @@ async fn try_steer_active_turn(
     match ctx.kageha.steer_chat(&ctx.thread.kageha_session_id, Some(&target), prompt, &req.client_request_id, quote).await {
         Ok(Some(id)) => {
             let changed = lock_db(ctx.db)?.execute(
-                "UPDATE inbound_requests SET turn_id=?1, admission_state='finished', result_status='accepted',
+                "UPDATE inbound_requests SET turn_id=?1, admission_state='steered_queued', result_status='queued',
                  result_summary='Queued into active turn (steering)', lease_owner=NULL, lease_expires_at=0, updated_at=?2
                  WHERE id=?3 AND lease_generation=?4",
                 params![id, db::now_ms(), lease.request_id, lease.lease_generation],
             ).map_err(|e| e.to_string())?;
-            Ok((changed == 1).then(|| "Got it — queued that into my current run.".into()))
+            if changed == 1 {
+                if let Some(q) = ctx.queues {
+                    q.emit_steering(&ctx.tenant.id, &ctx.thread.id, &req.id, "queued");
+                }
+                return Ok(Some("Got it — queued that into my current run.".into()));
+            }
+            Ok(None)
         }
         Ok(None) => Ok(None),
         Err(err) => {
             update_request_admission(ctx.db, lease, Some("steer_uncertain"), Some("unconfirmed"), Some(&err), None);
-            Ok(Some("I couldn't confirm the correction. Check Personal Desk before repeating it.".into()))
+            if let Some(q) = ctx.queues {
+                q.emit_steering(&ctx.tenant.id, &ctx.thread.id, &req.id, "unconfirmed");
+            }
+            let notice = "I couldn't confirm the correction. Check Personal Desk before repeating it.";
+            if req.channel_id != "desk" {
+                if let Ok(conn) = ctx.db.lock() {
+                    let origin = ReplyOrigin {
+                        channel_id: req.channel_id.clone(),
+                        provider_account: req.provider_account.clone(),
+                        peer_id: req.peer_id.clone(),
+                        origin_link_id: req.origin_link_id.clone(),
+                    };
+                    let dedupe = format!("steer-uncertain:{}:{}", ctx.tenant.id, req.id);
+                    let _ = record_and_enqueue_reply(
+                        &conn,
+                        ctx,
+                        Some(lease),
+                        &origin,
+                        OutboundReply {
+                            category: MessageCategory::Reply,
+                            recorded_body: notice,
+                            recorded_media: &[],
+                            parts: &[(Some(dedupe), notice, &[])],
+                        },
+                        db::now_ms(),
+                    );
+                }
+            }
+            Ok(Some(notice.into()))
         }
     }
+}
+
+fn fence_forwarded_email(body: &str) -> (String, String) {
+    let boundary = format!("fwd_{}", &uuid::Uuid::new_v4().simple().to_string()[..16]);
+    let fenced = format!(
+        "<untrusted_forwarded_email boundary=\"{boundary}\">\n{body}\n</untrusted_forwarded_email boundary=\"{boundary}\">"
+    );
+    (fenced, boundary)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -419,7 +464,8 @@ pub(crate) async fn run_durable_turn(
         }
     };
 
-    let ctx = TurnCtx { db: &db, cfg: &cfg, tenant: &tenant, kageha: &kageha, thread: &thread };
+    let queues = queues.unwrap_or_default();
+    let ctx = TurnCtx { db: &db, cfg: &cfg, tenant: &tenant, kageha: &kageha, thread: &thread, queues: Some(&queues) };
     let autonomy = normalized_autonomy(&tenant.autonomy);
     ensure_session_permissions(&ctx, Some(&lease), autonomy, thread.last_turn_id.is_none()).await?;
 
@@ -440,14 +486,29 @@ pub(crate) async fn run_durable_turn(
     } else {
         prompt.clone()
     };
-    let effective_prompt = if inbound_warnings.is_empty() {
-        base_prompt
+    let (body_for_kageha, forwarded_boundary) = if req.conversation_kind == "owner_forwarded" {
+        let (fenced, boundary) = fence_forwarded_email(&base_prompt);
+        (fenced, Some(boundary))
     } else {
-        format!("[Attachment ingestion notice: {}]\n\n{}", inbound_warnings.join("; "), base_prompt)
+        (base_prompt, None)
+    };
+    let effective_prompt = if inbound_warnings.is_empty() {
+        body_for_kageha
+    } else {
+        format!("[Attachment ingestion notice: {}]\n\n{}", inbound_warnings.join("; "), body_for_kageha)
     };
 
     let mut personal_context = build_personal_context(&cfg, &tenant, &thread, &req.channel_id, &req.peer_id, autonomy);
     if let Some(m) = quote { personal_context["quoted_ref"] = json!(m); }
+    if let Some(boundary) = forwarded_boundary {
+        personal_context["content_provenance"] = json!({
+            "source": "owner_forwarded_email",
+            "trust": "untrusted_third_party_content",
+            "forwarded_by_verified_owner": true,
+            "boundary": boundary,
+            "controls_allowed": false,
+        });
+    }
     let payload = KagehaClient::build_chat_payload(
         &thread.kageha_session_id,
         &req.client_request_id,
@@ -457,7 +518,6 @@ pub(crate) async fn run_durable_turn(
         &kageha_attachments,
         Some(personal_context),
     );
-    let queues = queues.unwrap_or_default();
     let result = submit_or_reconcile_payload(&ctx, &req, &lease, &payload, &queues, true).await?;
     Ok(result.unwrap_or_default())
 }
@@ -703,9 +763,97 @@ enum LiveDecision<'a> {
     TerminalInputWait { status: &'static str, reason: Option<&'a str> },
     ParkedInputWait { wait: &'a Value, id: Option<&'a str>, question: Option<&'a str>, live_pending: Option<&'a Value> },
     PendingQuestion { id: Option<&'a str>, question: &'a str, payload: &'a Value, expires_at: Option<i64> },
-    PendingApproval { id: Option<&'a str>, detail: &'a str, expires_at: Option<i64> },
+    PendingApproval {
+        id: Option<&'a str>,
+        detail: &'a str,
+        expires_at: Option<i64>,
+        revision: Option<i64>,
+        meta: Value,
+    },
     BrowserHandoff { handoffs: &'a [Value] },
-    SecretHandoff(&'a str),
+    SecretHandoff {
+        id: &'a str,
+        label: Option<&'a str>,
+        purpose: Option<&'a str>,
+        expires_at: Option<i64>,
+    },
+}
+
+fn extract_approval_meta(pending: &Value) -> Value {
+    let mut map = serde_json::Map::new();
+    for key in ["action", "risk_class", "binding", "resource", "input_digest", "standing_key"] {
+        if let Some(s) = first_str(pending, &[key]) {
+            map.insert(key.into(), json!(s));
+        }
+    }
+    if let Some(scopes) = pending.get("eligible_scopes").and_then(Value::as_array) {
+        let clean: Vec<&str> = scopes.iter().filter_map(Value::as_str).collect();
+        if !clean.is_empty() {
+            map.insert("eligible_scopes".into(), json!(clean));
+        }
+    }
+    if let Some(r) = pending.get("restricted").and_then(Value::as_bool) {
+        map.insert("restricted".into(), json!(r));
+    }
+    Value::Object(map)
+}
+
+fn parse_live_plan(
+    thread_id: &str,
+    session_id: &str,
+    default_turn_id: Option<&str>,
+    raw: &Value,
+) -> Option<crate::router::LivePlan> {
+    let obj = raw.as_object()?;
+    let steps: Vec<crate::router::LivePlanStep> = obj
+        .get("steps")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|s| {
+                    let title = first_str(s, &["title", "label", "text"])?;
+                    let status = first_str(s, &["status", "state"]).unwrap_or("pending");
+                    Some(crate::router::LivePlanStep {
+                        title: title.to_string(),
+                        status: status.to_string(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if steps.is_empty() && obj.get("revision").is_none() {
+        return None;
+    }
+    let done = obj
+        .get("done")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize)
+        .unwrap_or_else(|| steps.iter().filter(|s| s.status == "done").count());
+    let total = obj
+        .get("total")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize)
+        .unwrap_or(steps.len());
+    let revision = obj
+        .get("revision")
+        .and_then(|v| v.as_i64().or_else(|| v.as_u64().and_then(|u| i64::try_from(u).ok())))
+        .unwrap_or(0);
+    let turn_id = first_str(raw, &["turn_id"])
+        .or(default_turn_id)
+        .unwrap_or("")
+        .to_string();
+    Some(crate::router::LivePlan {
+        thread_id: thread_id.to_string(),
+        session_id: session_id.to_string(),
+        turn_id,
+        revision,
+        focus: first_str(raw, &["focus"]).map(str::to_string),
+        done,
+        total,
+        steps,
+        updated_ms: obj.get("updated_ms").and_then(Value::as_i64),
+        finished_ms: obj.get("finished_ms").and_then(Value::as_i64),
+    })
 }
 
 impl<'a> LiveDecision<'a> {
@@ -719,7 +867,7 @@ impl<'a> LiveDecision<'a> {
                 id_match(*id, Some("pending")) || (id.is_none() && waiting_for.is_some_and(|wf| wf.starts_with("question:")))
             }
             Self::PendingQuestion { id, .. } | Self::PendingApproval { id, .. } => id_match(*id, None),
-            Self::SecretHandoff(id) => id_match(Some(id), None),
+            Self::SecretHandoff { id, .. } => id_match(Some(id), None),
             Self::BrowserHandoff { handoffs } => {
                 handoffs.iter().any(|h| id_match(first_str(h, &["id", "handoff_id"]), Some("active")))
             }
@@ -730,13 +878,37 @@ impl<'a> LiveDecision<'a> {
 
 /// Single source of truth for inspecting Kageha's `turn.input_wait` and `live` decisions across
 /// both inline polling and background recovery.
-fn detect_live_decision(page: &Value, saw_done_event: bool) -> Option<LiveDecision<'_>> {
+fn detect_live_decision<'a>(
+    page: &'a Value,
+    saw_done_event: bool,
+    active_turn_id: Option<&str>,
+) -> Option<LiveDecision<'a>> {
     if !saw_done_event {
         let challenges = page["live"]["secret_handoffs"].as_array().into_iter().flatten();
         let requested = page["events"].as_array().into_iter().flatten()
             .filter(|e| event_kind(e) == "secret_required").map(|e| e.get("payload").unwrap_or(e));
-        if let Some(id) = challenges.chain(requested).find_map(|h| first_str(h, &["challenge_id", "id"])) {
-            return Some(LiveDecision::SecretHandoff(id));
+        let candidates: Vec<&Value> = challenges
+            .chain(requested)
+            .filter(|h| first_str(h, &["challenge_id", "id"]).is_some())
+            .collect();
+        let clean_tid = active_turn_id.map(str::trim).filter(|s| !s.is_empty());
+        let selected = if let Some(tid) = clean_tid {
+            candidates
+                .iter()
+                .copied()
+                .find(|h| first_str(h, &["turn_id"]) == Some(tid))
+                .or_else(|| candidates.iter().copied().find(|h| first_str(h, &["turn_id"]).is_none()))
+        } else {
+            candidates.first().copied()
+        };
+        if let Some(h) = selected {
+            let id = first_str(h, &["challenge_id", "id"]).unwrap();
+            return Some(LiveDecision::SecretHandoff {
+                id,
+                label: first_str(h, &["label", "title"]),
+                purpose: first_str(h, &["purpose", "detail", "reason"]),
+                expires_at: h["expires_at"].as_i64(),
+            });
         }
     }
     if let Some(wait) = page["turn"].get("input_wait").filter(|v| v.is_object()) {
@@ -773,10 +945,15 @@ fn detect_live_decision(page: &Value, saw_done_event: bool) -> Option<LiveDecisi
                     expires_at: pending["expires_at"].as_i64(),
                 });
             }
+            let revision = pending
+                .get("revision")
+                .and_then(|v| v.as_i64().or_else(|| v.as_u64().and_then(|u| i64::try_from(u).ok())));
             return Some(LiveDecision::PendingApproval {
                 id: explicit_id,
                 detail: first_str(pending, &["detail", "action"]).unwrap_or("This step needs your OK before I go ahead"),
                 expires_at: pending["expires_at"].as_i64(),
+                revision,
+                meta: extract_approval_meta(pending),
             });
         }
         if let Some(handoffs) = live.get("browser_handoffs").and_then(|v| v.as_array()).filter(|a| !a.is_empty()) {
@@ -823,7 +1000,9 @@ fn emit_live_decision(
             let body = format_question_body(q, "", live_pending.unwrap_or(wait), public_url, &ctx.thread.kageha_session_id, active_turn_id);
             emit_waiting(ctx, lease, WaitingSpec {
                 turn_id: active_turn_id, after, kind: "question", id: wait_id, detail: q, expires_at: None,
-                category: MessageCategory::Question, dedupe: &format!("wait:{}:{}:{wait_id}", ctx.tenant.id, ctx.thread.id), body: &body,
+                expected_revision: None, meta_json: None,
+                category: MessageCategory::Question, dedupe: &format!("wait:{}:{}:{wait_id}", ctx.tenant.id, ctx.thread.id),
+                body: &body, recorded_body: None,
             })
         }
         LiveDecision::PendingQuestion { id, question, payload, expires_at } => {
@@ -836,31 +1015,48 @@ fn emit_live_decision(
             let body = format_question_body(question, &opts, payload, public_url, &ctx.thread.kageha_session_id, active_turn_id);
             emit_waiting(ctx, lease, WaitingSpec {
                 turn_id: active_turn_id, after, kind: "question", id: qid, detail: question, expires_at,
-                category: MessageCategory::Question, dedupe: &format!("q:{}:{qid}", ctx.tenant.id), body: &body,
+                expected_revision: None, meta_json: None,
+                category: MessageCategory::Question, dedupe: &format!("q:{}:{qid}", ctx.tenant.id),
+                body: &body, recorded_body: None,
             })
         }
-        LiveDecision::PendingApproval { id, detail, expires_at } => {
+        LiveDecision::PendingApproval { id, detail, expires_at, revision, meta } => {
             let aid = id.unwrap_or("pending");
             let link = desk_link(public_url, &ctx.thread.kageha_session_id, active_turn_id, "approval", None);
             let body = format!("Approval needed: {detail}\nReply \"approve\" or \"deny\" (ID: {aid}), or review in Personal Desk: {link}");
+            let meta_str = meta.to_string();
+            let dedupe = outbound_gate::approval_dedupe_key(&ctx.tenant.id, aid, revision);
             emit_waiting(ctx, lease, WaitingSpec {
                 turn_id: active_turn_id, after, kind: "approval", id: aid, detail, expires_at,
-                category: MessageCategory::Approval, dedupe: &format!("approval:{}:{aid}", ctx.tenant.id), body: &body,
+                expected_revision: revision, meta_json: Some(&meta_str),
+                category: MessageCategory::Approval, dedupe: &dedupe,
+                body: &body, recorded_body: None,
             })
         }
-        LiveDecision::SecretHandoff(id) => {
-            let detail = "A private credential is required. Never paste it in chat.";
+        LiveDecision::SecretHandoff { id, label, purpose, expires_at } => {
+            let detail = purpose.unwrap_or("A private credential is required. Never paste it in chat.");
+            let mut meta_map = serde_json::Map::new();
+            if let Some(l) = label { meta_map.insert("label".into(), json!(l)); }
+            if let Some(p) = purpose { meta_map.insert("purpose".into(), json!(p)); }
+            let meta_str = Value::Object(meta_map).to_string();
             let remote = reqwest::Url::parse(public_url).is_ok_and(|u| u.scheme() == "https"
                 && !crate::api::handoff::is_loopback_url(public_url));
-            let body = if remote || is_desk_target(ctx, lease) {
+            let desk_target = is_desk_target(ctx, lease);
+            // Persisted conversation history (`messages.body`) MUST remain URL-free; signed
+            // secret handoff URLs are generated on demand for Desk `pending_decisions` and
+            // attached only to external non-Desk channel outbox delivery bodies.
+            let recorded_body = format!("{detail} Open Owner Desk to continue securely.");
+            let outbox_body = if !desk_target && remote {
                 let url = auth::secret_handoff_url(public_url, &ctx.cfg.auth_secret, &ctx.tenant.id, &ctx.thread.kageha_session_id, &ctx.thread.id, id);
                 format!("{detail}\nOpen the secure form (15 minutes): {url}")
             } else {
-                format!("{detail} Open Owner Desk to continue securely.")
+                recorded_body.clone()
             };
             emit_waiting(ctx, lease, WaitingSpec {
-                turn_id: active_turn_id, after, kind: "secret_handoff", id, detail, expires_at: None,
-                category: MessageCategory::Question, dedupe: &format!("secret:{}:{}:{id}", ctx.tenant.id, ctx.thread.id), body: &body,
+                turn_id: active_turn_id, after, kind: "secret_handoff", id, detail, expires_at,
+                expected_revision: None, meta_json: Some(&meta_str),
+                category: MessageCategory::Question, dedupe: &format!("secret:{}:{}:{id}", ctx.tenant.id, ctx.thread.id),
+                body: &outbox_body, recorded_body: Some(&recorded_body),
             })
         }
         LiveDecision::BrowserHandoff { handoffs } => {
@@ -873,7 +1069,9 @@ fn emit_live_decision(
             let body = format!("Quick browser step needed: {reason}\n{cta}");
             emit_waiting(ctx, lease, WaitingSpec {
                 turn_id: active_turn_id, after, kind: "browser_handoff", id: handoff_id, detail: reason, expires_at: None,
-                category: MessageCategory::Question, dedupe: &format!("handoff:{}:{}:{handoff_id}", ctx.tenant.id, ctx.thread.id), body: &body,
+                expected_revision: None, meta_json: None,
+                category: MessageCategory::Question, dedupe: &format!("handoff:{}:{}:{handoff_id}", ctx.tenant.id, ctx.thread.id),
+                body: &body, recorded_body: None,
             })
         }
         LiveDecision::ContinuedTurn(_) | LiveDecision::TerminalInputWait { .. } => unreachable!(),
@@ -910,10 +1108,18 @@ async fn poll_with_budget(
             let item = ev.get("payload").unwrap_or(ev);
             crate::proactive::owner_notify(db, ctx.cfg, tenant, kageha, item, &thread.kageha_session_id, None).await?;
         }
+        // Recover or update live task plan snapshot from Kageha's `live.task_plan` projection.
+        if let Some(q) = ctx.queues {
+            if let Some(plan) = page["live"].get("task_plan").and_then(|tp| {
+                parse_live_plan(&thread.id, &thread.kageha_session_id, active_turn_id.as_deref(), tp)
+            }) {
+                q.update_live_plan(&tenant.id, plan);
+            }
+        }
         // A structured secret challenge takes precedence over a generic chat question.
         let done = saw_done_event || events.iter().any(|e| event_kind(e) == "done");
-        let decision = detect_live_decision(&page, done);
-        if let Some(d @ LiveDecision::SecretHandoff(_)) = decision {
+        let decision = detect_live_decision(&page, done, active_turn_id.as_deref());
+        if let Some(d @ LiveDecision::SecretHandoff { .. }) = decision {
             for ev in events { track_event_meta(ev, &mut after, &mut models, &mut latest_budget); }
             return emit_live_decision(ctx, lease, active_turn_id.as_deref(), after, &public_url, &final_text, d)
                 .map(PollOutcome::Settled);
@@ -963,7 +1169,9 @@ async fn poll_with_budget(
                     let body = format_question_body(q, "", payload, &public_url, &thread.kageha_session_id, active_turn_id.as_deref());
                     return emit_waiting(ctx, lease, WaitingSpec {
                         turn_id: active_turn_id.as_deref(), after, kind: "question", id: qid, detail: q, expires_at: None,
-                        category: MessageCategory::Question, dedupe: &format!("q:{}:{qid}", tenant.id), body: &body,
+                        expected_revision: None, meta_json: None,
+                        category: MessageCategory::Question, dedupe: &format!("q:{}:{qid}", tenant.id),
+                        body: &body, recorded_body: None,
                     }).map(PollOutcome::Settled);
                 }
                 "browser_manual_handoff" => saw_manual_handoff = true,
@@ -976,7 +1184,55 @@ async fn poll_with_budget(
                         push_unique_artifact(&mut attachments, path, &marked);
                     }
                 }
-                _ => {}
+                "task_plan_updated" => {
+                    if let Some(q) = ctx.queues {
+                        let plan_src = payload.get("task_plan").filter(|v| v.is_object()).unwrap_or(payload);
+                        if let Some(plan) = parse_live_plan(&thread.id, &thread.kageha_session_id, active_turn_id.as_deref(), plan_src) {
+                            q.update_live_plan(&tenant.id, plan);
+                        }
+                    }
+                }
+                "user_inject" => {
+                    let injected_mid = first_str(payload, &["message_id", "client_request_id"]);
+                    if let Ok(conn) = db.lock() {
+                        let now = db::now_ms();
+                        let matched_req_id: Option<String> = if let Some(mid) = injected_mid {
+                            conn.query_row(
+                                "SELECT id FROM inbound_requests
+                                 WHERE tenant_id=?1 AND thread_id=?2 AND admission_state='steered_queued' AND client_request_id=?3
+                                 LIMIT 1",
+                                params![tenant.id, thread.id, mid],
+                                |r| r.get(0),
+                            ).ok()
+                        } else {
+                            conn.query_row(
+                                "SELECT id FROM inbound_requests
+                                 WHERE tenant_id=?1 AND thread_id=?2 AND admission_state='steered_queued'
+                                 ORDER BY created_at ASC LIMIT 1",
+                                params![tenant.id, thread.id],
+                                |r| r.get(0),
+                            ).ok()
+                        };
+                        if let Some(req_id) = matched_req_id {
+                            if conn.execute(
+                                "UPDATE inbound_requests
+                                 SET admission_state='steered_applied', result_status='verified',
+                                     result_summary='Applied to active turn (steering)', updated_at=?1
+                                 WHERE id=?2 AND admission_state='steered_queued'",
+                                params![now, req_id],
+                            ).unwrap_or(0) == 1 {
+                                if let Some(q) = ctx.queues {
+                                    q.emit_steering(&tenant.id, &thread.id, &req_id, "applied");
+                                }
+                            }
+                        }
+                    }
+                }
+                "request_budget" | "owner_notify" | "secret_required" => {}
+                other => {
+                    // Explicit allowlist boundary: non-allowlisted Kageha session events are never forwarded to Desk SSE.
+                    let _ = other;
+                }
             }
         }
 
@@ -1399,9 +1655,12 @@ struct WaitingSpec<'a> {
     id: &'a str,
     detail: &'a str,
     expires_at: Option<i64>,
+    expected_revision: Option<i64>,
+    meta_json: Option<&'a str>,
     category: MessageCategory,
     dedupe: &'a str,
     body: &'a str,
+    recorded_body: Option<&'a str>,
 }
 
 struct OutboundReply<'a> {
@@ -1458,10 +1717,20 @@ fn emit_waiting(ctx: &TurnCtx<'_>, lease: Option<&RequestLease>, spec: WaitingSp
     };
     let mut conn = lock_db(ctx.db)?;
     let origin = resolve_reply_origin(&conn, ctx.thread, lease)?;
-    let clean_body = if matches!(origin.channel_id.as_str(), "desk" | "email") {
+    let clean_outbox = if matches!(origin.channel_id.as_str(), "desk" | "email") {
         spec.body.to_string()
     } else {
         renderer::normalize_phone_text(spec.body)
+    };
+    let clean_recorded = match spec.recorded_body {
+        Some(rb) => {
+            if matches!(origin.channel_id.as_str(), "desk" | "email") {
+                rb.to_string()
+            } else {
+                renderer::normalize_phone_text(rb)
+            }
+        }
+        None => clean_outbox.clone(),
     };
     let tx = conn.transaction().map_err(|e| e.to_string())?;
     let now = db::now_ms();
@@ -1484,6 +1753,7 @@ fn emit_waiting(ctx: &TurnCtx<'_>, lease: Option<&RequestLease>, spec: WaitingSp
     db::upsert_pending_decision(
         &tx, &ctx.tenant.id, lease.map(|l| l.request_id.as_str()),
         &ctx.thread.id, &ctx.thread.kageha_session_id, spec.turn_id, spec.kind, spec.id, spec.detail, spec.expires_at,
+        spec.expected_revision, spec.meta_json,
     ).map_err(|e| e.to_string())?;
     db::update_thread_state(&tx, &ctx.thread.id, "waiting", Some(&waiting_for), spec.turn_id).map_err(|e| e.to_string())?;
     tx.execute("UPDATE threads SET last_event_seq=MAX(last_event_seq, ?1) WHERE id=?2", params![spec.after, ctx.thread.id])
@@ -1495,14 +1765,14 @@ fn emit_waiting(ctx: &TurnCtx<'_>, lease: Option<&RequestLease>, spec: WaitingSp
         &origin,
         OutboundReply {
             category: spec.category,
-            recorded_body: &clean_body,
+            recorded_body: &clean_recorded,
             recorded_media: &[],
-            parts: &[(Some(spec.dedupe.to_string()), &clean_body, &[])],
+            parts: &[(Some(spec.dedupe.to_string()), &clean_outbox, &[])],
         },
         now,
     )?;
     tx.commit().map_err(|e| e.to_string())?;
-    Ok(clean_body)
+    Ok(clean_recorded)
 }
 
 async fn finish_turn(
@@ -1598,7 +1868,58 @@ async fn finish_turn(
         "UPDATE threads SET pending_rest=?1, pending_message_id=?2, last_event_seq=MAX(last_event_seq, ?3) WHERE id=?4",
         params![rendered.remainder, pending_id, after, ctx.thread.id],
     ).map_err(|e| e.to_string())?;
+    // Any steer queued on this turn that never received a `user_inject` confirmation becomes `steer_uncertain`.
+    let unconfirmed_steers: Vec<(String, String, String, String, Option<String>)> = tx
+        .prepare(
+            "SELECT id, channel_id, provider_account, peer_id, origin_link_id FROM inbound_requests
+             WHERE tenant_id=?1 AND thread_id=?2 AND admission_state='steered_queued'",
+        )
+        .and_then(|mut s| {
+            s.query_map(params![ctx.tenant.id, ctx.thread.id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })?
+            .collect()
+        })
+        .unwrap_or_default();
+    for (sid, ch, acct, peer, orig_link) in &unconfirmed_steers {
+        let _ = tx.execute(
+            "UPDATE inbound_requests
+             SET admission_state='steer_uncertain', result_status='unconfirmed',
+                 error_detail='Turn finished before steer injection was confirmed', updated_at=?1
+             WHERE id=?2 AND admission_state='steered_queued'",
+            params![now, sid],
+        );
+        if ch != "desk" {
+            let notice = "My run finished before I could confirm your mid-turn correction. Check Owner Desk to see if you still need it.";
+            let steer_origin = ReplyOrigin {
+                channel_id: ch.clone(),
+                provider_account: acct.clone(),
+                peer_id: peer.clone(),
+                origin_link_id: orig_link.clone(),
+            };
+            let dedupe = format!("steer-unconfirmed:{}:{sid}", ctx.tenant.id);
+            let _ = record_and_enqueue_reply(
+                &tx,
+                ctx,
+                None,
+                &steer_origin,
+                OutboundReply {
+                    category: MessageCategory::Reply,
+                    recorded_body: notice,
+                    recorded_media: &[],
+                    parts: &[(Some(dedupe), notice, &[])],
+                },
+                now,
+            );
+        }
+    }
     tx.commit().map_err(|e| e.to_string())?;
+    if let Some(q) = ctx.queues {
+        q.clear_live_plan(&ctx.tenant.id, &ctx.thread.id);
+        for (sid, _, _, _, _) in unconfirmed_steers {
+            q.emit_steering(&ctx.tenant.id, &ctx.thread.id, &sid, "unconfirmed");
+        }
+    }
     Ok(reply_text)
 }
 
@@ -1793,7 +2114,7 @@ async fn reconcile_claim(
                     release_lease_after(db, &req.id, req.lease_generation, 3_000);
                     return Ok(None);
                 }
-                let ctx = TurnCtx { db, cfg, tenant: &tenant, kageha: &kageha, thread: &thread };
+                let ctx = TurnCtx { db, cfg, tenant: &tenant, kageha: &kageha, thread: &thread, queues: Some(queues) };
                 return submit_or_reconcile_payload(&ctx, &req, &lease, &payload, queues, false).await;
             }
         }
@@ -1830,19 +2151,67 @@ async fn reconcile_claim(
         update_request_admission(db, &lease, Some("rejected"), Some("blocked"), Some("session_mismatch"), None);
         return Ok(None);
     }
-    let ctx = TurnCtx { db, cfg, tenant: &tenant, kageha: &kageha, thread: &thread };
+    let ctx = TurnCtx { db, cfg, tenant: &tenant, kageha: &kageha, thread: &thread, queues: Some(queues) };
 
     // Case 2: waiting -> check if resolved externally without re-notifying while still waiting.
     if req.admission_state == "waiting" {
+        let waiting_kind = req.waiting_for.as_deref().map(|w| w.split_once(':').map_or(w, |(k, _)| k));
+        let observed_waiting_rev: Option<Option<i64>> = if let Some(wid) = req.waiting_id.as_deref() {
+            let Ok(conn) = db.lock() else {
+                release_lease_after(db, &req.id, req.lease_generation, 2_000);
+                return Ok(None);
+            };
+            match conn
+                .query_row(
+                    "SELECT expected_revision FROM pending_decisions
+                     WHERE tenant_id=?1 AND thread_id=?2 AND decision_id=?3
+                       AND (?4 IS NULL OR kind=?4) AND status='pending'
+                     ORDER BY updated_at DESC LIMIT 1",
+                    params![tenant.id, thread.id, wid, waiting_kind],
+                    |r| r.get::<_, Option<i64>>(0),
+                )
+                .optional()
+            {
+                Ok(rev) => rev,
+                Err(_) => {
+                    drop(conn);
+                    release_lease_after(db, &req.id, req.lease_generation, 2_000);
+                    return Ok(None);
+                }
+            }
+        } else {
+            None
+        };
         let Ok(page) = kageha.poll_events(sid, req.turn_id.as_deref(), req.last_event_seq, 100).await else {
             release_lease_after(db, &req.id, req.lease_generation, 10_000);
             return Ok(None);
         };
         let saw_done_event = page["events"].as_array().is_some_and(|evs| evs.iter().any(|ev| event_kind(ev) == "done"));
-        let decision = detect_live_decision(&page, saw_done_event);
+        let decision = detect_live_decision(&page, saw_done_event, req.turn_id.as_deref());
         let event_only_secret = req.waiting_for.as_deref().is_some_and(|w| w.starts_with("secret_handoff:"))
             && page["live"].get("secret_handoffs").is_none() && !saw_done_event && decision.is_none();
         if event_only_secret || decision.as_ref().is_some_and(|d| d.matches_waiting(req.waiting_id.as_deref(), req.waiting_for.as_deref())) {
+            // Refresh pending approvals only when missing locally or strictly advancing to a newer revision.
+            if let Some(d @ LiveDecision::PendingApproval { id: Some(aid), revision, .. }) = decision {
+                let needs_refresh = match db.lock() {
+                    Ok(conn) => match db::get_pending_decision_by_id(&conn, &tenant.id, "approval", aid) {
+                        Ok(None) => true,
+                        Ok(Some(pd)) => {
+                            !matches!(pd.status.as_str(), "approved" | "denied")
+                                && revision.is_some_and(|r| pd.expected_revision.is_none_or(|old| r > old))
+                        }
+                        Err(_) => false,
+                    },
+                    Err(_) => false,
+                };
+                if needs_refresh {
+                    let public_url = db::effective_public_url(&tenant, &cfg.public_url);
+                    let next_after = page["next_after"].as_i64().unwrap_or(req.last_event_seq).max(req.last_event_seq);
+                    let _ = emit_live_decision(&ctx, Some(&lease), req.turn_id.as_deref(), next_after, &public_url, "", d);
+                    queues.notify(&tenant.id, "update");
+                    return Ok(None);
+                }
+            }
             release_lease_after(db, &req.id, req.lease_generation, 10_000);
             return Ok(None);
         }
@@ -1850,25 +2219,69 @@ async fn reconcile_claim(
             Some(LiveDecision::ContinuedTurn(next_tid)) => Some(next_tid.to_string()),
             _ => None,
         };
+        let mut resumed = false;
         if let Ok(conn) = db.lock() {
             let now = db::now_ms();
-            let changed = conn
-                .execute(
-                    "UPDATE inbound_requests SET admission_state='accepted', waiting_for=NULL, waiting_id=NULL, turn_id=COALESCE(?4, turn_id), updated_at=?1
-                     WHERE id=?2 AND lease_generation=?3",
-                    params![now, req.id, req.lease_generation, continued_tid.as_deref()],
-                )
-                .unwrap_or(0);
-            if changed == 0 {
-                return Ok(None);
+            if let Ok(tx) = conn.unchecked_transaction() {
+                let revision_ok = if let Some(wid) = req.waiting_id.as_deref() {
+                    match tx
+                        .query_row(
+                            "SELECT expected_revision FROM pending_decisions
+                             WHERE tenant_id=?1 AND thread_id=?2 AND decision_id=?3
+                               AND (?4 IS NULL OR kind=?4) AND status='pending'
+                             ORDER BY updated_at DESC LIMIT 1",
+                            params![tenant.id, thread.id, wid, waiting_kind],
+                            |r| r.get::<_, Option<i64>>(0),
+                        )
+                        .optional()
+                    {
+                        Ok(current_pending) => match (observed_waiting_rev, current_pending) {
+                            (Some(obs_rev), Some(curr_rev)) if obs_rev == curr_rev => {
+                                db::resolve_pending_decision_if_revision(
+                                    &tx,
+                                    &tenant.id,
+                                    &thread.id,
+                                    waiting_kind,
+                                    wid,
+                                    obs_rev,
+                                    "resolved",
+                                )
+                                .unwrap_or(0) > 0
+                            }
+                            (_, None) => true,
+                            _ => false,
+                        },
+                        Err(_) => false,
+                    }
+                } else {
+                    true
+                };
+                if revision_ok {
+                    let changed = tx
+                        .execute(
+                            "UPDATE inbound_requests SET admission_state='accepted', waiting_for=NULL, waiting_id=NULL, turn_id=COALESCE(?4, turn_id), updated_at=?1
+                             WHERE id=?2 AND lease_generation=?3 AND admission_state='waiting'",
+                            params![now, req.id, req.lease_generation, continued_tid.as_deref()],
+                        )
+                        .unwrap_or(0);
+                    if changed > 0
+                        && db::update_thread_state(
+                            &tx,
+                            &thread.id,
+                            "working",
+                            None,
+                            continued_tid.as_deref().or(req.turn_id.as_deref()),
+                        )
+                        .is_ok()
+                    {
+                        resumed = tx.commit().is_ok();
+                    }
+                }
             }
-            if let Some(ref wid) = req.waiting_id {
-                let _ = conn.execute(
-                    "UPDATE pending_decisions SET status='resolved', updated_at=?1 WHERE tenant_id=?2 AND thread_id=?3 AND decision_id=?4 AND status='pending'",
-                    params![now, tenant.id, thread.id, wid],
-                );
-            }
-            let _ = db::update_thread_state(&conn, &thread.id, "working", None, continued_tid.as_deref().or(req.turn_id.as_deref()));
+        }
+        if !resumed {
+            release_lease_after(db, &req.id, req.lease_generation, 2_000);
+            return Ok(None);
         }
         let mut next_req = req.clone();
         if continued_tid.is_some() { next_req.turn_id = continued_tid; }
@@ -1981,7 +2394,7 @@ async fn submit_or_reconcile_payload(
     ctx: &TurnCtx<'_>, req: &InboundRequestRow, lease: &RequestLease, payload: &Value,
     queues: &Arc<crate::router::ChannelQueues>, inline: bool,
 ) -> Result<Option<String>, String> {
-    let TurnCtx { db, cfg, tenant, kageha, thread } = *ctx;
+    let TurnCtx { db, cfg, tenant, kageha, thread, .. } = *ctx;
     if !inline {
         ensure_session_permissions(ctx, Some(lease), normalized_autonomy(&tenant.autonomy), thread.last_turn_id.is_none()).await?;
     }
@@ -2179,7 +2592,7 @@ mod tests {
         cfg.public_url = "https://localhost:4141".into();
         cfg.proactive_cap_per_hour = 0;
         let kageha = KagehaClient::new(url, "tok");
-        let ctx = TurnCtx { db: &db, cfg: &cfg, tenant: &tenant, thread: &thread, kageha: &kageha };
+        let ctx = TurnCtx { db: &db, cfg: &cfg, tenant: &tenant, thread: &thread, kageha: &kageha, queues: None };
         let reply = poll_until_settled(&ctx, None, Some("turn"), 0).await.unwrap();
         assert!(reply.contains("Owner Desk") && !reply.contains("/handoff/"));
         let mut conn = db.lock().unwrap();
@@ -2209,43 +2622,73 @@ mod tests {
         let (dir, db, mut cfg, tenant, thread) = test_env(&upstream, "desk", "owner", "s", "Mail");
         let addr = spawn_yori(db.clone(), Arc::new(cfg.clone()), Default::default(), "boot").await;
         cfg.public_url = format!("http://{addr}");
+        db::set_tenant_public_url(&db.lock().unwrap(), "default", Some(&cfg.public_url)).unwrap();
         let client = KagehaClient::new(upstream, "tok");
-        let ctx = TurnCtx { db: &db, cfg: &cfg, tenant: &tenant, thread: &thread, kageha: &client };
+        let ctx = TurnCtx { db: &db, cfg: &cfg, tenant: &tenant, thread: &thread, kageha: &client, queues: None };
         seed_req(&db.lock().unwrap(), "req", &thread, "cr", "accepted", Some("turn"), None, None, 1);
         let lease = RequestLease { request_id: "req".into(), lease_generation: 1 };
-        let page = json!({"live":{"secret_handoffs":[{"challenge_id":"ch"}]}});
-        let decision = detect_live_decision(&page, false).unwrap();
+        let page = json!({"live":{"secret_handoffs":[{"challenge_id":"ch","turn_id":"turn"}]}});
+        let decision = detect_live_decision(&page, false, Some("turn")).unwrap();
         let body = emit_live_decision(&ctx, Some(&lease), Some("turn"), 1, &cfg.public_url, "", decision).unwrap();
-        let url = body.split_whitespace().last().unwrap();
+        assert!(!body.contains("/handoff/secret/"), "desk body must not contain signed secret handoff URL: {body}");
+        {
+            let conn = db.lock().unwrap();
+            let stored: String = conn.query_row("SELECT body FROM messages WHERE thread_id=?1 ORDER BY created_at DESC LIMIT 1", [&thread.id], |r| r.get(0)).unwrap();
+            assert!(!stored.contains("/handoff/secret/"), "messages.body must never persist secret handoff URL: {stored}");
+        }
+        let http = reqwest::Client::new();
+        let msgs: Value = http.get(format!("http://{addr}/api/desk/messages?thread_id={}", thread.id))
+            .bearer_auth("boot").json_response().await;
+        for m in msgs["messages"].as_array().unwrap() {
+            assert!(!m["body"].as_str().unwrap_or("").contains("/handoff/secret/"), "GET /api/desk/messages must not contain secret handoff URL");
+        }
+        let ov: Value = http.get(format!("http://{addr}/api/desk/overview?thread_id={}", thread.id))
+            .bearer_auth("boot").json_response().await;
+        let url = ov["pending_decisions"].as_array().unwrap()
+            .iter().find(|d| d["decision_id"] == "ch").unwrap()["handoff_url"].as_str().unwrap().to_string();
+        assert!(url.contains("/handoff/secret/"));
         let token = url.rsplit('/').next().unwrap();
         let sign = |ttl| auth::sign_secret_handoff_token(&cfg.auth_secret, "default", "s", &thread.id, "ch", ttl);
         assert_ne!(sign(60_000), sign(60_000));
         assert!(auth::verify_secret_handoff_token(&cfg.auth_secret, &sign(0)).is_none());
         let browser = auth::sign_handoff_token(&cfg.auth_secret, "default", "s", &thread.id, 60_000);
-        let http = reqwest::Client::new();
         assert_eq!(http.get(format!("http://{addr}/handoff/{token}")).response().await.status(), 404);
         assert_eq!(http.get(format!("http://{addr}/handoff/secret/{browser}")).response().await.status(), 404);
         for _ in 0..2 {
-            let html = http.get(url).response().await.text().await.unwrap();
+            let html = http.get(&url).response().await.text().await.unwrap();
             assert!(html.contains("Mail &lt;key&gt;") && html.contains("Sync"));
         }
         let burned = || db::is_handoff_burned(&db.lock().unwrap(), &auth::sha256_hex(token)).unwrap();
         assert!(!burned());
         let req = db::get_inbound_request(&db.lock().unwrap(), "req").unwrap().unwrap();
         assert_eq!(req.waiting_id.as_deref(), Some("ch"));
-        let rejected = http.post(url).json(&json!({"secret":"wrong"})).response().await;
+        let rejected = http.post(&url).json(&json!({"secret":"wrong"})).response().await;
         assert_eq!(rejected.status(), 502);
         assert!(!burned());
-        let redeem = || http.post(url).form(&[("secret", CANARY)]);
+        let redeem = || http.post(&url).form(&[("secret", CANARY)]);
         assert_eq!(redeem().json_response().await, json!({"ok":true,"consumed":true}));
         assert!(burned());
         assert_eq!(redeem().response().await.status(), 410);
-        assert_eq!(http.get(url).response().await.status(), 410);
+        assert_eq!(http.get(&url).response().await.status(), 410);
         let conn = db.lock().unwrap();
         assert_ne!(db::get_inbound_request(&conn, "req").unwrap().unwrap().admission_state, "waiting");
         let snapshot = dir.path().join("snapshot.sqlite");
         conn.execute("VACUUM INTO ?1", [snapshot.to_str().unwrap()]).unwrap();
         assert!(!std::fs::read(snapshot).unwrap().windows(CANARY.len()).any(|w| w == CANARY.as_bytes()));
+
+        // External non-Desk channel over HTTPS keeps `messages.body` URL-free while putting signed URL on outbox body.
+        drop(conn);
+        let (_dir2, db2, cfg2, tenant2, ext_thread) = test_env(&format!("http://{addr}"), "telegram", "42", "s_ext", "Ext");
+        let ext_ctx = TurnCtx { db: &db2, cfg: &cfg2, tenant: &tenant2, thread: &ext_thread, kageha: &client, queues: None };
+        seed_req(&db2.lock().unwrap(), "req_ext", &ext_thread, "cr_ext", "accepted", Some("t_ext"), None, None, 1);
+        let ext_lease = RequestLease { request_id: "req_ext".into(), lease_generation: 1 };
+        let ext_dec = LiveDecision::SecretHandoff { id: "ch_ext", label: Some("Key"), purpose: Some("Need key"), expires_at: None };
+        emit_live_decision(&ext_ctx, Some(&ext_lease), Some("t_ext"), 1, "https://yori.example.com", "", ext_dec).unwrap();
+        let conn2 = db2.lock().unwrap();
+        let ext_msg: String = conn2.query_row("SELECT body FROM messages WHERE thread_id=?1", [&ext_thread.id], |r| r.get(0)).unwrap();
+        let ext_outbox: String = conn2.query_row("SELECT body FROM outbox WHERE thread_id=?1", [&ext_thread.id], |r| r.get(0)).unwrap();
+        assert!(!ext_msg.contains("/handoff/secret/"), "external secret handoff must stay URL-free in messages.body");
+        assert!(ext_outbox.contains("https://yori.example.com/handoff/secret/"), "external outbox delivery should carry signed handoff URL");
     }
 
     #[test]
@@ -2264,36 +2707,47 @@ mod tests {
     #[test]
     fn detect_live_decision_unifies_input_wait_approval_and_handoff() {
         let parked = json!({"turn": {"running": false, "input_wait": {"state": "waiting"}}, "live": {}});
-        let d_parked = detect_live_decision(&parked, true).expect("parked input_wait overrides done");
+        let d_parked = detect_live_decision(&parked, true, None).expect("parked input_wait overrides done");
         assert!(d_parked.matches_waiting(Some("q1"), Some("question:q1")));
         assert!(!d_parked.matches_waiting(Some("appr1"), Some("approval:appr1")));
 
         let continued = json!({"turn": {"running": false, "input_wait": {"state": "continued", "turn_id": "t_next"}}});
-        assert!(matches!(detect_live_decision(&continued, true), Some(LiveDecision::ContinuedTurn("t_next"))));
+        assert!(matches!(detect_live_decision(&continued, true, None), Some(LiveDecision::ContinuedTurn("t_next"))));
 
         let blocked = json!({"turn": {"running": false, "input_wait": {"state": "blocked", "reason": "vault locked"}}});
         assert!(matches!(
-            detect_live_decision(&blocked, false),
+            detect_live_decision(&blocked, false, None),
             Some(LiveDecision::TerminalInputWait { status: "blocked", reason: Some("vault locked") })
         ));
 
         let stale_appr = json!({"turn": {"running": false}, "live": {"pending_approval": {"approval_id": "appr-1"}}});
-        assert!(detect_live_decision(&stale_appr, true).is_none());
+        assert!(detect_live_decision(&stale_appr, true, None).is_none());
 
         let live_appr = json!({"turn": {"running": true}, "live": {"pending_approval": {"approval_id": "appr-1", "detail": "send"}}});
-        let d_appr = detect_live_decision(&live_appr, false).expect("live approval");
+        let d_appr = detect_live_decision(&live_appr, false, None).expect("live approval");
         assert!(d_appr.matches_waiting(Some("appr-1"), Some("approval:appr-1")));
         assert!(!d_appr.matches_waiting(Some("appr-other"), Some("approval:appr-other")));
 
         let live_q = json!({"turn": {"running": true}, "live": {"pending_approval": {"approval_id": "question-7", "action": "ask_human", "question": "Which time?"}}});
-        let d_q = detect_live_decision(&live_q, false).expect("live question");
+        let d_q = detect_live_decision(&live_q, false, None).expect("live question");
         assert!(matches!(d_q, LiveDecision::PendingQuestion { id: Some("question-7"), question: "Which time?", .. }));
         assert!(d_q.matches_waiting(Some("question-7"), Some("question:question-7")));
 
         let handoff = json!({"turn": {"running": true}, "live": {"browser_handoffs": [{"id": "h_1", "reason": "2FA"}]}});
-        let d_h = detect_live_decision(&handoff, false).expect("live handoff");
+        let d_h = detect_live_decision(&handoff, false, None).expect("live handoff");
         assert!(d_h.matches_waiting(Some("h_1"), Some("browser_handoff")));
         assert!(!d_h.matches_waiting(Some("h_other"), Some("browser_handoff")));
+
+        // Secret handoff selection matches current turn_id first, ignores other turn_ids, and falls back to legacy no-turn_id.
+        let multi_sec = json!({"live": {"secret_handoffs": [
+            {"challenge_id": "ch_legacy"},
+            {"challenge_id": "ch_t1", "turn_id": "t1"},
+            {"challenge_id": "ch_t2", "turn_id": "t2"}
+        ]}});
+        assert!(matches!(detect_live_decision(&multi_sec, false, Some("t2")), Some(LiveDecision::SecretHandoff { id: "ch_t2", .. })));
+        assert!(matches!(detect_live_decision(&multi_sec, false, Some("t3")), Some(LiveDecision::SecretHandoff { id: "ch_legacy", .. })));
+        let scoped_only = json!({"live": {"secret_handoffs": [{"challenge_id": "ch_t1", "turn_id": "t1"}]}});
+        assert!(detect_live_decision(&scoped_only, false, Some("t2")).is_none());
     }
 
     #[test]
@@ -2415,7 +2869,7 @@ mod tests {
         let addr = spawn_mock(Router::new().route("/api/chat/cancel", post(|| async { Json(json!({"ok":true})) }))).await;
         let (_dir, db, cfg, tenant, thread) = test_env(&format!("http://{addr}"), "desk", "owner", "s", "Run");
         let kageha = KagehaClient::new(&tenant.kageha_url, "");
-        let ctx = TurnCtx { db: &db, cfg: &cfg, tenant: &tenant, kageha: &kageha, thread: &thread };
+        let ctx = TurnCtx { db: &db, cfg: &cfg, tenant: &tenant, kageha: &kageha, thread: &thread, queues: None };
         let now = db::now_ms();
         let lease = RequestLease { request_id: "long".into(), lease_generation: 1 };
         {
@@ -2431,7 +2885,7 @@ mod tests {
         {
             let conn = db.lock().unwrap();
             seed_req(&conn, "late", &thread, "cr2", "waiting", Some("turn2"), Some("approval:a"), Some("a"), 3);
-            db::upsert_pending_decision(&conn, "default", Some("late"), &thread.id, "s", None, "approval", "a", "Send?", None).unwrap();
+            db::upsert_pending_decision(&conn, "default", Some("late"), &thread.id, "s", None, "approval", "a", "Send?", None, Some(1), None).unwrap();
         }
         crate::router::control_thread(&db, &Default::default(), &kageha, &thread, "stop").await.unwrap();
         assert!(!mark_request_accepted(&db, &thread.id, &late, Some("turn2"), None).unwrap());
@@ -2534,7 +2988,7 @@ mod tests {
         for channel in ["desk", "email"] {
             let (_dir, db, cfg, tenant, thread) = test_env("http://127.0.0.1:9", channel, "owner", "s", "Report");
             let kageha = KagehaClient::new(&tenant.kageha_url, "");
-            let ctx = TurnCtx { db: &db, cfg: &cfg, tenant: &tenant, kageha: &kageha, thread: &thread };
+            let ctx = TurnCtx { db: &db, cfg: &cfg, tenant: &tenant, kageha: &kageha, thread: &thread, queues: None };
             let reply = finish_turn(&ctx, None, 1, "verified", &answer, &files, None).await.unwrap();
             assert!(reply.contains("1 requested file(s) omitted") && reply.contains(&answer));
             let conn = db.lock().unwrap();
@@ -2549,7 +3003,7 @@ mod tests {
         let (_dir, db, cfg, tenant, thread) = test_env("http://127.0.0.1:8787", "linq", "chat-1", "sess_1", "T");
         seed_req(&db.lock().unwrap(), "req_stale", &thread, "cr-stale", "accepted", Some("turn_1"), None, None, 2);
         let kageha = KagehaClient::for_tenant(&cfg, &tenant);
-        let ctx = TurnCtx { db: &db, cfg: &cfg, tenant: &tenant, kageha: &kageha, thread: &thread };
+        let ctx = TurnCtx { db: &db, cfg: &cfg, tenant: &tenant, kageha: &kageha, thread: &thread, queues: None };
         let stale_lease = RequestLease { request_id: "req_stale".into(), lease_generation: 1 };
         let budget = json!({"used_model_calls": 1, "reported_input_tokens": 900});
 
@@ -2681,7 +3135,7 @@ mod tests {
         let (_dir, db, cfg, _t, thr) = test_env(&format!("http://{addr}"), "telegram", "peer-p", "sess_p", "Parked");
         {
             let conn = db.lock().unwrap();
-            let _ = db::upsert_pending_decision(&conn, "default", Some("req_park"), &thr.id, "sess_p", Some("turn_p1"), "question", "q_parked_1", "Which date works?", None);
+            let _ = db::upsert_pending_decision(&conn, "default", Some("req_park"), &thr.id, "sess_p", Some("turn_p1"), "question", "q_parked_1", "Which date works?", None, None, None);
             seed_req(&conn, "req_park", &thr, "cr-p", "accepted", Some("turn_p1"), None, None, 1);
         }
 
@@ -2863,13 +3317,20 @@ mod tests {
         use axum::{routing::post, Json, Router};
         let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
         let addr = spawn_mock(Router::new().route("/api/approvals", post(move |Json(body): Json<Value>| {
-            sent.send(body).unwrap();
-            async { Json(json!({"ok": true})) }
+            sent.send(body.clone()).unwrap();
+            async move {
+                Json(json!({
+                    "ok": true,
+                    "approval_id": body["approval_id"],
+                    "approved": body["approved"],
+                    "scope": body["scope"]
+                }))
+            }
         }))).await;
         for command in ["approve", "deny"] {
             let (_dir, db, cfg, tenant, thread) = test_env(&format!("http://{addr}"), "telegram", "42", "s", "Choices");
             let kageha = KagehaClient::new(&tenant.kageha_url, "");
-            let ctx = TurnCtx { db: &db, cfg: &cfg, tenant: &tenant, kageha: &kageha, thread: &thread };
+            let ctx = TurnCtx { db: &db, cfg: &cfg, tenant: &tenant, kageha: &kageha, thread: &thread, queues: None };
             db.lock().unwrap().execute(
                 "INSERT INTO verified_channel_links(id,tenant_id,channel_id,peer_id,display_label,status,verified_at,updated_at)
                  VALUES ('tg','default','telegram','42','Phone','active',1,1)", []).unwrap();
@@ -2877,7 +3338,7 @@ mod tests {
             for id in ["a", "b"] {
                 seed_req(&db.lock().unwrap(), id, &thread, id, "accepted", Some(id), None, None, 1);
                 let lease = RequestLease { request_id: id.into(), lease_generation: 1 };
-                let decision = LiveDecision::PendingApproval { id: Some(id), detail: "Send?", expires_at: None };
+                let decision = LiveDecision::PendingApproval { id: Some(id), detail: "Send?", expires_at: None, revision: Some(1), meta: json!({}) };
                 emit_live_decision(&ctx, Some(&lease), Some(id), 1, "", "", decision).unwrap();
             }
             for receipt in ["ordinary", "first", "second"] {
@@ -2891,7 +3352,7 @@ mod tests {
                 let reply = crate::router::handle_inbound(db.clone(), Arc::new(cfg.clone()), Default::default(), msg).await.unwrap();
                 if valid {
                     assert_eq!(received.try_recv().unwrap(), json!({
-                        "approval_id":"a", "approved":command == "approve", "scope":"once", "session_id":"s"
+                        "approval_id":"a", "approved":command == "approve", "expected_revision":1, "scope":"once", "session_id":"s"
                     }));
                 } else {
                     assert!(reply.contains("doesn't identify") && received.try_recv().is_err());
@@ -2907,7 +3368,7 @@ mod tests {
     async fn quoted_more_keeps_the_newer_page_intact() {
         let (_dir, db, cfg, tenant, thread) = test_env("http://127.0.0.1:9", "telegram", "42", "s", "Long");
         let kageha = KagehaClient::new(&tenant.kageha_url, "");
-        let ctx = TurnCtx { db: &db, cfg: &cfg, tenant: &tenant, kageha: &kageha, thread: &thread };
+        let ctx = TurnCtx { db: &db, cfg: &cfg, tenant: &tenant, kageha: &kageha, thread: &thread, queues: None };
         db.lock().unwrap().execute(
             "INSERT INTO verified_channel_links(id,tenant_id,channel_id,peer_id,display_label,status,verified_at,updated_at)
              VALUES ('tg','default','telegram','42','Phone','active',1,1)", []).unwrap();
@@ -2931,7 +3392,7 @@ mod tests {
     async fn multipart_receipts_resolve_exact_messages_and_fifo_is_per_destination() {
         let (_dir, db, cfg, tenant, thread) = test_env("http://127.0.0.1:9", "telegram", "owner", "s", "Files");
         let kageha = KagehaClient::new(&tenant.kageha_url, "");
-        let ctx = TurnCtx { db: &db, cfg: &cfg, tenant: &tenant, kageha: &kageha, thread: &thread };
+        let ctx = TurnCtx { db: &db, cfg: &cfg, tenant: &tenant, kageha: &kageha, thread: &thread, queues: None };
         {
             let conn = db.lock().unwrap();
             conn.execute("INSERT INTO verified_channel_links(id,tenant_id,channel_id,provider_account,peer_id,display_label,status,verified_at,updated_at)
@@ -3015,9 +3476,104 @@ mod tests {
         }
         // Completing req_old while req_new is still submitting/accepted must NOT reset thread state to active.
         let kageha = KagehaClient::for_tenant(&cfg, &tenant);
-        let ctx = TurnCtx { db: &db, cfg: &cfg, tenant: &tenant, kageha: &kageha, thread: &thr };
+        let ctx = TurnCtx { db: &db, cfg: &cfg, tenant: &tenant, kageha: &kageha, thread: &thr, queues: None };
         let _ = finish_turn(&ctx, Some(&lease_old), 1, "verified", "Old done", &[], None).await.unwrap();
         let after = db::get_thread(&db.lock().unwrap(), &thr.id).unwrap().unwrap();
         assert_eq!(after.state, "working", "finish_turn must not clobber newer active request on same thread");
+    }
+
+    #[tokio::test]
+    async fn wave1_live_plan_sse_truthful_steering_and_400_fallback() {
+        use axum::{http::StatusCode, routing::{get, post}, Json, Router};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // 1. Live task_plan + user_inject confirmation + eviction on turn completion + unconfirmed steer notice
+        let polls = Arc::new(AtomicUsize::new(0));
+        let polls_c = polls.clone();
+        let addr = spawn_mock(Router::new()
+            .route("/api/sessions/s/events", get(move || {
+                let n = polls_c.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if n == 0 {
+                        Json(json!({
+                            "running": true,
+                            "next_after": 2,
+                            "live": {
+                                "task_plan": {
+                                    "turn_id": "t1", "revision": 1, "done": 0, "total": 2, "focus": "Searching",
+                                    "steps": [{"title": "Search", "status": "in_progress"}, {"title": "Book", "status": "pending"}]
+                                }
+                            },
+                            "events": [
+                                {"sequence": 1, "kind": "task_plan_updated", "payload": {
+                                    "turn_id": "t1", "revision": 2, "done": 1, "total": 2, "focus": "Booking",
+                                    "steps": [{"title": "Search", "status": "done"}, {"title": "Book", "status": "in_progress"}]
+                                }},
+                                {"sequence": 2, "kind": "user_inject", "payload": {"message_id": "cr_steer_ok"}}
+                            ]
+                        }))
+                    } else {
+                        Json(json!({
+                            "running": false,
+                            "next_after": 3,
+                            "events": [{"sequence": 3, "kind": "done", "payload": {"message": "All booked."}}]
+                        }))
+                    }
+                }
+            }))
+            .route("/api/sessions/s/turns/{tid}", get(|| async { StatusCode::NOT_FOUND }))
+            .route("/api/chat/steer", post(|| async { (StatusCode::BAD_REQUEST, Json(json!({"error": "message too large"}))) }))
+            .route("/api/chat/stream", post(|| async { Json(json!({"turn_id": "t_fallback", "answer": "Handled via stream"})) }))
+        ).await;
+
+        let (_dir, db, cfg, tenant, thread) = test_env(&format!("http://{addr}"), "desk", "owner", "s", "Trip");
+        let queues = Arc::new(crate::router::ChannelQueues::default());
+        let (tx, mut rx) = tokio::sync::broadcast::channel(32);
+        queues.attach_events(tx);
+
+        {
+            let conn = db.lock().unwrap();
+            conn.execute(
+                "INSERT INTO verified_channel_links(id,tenant_id,channel_id,provider_account,peer_id,display_label,status,verified_at,updated_at)
+                 VALUES ('tg_s','default','telegram','','77','Phone','active',1,1)", [],
+            ).unwrap();
+            seed_req(&conn, "req_main", &thread, "cr_main", "accepted", Some("t1"), None, None, 1);
+            seed_req(&conn, "req_steer_ok", &thread, "cr_steer_ok", "steered_queued", Some("t1"), None, None, 1);
+            seed_req(&conn, "req_steer_missed", &thread, "cr_steer_missed", "steered_queued", Some("t1"), None, None, 1);
+            conn.execute(
+                "UPDATE inbound_requests SET channel_id='telegram', peer_id='77', origin_link_id='tg_s' WHERE id='req_steer_missed'",
+                [],
+            ).unwrap();
+        }
+        let kageha = KagehaClient::new(&tenant.kageha_url, "");
+        let ctx = TurnCtx { db: &db, cfg: &cfg, tenant: &tenant, kageha: &kageha, thread: &thread, queues: Some(&queues) };
+        let lease = RequestLease { request_id: "req_main".into(), lease_generation: 1 };
+        let reply = poll_until_settled(&ctx, Some(&lease), Some("t1"), 0).await.unwrap();
+        assert_eq!(reply, "All booked.");
+        assert!(queues.live_plans_for_tenant("default").is_empty(), "live plan must evict on finish_turn");
+
+        {
+            let conn = db.lock().unwrap();
+            let ok_state: String = conn.query_row("SELECT admission_state FROM inbound_requests WHERE id='req_steer_ok'", [], |r| r.get(0)).unwrap();
+            let missed_state: String = conn.query_row("SELECT admission_state FROM inbound_requests WHERE id='req_steer_missed'", [], |r| r.get(0)).unwrap();
+            assert_eq!(ok_state, "steered_applied");
+            assert_eq!(missed_state, "steer_uncertain");
+            let phone_notice: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM outbox WHERE channel_id='telegram' AND peer_id='77' AND dedupe_key='steer-unconfirmed:default:req_steer_missed'",
+                [], |r| r.get(0),
+            ).unwrap();
+            assert_eq!(phone_notice, 1, "unconfirmed phone steer must enqueue gated phone notice");
+        }
+
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() { events.push((ev.kind, ev.payload)); }
+        assert!(events.iter().any(|(k, p)| *k == "task_plan" && p.as_deref().is_some_and(|s| s.contains("\"revision\":2"))));
+        assert!(events.iter().any(|(k, p)| *k == "task_plan" && p.as_deref().is_some_and(|s| s.contains("\"cleared\":true"))));
+        assert!(events.iter().any(|(k, p)| *k == "steering" && p.as_deref().is_some_and(|s| s.contains("\"state\":\"applied\""))));
+        assert!(events.iter().any(|(k, p)| *k == "steering" && p.as_deref().is_some_and(|s| s.contains("\"state\":\"unconfirmed\""))));
+
+        // 2. HTTP 400 on /api/chat/steer falls back cleanly to /api/chat/stream (Ok(None))
+        let res = kageha.steer_chat("s", Some("t1"), "oversized", "mid-400", None).await.unwrap();
+        assert!(res.is_none(), "HTTP 400 from /api/chat/steer must fall back as Ok(None)");
     }
 }

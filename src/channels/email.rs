@@ -1,5 +1,5 @@
 use crate::channels::{
-    intake_poller_msg, media_mime, media_name, media_str, pick_str, poller_http_client,
+    media_mime, media_name, media_str, pick_str, poller_http_client,
     read_media_bytes, send_json_checked, spawn_poller_inbound, ChannelSendError, InboundMessage,
 };
 use crate::config::Config;
@@ -49,18 +49,135 @@ pub fn extract_email_addr(raw: &str) -> String {
     trimmed.to_ascii_lowercase()
 }
 
+pub fn extract_to_addr(payload: &Value) -> Option<String> {
+    let data = payload.get("data").filter(|v| v.is_object()).unwrap_or(payload);
+    let raw = data["to"].as_str().or_else(|| {
+        data["to"].as_array().and_then(|a| a.first()).and_then(|v| v.as_str().or_else(|| v["address"].as_str()).or_else(|| v["email"].as_str()))
+    })?;
+    let addr = extract_email_addr(raw);
+    addr.contains('@').then_some(addr)
+}
+
+fn has_multiple_recipients(data: &Value) -> bool {
+    let multi_to = data["to"].as_array().is_some_and(|a| a.len() > 1)
+        || data["to"].as_str().is_some_and(|s| s.split(',').filter(|p| p.contains('@')).count() > 1);
+    let has_cc = data["cc"].as_array().is_some_and(|a| !a.is_empty())
+        || data["cc"].as_str().is_some_and(|s| s.contains('@'));
+    multi_to || has_cc || data["headers"]["list-id"].is_string()
+}
+
+fn sanitize_inbound_attachments(raw: &[Value]) -> Vec<Value> {
+    raw.iter().take(MAX_ATTACHMENTS).filter_map(|item| {
+        let mut obj = item.as_object()?.clone();
+        obj.remove("token");
+        obj.remove("path");
+        obj.remove("local_path");
+        if obj.get("name").and_then(Value::as_str).is_none_or(|s| s.trim().is_empty()) {
+            if let Some(f) = obj.get("filename").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                obj.insert("name".into(), json!(f));
+            }
+        }
+        if obj.get("mime_type").and_then(Value::as_str).is_none_or(|s| s.trim().is_empty()) {
+            if let Some(ct) = obj.get("content_type").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                obj.insert("mime_type".into(), json!(ct));
+            }
+        }
+        Some(Value::Object(obj))
+    }).collect()
+}
+
+pub const MAX_INBOUND_EMAIL_ATTACHMENT_BYTES: usize = 16 * 1024 * 1024;
+const EMAIL_MEDIA_TTL_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+
+/// Decodes bounded base64 inline email attachments (`<= 16 MB`) into tenant-scoped `media_blobs`,
+/// strips untrusted keys (`path`/`local_path`/unverified `token`), and normalizes `name`/`mime_type`.
+pub fn stage_inbound_attachments(db: &Db, cfg: &Config, tenant_id: &str, media: &mut [Value]) {
+    let media_dir = cfg.media_dir();
+    let mut dir_ready = false;
+    for item in media.iter_mut() {
+        let Some(obj) = item.as_object_mut() else { continue };
+        obj.remove("path");
+        obj.remove("local_path");
+        let name_raw = obj.get("name").and_then(Value::as_str)
+            .or_else(|| obj.get("filename").and_then(Value::as_str))
+            .map(str::trim).filter(|s| !s.is_empty()).unwrap_or("attachment.bin");
+        let clean_name: String = name_raw.chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ' '))
+            .take(120).collect();
+        let filename = match clean_name.trim() { "" => "attachment.bin".to_string(), s => s.to_string() };
+        let reported_mime = obj.get("mime_type").and_then(Value::as_str)
+            .or_else(|| obj.get("content_type").and_then(Value::as_str))
+            .unwrap_or("application/octet-stream");
+        let mime_type = crate::turn_runner::infer_mime_for_filename(&filename, reported_mime);
+        obj.insert("name".into(), json!(filename));
+        obj.insert("mime_type".into(), json!(mime_type));
+
+        let Some(raw_b64) = obj.remove("content").and_then(|v| v.as_str().map(str::to_string)) else {
+            obj.remove("token");
+            continue;
+        };
+        obj.remove("token");
+        let compact: String = raw_b64.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+        if compact.is_empty() {
+            obj.insert("download_error".into(), json!(format!("{filename}: attachment content is empty")));
+            continue;
+        }
+        if compact.len() > (MAX_INBOUND_EMAIL_ATTACHMENT_BYTES * 4 / 3) + 64 {
+            obj.insert("download_error".into(), json!(format!("{filename} exceeds the 16 MB upload limit")));
+            continue;
+        }
+        let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(&compact) else {
+            obj.insert("download_error".into(), json!(format!("{filename}: invalid base64 attachment encoding")));
+            continue;
+        };
+        if bytes.is_empty() {
+            obj.insert("download_error".into(), json!(format!("{filename}: attachment content is empty")));
+            continue;
+        }
+        if bytes.len() > MAX_INBOUND_EMAIL_ATTACHMENT_BYTES {
+            obj.insert("download_error".into(), json!(format!("{filename} exceeds the 16 MB upload limit")));
+            continue;
+        }
+        if !dir_ready {
+            let _ = std::fs::create_dir_all(&media_dir);
+            dir_ready = true;
+        }
+        let token = format!("fil_{}", crate::auth::random_token(16));
+        let disk_path = media_dir.join(&token);
+        if std::fs::write(&disk_path, &bytes).is_err() {
+            obj.insert("download_error".into(), json!(format!("{filename}: failed to stage attachment to disk")));
+            continue;
+        }
+        let size_bytes = bytes.len() as i64;
+        let expires_at = crate::db::now_ms() + EMAIL_MEDIA_TTL_MS;
+        let inserted = db.lock().is_ok_and(|conn| {
+            conn.execute(
+                "INSERT INTO media_blobs(token, tenant_id, filename, mime_type, path, size_bytes, expires_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                rusqlite::params![token, tenant_id, filename, mime_type, disk_path.to_string_lossy().to_string(), size_bytes, expires_at],
+            ).is_ok()
+        });
+        if inserted {
+            obj.insert("token".into(), json!(token));
+            obj.insert("size_bytes".into(), json!(size_bytes));
+            obj.insert("desk_url".into(), json!(format!("/api/desk/files/{token}")));
+        } else {
+            let _ = std::fs::remove_file(&disk_path);
+            obj.insert("download_error".into(), json!(format!("{filename}: failed to record attachment metadata")));
+        }
+    }
+}
+
 pub fn parse_webhook(payload: &Value, tenant_id: &str, fallback_to: &str) -> Option<InboundMessage> {
     let data = payload.get("data").filter(|v| v.is_object()).unwrap_or(payload);
     let from_addr = extract_email_addr(pick_str(&[&data["from"], &data["sender"], &data["from"]["address"], &data["from"]["email"]])?);
     if !from_addr.contains('@') { return None; }
 
-    let raw_to = data["to"].as_str().or_else(|| {
-        data["to"].as_array().and_then(|a| a.first()).and_then(|v| v.as_str().or_else(|| v["address"].as_str()).or_else(|| v["email"].as_str()))
-    }).unwrap_or(fallback_to);
+    let to_addr = extract_to_addr(payload).unwrap_or_else(|| extract_email_addr(fallback_to));
     let subject = data["subject"].as_str().unwrap_or("").trim();
     let body = pick_str(&[&data["text"], &data["body"], &data["plain"]]).unwrap_or("");
 
-    // Reject failed SPF/DKIM/DMARC verdicts and downgrade forwarded/mismatched-Reply-To mail to `group`.
+    // Reject failed SPF/DKIM/DMARC verdicts.
     let auth_failed = ["spf", "dkim", "dmarc"].into_iter().any(|k| {
         data[k].as_str().or_else(|| data["auth"][k].as_str()).or_else(|| data["headers"][k].as_str())
             .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "fail" | "softfail" | "permerror" | "temperror"))
@@ -69,13 +186,34 @@ pub fn parse_webhook(payload: &Value, tenant_id: &str, fallback_to: &str) -> Opt
     if auth_failed { return None; }
 
     let lower_subj = subject.to_ascii_lowercase();
-    let untrusted = lower_subj.starts_with("fwd:") || lower_subj.starts_with("fw:") || data["headers"]["x-forwarded-for"].is_string()
-        || pick_str(&[&data["reply_to"], &data["headers"]["reply-to"]]).map(extract_email_addr).filter(|r| r.contains('@')).is_some_and(|r| r != from_addr);
+    let is_spoof = pick_str(&[&data["reply_to"], &data["headers"]["reply-to"]])
+        .map(extract_email_addr)
+        .filter(|r| r.contains('@'))
+        .is_some_and(|r| r != from_addr);
+    let is_group = has_multiple_recipients(data);
+    let is_forwarded = lower_subj.starts_with("fwd:") || lower_subj.starts_with("fw:")
+        || data["headers"]["x-forwarded-for"].is_string()
+        || data["headers"]["x-forwarded-to"].is_string()
+        || body.contains("---------- Forwarded message ---------")
+        || body.contains("Begin forwarded message:");
 
-    // Allow `verify <code>` directly in subject OR body so linking works effortlessly via email.
-    let text = if crate::router::parse_control(subject).is_some() {
+    let conversation_kind = if is_spoof {
+        "spoof"
+    } else if is_group {
+        "group"
+    } else if is_forwarded {
+        "owner_forwarded"
+    } else {
+        "private"
+    };
+
+    let attachments = data["attachments"].as_array().map(|a| sanitize_inbound_attachments(a)).unwrap_or_default();
+    let allow_control = conversation_kind == "private";
+
+    // Allow `verify <code>` directly in subject OR body ONLY on direct private owner mail.
+    let text = if allow_control && crate::router::parse_control(subject).is_some() {
         subject.to_string()
-    } else if body.lines().next().is_some_and(|l| crate::router::parse_control(l).is_some()) {
+    } else if allow_control && body.lines().next().is_some_and(|l| crate::router::parse_control(l).is_some()) {
         body.lines().next().unwrap_or("").trim().to_string()
     } else if !subject.is_empty() && !body.is_empty() {
         format!("Subject: {subject}\n\n{body}")
@@ -83,19 +221,21 @@ pub fn parse_webhook(payload: &Value, tenant_id: &str, fallback_to: &str) -> Opt
         body.to_string()
     } else if !subject.is_empty() {
         subject.to_string()
+    } else if !attachments.is_empty() {
+        String::new()
     } else {
         return None;
     };
 
-    Some(
-        InboundMessage::new(tenant_id, "email", from_addr.clone(), text)
-            .with_ids(
-                pick_str(&[&data["message_id"], &data["id"]]).map(str::to_string),
-                pick_str(&[&data["in_reply_to"], &data["reply_to_id"]]).map(str::to_string),
-                Some(from_addr),
-            )
-            .with_context(extract_email_addr(raw_to), data["attachments"].as_array().cloned().unwrap_or_default(), untrusted),
-    )
+    let mut msg = InboundMessage::new(tenant_id, "email", from_addr.clone(), text)
+        .with_ids(
+            pick_str(&[&data["message_id"], &data["id"]]).map(str::to_string),
+            pick_str(&[&data["in_reply_to"], &data["reply_to_id"]]).map(str::to_string),
+            Some(from_addr),
+        )
+        .with_context(to_addr, attachments, false);
+    msg.conversation_kind = conversation_kind.into();
+    Some(msg)
 }
 
 pub(crate) const MAX_ATTACHMENTS: usize = 6;
@@ -153,6 +293,86 @@ pub async fn send(
     Ok(pick_str(&[&val["message_id"], &val["id"]]).map(str::to_string))
 }
 
+/// Single shared email intake helper used by the AgentMail poller, local `/hooks/email`,
+/// and Hub `/api/hub/email/inbound`. Deduplicates via `record_inbound_event` BEFORE decoding
+/// or writing base64 attachments into `media_blobs`, staging attachments only on `Created`.
+pub fn admit_inbound_email(
+    db: &Db,
+    cfg: &Config,
+    msg: &mut InboundMessage,
+    event_id: Option<&str>,
+    resolve_link: bool,
+) -> Result<crate::db::IntakeOutcome, axum::http::StatusCode> {
+    let mut raw_media = std::mem::take(&mut msg.media);
+    let (intake, staging_lease) = {
+        let conn = db.lock().map_err(|_| axum::http::StatusCode::SERVICE_UNAVAILABLE)?;
+        if resolve_link {
+            if let Ok(Some(link)) = crate::db::find_active_verified_link(
+                &conn, &msg.channel_id, &msg.provider_account, &msg.peer_id, crate::db::now_ms(),
+            ) {
+                msg.tenant_id = link.tenant_id;
+            }
+        }
+        if crate::db::get_tenant(&conn, &msg.tenant_id)
+            .ok()
+            .flatten()
+            .is_none_or(|t| t.status != "active")
+        {
+            return Err(axum::http::StatusCode::FORBIDDEN);
+        }
+        let intake = crate::api::record_inbound_event(&conn, msg, event_id)?;
+        let should_stage = matches!(&intake, crate::db::IntakeOutcome::Created(_))
+            && !raw_media.is_empty()
+            && !matches!(msg.conversation_kind.as_str(), "spoof" | "group");
+        let lease = if should_stage {
+            if let crate::db::IntakeOutcome::Created(ref row) = intake {
+                crate::db::claim_inbound_request_lease(&conn, &row.id, "email-stage", 30_000, crate::db::now_ms())
+                    .ok()
+                    .flatten()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        (intake, lease)
+    };
+    match intake {
+        crate::db::IntakeOutcome::Duplicate(row) => Ok(crate::db::IntakeOutcome::Duplicate(row)),
+        crate::db::IntakeOutcome::Created(mut req_row) => {
+            if !raw_media.is_empty() && !matches!(msg.conversation_kind.as_str(), "spoof" | "group") {
+                stage_inbound_attachments(db, cfg, &msg.tenant_id, &mut raw_media);
+                let media_json = serde_json::to_string(&raw_media).unwrap_or_else(|_| "[]".into());
+                let now = crate::db::now_ms();
+                if let Ok(conn) = db.lock() {
+                    if let Some(ref leased) = staging_lease {
+                        let _ = conn.execute(
+                            "UPDATE inbound_requests
+                             SET media_json=?1, lease_owner=NULL, lease_expires_at=0, next_check_at=?2, updated_at=?2
+                             WHERE id=?3 AND tenant_id=?4 AND lease_generation=?5",
+                            rusqlite::params![media_json, now, req_row.id, msg.tenant_id, leased.lease_generation],
+                        );
+                    } else {
+                        let _ = conn.execute(
+                            "UPDATE inbound_requests SET media_json=?1, updated_at=?2 WHERE id=?3 AND tenant_id=?4",
+                            rusqlite::params![media_json, now, req_row.id, msg.tenant_id],
+                        );
+                    }
+                    if let Ok(Some(fresh)) = crate::db::get_inbound_request(&conn, &req_row.id) {
+                        req_row = fresh;
+                    } else {
+                        req_row.media_json = media_json;
+                    }
+                } else {
+                    req_row.media_json = media_json;
+                }
+                msg.media = raw_media;
+            }
+            Ok(crate::db::IntakeOutcome::Created(req_row))
+        }
+    }
+}
+
 pub fn spawn_poller(db: Db, cfg: Arc<Config>, queues: Arc<ChannelQueues>) {
     tokio::spawn(async move {
         let http = poller_http_client(20, "email poller http");
@@ -171,9 +391,16 @@ pub fn spawn_poller(db: Db, cfg: Arc<Config>, queues: Arc<ChannelQueues>) {
                         for item in items.into_iter().rev() {
                             let Some(mut msg) = parse_webhook(&item, DEFAULT_TENANT, &email_cfg.agent_email) else { continue };
                             if !email_cfg.agent_email.is_empty() && msg.peer_id == email_cfg.agent_email { continue; }
-                            let Some(created) = intake_poller_msg(&db, &mut msg, true, None, None, "Email poller") else { break };
-                            if let Some(req_row) = created {
-                                spawn_poller_inbound(&db, &cfg, &queues, req_row, msg, "Email poller");
+                            match admit_inbound_email(&db, &cfg, &mut msg, None, true) {
+                                Ok(crate::db::IntakeOutcome::Created(req_row)) => {
+                                    spawn_poller_inbound(&db, &cfg, &queues, req_row, msg, "Email poller");
+                                }
+                                Ok(crate::db::IntakeOutcome::Duplicate(_)) => {}
+                                Err(axum::http::StatusCode::SERVICE_UNAVAILABLE) => {
+                                    eprintln!("Email poller durable intake failed; halting poll batch");
+                                    break;
+                                }
+                                Err(_) => {}
                             }
                         }
                     }
@@ -240,8 +467,9 @@ mod tests {
     fn parse_webhook_rejects_failed_auth_and_marks_forwarded_untrusted() {
         assert!(parse_webhook(&json!({"from": "owner@example.com", "to": "yori@example.com", "subject": "approve", "dkim": "fail"}), "default", "").is_none());
         assert!(parse_webhook(&json!({"from": "owner@example.com", "to": "yori@example.com", "subject": "approve", "headers": {"authentication-results": "mx; spf=pass; dmarc=fail"}}), "default", "").is_none());
-        assert_eq!(parse_webhook(&json!({"from": "owner@example.com", "to": "yori@example.com", "subject": "Fwd: Invoice", "text": "See below", "dkim": "pass"}), "default", "").unwrap().conversation_kind, "group");
-        assert_eq!(parse_webhook(&json!({"from": "owner@example.com", "reply_to": "attacker@evil.test", "to": "yori@example.com", "subject": "Hi", "text": "Wire"}), "default", "").unwrap().conversation_kind, "group");
+        assert_eq!(parse_webhook(&json!({"from": "owner@example.com", "to": "yori@example.com", "subject": "Fwd: Invoice", "text": "See below", "dkim": "pass"}), "default", "").unwrap().conversation_kind, "owner_forwarded");
+        assert_eq!(parse_webhook(&json!({"from": "owner@example.com", "reply_to": "attacker@evil.test", "to": "yori@example.com", "subject": "Hi", "text": "Wire"}), "default", "").unwrap().conversation_kind, "spoof");
+        assert_eq!(parse_webhook(&json!({"from": "owner@example.com", "to": ["yori@example.com", "other@example.com"], "subject": "Hi", "text": "Team"}), "default", "").unwrap().conversation_kind, "group");
     }
 
     #[tokio::test]
@@ -267,5 +495,103 @@ mod tests {
         assert_eq!(ok.len(), 1);
         assert_eq!(ok[0]["filename"], "note.txt");
         assert_eq!(ok[0]["content"], "aGVsbG8=");
+    }
+
+    #[test]
+    fn parse_webhook_strips_untrusted_keys_and_stages_bounded_base64_attachments() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::open(&dir.path().join("yori.sqlite")).unwrap();
+        let mut cfg = Config::from_env();
+        cfg.data_dir = dir.path().to_path_buf();
+        {
+            let conn = db.lock().unwrap();
+            crate::db::ensure_default_tenant(&conn, "http://127.0.0.1:8787", "", "UTC", 22, 8).unwrap();
+        }
+        let payload = json!({
+            "from": "owner@example.com",
+            "to": "yori@example.com",
+            "subject": "Fwd: Receipt",
+            "text": "See attached invoice",
+            "attachments": [
+                {
+                    "filename": "invoice.pdf",
+                    "content_type": "application/pdf",
+                    "token": "stolen_tok",
+                    "path": "/etc/passwd",
+                    "local_path": "/etc/shadow",
+                    "content": base64::engine::general_purpose::STANDARD.encode(b"%PDF-1.4 sample")
+                },
+                {
+                    "filename": "huge.bin",
+                    "content_type": "application/octet-stream",
+                    "content": "A".repeat((MAX_INBOUND_EMAIL_ATTACHMENT_BYTES * 4 / 3) + 128)
+                }
+            ]
+        });
+        let mut msg = parse_webhook(&payload, "default", "yori@example.com").unwrap();
+        assert_eq!(msg.conversation_kind, "owner_forwarded");
+        assert!(msg.media[0].get("token").is_none());
+        assert!(msg.media[0].get("path").is_none());
+        assert!(msg.media[0].get("local_path").is_none());
+        assert_eq!(msg.media[0]["name"], "invoice.pdf");
+        assert_eq!(msg.media[0]["mime_type"], "application/pdf");
+
+        stage_inbound_attachments(&db, &cfg, "default", &mut msg.media);
+        assert!(msg.media[0].get("content").is_none(), "raw base64 must be stripped after staging");
+        let tok = msg.media[0]["token"].as_str().expect("staged token");
+        assert!(tok.starts_with("fil_"));
+        assert_eq!(msg.media[0]["size_bytes"], 15);
+        assert_eq!(msg.media[0]["desk_url"], format!("/api/desk/files/{tok}"));
+        let (stored_name, stored_tenant, disk_path): (String, String, String) = db.lock().unwrap().query_row(
+            "SELECT filename, tenant_id, path FROM media_blobs WHERE token=?1",
+            [tok],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        ).unwrap();
+        assert_eq!((stored_name.as_str(), stored_tenant.as_str()), ("invoice.pdf", "default"));
+        assert_eq!(std::fs::read(disk_path).unwrap(), b"%PDF-1.4 sample");
+
+        assert!(msg.media[1].get("token").is_none());
+        assert!(msg.media[1]["download_error"].as_str().is_some_and(|e| e.contains("16 MB")));
+    }
+
+    #[test]
+    fn admit_inbound_email_deduplicates_before_staging_media_blobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::open(&dir.path().join("yori.sqlite")).unwrap();
+        let mut cfg = Config::from_env();
+        cfg.data_dir = dir.path().to_path_buf();
+        {
+            let conn = db.lock().unwrap();
+            crate::db::ensure_default_tenant(&conn, "http://127.0.0.1:8787", "", "UTC", 22, 8).unwrap();
+        }
+        let payload = json!({
+            "message_id": "<poll-dedupe-1@example.com>",
+            "from": "owner@example.com",
+            "to": "yori@example.com",
+            "subject": "Invoice",
+            "text": "Attached",
+            "attachments": [{
+                "filename": "bill.pdf",
+                "content_type": "application/pdf",
+                "content": base64::engine::general_purpose::STANDARD.encode(b"%PDF-1.4 once")
+            }]
+        });
+        let mut first = parse_webhook(&payload, "default", "yori@example.com").unwrap();
+        let out1 = admit_inbound_email(&db, &cfg, &mut first, None, true).unwrap();
+        let created_row = match out1 {
+            crate::db::IntakeOutcome::Created(r) => r,
+            crate::db::IntakeOutcome::Duplicate(_) => panic!("first intake should be Created"),
+        };
+        assert_eq!(first.media.len(), 1);
+        assert!(first.media[0]["token"].as_str().is_some_and(|t| t.starts_with("fil_")));
+        assert!(created_row.media_json.contains("fil_"), "inbound_requests.media_json must record staged token");
+        assert!(created_row.lease_owner.is_none(), "staging lease must be released cleanly");
+
+        // Repeated poll / duplicate webhook must deduplicate BEFORE staging (zero extra media_blobs rows).
+        let mut second = parse_webhook(&payload, "default", "yori@example.com").unwrap();
+        let out2 = admit_inbound_email(&db, &cfg, &mut second, None, true).unwrap();
+        assert!(matches!(out2, crate::db::IntakeOutcome::Duplicate(_)));
+        let blob_count: i64 = db.lock().unwrap().query_row("SELECT COUNT(*) FROM media_blobs", [], |r| r.get(0)).unwrap();
+        assert_eq!(blob_count, 1, "duplicate email intake must create ZERO duplicate media_blobs rows");
     }
 }

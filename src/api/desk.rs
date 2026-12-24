@@ -295,7 +295,7 @@ pub(super) fn spawn_resume(st: AppState, tenant: Tenant, thread: db::ThreadRow, 
             let _ = turn_runner::reconcile_request_by_id_with_queues(&st.db, &st.cfg, &st.queues, &id).await;
         } else if legacy && thread.state == "waiting" {
             let kageha = kageha_for(&tenant);
-            let ctx = turn_runner::TurnCtx { db: &st.db, cfg: &st.cfg, tenant: &tenant, kageha: &kageha, thread: &thread };
+            let ctx = turn_runner::TurnCtx { db: &st.db, cfg: &st.cfg, tenant: &tenant, kageha: &kageha, thread: &thread, queues: Some(&st.queues) };
             let _ = turn_runner::poll_until_settled(&ctx, None, thread.last_turn_id.as_deref(), thread.last_event_seq).await;
         }
         st.notify(&tenant.id, "update");
@@ -311,7 +311,13 @@ pub async fn event_stream(State(st): State<AppState>, headers: HeaderMap) -> Res
         let _ = tx.send(Ok(Event::default().event("ready").data("connected"))).await;
         loop {
             let ev = match rx.recv().await {
-                Ok(ev) if ev.tenant_id == tenant_id => Event::default().event(ev.kind).data(ev.kind),
+                Ok(ev) if ev.tenant_id == tenant_id => {
+                    if !crate::api::SSE_EVENT_ALLOWLIST.contains(&ev.kind) {
+                        continue;
+                    }
+                    let data = ev.payload.unwrap_or_else(|| ev.kind.to_string());
+                    Event::default().event(ev.kind).data(data)
+                }
                 Ok(_) => continue,
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => Event::default().event("update").data("sync"),
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
@@ -322,35 +328,40 @@ pub async fn event_stream(State(st): State<AppState>, headers: HeaderMap) -> Res
     Sse::new(SseStream(mpsc_rx)).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("ping")).into_response()
 }
 
-pub async fn overview(State(st): State<AppState>, headers: HeaderMap) -> Response {
+pub async fn overview(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
     with_authed_tenant(&st, &headers, |conn, tenant| {
         let public_url = db::effective_public_url(tenant, &st.cfg.public_url);
-        let recent_messages = query_json_rows(
-            conn,
-            "SELECT id, thread_id, channel_id, direction, body, media_json, created_at FROM messages WHERE tenant_id=?1 ORDER BY created_at DESC LIMIT 40",
-            &tenant.id,
-            |r| Ok(json!({
-                "id": r.get::<_, String>(0)?, "thread_id": r.get::<_, String>(1)?, "channel_id": r.get::<_, String>(2)?,
-                "direction": r.get::<_, String>(3)?, "body": r.get::<_, String>(4)?,
-                "media": serde_json::from_str::<Value>(&r.get::<_, String>(5).unwrap_or_else(|_| "[]".into())).unwrap_or_else(|_| json!([])),
-                "created_at": r.get::<_, i64>(6)?,
-            })),
-        );
+        let thread_filter = q.get("thread_id").map(String::as_str).map(str::trim).filter(|s| !s.is_empty());
+        let limit = q.get("limit").and_then(|s| s.parse::<usize>().ok()).unwrap_or(40);
+        let msg_page = db::query_desk_messages(conn, &tenant.id, thread_filter, None, None, limit)
+            .unwrap_or(db::DeskMessagesPage { messages: Vec::new(), has_more: false, next_before: None });
         let pending_decisions: Vec<Value> = db::list_pending_decisions(conn, &tenant.id, None).unwrap_or_default().into_iter().map(|d| {
-            let mut v = json!(d);
+            let meta: Value = serde_json::from_str(&d.meta_json)
+                .ok()
+                .filter(Value::is_object)
+                .unwrap_or_else(|| json!({}));
+            let title: Option<&str> = match d.kind.as_str() {
+                "secret_handoff" => Some(trimmed_str(&meta, "label").unwrap_or("Secure input required")),
+                "approval" => trimmed_str(&meta, "action"),
+                "browser_handoff" => Some(trimmed_str(&meta, "title").unwrap_or("Browser handoff")),
+                _ => trimmed_str(&meta, "title"),
+            };
+            let purpose = trimmed_str(&meta, "purpose");
             let sid = d.kageha_session_id.trim();
-            if !sid.is_empty() {
-                let url = match d.kind.as_str() {
-                    "browser_handoff" => auth::handoff_url(&public_url, &st.cfg.auth_secret, &tenant.id, sid, &d.thread_id),
-                    "secret_handoff" => auth::secret_handoff_url(&public_url, &st.cfg.auth_secret, &tenant.id, sid, &d.thread_id, &d.decision_id),
-                    _ => return v,
-                };
-                // The current Desk renders detail for every decision, and a button only for browser handoffs.
-                if d.kind == "secret_handoff" {
-                    v["detail"] = format!("{} Open this address in your browser within 15 minutes. {url}", d.detail).into();
-                }
-                v["handoff_url"] = url.into();
-            }
+            let handoff_url = (!sid.is_empty()).then(|| match d.kind.as_str() {
+                "browser_handoff" => Some(auth::handoff_url(&public_url, &st.cfg.auth_secret, &tenant.id, sid, &d.thread_id)),
+                "secret_handoff" => Some(auth::secret_handoff_url(&public_url, &st.cfg.auth_secret, &tenant.id, sid, &d.thread_id, &d.decision_id)),
+                _ => None,
+            }).flatten();
+            let mut v = json!(d);
+            v["title"] = json!(title);
+            v["purpose"] = json!(purpose);
+            v["handoff_url"] = json!(handoff_url);
+            v["meta"] = meta;
             v
         }).collect();
         let deliveries = query_json_rows(
@@ -370,9 +381,10 @@ pub async fn overview(State(st): State<AppState>, headers: HeaderMap) -> Respons
             .prepare(
                 "SELECT id, client_request_id, provider_event_id, local_message_id, raw_text, admission_state, result_status, error_detail, created_at, updated_at
                  FROM inbound_requests
-                 WHERE tenant_id=?1 AND channel_id='desk'
-                   AND (admission_state IN ('received','routing','submitting','uncertain','accepted','waiting')
-                        OR (admission_state='rejected' AND updated_at > ?2))
+                 WHERE tenant_id=?1
+                   AND ((channel_id='desk' AND (admission_state IN ('received','routing','submitting','uncertain','accepted','waiting','steered_queued')
+                                                OR (admission_state='rejected' AND updated_at > ?2)))
+                        OR (admission_state='steer_uncertain' AND updated_at > ?2))
                  ORDER BY created_at DESC LIMIT 12",
             )
             .and_then(|mut s| {
@@ -385,6 +397,7 @@ pub async fn overview(State(st): State<AppState>, headers: HeaderMap) -> Respons
                 })))?.collect()
             })
             .unwrap_or_default();
+        let live_plans = st.queues.live_plans_for_tenant(&tenant.id);
         json_res!({
             "tenant": {
                 "id": tenant.id, "slug": tenant.slug, "timezone": tenant.timezone,
@@ -396,11 +409,37 @@ pub async fn overview(State(st): State<AppState>, headers: HeaderMap) -> Respons
                 "public_url": crate::config::redact_url_credentials(&public_url),
             },
             "mode": st.cfg.mode, "threads": db::list_threads_for_tenant(conn, &tenant.id, 30).unwrap_or_default(),
-            "reminders": [], "events": [], "messages": recent_messages, "pending_decisions": pending_decisions,
+            "reminders": [], "events": [],
+            "messages": msg_page.messages,
+            "has_more_messages": msg_page.has_more,
+            "next_before": msg_page.next_before,
+            "live_plans": live_plans,
+            "pending_decisions": pending_decisions,
             "pending_requests": pending_requests,
             "deliveries": deliveries, "links": db::list_verified_links(conn, &tenant.id).unwrap_or_default(),
             "preferred_link_id": db::get_preferred_link_id(conn, &tenant.id).ok().flatten(), "usage_today": usage_today,
         })
+    })
+}
+
+pub async fn list_messages(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    with_authed_tenant(&st, &headers, |conn, tenant| {
+        let thread_id = q.get("thread_id").map(String::as_str).map(str::trim).filter(|s| !s.is_empty());
+        let before_ts = q.get("before_ts").and_then(|s| s.parse::<i64>().ok());
+        let before_id = q.get("before_id").map(String::as_str).map(str::trim).filter(|s| !s.is_empty());
+        let limit = q.get("limit").and_then(|s| s.parse::<usize>().ok()).unwrap_or(40);
+        match db::query_desk_messages(conn, &tenant.id, thread_id, before_ts, before_id, limit) {
+            Ok(page) => json_res!({
+                "messages": page.messages,
+                "has_more": page.has_more,
+                "next_before": page.next_before,
+            }),
+            Err(e) => db_err(e),
+        }
     })
 }
 
@@ -440,22 +479,45 @@ pub async fn send_message(State(st): State<AppState>, headers: HeaderMap, Json(b
     let Some(text) = trimmed_str(&body, "text").map(str::to_string) else {
         return bad_req("text is required");
     };
+    let parsed_ctrl = router::parse_control(&text);
+    let is_local_ctrl = parsed_ctrl.is_some();
+    let is_new_topic_ctrl = matches!(parsed_ctrl, Some(router::ControlCommand::NewTopic(_)));
+    let requested_thread_id = trimmed_str(&body, "thread_id").map(str::to_string);
+    let bound_thread: Option<(String, String)> = if let Some(ref tid) = requested_thread_id {
+        let conn = lock_db!(st);
+        let thread = match db::get_thread(&conn, tid) {
+            Ok(Some(t)) if t.tenant_id == tenant.id => t,
+            Ok(_) => return err_json(StatusCode::NOT_FOUND, "Thread not found"),
+            Err(e) => return db_err(e),
+        };
+        if thread.kageha_session_id.trim().is_empty() {
+            return bad_req("Selected thread does not have an active Kageha session");
+        }
+        (!is_new_topic_ctrl).then_some((thread.id, thread.kageha_session_id))
+    } else {
+        None
+    };
     let client_send_id = trimmed_str(&body, "client_send_id").or_else(|| trimmed_str(&body, "idempotency_key")).map(str::to_string);
     // Check for an existing durable admission BEFORE repeating readiness preflight so retries remain idempotent.
     if body["async"] == true {
         if let Some(ref csid) = client_send_id {
-            let existing: Option<String> = st.db.lock().ok().and_then(|conn| {
+            let existing = st.db.lock().ok().and_then(|conn| {
                 db::find_inbound_by_event(&conn, &tenant.id, "desk", "", "owner", csid)
                     .ok()
                     .flatten()
-                    .map(|r| r.id)
             });
-            if let Some(req_id) = existing {
-                return json_status(StatusCode::ACCEPTED, json!({"ok": true, "request_id": req_id}));
+            if let Some(row) = existing {
+                if let (Some((ref req_tid, _)), Some(ref existing_tid)) = (&bound_thread, &row.thread_id) {
+                    if req_tid != existing_tid {
+                        return err_json(StatusCode::CONFLICT, "client_send_id was already used for a different thread");
+                    }
+                }
+                return json_status(StatusCode::ACCEPTED, json!({
+                    "ok": true, "request_id": row.id, "thread_id": row.thread_id
+                }));
             }
         }
     }
-    let is_local_ctrl = router::parse_control(&text).is_some();
     if !is_local_ctrl {
         if tenant.kageha_url.trim().is_empty() {
             return json_status(StatusCode::SERVICE_UNAVAILABLE, json!({
@@ -498,22 +560,37 @@ pub async fn send_message(State(st): State<AppState>, headers: HeaderMap, Json(b
         media: body["media"].as_array().cloned().unwrap_or_default(),
         received_at: db::now_ms(), provider_account: String::new(), sender_id: Some("owner".into()), conversation_kind: "private".into(),
     };
-    if body["async"] == true {
-        let intake = {
-            let conn = lock_db!(st);
-            try_res!(super::record_inbound(&conn, &msg).map_err(IntoResponse::into_response))
-        };
-        let request_id = match intake {
-            db::IntakeOutcome::Created(row) => {
-                let id = row.id.clone();
-                super::spawn_durable_inbound(&st, row, msg, false);
-                id
+    let binding = bound_thread.as_ref().map(|(t, s)| (t.as_str(), s.as_str()));
+    let intake = {
+        let conn = lock_db!(st);
+        try_res!(super::record_inbound_with_thread(&conn, &msg, binding).map_err(IntoResponse::into_response))
+    };
+    if let db::IntakeOutcome::Duplicate(ref row) = intake {
+        if let (Some((ref req_tid, _)), Some(ref existing_tid)) = (&bound_thread, &row.thread_id) {
+            if req_tid != existing_tid {
+                return err_json(StatusCode::CONFLICT, "client_send_id was already used for a different thread");
             }
-            db::IntakeOutcome::Duplicate(row) => row.id,
-        };
-        return json_status(StatusCode::ACCEPTED, json!({"ok": true, "request_id": request_id}));
+        }
     }
-    let res = router::handle_inbound(st.db.clone(), st.cfg.clone(), st.queues.clone(), msg).await;
+    if body["async"] == true {
+        let (request_id, resp_tid) = match intake {
+            db::IntakeOutcome::Created(row) => {
+                let (id, r_tid) = (row.id.clone(), row.thread_id.clone());
+                super::spawn_durable_inbound(&st, row, msg, false);
+                (id, r_tid)
+            }
+            db::IntakeOutcome::Duplicate(row) => (row.id, row.thread_id),
+        };
+        return json_status(StatusCode::ACCEPTED, json!({
+            "ok": true, "request_id": request_id, "thread_id": resp_tid
+        }));
+    }
+    let res = match intake {
+        db::IntakeOutcome::Created(row) => {
+            router::handle_durable_inbound(st.db.clone(), st.cfg.clone(), st.queues.clone(), row, msg).await
+        }
+        db::IntakeOutcome::Duplicate(row) => Ok(row.result_summary.unwrap_or_default()),
+    };
     st.notify(tid, "update");
     match res {
         Ok(reply) => json_res!({ "ok": true, "reply": reply }),
@@ -521,17 +598,91 @@ pub async fn send_message(State(st): State<AppState>, headers: HeaderMap, Json(b
     }
 }
 
+fn approval_conflict_response(msg: impl Into<String>) -> Response {
+    json_status(StatusCode::CONFLICT, json!({
+        "ok": false,
+        "conflict": true,
+        "code": "approval_conflict",
+        "error": msg.into(),
+    }))
+}
+
 pub async fn decide_approval(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
     let tenant = require_tenant!(st, headers);
-    let (approval_id, decision) = (body["approval_id"].as_str().unwrap_or(""), body["decision"].as_str().unwrap_or(""));
+    let (approval_id, decision) = (body["approval_id"].as_str().unwrap_or("").trim(), body["decision"].as_str().unwrap_or(""));
     if approval_id.is_empty() || !matches!(decision, "approve" | "deny") {
         return bad_req("approval_id and decision (approve|deny) required");
     }
-    match kageha_for(&tenant).submit_approval(approval_id, decision, body["session_id"].as_str()).await {
-        Ok(val) => {
+    let scope = body["scope"].as_str().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("once");
+    if !matches!(scope, "once" | "session" | "full") {
+        return bad_req("scope must be once, session, or full");
+    }
+    let client_expected_rev = body.get("expected_revision")
+        .and_then(|v| v.as_i64().or_else(|| v.as_u64().and_then(|u| i64::try_from(u).ok())));
+
+    let row = {
+        let conn = lock_db!(st);
+        match db::get_pending_decision_by_id(&conn, &tenant.id, "approval", approval_id) {
+            Ok(Some(r)) => r,
+            Ok(None) => return approval_conflict_response("This approval is no longer pending."),
+            Err(e) => return db_err(e),
+        }
+    };
+    if row.status != "pending" {
+        return approval_conflict_response(format!("This approval is already {}.", row.status));
+    }
+    if let Some(exp) = row.expires_at {
+        let exp_ms = crate::proactive::normalize_epoch_ms(exp, None);
+        if exp_ms > 0 && db::now_ms() >= exp_ms {
+            if let Ok(conn) = st.db.lock() {
+                let _ = db::resolve_pending_decision(&conn, &tenant.id, &row.kageha_session_id, "approval", approval_id, "expired");
+            }
+            st.notify(&tenant.id, "update");
+            return approval_conflict_response("This approval has expired and was not executed.");
+        }
+    }
+    let Some(expected_revision) = row.expected_revision else {
+        router::mark_approval_stale_and_refresh(
+            &st.db, &st.cfg, &st.queues, &tenant.id, &row.kageha_session_id, approval_id, None, row.request_id.as_deref(),
+        );
+        return approval_conflict_response("This approval predates revision checks and must be refreshed before deciding.");
+    };
+    if client_expected_rev.is_some_and(|rev| rev != expected_revision) {
+        st.notify(&tenant.id, "update");
+        return approval_conflict_response("Approval details changed since you loaded them. Review the latest version before deciding.");
+    }
+    let meta: Value = serde_json::from_str(&row.meta_json).unwrap_or(Value::Null);
+    let expected_input_digest = meta["input_digest"].as_str().filter(|s| !s.trim().is_empty());
+    let submission = crate::kageha::ApprovalSubmission {
+        approval_id,
+        session_id: &row.kageha_session_id,
+        approved: decision == "approve",
+        expected_revision,
+        scope,
+        expected_input_digest,
+    };
+    match kageha_for(&tenant).submit_approval(&submission).await {
+        Ok(crate::kageha::ApprovalOutcome::Decided { effective_scope, receipt: val }) => {
             let status = if decision == "approve" { "approved" } else { "denied" };
-            resume_thread_after_decision(&st, tenant, body["thread_id"].as_str(), "approval", approval_id, status, None);
-            json_res!({ "ok": true, "result": val })
+            resume_thread_after_decision(&st, tenant, Some(&row.thread_id), "approval", approval_id, status, None);
+            let mut resp = json!({
+                "ok": true,
+                "approval_id": approval_id,
+                "decision": decision,
+                "scope": effective_scope,
+                "kageha": val,
+                "result": val,
+            });
+            if effective_scope != scope {
+                resp["requested_scope"] = json!(scope);
+            }
+            ok_json(resp)
+        }
+        Ok(crate::kageha::ApprovalOutcome::Conflict { message, .. }) => {
+            router::mark_approval_stale_and_refresh(
+                &st.db, &st.cfg, &st.queues, &tenant.id, &row.kageha_session_id, approval_id, Some(expected_revision), row.request_id.as_deref(),
+            );
+            approval_conflict_response(message)
         }
         Err(e) => bad_gw(e),
     }
@@ -680,7 +831,11 @@ pub async fn channels_status(State(st): State<AppState>, headers: HeaderMap) -> 
             "email": with_field(email_json(&email_cfg), "webhook_url", json!(format!("{public_url}/hooks/email"))),
             "twilio_sms": { "configured": st.cfg.twilio.account_sid.is_some() && st.cfg.twilio.sms_from.is_some() },
             "twilio_whatsapp": { "configured": st.cfg.twilio.account_sid.is_some() && st.cfg.twilio.whatsapp_from.is_some() },
-            "twilio_voice": { "configured": st.cfg.twilio.voice_configured(), "from": st.cfg.twilio.effective_voice_from().unwrap_or("") },
+            "twilio_voice": {
+                "configured": st.cfg.twilio.voice_configured(),
+                "from": st.cfg.twilio.effective_voice_from().unwrap_or(""),
+                "delegated_voice_ready": false,
+            },
             "whatsapp_qr": wa,
         }
     })
@@ -1207,14 +1362,21 @@ fn has_unsafe_path_chars(clean: &str) -> bool {
     clean.is_empty() || clean.contains(['\\', '%', '?', '#']) || clean.chars().any(char::is_control) || clean.split('/').any(|seg| seg == "." || seg == "..")
 }
 
+pub const KAGEHA_PROXY_EXACT: &[&str] = &[
+    "meta", "email-commands", "permissions", "extensions/skills",
+    "work-inbox", "eval/summary", "eval/insights",
+];
+pub const KAGEHA_PROXY_PREFIXES: &[&str] = &[
+    "mcp", "models", "provider-setup", "integrations", "grants",
+    "responsibilities", "monitoring", "continuity", "allowance", "voice", "media-providers",
+];
+
 pub fn allowed_kageha_proxy_path(subpath: &str) -> bool {
     let clean = subpath.trim_start_matches('/');
     if has_unsafe_path_chars(clean) { return false; }
-    const EXACT: &[&str] = &["meta", "email-commands", "permissions", "extensions/skills",
-        "work-inbox", "eval/summary", "eval/insights"];
     // Existing continuity routes include memory and the consolidate action.
-    const PREFIXES: &[&str] = &["mcp", "models", "provider-setup", "integrations", "grants", "responsibilities", "monitoring", "continuity", "allowance", "voice", "media-providers"];
-    EXACT.contains(&clean) || PREFIXES.iter().any(|p| clean == *p || clean.strip_prefix(p).is_some_and(|r| r.starts_with('/')))
+    KAGEHA_PROXY_EXACT.contains(&clean)
+        || KAGEHA_PROXY_PREFIXES.iter().any(|p| clean == *p || clean.strip_prefix(p).is_some_and(|r| r.starts_with('/')))
 }
 
 pub fn tenant_integration_base(mode: crate::config::Mode, public_url: &str, tenant_id: &str) -> String {

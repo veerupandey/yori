@@ -34,6 +34,7 @@ pub struct KagehaCapabilities {
     pub saved_turns: bool,
     pub chat_resume: bool,
     pub structured_conflicts: bool,
+    pub approval_cas: bool,
     pub responsibilities: bool,
     pub monitoring: bool,
     pub standing_grants: bool,
@@ -45,6 +46,9 @@ pub struct KagehaCapabilities {
     pub voice_delegation: bool,
     pub voice_media_streams: bool,
     pub carrier_verified_takeover: bool,
+    pub task_plan_live: bool,
+    pub continuity_etag: bool,
+    pub monitoring_honest_status: bool,
     pub schedule_time_unit: Option<String>,
 }
 
@@ -70,6 +74,32 @@ pub struct CompatibilityReport {
 }
 
 impl KagehaCapabilities {
+    #[cfg(test)]
+    pub const REQUIRED_CAPABILITIES: &'static [&'static str] = &[
+        "request_lookup",
+        "replay_protection",
+        "saved_turns",
+        "structured_conflicts",
+        "approval_cas",
+    ];
+    #[cfg(test)]
+    pub const OPTIONAL_CAPABILITIES: &'static [&'static str] = &[
+        "responsibilities",
+        "monitoring",
+        "standing_grants",
+        "disclosure_scoping",
+        "skill_learning",
+        "managed_allowance",
+        "provider_boundary_allowance",
+        "allowance_resume",
+        "voice_delegation",
+        "voice_media_streams",
+        "carrier_verified_takeover",
+        "task_plan_live",
+        "continuity_etag",
+        "monitoring_honest_status",
+    ];
+
     pub fn evaluate_compatibility(&self) -> CompatibilityReport {
         let mut missing_required = Vec::new();
         let mut upgrade_guidance = Vec::new();
@@ -78,6 +108,7 @@ impl KagehaCapabilities {
             (true, self.replay_protection, "replay_protection", "Upgrade Kageha for salted idempotent chat replay protection."),
             (true, self.saved_turns, "saved_turns", "Upgrade Kageha for saved-turn recovery after disconnects."),
             (true, self.structured_conflicts, "structured_conflicts", "Upgrade Kageha for structured conflict codes on concurrent turns."),
+            (true, self.approval_cas, "approval_cas", "Upgrade Kageha for revision-safe approval compare-and-swap (expected_revision)."),
             (false, self.responsibilities, "responsibilities", "Upgrade Kageha to enable event-driven follow-up wakeups and silent checks."),
             (false, self.monitoring, "monitoring", "Upgrade Kageha to enable separate email and calendar monitoring opt-in."),
             (false, self.standing_grants, "standing_grants", "Upgrade Kageha to enable scoped standing permissions and spending limits."),
@@ -89,6 +120,9 @@ impl KagehaCapabilities {
             (false, self.voice_delegation, "voice_delegation", "Upgrade Kageha to enable delegated voice calls and verified owner takeover."),
             (false, self.voice_media_streams, "voice_media_streams", "Upgrade Kageha to enable live bidirectional Twilio Media Streams and barge-in."),
             (false, self.carrier_verified_takeover, "carrier_verified_takeover", "Upgrade Kageha to enable transfer-pending silencing and carrier-verified owner leg takeover."),
+            (false, self.task_plan_live, "task_plan_live", "Upgrade Kageha to stream live task plan progress snapshots in Owner Desk."),
+            (false, self.continuity_etag, "continuity_etag", "Upgrade Kageha to enable revision-safe memory.md editing with conflict detection."),
+            (false, self.monitoring_honest_status, "monitoring_honest_status", "Upgrade Kageha to surface honest monitor support status instead of silent empty lists."),
         ] {
             if !ok {
                 let tag = if required {
@@ -106,6 +140,29 @@ impl KagehaCapabilities {
             upgrade_guidance,
         }
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct ApprovalSubmission<'a> {
+    pub approval_id: &'a str,
+    pub session_id: &'a str,
+    pub approved: bool,
+    pub expected_revision: i64,
+    pub scope: &'a str,
+    pub expected_input_digest: Option<&'a str>,
+}
+
+#[derive(Debug, Clone)]
+pub enum ApprovalOutcome {
+    Decided {
+        effective_scope: String,
+        receipt: Value,
+    },
+    Conflict {
+        #[allow(dead_code)]
+        status: u16,
+        message: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -539,7 +596,7 @@ impl KagehaClient {
         if status.is_success() && v["queued"].as_bool() == Some(true) {
             return Ok(Some(v["turn_id"].as_str().unwrap_or(turn_id.unwrap_or("")).to_string()));
         }
-        if matches!(status.as_u16(), 404 | 409) {
+        if matches!(status.as_u16(), 400 | 404 | 409) {
             return Ok(None);
         }
         Err(format!("steer_chat HTTP {}: {}", status.as_u16(), error_snippet(&v, &text, "failed")))
@@ -611,12 +668,45 @@ impl KagehaClient {
         }
     }
 
-    pub async fn submit_approval(&self, approval_id: &str, decision: &str, session_id: Option<&str>) -> Result<Value, String> {
-        let mut payload = json!({ "approval_id": approval_id, "approved": decision == "approve", "scope": "once" });
-        if let Some(sid) = session_id {
-            payload["session_id"] = json!(sid);
+    pub async fn submit_approval(&self, sub: &ApprovalSubmission<'_>) -> Result<ApprovalOutcome, String> {
+        let mut payload = json!({
+            "approval_id": sub.approval_id,
+            "session_id": sub.session_id,
+            "approved": sub.approved,
+            "expected_revision": sub.expected_revision,
+            "scope": sub.scope,
+        });
+        if let Some(digest) = sub.expected_input_digest.filter(|s| !s.trim().is_empty()) {
+            payload["expected_input_digest"] = json!(digest);
         }
-        self.send_json(Method::POST, "/api/approvals", Some(&payload), None, "submit_approval").await
+        let (status, text, parsed) = self
+            .exec_json(self.req(Method::POST, "/api/approvals", None).json(&payload), "submit_approval")
+            .await?;
+        if status.is_success() {
+            if parsed["ok"].as_bool() != Some(true) {
+                return Err("Kageha did not confirm this approval decision (missing or false ok receipt)".into());
+            }
+            if parsed["approval_id"].as_str() != Some(sub.approval_id) {
+                return Err("Kageha approval receipt approval_id did not match the submitted decision".into());
+            }
+            if parsed["approved"].as_bool() != Some(sub.approved) {
+                return Err("Kageha approval receipt approved flag did not match the submitted decision".into());
+            }
+            let effective_scope = parsed["effective_scope"]
+                .as_str()
+                .or_else(|| parsed["scope"].as_str())
+                .map(str::trim)
+                .filter(|s| matches!(*s, "once" | "session" | "full"))
+                .ok_or_else(|| "Kageha approval receipt did not include a recognized effective scope".to_string())?
+                .to_string();
+            return Ok(ApprovalOutcome::Decided { effective_scope, receipt: parsed });
+        }
+        let code = status.as_u16();
+        let message = error_snippet(&parsed, &text, "Approval conflict");
+        if matches!(code, 409 | 410) || parsed["conflict"] == true {
+            return Ok(ApprovalOutcome::Conflict { status: code, message });
+        }
+        Err(http_error_message("submit_approval", status, &parsed, &text))
     }
 
     pub async fn answer_question(&self, session_id: &str, question_id: &str, answer: Option<&str>, skip: bool) -> Result<Value, String> {

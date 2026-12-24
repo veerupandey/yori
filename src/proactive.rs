@@ -469,6 +469,8 @@ mod tests {
             "apr_1",
             "Prep board deck",
             None,
+            Some(1),
+            None,
         )
         .unwrap();
         // 2026-07-01T13:15:00Z is 09:15 EDT in Toronto

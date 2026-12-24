@@ -246,11 +246,16 @@ fn ensure_delivery_columns(conn: &Connection) -> rusqlite::Result<()> {
     ensure_columns(conn, "messages", &[("pending_rest", "TEXT"), ("turn_id", "TEXT")])?;
     ensure_columns(conn, "threads", &[("pending_message_id", "TEXT")])?;
     ensure_columns(conn, "inbound_requests", &[("provider_message_id", "TEXT")])?;
+    ensure_columns(conn, "pending_decisions", &[
+        ("expected_revision", "INTEGER"),
+        ("meta_json", "TEXT NOT NULL DEFAULT '{}'"),
+    ])?;
     conn.execute_batch(
         "CREATE INDEX IF NOT EXISTS idx_outbox_fifo ON outbox(tenant_id, channel_id, peer_id, created_at)
              WHERE delivery_state IN ('queued','sending');
          CREATE INDEX IF NOT EXISTS idx_outbox_message ON outbox(message_id);
          CREATE INDEX IF NOT EXISTS idx_inbound_message ON inbound_requests(local_message_id);
+         CREATE INDEX IF NOT EXISTS idx_messages_tenant_cursor ON messages(tenant_id, created_at DESC, id DESC);
          UPDATE inbound_requests SET admission_state='steer_uncertain', payload_json=NULL,
              lease_owner=NULL, lease_expires_at=0, lease_generation=lease_generation+1
          WHERE admission_state='uncertain' AND result_status='unconfirmed';"
@@ -460,6 +465,9 @@ pub struct PendingDecisionRow {
     pub decision_id: String,
     pub detail: String,
     pub status: String,
+    pub expected_revision: Option<i64>,
+    #[serde(skip_serializing)]
+    pub meta_json: String,
     pub expires_at: Option<i64>,
     pub created_at: i64,
     pub updated_at: i64,
@@ -1023,7 +1031,11 @@ pub(crate) fn quoted_approval(
                AND provider_account=?3 AND peer_id=?4 AND provider_receipt=?5 AND provider_receipt!='')
          SELECT {PENDING_DECISION_COLS}, count(*) FROM receipt o
          JOIN pending_decisions pd ON pd.tenant_id=o.tenant_id AND pd.thread_id=o.thread_id
-           AND pd.request_id IS o.result_ref AND o.dedupe_key='approval:' || pd.tenant_id || ':' || pd.decision_id
+           AND pd.request_id IS o.result_ref
+           AND ((pd.expected_revision IS NOT NULL
+                 AND o.dedupe_key='approval_r:' || pd.tenant_id || ':' || pd.expected_revision || ':' || pd.decision_id)
+                OR (pd.expected_revision IS NULL
+                    AND o.dedupe_key='approval:' || pd.tenant_id || ':' || pd.decision_id))
          WHERE (SELECT count(*) FROM receipt)=1 AND o.message_id=?6 AND o.thread_id=?7
            AND o.category='approval' AND o.delivery_state IN ('accepted','delivered')
            AND (o.destination_link_id IS NULL OR o.destination_link_id=?8)
@@ -1269,6 +1281,29 @@ pub fn record_inbound_request_with_meta(
     reply_to_external_id: Option<&str>,
     received_at: i64,
 ) -> rusqlite::Result<IntakeOutcome> {
+    record_inbound_request_with_thread(
+        conn, tenant_id, channel_id, provider_account, peer_id, sender_id, conversation_kind,
+        provider_event_id, provider_message_id, raw_text, media, reply_to_external_id, received_at, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn record_inbound_request_with_thread(
+    conn: &Connection,
+    tenant_id: &str,
+    channel_id: &str,
+    provider_account: &str,
+    peer_id: &str,
+    sender_id: &str,
+    conversation_kind: &str,
+    provider_event_id: Option<&str>,
+    provider_message_id: Option<&str>,
+    raw_text: &str,
+    media: &[Value],
+    reply_to_external_id: Option<&str>,
+    received_at: i64,
+    thread_binding: Option<(&str, &str)>,
+) -> rusqlite::Result<IntakeOutcome> {
     let clean_event = provider_event_id.map(str::trim).filter(|s| !s.is_empty());
     let conv_kind = if conversation_kind.trim().is_empty() { "private" } else { conversation_kind.trim() };
     if let Some(ev_id) = clean_event {
@@ -1281,15 +1316,19 @@ pub fn record_inbound_request_with_meta(
     let client_request_id = format!("personal-{}", uuid::Uuid::new_v4().simple());
     let stored_text = redact_otp_for_storage(raw_text);
     let media_json = serde_json::to_string(media).unwrap_or_else(|_| "[]".into());
+    let (bound_tid, bound_sid) = match thread_binding {
+        Some((tid, sid)) => (Some(tid), Some(sid)),
+        None => (None, None),
+    };
     let now = now_ms();
     let inserted = conn.execute(
         "INSERT OR IGNORE INTO inbound_requests(
             id, tenant_id, channel_id, provider_account, peer_id, provider_event_id,
-            client_request_id, raw_text, media_json, reply_to_external_id,
+            client_request_id, thread_id, kageha_session_id, raw_text, media_json, reply_to_external_id,
             admission_state, next_check_at, received_at, created_at, updated_at,
             sender_id, conversation_kind, provider_message_id
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'received', ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
-        params![id, tenant_id, channel_id, provider_account, peer_id, clean_event, client_request_id, stored_text, media_json, reply_to_external_id, now, received_at, now, now, sender_id, conv_kind, provider_message_id],
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'received', ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
+        params![id, tenant_id, channel_id, provider_account, peer_id, clean_event, client_request_id, bound_tid, bound_sid, stored_text, media_json, reply_to_external_id, now, received_at, now, now, sender_id, conv_kind, provider_message_id],
     )?;
     if inserted == 0 {
         if let Some(ev_id) = clean_event {
@@ -1523,25 +1562,66 @@ pub fn upsert_pending_decision(
     decision_id: &str,
     detail: &str,
     expires_at: Option<i64>,
+    expected_revision: Option<i64>,
+    meta_json: Option<&str>,
 ) -> rusqlite::Result<String> {
     let id = format!("dec_{}", uuid::Uuid::new_v4().simple());
     let now = now_ms();
+    let meta = meta_json.filter(|s| !s.trim().is_empty()).unwrap_or("{}");
     conn.execute(
         "INSERT INTO pending_decisions(
             id, tenant_id, request_id, thread_id, kageha_session_id, turn_id,
-            kind, decision_id, detail, status, expires_at, created_at, updated_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'pending', ?10, ?11, ?12)
+            kind, decision_id, detail, status, expected_revision, meta_json, expires_at, created_at, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'pending', ?10, ?11, ?12, ?13, ?14)
          ON CONFLICT(tenant_id, kageha_session_id, kind, decision_id)
          DO UPDATE SET
             request_id=COALESCE(excluded.request_id, pending_decisions.request_id),
             turn_id=COALESCE(excluded.turn_id, pending_decisions.turn_id),
             detail=excluded.detail,
             status='pending',
+            expected_revision=COALESCE(excluded.expected_revision, pending_decisions.expected_revision),
+            meta_json=CASE WHEN excluded.meta_json != '{}' THEN excluded.meta_json ELSE pending_decisions.meta_json END,
             expires_at=COALESCE(excluded.expires_at, pending_decisions.expires_at),
-            updated_at=excluded.updated_at",
-        params![id, tenant_id, request_id, thread_id, kageha_session_id, turn_id, kind, decision_id, detail, expires_at, now, now],
+            updated_at=excluded.updated_at
+         WHERE pending_decisions.status NOT IN ('approved', 'denied')
+           AND (
+             (
+               pending_decisions.expected_revision IS NULL
+               AND (pending_decisions.status != 'stale' OR excluded.expected_revision IS NOT NULL)
+             ) OR (
+               pending_decisions.expected_revision IS NOT NULL
+               AND excluded.expected_revision IS NOT NULL
+               AND (
+                 excluded.expected_revision > pending_decisions.expected_revision
+                 OR (
+                   excluded.expected_revision = pending_decisions.expected_revision
+                   AND pending_decisions.status = 'pending'
+                 )
+               )
+             )
+           )",
+        params![id, tenant_id, request_id, thread_id, kageha_session_id, turn_id, kind, decision_id, detail, expected_revision, meta, expires_at, now, now],
     )?;
     Ok(id)
+}
+
+pub fn get_pending_decision_by_id(
+    conn: &Connection,
+    tenant_id: &str,
+    kind: &str,
+    decision_id: &str,
+) -> rusqlite::Result<Option<PendingDecisionRow>> {
+    conn.query_row(
+        &format!(
+            "SELECT {PENDING_DECISION_COLS} FROM pending_decisions pd
+             WHERE pd.tenant_id=?1 AND pd.kind=?2 AND pd.decision_id=?3
+             ORDER BY CASE pd.status WHEN 'pending' THEN 0 ELSE 1 END, pd.updated_at DESC
+             LIMIT 1"
+        ),
+        params![tenant_id, kind, decision_id],
+        map_pending_decision,
+    )
+    .optional()
 }
 
 pub fn list_pending_decisions(
@@ -1552,7 +1632,7 @@ pub fn list_pending_decisions(
     list_pending_decisions_for_peer(conn, tenant_id, "desk", "owner", kind_filter)
 }
 
-const PENDING_DECISION_COLS: &str = "pd.id, pd.tenant_id, pd.request_id, pd.thread_id, pd.kageha_session_id, pd.turn_id, pd.kind, pd.decision_id, pd.detail, pd.status, pd.expires_at, pd.created_at, pd.updated_at";
+const PENDING_DECISION_COLS: &str = "pd.id, pd.tenant_id, pd.request_id, pd.thread_id, pd.kageha_session_id, pd.turn_id, pd.kind, pd.decision_id, pd.detail, pd.status, pd.expected_revision, pd.meta_json, pd.expires_at, pd.created_at, pd.updated_at";
 
 fn map_pending_decision(r: &rusqlite::Row<'_>) -> rusqlite::Result<PendingDecisionRow> {
     Ok(PendingDecisionRow {
@@ -1566,10 +1646,120 @@ fn map_pending_decision(r: &rusqlite::Row<'_>) -> rusqlite::Result<PendingDecisi
         decision_id: r.get(7)?,
         detail: r.get(8)?,
         status: r.get(9)?,
-        expires_at: r.get(10)?,
-        created_at: r.get(11)?,
-        updated_at: r.get(12)?,
+        expected_revision: r.get(10).ok().flatten(),
+        meta_json: r.get::<_, Option<String>>(11).ok().flatten().unwrap_or_else(|| "{}".into()),
+        expires_at: r.get(12)?,
+        created_at: r.get(13)?,
+        updated_at: r.get(14)?,
     })
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DeskMessageCursor {
+    pub created_at: i64,
+    pub id: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DeskMessagesPage {
+    pub messages: Vec<Value>,
+    pub has_more: bool,
+    pub next_before: Option<DeskMessageCursor>,
+}
+
+pub fn query_desk_messages(
+    conn: &Connection,
+    tenant_id: &str,
+    thread_id: Option<&str>,
+    before_ts: Option<i64>,
+    before_id: Option<&str>,
+    limit: usize,
+) -> rusqlite::Result<DeskMessagesPage> {
+    let clamped = limit.clamp(1, 100);
+    let clean_tid = thread_id.map(str::trim).filter(|s| !s.is_empty());
+    let clean_bid = before_id.map(str::trim).filter(|s| !s.is_empty());
+    let mut stmt = conn.prepare(
+        "WITH page AS (
+             SELECT id, thread_id, channel_id, direction, body, media_json, created_at
+             FROM messages
+             WHERE tenant_id = ?1
+               AND (?2 IS NULL OR thread_id = ?2)
+               AND (?3 IS NULL OR created_at < ?3 OR (created_at = ?3 AND ?4 IS NOT NULL AND id < ?4))
+             ORDER BY created_at DESC, id DESC
+             LIMIT ?5
+         )
+         SELECT p.id, p.thread_id, p.channel_id, p.direction, p.body, p.media_json, p.created_at,
+                (SELECT CASE ir.admission_state
+                    WHEN 'steered_queued' THEN 'queued'
+                    WHEN 'steered_applied' THEN 'applied'
+                    WHEN 'steer_uncertain' THEN 'unconfirmed'
+                    ELSE NULL END
+                 FROM inbound_requests ir
+                 WHERE ir.tenant_id = ?1 AND ir.local_message_id = p.id
+                 ORDER BY ir.created_at DESC LIMIT 1) AS steering_state,
+                o.delivery_state,
+                o.provider_receipt,
+                o.channel_id AS delivery_channel
+         FROM page p
+         LEFT JOIN outbox o ON o.id = (
+             SELECT o2.id FROM outbox o2
+             WHERE o2.tenant_id = ?1 AND o2.message_id = p.id
+             ORDER BY CASE o2.delivery_state
+                 WHEN 'failed' THEN 1
+                 WHEN 'unconfirmed' THEN 2
+                 WHEN 'held' THEN 3
+                 WHEN 'suppressed' THEN 4
+                 WHEN 'queued' THEN 5
+                 WHEN 'sending' THEN 5
+                 WHEN 'accepted' THEN 6
+                 WHEN 'delivered' THEN 7
+                 ELSE 8 END ASC,
+               o2.part_index DESC, o2.created_at DESC LIMIT 1
+         )
+         ORDER BY p.created_at DESC, p.id DESC",
+    )?;
+    let mut rows: Vec<Value> = stmt
+        .query_map(params![tenant_id, clean_tid, before_ts, clean_bid, (clamped + 1) as i64], |r| {
+            let media_raw = r.get::<_, String>(5).unwrap_or_else(|_| "[]".into());
+            let mut obj = json!({
+                "id": r.get::<_, String>(0)?,
+                "thread_id": r.get::<_, String>(1)?,
+                "channel_id": r.get::<_, String>(2)?,
+                "direction": r.get::<_, String>(3)?,
+                "body": r.get::<_, String>(4)?,
+                "media": serde_json::from_str::<Value>(&media_raw).unwrap_or_else(|_| json!([])),
+                "created_at": r.get::<_, i64>(6)?,
+            });
+            if let Some(st) = r.get::<_, Option<String>>(7)? {
+                obj["steering_state"] = json!(st);
+            }
+            if let Some(ds) = r.get::<_, Option<String>>(8)? {
+                obj["delivery_state"] = json!(ds);
+            }
+            if let Some(pr) = r.get::<_, Option<String>>(9)? {
+                obj["provider_receipt"] = json!(pr);
+            }
+            if let Some(dc) = r.get::<_, Option<String>>(10)? {
+                obj["delivery_channel"] = json!(dc);
+            }
+            Ok(obj)
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let has_more = rows.len() > clamped;
+    if has_more {
+        rows.truncate(clamped);
+    }
+    let next_before = if has_more {
+        rows.last().and_then(|m| {
+            Some(DeskMessageCursor {
+                created_at: m["created_at"].as_i64()?,
+                id: m["id"].as_str()?.to_string(),
+            })
+        })
+    } else {
+        None
+    };
+    Ok(DeskMessagesPage { messages: rows, has_more, next_before })
 }
 
 /// Lists pending decisions visible to the requesting sender.
@@ -1614,6 +1804,54 @@ pub fn resolve_pending_decision(
             decision_id
         ],
     )
+}
+
+/// Resolves a pending decision only when its stored `expected_revision` matches `expected_revision`
+/// (using SQLite `IS` so `None` matches `NULL`), preventing recovery from resolving a newer revision.
+pub fn resolve_pending_decision_if_revision(
+    conn: &Connection,
+    tenant_id: &str,
+    thread_id: &str,
+    kind: Option<&str>,
+    decision_id: &str,
+    expected_revision: Option<i64>,
+    new_status: &str,
+) -> rusqlite::Result<usize> {
+    conn.execute(
+        "UPDATE pending_decisions SET status=?1, updated_at=?2
+         WHERE tenant_id=?3 AND thread_id=?4 AND decision_id=?5
+           AND (?6 IS NULL OR kind=?6)
+           AND status='pending'
+           AND expected_revision IS ?7",
+        params![new_status, now_ms(), tenant_id, thread_id, decision_id, kind, expected_revision],
+    )
+}
+
+/// Marks a pending decision `stale` only when its stored `expected_revision` matches
+/// `expected_revision` (or is `NULL` when `None`), so a delayed conflict on an older
+/// revision can never clobber a newer pending revision.
+pub fn mark_pending_decision_stale(
+    conn: &Connection,
+    tenant_id: &str,
+    kageha_session_id: &str,
+    kind: &str,
+    decision_id: &str,
+    expected_revision: Option<i64>,
+) -> rusqlite::Result<usize> {
+    match expected_revision {
+        Some(rev) => conn.execute(
+            "UPDATE pending_decisions SET status='stale', updated_at=?1
+             WHERE tenant_id=?2 AND kageha_session_id=?3 AND kind=?4 AND decision_id=?5
+               AND status='pending' AND expected_revision=?6",
+            params![now_ms(), tenant_id, kageha_session_id, kind, decision_id, rev],
+        ),
+        None => conn.execute(
+            "UPDATE pending_decisions SET status='stale', updated_at=?1
+             WHERE tenant_id=?2 AND kageha_session_id=?3 AND kind=?4 AND decision_id=?5
+               AND status='pending' AND expected_revision IS NULL",
+            params![now_ms(), tenant_id, kageha_session_id, kind, decision_id],
+        ),
+    }
 }
 
 sql_row!(map_verified_link, VERIFIED_LINK_COLS, VerifiedChannelLink, |r, i|
@@ -2153,5 +2391,87 @@ mod tests {
         std::fs::write(&corrupt, b"not a sqlite database").unwrap();
         assert!(restore_and_reconcile(&corrupt, &restored_path).is_err());
         assert_eq!(get_channel_config(&rconn, DEFAULT_TENANT, "wal_test").unwrap(), Some(json!({"v": "wal_only_value"})));
+    }
+
+    #[test]
+    fn pending_decisions_revision_guards_and_multipart_delivery_aggregation() {
+        let db = open_memory().unwrap();
+        let conn = db.lock().unwrap();
+        ensure_default_tenant(&conn, "http://127.0.0.1:8787", "tok", "UTC", 22, 8).unwrap();
+        let thr = create_thread(&conn, DEFAULT_TENANT, "desk", "owner", "sess_rev", "Rev").unwrap();
+
+        // 1. Revision-aware upsert never regresses newer expected_revision and never reopens terminal/stale same-rev.
+        upsert_pending_decision(&conn, DEFAULT_TENANT, None, &thr.id, "sess_rev", Some("t1"), "approval", "apr_1", "Rev 2", None, Some(2), None).unwrap();
+        upsert_pending_decision(&conn, DEFAULT_TENANT, None, &thr.id, "sess_rev", Some("t1"), "approval", "apr_1", "Stale Rev 1", None, Some(1), None).unwrap();
+        upsert_pending_decision(&conn, DEFAULT_TENANT, None, &thr.id, "sess_rev", Some("t1"), "approval", "apr_1", "Legacy null", None, None, None).unwrap();
+        let row = get_pending_decision_by_id(&conn, DEFAULT_TENANT, "approval", "apr_1").unwrap().unwrap();
+        assert_eq!((row.expected_revision, row.detail.as_str(), row.status.as_str()), (Some(2), "Rev 2", "pending"));
+
+        // Delayed conflict on rev 1 MUST NOT mark rev 2 stale; matching rev 2 DOES mark stale.
+        assert_eq!(mark_pending_decision_stale(&conn, DEFAULT_TENANT, "sess_rev", "approval", "apr_1", Some(1)).unwrap(), 0);
+        assert_eq!(mark_pending_decision_stale(&conn, DEFAULT_TENANT, "sess_rev", "approval", "apr_1", None).unwrap(), 0);
+        assert_eq!(get_pending_decision_by_id(&conn, DEFAULT_TENANT, "approval", "apr_1").unwrap().unwrap().status, "pending");
+        assert_eq!(mark_pending_decision_stale(&conn, DEFAULT_TENANT, "sess_rev", "approval", "apr_1", Some(2)).unwrap(), 1);
+        assert_eq!(get_pending_decision_by_id(&conn, DEFAULT_TENANT, "approval", "apr_1").unwrap().unwrap().status, "stale");
+
+        // Same-rev upsert cannot reopen stale; strictly newer rev 3 CAN reopen as pending.
+        upsert_pending_decision(&conn, DEFAULT_TENANT, None, &thr.id, "sess_rev", Some("t1"), "approval", "apr_1", "Rev 2 replay", None, Some(2), None).unwrap();
+        assert_eq!(get_pending_decision_by_id(&conn, DEFAULT_TENANT, "approval", "apr_1").unwrap().unwrap().status, "stale");
+        upsert_pending_decision(&conn, DEFAULT_TENANT, None, &thr.id, "sess_rev", Some("t1"), "approval", "apr_1", "Rev 3", None, Some(3), None).unwrap();
+        let row3 = get_pending_decision_by_id(&conn, DEFAULT_TENANT, "approval", "apr_1").unwrap().unwrap();
+        assert_eq!((row3.expected_revision, row3.detail.as_str(), row3.status.as_str()), (Some(3), "Rev 3", "pending"));
+
+        // Terminal approved/denied must NEVER reopen for older, same, OR higher revision.
+        assert_eq!(resolve_pending_decision(&conn, DEFAULT_TENANT, "sess_rev", "approval", "apr_1", "approved").unwrap(), 1);
+        upsert_pending_decision(&conn, DEFAULT_TENANT, None, &thr.id, "sess_rev", Some("t1"), "approval", "apr_1", "Rev 3 replay", None, Some(3), None).unwrap();
+        upsert_pending_decision(&conn, DEFAULT_TENANT, None, &thr.id, "sess_rev", Some("t1"), "approval", "apr_1", "Rev 2 replay", None, Some(2), None).unwrap();
+        upsert_pending_decision(&conn, DEFAULT_TENANT, None, &thr.id, "sess_rev", Some("t1"), "approval", "apr_1", "Rev 4 reopen attempt", None, Some(4), None).unwrap();
+        let approved_row = get_pending_decision_by_id(&conn, DEFAULT_TENANT, "approval", "apr_1").unwrap().unwrap();
+        assert_eq!((approved_row.status.as_str(), approved_row.expected_revision), ("approved", Some(3)));
+
+        // Same invariant for denied, plus revision-checked recovery resolution guard.
+        upsert_pending_decision(&conn, DEFAULT_TENANT, None, &thr.id, "sess_rev", Some("t1"), "approval", "apr_2", "Rev 1", None, Some(1), None).unwrap();
+        assert_eq!(resolve_pending_decision(&conn, DEFAULT_TENANT, "sess_rev", "approval", "apr_2", "denied").unwrap(), 1);
+        upsert_pending_decision(&conn, DEFAULT_TENANT, None, &thr.id, "sess_rev", Some("t1"), "approval", "apr_2", "Rev 5 reopen attempt", None, Some(5), None).unwrap();
+        assert_eq!(get_pending_decision_by_id(&conn, DEFAULT_TENANT, "approval", "apr_2").unwrap().unwrap().status, "denied");
+
+        upsert_pending_decision(&conn, DEFAULT_TENANT, None, &thr.id, "sess_rev", Some("t1"), "approval", "apr_3", "Rev 2", None, Some(2), None).unwrap();
+        assert_eq!(resolve_pending_decision_if_revision(&conn, DEFAULT_TENANT, &thr.id, Some("approval"), "apr_3", Some(1), "resolved").unwrap(), 0);
+        assert_eq!(resolve_pending_decision_if_revision(&conn, DEFAULT_TENANT, &thr.id, Some("approval"), "apr_3", None, "resolved").unwrap(), 0);
+        assert_eq!(get_pending_decision_by_id(&conn, DEFAULT_TENANT, "approval", "apr_3").unwrap().unwrap().status, "pending");
+        assert_eq!(resolve_pending_decision_if_revision(&conn, DEFAULT_TENANT, &thr.id, Some("approval"), "apr_3", Some(2), "resolved").unwrap(), 1);
+        assert_eq!(get_pending_decision_by_id(&conn, DEFAULT_TENANT, "approval", "apr_3").unwrap().unwrap().status, "resolved");
+
+        // 2. Multipart delivery_state aggregation prioritizes worst state across all parts sharing message_id.
+        type PartCase<'a> = (&'a str, &'a [(&'a str, i64)], &'a str);
+        let cases: &[PartCase<'_>] = &[
+            ("m_fail", &[("failed", 0), ("delivered", 1)], "failed"),
+            ("m_unconf", &[("unconfirmed", 0), ("delivered", 1)], "unconfirmed"),
+            ("m_held", &[("held", 0), ("accepted", 1), ("delivered", 2)], "held"),
+            ("m_queued", &[("delivered", 0), ("queued", 1)], "queued"),
+            ("m_sending", &[("sending", 0), ("delivered", 1)], "sending"),
+            ("m_acc", &[("accepted", 0), ("delivered", 1)], "accepted"),
+            ("m_deliv", &[("delivered", 0), ("delivered", 1)], "delivered"),
+        ];
+        for (idx, (mid, parts, _)) in cases.iter().enumerate() {
+            let ts = 10_000 + idx as i64 * 100;
+            conn.execute(
+                "INSERT INTO messages(id, tenant_id, thread_id, channel_id, direction, body, media_json, created_at)
+                 VALUES (?1, 'default', ?2, 'telegram', 'out', 'multi', '[]', ?3)",
+                params![mid, thr.id, ts],
+            ).unwrap();
+            for &(state, p_idx) in *parts {
+                conn.execute(
+                    "INSERT INTO outbox(id, tenant_id, channel_id, peer_id, thread_id, category, body, media_json, status, delivery_state, message_id, part_index, next_attempt_at, created_at)
+                     VALUES (?1, 'default', 'telegram', '42', ?2, 'reply', 'p', '[]', 'sent', ?3, ?4, ?5, ?6, ?6)",
+                    params![format!("ob_{mid}_{p_idx}"), thr.id, state, mid, p_idx, ts + p_idx],
+                ).unwrap();
+            }
+        }
+        let page = query_desk_messages(&conn, DEFAULT_TENANT, Some(&thr.id), None, None, 20).unwrap();
+        for (mid, _, expected) in cases {
+            let found = page.messages.iter().find(|m| m["id"] == *mid).unwrap();
+            assert_eq!(found["delivery_state"], *expected, "multipart aggregation mismatch for {mid}");
+        }
     }
 }

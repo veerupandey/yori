@@ -63,6 +63,8 @@ CREATE INDEX IF NOT EXISTS idx_messages_ext
     ON messages(tenant_id, channel_id, external_msg_id);
 CREATE INDEX IF NOT EXISTS idx_messages_thread
     ON messages(thread_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_messages_tenant_cursor
+    ON messages(tenant_id, created_at DESC, id DESC);
 
 CREATE TABLE IF NOT EXISTS outbox (
     id TEXT PRIMARY KEY,
@@ -172,6 +174,8 @@ CREATE TABLE IF NOT EXISTS pending_decisions (
     decision_id TEXT NOT NULL,
     detail TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL DEFAULT 'pending',
+    expected_revision INTEGER,
+    meta_json TEXT NOT NULL DEFAULT '{}',
     expires_at INTEGER,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL,

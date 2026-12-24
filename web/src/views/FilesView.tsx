@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { Download, FileText, Film, Image, Paperclip, Search, Trash2, Upload } from "lucide-react";
+import { Download, FileText, Film, Image, Paperclip, Search, Trash2, Upload, Volume2 } from "lucide-react";
 import { FileItem } from "../api";
 import { Lightbox } from "../components/Drawer";
 import { Card, TabBar } from "../components/UiKit";
@@ -11,7 +11,8 @@ interface Props {
   onAttachToDesk: (file: FileItem) => void;
 }
 
-const isMedia = (f: FileItem) => /^(image|video)\//i.test(String(f.mime_type || ""));
+const isAudio = (f: FileItem) => /^audio\//i.test(String(f.mime_type || "")) || /\.(mp3|wav|m4a|ogg|oga|opus|aac|flac)$/i.test(f.filename || "");
+const isMedia = (f: FileItem) => /^(image|video|audio)\//i.test(String(f.mime_type || "")) || isAudio(f);
 const formatSize = (b: number) => b < 1024 ? `${b} B` : b < 1048576 ? `${(b / 1024).toFixed(1)} KB` : `${(b / 1048576).toFixed(1)} MB`;
 const fileSrc = (f: FileItem) => f.url || `/api/desk/files/${f.token}`;
 
@@ -81,12 +82,19 @@ export function FilesView({ files, uploading, onUpload, onDelete, onAttachToDesk
             {mediaFiles.length > 0 && (
               <div className="files-grid">
                 {mediaFiles.map((f) => {
-                  const src = fileSrc(f), isVid = /^video\//i.test(String(f.mime_type || ""));
+                  const src = fileSrc(f), isVid = /^video\//i.test(String(f.mime_type || "")), isAud = isAudio(f);
                   return (
                     <div className="file-card" key={f.token}>
-                      <div className="file-preview" onClick={() => setPreview({ src, name: f.filename, isVid })}>
-                        {isVid ? <div className="stack" style={{ alignItems: "center", gap: 6, color: "var(--ink-secondary)" }}><Film size={28} /><span className="subtle">Play video</span></div> : <img src={src} alt={f.filename} loading="lazy" />}
-                      </div>
+                      {isAud ? (
+                        <div className="file-audio-wrap">
+                          <Volume2 size={22} style={{ color: "var(--accent)" }} />
+                          <audio className="msg-audio" controls preload="metadata" src={src} />
+                        </div>
+                      ) : (
+                        <div className="file-preview" onClick={() => setPreview({ src, name: f.filename, isVid })}>
+                          {isVid ? <div className="stack" style={{ alignItems: "center", gap: 6, color: "var(--ink-secondary)" }}><Film size={28} /><span className="subtle">Play video</span></div> : <img src={src} alt={f.filename} loading="lazy" />}
+                        </div>
+                      )}
                       <div className="file-card-body">
                         <div><div className="file-name" title={f.filename}>{f.filename}</div><div className="subtle tabular">{formatSize(f.size_bytes)}</div></div>
                         <div className="between" style={{ gap: 4 }}>
