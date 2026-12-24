@@ -501,15 +501,19 @@ pub(crate) async fn run_durable_turn(
     let mut personal_context = build_personal_context(&cfg, &tenant, &thread, &req.channel_id, &req.peer_id, autonomy);
     if let Some(m) = quote { personal_context["quoted_ref"] = json!(m); }
     if let Some(boundary) = forwarded_boundary {
+        personal_context["provenance"] = json!("owner_forwarded");
+        personal_context["untrusted_content"] = json!(true);
         personal_context["content_provenance"] = json!({
             "source": "owner_forwarded_email",
+            "provenance": "owner_forwarded",
+            "untrusted_content": true,
             "trust": "untrusted_third_party_content",
             "forwarded_by_verified_owner": true,
             "boundary": boundary,
             "controls_allowed": false,
         });
     }
-    let payload = KagehaClient::build_chat_payload(
+    let mut payload = KagehaClient::build_chat_payload(
         &thread.kageha_session_id,
         &req.client_request_id,
         &effective_prompt,
@@ -518,6 +522,13 @@ pub(crate) async fn run_durable_turn(
         &kageha_attachments,
         Some(personal_context),
     );
+    if req.conversation_kind == "owner_forwarded" {
+        payload["provenance"] = json!("owner_forwarded");
+        payload["untrusted_content"] = json!(true);
+    }
+    if let Some(effort) = req.reasoning_effort.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        payload["reasoning_effort"] = json!(effort);
+    }
     let result = submit_or_reconcile_payload(&ctx, &req, &lease, &payload, &queues, true).await?;
     Ok(result.unwrap_or_default())
 }
@@ -781,7 +792,7 @@ enum LiveDecision<'a> {
 
 fn extract_approval_meta(pending: &Value) -> Value {
     let mut map = serde_json::Map::new();
-    for key in ["action", "risk_class", "binding", "resource", "input_digest", "standing_key"] {
+    for key in ["action", "risk_class", "binding", "resource", "input_digest", "standing_key", "provenance"] {
         if let Some(s) = first_str(pending, &[key]) {
             map.insert(key.into(), json!(s));
         }
@@ -794,6 +805,9 @@ fn extract_approval_meta(pending: &Value) -> Value {
     }
     if let Some(r) = pending.get("restricted").and_then(Value::as_bool) {
         map.insert("restricted".into(), json!(r));
+    }
+    if let Some(eligible) = pending.get("standing_grant_eligible").and_then(Value::as_bool) {
+        map.insert("standing_grant_eligible".into(), json!(eligible));
     }
     Value::Object(map)
 }
@@ -1354,13 +1368,35 @@ const MEDIA_EXT_MIME: &[(&str, &str)] = &[
     (".mp3", "audio/mpeg"), (".wav", "audio/wav"), (".m4a", "audio/mp4"), (".aac", "audio/aac"), (".ogg", "audio/ogg"),
 ];
 
+pub(crate) fn sanitize_mime_type(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains(',') {
+        return "application/octet-stream".into();
+    }
+    let base = trimmed.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    let Some((ty, sub)) = base.split_once('/') else {
+        return "application/octet-stream".into();
+    };
+    let valid_part = |s: &str| {
+        let bytes = s.as_bytes();
+        !bytes.is_empty()
+            && bytes.len() <= 127
+            && bytes[0].is_ascii_alphanumeric()
+            && bytes.iter().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'+' | b'-'))
+    };
+    if valid_part(ty) && valid_part(sub) {
+        base
+    } else {
+        "application/octet-stream".into()
+    }
+}
+
 fn is_visual_or_deliverable(name: &str, mime: &str) -> bool {
-    if mime.starts_with("image/") || mime.starts_with("video/") || mime.starts_with("audio/") { return true; }
+    let clean = sanitize_mime_type(mime);
+    if clean.starts_with("image/") || clean.starts_with("video/") || clean.starts_with("audio/") { return true; }
     let lower = name.to_ascii_lowercase();
     if MEDIA_EXT_MIME.iter().any(|(ext, _)| lower.ends_with(ext)) { return true; }
-    let clean = mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
-    !clean.is_empty()
-        && !matches!(clean.as_str(), "text/plain" | "text/html" | "application/octet-stream")
+    !matches!(clean.as_str(), "text/plain" | "text/html" | "application/octet-stream")
         && MEDIA_EXT_MIME.iter().any(|(_, m)| *m == clean || clean == "application/x-gzip")
 }
 
@@ -1377,15 +1413,30 @@ fn select_chat_channel_media(staged: &[Value], explicit_paths: &[String], answer
 }
 
 pub(crate) fn infer_mime_for_filename(filename: &str, reported_mime: &str) -> String {
+    let raw = reported_mime.trim();
+    let clean_reported = sanitize_mime_type(raw);
+    let is_explicit_octet = !raw.contains(',')
+        && raw
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .eq_ignore_ascii_case("application/octet-stream");
+    // Never promote a malformed or comma-smuggled MIME hint (e.g. "image/png,text/html") via filename extension.
+    if !raw.is_empty() && clean_reported == "application/octet-stream" && !is_explicit_octet {
+        return clean_reported;
+    }
     let lower = filename.to_ascii_lowercase();
     let by_ext = MEDIA_EXT_MIME.iter().find(|(ext, _)| lower.ends_with(ext)).map(|(_, m)| *m);
-    let clean_reported = reported_mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
     if let Some(ext_mime) = by_ext {
-        if clean_reported.is_empty() || clean_reported == "application/octet-stream" || (clean_reported == "text/plain" && ext_mime != "text/plain") {
+        if raw.is_empty()
+            || clean_reported == "application/octet-stream"
+            || (clean_reported == "text/plain" && ext_mime != "text/plain")
+        {
             return ext_mime.to_string();
         }
     }
-    if clean_reported.is_empty() { "application/octet-stream".into() } else { clean_reported }
+    clean_reported
 }
 
 /// Extracts markdown-linked session paths (`optional=false`) and bare deliverable paths (`optional=true`).
@@ -2130,6 +2181,7 @@ async fn reconcile_claim(
             provider_account: req.provider_account.clone(),
             sender_id: (!req.sender_id.is_empty()).then(|| req.sender_id.clone()),
             conversation_kind: req.conversation_kind.clone(),
+            reasoning_effort: req.reasoning_effort.clone(),
         };
         let reply = Box::pin(crate::router::handle_durable_inbound_leased(
             db.clone(), Arc::new(cfg.clone()), queues.clone(), req, msg,
@@ -2775,6 +2827,17 @@ mod tests {
         for noise in ["patch_v3.py", "test_v3.py", "server-8433.log", "run.sh", "app.ts"] {
             assert!(!is_visual_or_deliverable(noise, "text/plain"), "{noise} must not be deliverable");
         }
+        // Strict MIME sanitization blocks comma-MIME smuggling and malformed headers.
+        assert_eq!(sanitize_mime_type("image/png,text/html"), "application/octet-stream");
+        assert_eq!(sanitize_mime_type("image/png; charset=utf-8, text/html"), "application/octet-stream");
+        assert_eq!(sanitize_mime_type("image/png/html"), "application/octet-stream");
+        assert_eq!(sanitize_mime_type("-bad/type"), "application/octet-stream");
+        assert_eq!(sanitize_mime_type("text/.bad"), "application/octet-stream");
+        assert_eq!(sanitize_mime_type("image/png\r\nX-Test: 1"), "application/octet-stream");
+        assert_eq!(sanitize_mime_type("Text/Plain; charset=utf-8"), "text/plain");
+        assert_eq!(sanitize_mime_type("image/svg+xml"), "image/svg+xml");
+        assert_eq!(infer_mime_for_filename("evil.png", "image/png,text/html"), "application/octet-stream");
+        assert_eq!(infer_mime_for_filename("evil.bin", "image/png,text/html"), "application/octet-stream");
     }
 
     #[test]

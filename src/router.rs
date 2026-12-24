@@ -1020,6 +1020,9 @@ async fn handle_approval_control(
             mark_approval_stale_and_refresh(db, cfg, queues, &tenant.id, &target_thread.kageha_session_id, &approval_id, Some(expected_revision), chosen.request_id.as_deref());
             return Ok(Some("This approval changed or expired before your decision was recorded. Check the latest details in Owner Desk.".into()));
         }
+        ApprovalOutcome::Rejected { message, .. } => {
+            return Ok(Some(message));
+        }
     }
     let woken_rid = {
         let conn = lock_db(db)?;

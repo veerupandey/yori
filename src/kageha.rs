@@ -49,6 +49,10 @@ pub struct KagehaCapabilities {
     pub task_plan_live: bool,
     pub continuity_etag: bool,
     pub monitoring_honest_status: bool,
+    pub schedule_run_existing: bool,
+    pub web_diff_monitoring: bool,
+    pub scoped_approvals: bool,
+    pub reasoning_effort: bool,
     pub schedule_time_unit: Option<String>,
 }
 
@@ -98,6 +102,10 @@ impl KagehaCapabilities {
         "task_plan_live",
         "continuity_etag",
         "monitoring_honest_status",
+        "schedule_run_existing",
+        "web_diff_monitoring",
+        "scoped_approvals",
+        "reasoning_effort",
     ];
 
     pub fn evaluate_compatibility(&self) -> CompatibilityReport {
@@ -123,6 +131,10 @@ impl KagehaCapabilities {
             (false, self.task_plan_live, "task_plan_live", "Upgrade Kageha to stream live task plan progress snapshots in Owner Desk."),
             (false, self.continuity_etag, "continuity_etag", "Upgrade Kageha to enable revision-safe memory.md editing with conflict detection."),
             (false, self.monitoring_honest_status, "monitoring_honest_status", "Upgrade Kageha to surface honest monitor support status instead of silent empty lists."),
+            (false, self.schedule_run_existing, "schedule_run_existing", "Upgrade Kageha to support revision-safe, idempotent run_existing on existing schedules."),
+            (false, self.web_diff_monitoring, "web_diff_monitoring", "Upgrade Kageha to enable zero-token conditional HTTP web_diff watchers."),
+            (false, self.scoped_approvals, "scoped_approvals", "Upgrade Kageha to enforce engine-declared eligible_scopes on approval decisions."),
+            (false, self.reasoning_effort, "reasoning_effort", "Upgrade Kageha to support per-turn reasoning_effort overrides on capable models."),
         ] {
             if !ok {
                 let tag = if required {
@@ -159,6 +171,11 @@ pub enum ApprovalOutcome {
         receipt: Value,
     },
     Conflict {
+        #[allow(dead_code)]
+        status: u16,
+        message: String,
+    },
+    Rejected {
         #[allow(dead_code)]
         status: u16,
         message: String,
@@ -251,7 +268,34 @@ pub struct ProviderReadiness {
     pub default_model: Option<String>,
     pub ready_count: Option<usize>,
     pub vision_ready: bool,
+    pub supported_reasoning_efforts: Vec<String>,
     pub next_action: &'static str,
+}
+
+pub(crate) fn extract_supported_reasoning_efforts(models: &[Value], default_model: Option<&str>) -> Vec<String> {
+    let Some(def_id) = default_model.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Vec::new();
+    };
+    let Some(entry) = models.iter().find(|m| m["id"].as_str() == Some(def_id)) else {
+        return Vec::new();
+    };
+    let Some(arr) = entry
+        .get("supported_reasoning_efforts")
+        .or_else(|| entry.get("reasoning_efforts"))
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in arr {
+        if let Some(s) = item.as_str().map(str::trim) {
+            let low = s.to_ascii_lowercase();
+            if matches!(low.as_str(), "low" | "medium" | "high" | "xhigh") && !out.contains(&low) {
+                out.push(low);
+            }
+        }
+    }
+    out
 }
 
 impl KagehaClient {
@@ -350,20 +394,23 @@ impl KagehaClient {
             return ProviderReadiness {
                 runtime_state: if unconfigured_state.is_empty() { "unconfigured".into() } else { unconfigured_state.into() },
                 reachable: false, error: startup_err, vault_state: "unknown", chat_state: "unavailable",
-                default_model: None, ready_count: None, vision_ready: false, next_action: "setup_runtime",
+                default_model: None, ready_count: None, vision_ready: false,
+                supported_reasoning_efforts: Vec::new(), next_action: "setup_runtime",
             };
         }
         match self.probe_provider_setup(secs).await {
             Err(e) => ProviderReadiness {
                 runtime_state: "unreachable".into(), reachable: false, error: Some(e),
                 vault_state: "unknown", chat_state: "unavailable", default_model: None,
-                ready_count: None, vision_ready: false, next_action: "check_runtime",
+                ready_count: None, vision_ready: false,
+                supported_reasoning_efforts: Vec::new(), next_action: "check_runtime",
             },
             Ok((401 | 403, val)) => ProviderReadiness {
                 runtime_state: "auth_rejected".into(), reachable: false,
                 error: Some(val["error"].as_str().unwrap_or("Kageha rejected bearer token").into()),
                 vault_state: "unknown", chat_state: "unavailable", default_model: None,
-                ready_count: None, vision_ready: false, next_action: "update_runtime_credentials",
+                ready_count: None, vision_ready: false,
+                supported_reasoning_efforts: Vec::new(), next_action: "update_runtime_credentials",
             },
             Ok((404, _)) => {
                 // Legacy or minimal Kageha without `/api/provider-setup`: check `/api/meta` + `/api/models` without guessing ready.
@@ -371,7 +418,8 @@ impl KagehaClient {
                     Err(e) => ProviderReadiness {
                         runtime_state: "unreachable".into(), reachable: false, error: Some(e),
                         vault_state: "unknown", chat_state: "unavailable", default_model: None,
-                        ready_count: None, vision_ready: false, next_action: "check_runtime",
+                        ready_count: None, vision_ready: false,
+                        supported_reasoning_efforts: Vec::new(), next_action: "check_runtime",
                     },
                     Ok(_) => {
                         if let Ok(m) = self.list_models().await {
@@ -379,18 +427,20 @@ impl KagehaClient {
                                 let ready: Vec<&Value> = arr.iter().filter(|x| x["ready"] == true).collect();
                                 let default_model = m["default"].as_str().filter(|s| !s.trim().is_empty()).map(str::to_string);
                                 let vision_ready = ready.iter().any(|x| x["capabilities"].as_array().is_some_and(|c| c.iter().any(|v| v.as_str() == Some("vision"))));
+                                let supported_reasoning_efforts = extract_supported_reasoning_efforts(arr, default_model.as_deref());
                                 let (chat_state, next_action) = if ready.is_empty() { ("needs_model", "configure_model") } else { ("ready", "ready") };
                                 return ProviderReadiness {
                                     runtime_state: "reachable".into(), reachable: true, error: None,
                                     vault_state: "unknown", chat_state, default_model, ready_count: Some(ready.len()),
-                                    vision_ready, next_action,
+                                    vision_ready, supported_reasoning_efforts, next_action,
                                 };
                             }
                         }
                         ProviderReadiness {
                             runtime_state: "reachable".into(), reachable: true, error: None,
                             vault_state: "unknown", chat_state: "unknown", default_model: None,
-                            ready_count: None, vision_ready: false, next_action: "unknown",
+                            ready_count: None, vision_ready: false,
+                            supported_reasoning_efforts: Vec::new(), next_action: "unknown",
                         }
                     }
                 }
@@ -399,7 +449,8 @@ impl KagehaClient {
                 runtime_state: "unreachable".into(), reachable: false,
                 error: Some(val["error"].as_str().map(str::to_string).unwrap_or_else(|| format!("Kageha returned HTTP {status}"))),
                 vault_state: "unknown", chat_state: "unavailable", default_model: None,
-                ready_count: None, vision_ready: false, next_action: "check_runtime",
+                ready_count: None, vision_ready: false,
+                supported_reasoning_efforts: Vec::new(), next_action: "check_runtime",
             },
             Ok((_, val)) => {
                 let locked = val["credentials"]["locked"].as_bool().unwrap_or(false);
@@ -412,6 +463,7 @@ impl KagehaClient {
                         vault_state: if locked { "locked" } else { "unlocked" },
                         chat_state: if locked { "vault_locked" } else { "unknown" },
                         default_model, ready_count: None, vision_ready: false,
+                        supported_reasoning_efforts: Vec::new(),
                         next_action: if locked { "unlock_vault" } else { "unknown" },
                     };
                 };
@@ -427,10 +479,22 @@ impl KagehaClient {
                 } else {
                     ("ready", "ready")
                 };
+                let mut supported_reasoning_efforts = extract_supported_reasoning_efforts(arr, default_model.as_deref());
+                if supported_reasoning_efforts.is_empty() && chat_state == "ready" {
+                    if let Ok(m) = self.get_json("/api/models", secs.clamp(1, 4)).await {
+                        let eff_def = default_model
+                            .as_deref()
+                            .or_else(|| m["default"].as_str().filter(|s| !s.trim().is_empty()));
+                        if let Some(all) = m["all"].as_array().or_else(|| m["models"].as_array()) {
+                            supported_reasoning_efforts = extract_supported_reasoning_efforts(all, eff_def);
+                        }
+                    }
+                }
                 ProviderReadiness {
                     runtime_state: "reachable".into(), reachable: true, error: None,
                     vault_state: if locked { "locked" } else { "unlocked" },
-                    chat_state, default_model, ready_count: Some(ready.len()), vision_ready, next_action,
+                    chat_state, default_model, ready_count: Some(ready.len()), vision_ready,
+                    supported_reasoning_efforts, next_action,
                 }
             }
         }
@@ -706,6 +770,9 @@ impl KagehaClient {
         if matches!(code, 409 | 410) || parsed["conflict"] == true {
             return Ok(ApprovalOutcome::Conflict { status: code, message });
         }
+        if code == 400 {
+            return Ok(ApprovalOutcome::Rejected { status: code, message });
+        }
         Err(http_error_message("submit_approval", status, &parsed, &text))
     }
 
@@ -791,10 +858,109 @@ impl KagehaClient {
         self.send_json(Method::DELETE, "/api/owner-profile", None, None, "delete_owner_profile").await.map(|_| ())
     }
     pub async fn list_schedules(&self) -> Result<Value, String> { self.get_json("/api/schedules", 45).await }
-    pub async fn create_schedule(&self, spec: &Value) -> Result<Value, String> {
-        let payload = if spec.get("op").is_some() { spec.clone() } else { json!({ "op": "create", "job": spec }) };
-        self.send_json(Method::POST, "/api/schedules", Some(&payload), None, "create_schedule").await
+
+    pub async fn schedule_op(&self, payload: &Value) -> Result<(u16, Value), String> {
+        let (status, text, parsed) = self
+            .exec_json(self.req(Method::POST, "/api/schedules", None).json(payload), "schedule_op")
+            .await?;
+        let body = if status.is_success() || (parsed.is_object() && !parsed.as_object().is_none_or(|m| m.is_empty())) {
+            parsed
+        } else {
+            json!({ "ok": false, "error": error_snippet(&parsed, &text, "Schedule operation failed") })
+        };
+        Ok((status.as_u16(), body))
     }
+
+    pub async fn create_schedule_checked(&self, spec: &Value) -> Result<(u16, Value), String> {
+        let payload = if spec.get("op").is_some() { spec.clone() } else { json!({ "op": "create", "job": spec }) };
+        self.schedule_op(&payload).await
+    }
+
+    pub async fn get_schedule_status(&self, id: &str) -> Result<(u16, Value), String> {
+        self.schedule_op(&json!({ "op": "status", "id": id })).await
+    }
+
+    pub async fn update_schedule(
+        &self,
+        id: &str,
+        expected_revision: Option<i64>,
+        client_request_id: Option<&str>,
+        job: &Value,
+    ) -> Result<(u16, Value), String> {
+        let mut payload = json!({ "op": "update", "id": id, "job": job });
+        if let Some(rev) = expected_revision {
+            payload["expected_revision"] = json!(rev);
+        }
+        if let Some(crid) = client_request_id.map(str::trim).filter(|s| !s.is_empty()) {
+            payload["client_request_id"] = json!(crid);
+        }
+        self.schedule_op(&payload).await
+    }
+
+    pub async fn pause_schedule(
+        &self,
+        id: &str,
+        expected_revision: Option<i64>,
+        client_request_id: Option<&str>,
+    ) -> Result<(u16, Value), String> {
+        let mut payload = json!({ "op": "pause", "id": id });
+        if let Some(rev) = expected_revision {
+            payload["expected_revision"] = json!(rev);
+        }
+        if let Some(crid) = client_request_id.map(str::trim).filter(|s| !s.is_empty()) {
+            payload["client_request_id"] = json!(crid);
+        }
+        self.schedule_op(&payload).await
+    }
+
+    pub async fn resume_schedule(
+        &self,
+        id: &str,
+        expected_revision: Option<i64>,
+        client_request_id: Option<&str>,
+    ) -> Result<(u16, Value), String> {
+        let mut payload = json!({ "op": "resume", "id": id });
+        if let Some(rev) = expected_revision {
+            payload["expected_revision"] = json!(rev);
+        }
+        if let Some(crid) = client_request_id.map(str::trim).filter(|s| !s.is_empty()) {
+            payload["client_request_id"] = json!(crid);
+        }
+        self.schedule_op(&payload).await
+    }
+
+    pub async fn run_existing_schedule(
+        &self,
+        id: &str,
+        expected_revision: Option<i64>,
+        client_request_id: Option<&str>,
+    ) -> Result<(u16, Value), String> {
+        let mut payload = json!({ "op": "run_existing", "id": id });
+        if let Some(rev) = expected_revision {
+            payload["expected_revision"] = json!(rev);
+        }
+        if let Some(crid) = client_request_id.map(str::trim).filter(|s| !s.is_empty()) {
+            payload["client_request_id"] = json!(crid);
+        }
+        self.schedule_op(&payload).await
+    }
+
+    pub async fn delete_schedule_checked(
+        &self,
+        id: &str,
+        expected_revision: Option<i64>,
+        client_request_id: Option<&str>,
+    ) -> Result<(u16, Value), String> {
+        let mut payload = json!({ "op": "delete", "id": id });
+        if let Some(rev) = expected_revision {
+            payload["expected_revision"] = json!(rev);
+        }
+        if let Some(crid) = client_request_id.map(str::trim).filter(|s| !s.is_empty()) {
+            payload["client_request_id"] = json!(crid);
+        }
+        self.schedule_op(&payload).await
+    }
+
     pub async fn delete_schedule(&self, id: &str) -> Result<(), String> {
         self.post_ok("/api/schedules", &json!({ "op": "delete", "id": id }), "delete_schedule").await
     }

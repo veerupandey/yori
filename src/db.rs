@@ -245,7 +245,7 @@ fn ensure_delivery_columns(conn: &Connection) -> rusqlite::Result<()> {
     ])?;
     ensure_columns(conn, "messages", &[("pending_rest", "TEXT"), ("turn_id", "TEXT")])?;
     ensure_columns(conn, "threads", &[("pending_message_id", "TEXT")])?;
-    ensure_columns(conn, "inbound_requests", &[("provider_message_id", "TEXT")])?;
+    ensure_columns(conn, "inbound_requests", &[("provider_message_id", "TEXT"), ("reasoning_effort", "TEXT")])?;
     ensure_columns(conn, "pending_decisions", &[
         ("expected_revision", "INTEGER"),
         ("meta_json", "TEXT NOT NULL DEFAULT '{}'"),
@@ -447,6 +447,7 @@ pub struct InboundRequestRow {
     pub conversation_kind: String,
     pub origin_link_id: Option<String>,
     pub reply_target_json: Option<String>,
+    pub reasoning_effort: Option<String>,
 }
 
 fn default_conversation_kind() -> String {
@@ -1192,6 +1193,7 @@ sql_row!(map_inbound_request, INBOUND_REQUEST_COLS, InboundRequestRow, |r, i|
     sender_id => r.get(i).unwrap_or_default(),
     conversation_kind => r.get(i).unwrap_or_else(|_| default_conversation_kind()),
     origin_link_id => r.get(i).ok().flatten(), reply_target_json => r.get(i).ok().flatten(),
+    reasoning_effort => r.get(i).ok().flatten(),
 );
 
 /// Records an explicit cross-channel reply target on a woken waiting request without mutating
@@ -1283,7 +1285,7 @@ pub fn record_inbound_request_with_meta(
 ) -> rusqlite::Result<IntakeOutcome> {
     record_inbound_request_with_thread(
         conn, tenant_id, channel_id, provider_account, peer_id, sender_id, conversation_kind,
-        provider_event_id, provider_message_id, raw_text, media, reply_to_external_id, received_at, None,
+        provider_event_id, provider_message_id, raw_text, media, reply_to_external_id, received_at, None, None,
     )
 }
 
@@ -1303,9 +1305,11 @@ pub fn record_inbound_request_with_thread(
     reply_to_external_id: Option<&str>,
     received_at: i64,
     thread_binding: Option<(&str, &str)>,
+    reasoning_effort: Option<&str>,
 ) -> rusqlite::Result<IntakeOutcome> {
     let clean_event = provider_event_id.map(str::trim).filter(|s| !s.is_empty());
     let conv_kind = if conversation_kind.trim().is_empty() { "private" } else { conversation_kind.trim() };
+    let clean_effort = reasoning_effort.map(str::trim).filter(|s| !s.is_empty());
     if let Some(ev_id) = clean_event {
         if let Some(row) = find_inbound_by_event(conn, tenant_id, channel_id, provider_account, peer_id, ev_id)? {
             return Ok(IntakeOutcome::Duplicate(row));
@@ -1326,9 +1330,9 @@ pub fn record_inbound_request_with_thread(
             id, tenant_id, channel_id, provider_account, peer_id, provider_event_id,
             client_request_id, thread_id, kageha_session_id, raw_text, media_json, reply_to_external_id,
             admission_state, next_check_at, received_at, created_at, updated_at,
-            sender_id, conversation_kind, provider_message_id
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'received', ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
-        params![id, tenant_id, channel_id, provider_account, peer_id, clean_event, client_request_id, bound_tid, bound_sid, stored_text, media_json, reply_to_external_id, now, received_at, now, now, sender_id, conv_kind, provider_message_id],
+            sender_id, conversation_kind, provider_message_id, reasoning_effort
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'received', ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
+        params![id, tenant_id, channel_id, provider_account, peer_id, clean_event, client_request_id, bound_tid, bound_sid, stored_text, media_json, reply_to_external_id, now, received_at, now, now, sender_id, conv_kind, provider_message_id, clean_effort],
     )?;
     if inserted == 0 {
         if let Some(ev_id) = clean_event {
@@ -1550,6 +1554,49 @@ pub fn set_channel_cursor(conn: &Connection, tenant_id: &str, channel_id: &str, 
     Ok(())
 }
 
+pub const MORNING_BRIEF_KV_NS: &str = "morning_brief";
+
+pub fn morning_brief_kv_key(tenant_id: &str) -> String {
+    format!("morning_brief:latest:{tenant_id}")
+}
+
+pub fn get_morning_brief_snapshot(conn: &Connection, tenant_id: &str) -> rusqlite::Result<Option<Value>> {
+    let key = morning_brief_kv_key(tenant_id);
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT val_text FROM kv_state WHERE tenant_id=?1 AND ns=?2 AND k=?3",
+            params![tenant_id, MORNING_BRIEF_KV_NS, key],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(raw.and_then(|s| serde_json::from_str::<Value>(&s).ok()).filter(Value::is_object))
+}
+
+fn morning_brief_order_key(snapshot: &Value) -> (&str, i64, i64) {
+    (
+        snapshot["date_local"].as_str().unwrap_or(""),
+        snapshot["due_at"].as_i64().unwrap_or(0),
+        snapshot["created_at"].as_i64().unwrap_or(0),
+    )
+}
+
+pub fn upsert_morning_brief_snapshot(conn: &Connection, tenant_id: &str, snapshot: &Value, now: i64) -> rusqlite::Result<bool> {
+    if let Some(existing) = get_morning_brief_snapshot(conn, tenant_id)? {
+        if morning_brief_order_key(snapshot) < morning_brief_order_key(&existing) {
+            return Ok(false);
+        }
+    }
+    let key = morning_brief_kv_key(tenant_id);
+    let text = serde_json::to_string(snapshot).unwrap_or_else(|_| "{}".into());
+    conn.execute(
+        "INSERT INTO kv_state(tenant_id, ns, k, val_text, val_int, expires_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, 0, 0, ?5)
+         ON CONFLICT(tenant_id, ns, k) DO UPDATE SET val_text=excluded.val_text, updated_at=excluded.updated_at",
+        params![tenant_id, MORNING_BRIEF_KV_NS, key, text, now],
+    )?;
+    Ok(true)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn upsert_pending_decision(
     conn: &Connection,
@@ -1680,7 +1727,7 @@ pub fn query_desk_messages(
     let clean_bid = before_id.map(str::trim).filter(|s| !s.is_empty());
     let mut stmt = conn.prepare(
         "WITH page AS (
-             SELECT id, thread_id, channel_id, direction, body, media_json, created_at
+             SELECT id, thread_id, channel_id, direction, body, media_json, created_at, turn_id
              FROM messages
              WHERE tenant_id = ?1
                AND (?2 IS NULL OR thread_id = ?2)
@@ -1699,7 +1746,24 @@ pub fn query_desk_messages(
                  ORDER BY ir.created_at DESC LIMIT 1) AS steering_state,
                 o.delivery_state,
                 o.provider_receipt,
-                o.channel_id AS delivery_channel
+                o.channel_id AS delivery_channel,
+                (SELECT CASE WHEN ir.conversation_kind = 'owner_forwarded' THEN 'owner_forwarded' ELSE NULL END
+                 FROM inbound_requests ir
+                 WHERE ir.tenant_id = ?1 AND ir.local_message_id = p.id
+                 ORDER BY ir.created_at DESC LIMIT 1) AS provenance,
+                (SELECT ir.result_status
+                 FROM inbound_requests ir
+                 WHERE ir.tenant_id = ?1 AND p.direction = 'out' AND p.turn_id IS NOT NULL
+                   AND ir.thread_id = p.thread_id AND ir.turn_id = p.turn_id
+                 ORDER BY ir.created_at DESC LIMIT 1) AS turn_result_status,
+                (SELECT 1
+                 FROM inbound_requests ir
+                 WHERE ir.tenant_id = ?1 AND p.direction = 'out' AND p.turn_id IS NOT NULL
+                   AND ir.thread_id = p.thread_id AND ir.turn_id = p.turn_id
+                   AND ir.result_status = 'verified'
+                   AND ir.conversation_kind = 'private'
+                   AND trim(ir.raw_text) != ''
+                 LIMIT 1) AS can_think_harder
          FROM page p
          LEFT JOIN outbox o ON o.id = (
              SELECT o2.id FROM outbox o2
@@ -1742,6 +1806,15 @@ pub fn query_desk_messages(
             if let Some(dc) = r.get::<_, Option<String>>(10)? {
                 obj["delivery_channel"] = json!(dc);
             }
+            if let Some(prov) = r.get::<_, Option<String>>(11)? {
+                obj["provenance"] = json!(prov);
+            }
+            if let Some(trs) = r.get::<_, Option<String>>(12)? {
+                obj["turn_result_status"] = json!(trs);
+            }
+            if r.get::<_, Option<i64>>(13)?.is_some() {
+                obj["can_think_harder"] = json!(true);
+            }
             Ok(obj)
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1760,6 +1833,37 @@ pub fn query_desk_messages(
         None
     };
     Ok(DeskMessagesPage { messages: rows, has_more, next_before })
+}
+
+/// Resolves an authoritative originating owner prompt for "Think harder" replay ONLY when
+/// `message_id` is an outbound reply bound to a `verified` completed turn whose originating
+/// request had `conversation_kind = 'private'` (strictly excluding forwarded/untrusted/failed turns).
+pub fn resolve_verified_replay_origin(
+    conn: &Connection,
+    tenant_id: &str,
+    message_id: &str,
+) -> rusqlite::Result<Option<(String, String, String)>> {
+    conn.query_row(
+        "SELECT m.thread_id, t.kageha_session_id, ir.raw_text
+         FROM messages m
+         JOIN threads t ON t.tenant_id = m.tenant_id AND t.id = m.thread_id
+         JOIN inbound_requests ir ON ir.tenant_id = m.tenant_id
+           AND ir.thread_id = m.thread_id
+           AND ir.turn_id = m.turn_id
+         WHERE m.tenant_id = ?1
+           AND m.id = ?2
+           AND m.direction = 'out'
+           AND m.turn_id IS NOT NULL
+           AND ir.result_status = 'verified'
+           AND ir.conversation_kind = 'private'
+           AND trim(ir.raw_text) != ''
+           AND trim(t.kageha_session_id) != ''
+         ORDER BY ir.created_at DESC
+         LIMIT 1",
+        params![tenant_id, message_id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )
+    .optional()
 }
 
 /// Lists pending decisions visible to the requesting sender.

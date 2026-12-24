@@ -1,7 +1,7 @@
 import { useMemo, useState } from "react";
-import { Download, FileText, Film, Image, Paperclip, Search, Trash2, Upload, Volume2 } from "lucide-react";
+import { Download, Eye, FileText, Film, Image, Paperclip, Search, Trash2, Upload, Volume2 } from "lucide-react";
 import { FileItem } from "../api";
-import { Lightbox } from "../components/Drawer";
+import { FilePreviewDrawer, isPreviewableDoc, Lightbox } from "../components/Drawer";
 import { Card, TabBar } from "../components/UiKit";
 
 interface Props {
@@ -21,6 +21,7 @@ export function FilesView({ files, uploading, onUpload, onDelete, onAttachToDesk
   const [query, setQuery] = useState("");
   const [dragOver, setDragOver] = useState(false);
   const [preview, setPreview] = useState<{ src: string; name: string; isVid: boolean } | null>(null);
+  const [docPreview, setDocPreview] = useState<FileItem | null>(null);
 
   const { mediaFiles, docFiles } = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -122,6 +123,11 @@ export function FilesView({ files, uploading, onUpload, onDelete, onAttachToDesk
                         <div className="subtle tabular">{f.mime_type} · {formatSize(f.size_bytes)}</div>
                       </div>
                       <div className="row">
+                        {isPreviewableDoc(f.filename, f.mime_type) && (
+                          <button type="button" className="btn sm" onClick={() => setDocPreview(f)}>
+                            <Eye size={13} /> Preview
+                          </button>
+                        )}
                         <button type="button" className="btn sm" onClick={() => onAttachToDesk(f)}><Paperclip size={13} /> Attach to Desk</button>
                         <a className="btn sm" href={src} download={f.filename}><Download size={13} /> Download</a>
                         <button type="button" className="btn ghost icon-only" title="Delete" onClick={() => onDelete(f.token)}><Trash2 size={14} /></button>
@@ -135,6 +141,11 @@ export function FilesView({ files, uploading, onUpload, onDelete, onAttachToDesk
         )}
       </div>
       <Lightbox item={preview} onClose={() => setPreview(null)} />
+      <FilePreviewDrawer
+        file={docPreview}
+        onClose={() => setDocPreview(null)}
+        onAttachToDesk={docPreview ? () => { onAttachToDesk(docPreview); setDocPreview(null); } : undefined}
+      />
     </div>
   );
 }

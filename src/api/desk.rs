@@ -1,4 +1,4 @@
-use crate::api::{bearer_token, err_json, extract_session, serve_blob_response, AppState};
+use crate::api::{bearer_token, err_json, extract_session, serve_blob_response_with_options, AppState};
 use crate::auth;
 use crate::channels::{email, linq, mac_messages, telegram, twilio, whatsapp_qr, InboundMessage};
 use crate::db::{self, Tenant};
@@ -229,6 +229,47 @@ where
     }
 }
 
+async fn kageha_status_json<F, Fut>(st: &AppState, headers: &HeaderMap, notify: bool, f: F) -> Response
+where
+    F: FnOnce(KagehaClient) -> Fut,
+    Fut: Future<Output = Result<(u16, Value), String>>,
+{
+    let tenant = try_res!(authed_tenant(st, headers));
+    match f(kageha_for(&tenant)).await {
+        Ok((status, val)) => {
+            if notify && (200..300).contains(&status) {
+                st.notify(&tenant.id, "update");
+            }
+            json_status(StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY), val)
+        }
+        Err(e) => bad_gw(e),
+    }
+}
+
+fn parse_optional_json_body(bytes: &[u8]) -> Result<Value, Response> {
+    if bytes.iter().all(|b| b.is_ascii_whitespace()) {
+        return Ok(json!({}));
+    }
+    serde_json::from_slice::<Value>(bytes).map_err(|e| bad_req(format!("Invalid JSON body: {e}")))
+}
+
+fn parse_expected_revision(body: &Value, q: Option<&HashMap<String, String>>) -> Result<Option<i64>, Response> {
+    if let Some(raw) = q.and_then(|m| m.get("expected_revision")).map(String::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+        return raw
+            .parse::<i64>()
+            .map(Some)
+            .map_err(|_| bad_req("expected_revision query parameter must be an integer"));
+    }
+    match body.get("expected_revision") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_i64()
+            .or_else(|| v.as_u64().and_then(|u| i64::try_from(u).ok()))
+            .map(Some)
+            .ok_or_else(|| bad_req("expected_revision must be an integer")),
+    }
+}
+
 async fn kageha_delete<F, Fut>(st: &AppState, headers: &HeaderMap, f: F) -> Response
 where
     F: FnOnce(KagehaClient) -> Fut,
@@ -398,6 +439,10 @@ pub async fn overview(
             })
             .unwrap_or_default();
         let live_plans = st.queues.live_plans_for_tenant(&tenant.id);
+        let morning_brief = db::get_morning_brief_snapshot(conn, &tenant.id)
+            .ok()
+            .flatten()
+            .filter(|snap| snap["silent_ok"].as_bool() != Some(true));
         json_res!({
             "tenant": {
                 "id": tenant.id, "slug": tenant.slug, "timezone": tenant.timezone,
@@ -410,6 +455,7 @@ pub async fn overview(
             },
             "mode": st.cfg.mode, "threads": db::list_threads_for_tenant(conn, &tenant.id, 30).unwrap_or_default(),
             "reminders": [], "events": [],
+            "morning_brief": morning_brief,
             "messages": msg_page.messages,
             "has_more_messages": msg_page.has_more,
             "next_before": msg_page.next_before,
@@ -464,7 +510,12 @@ pub async fn readiness(State(st): State<AppState>, headers: HeaderMap) -> Respon
             "error": pr.error,
         },
         "vault": { "state": pr.vault_state },
-        "chat": { "state": pr.chat_state, "default_model": pr.default_model, "ready_count": pr.ready_count },
+        "chat": {
+            "state": pr.chat_state,
+            "default_model": pr.default_model,
+            "ready_count": pr.ready_count,
+            "supported_reasoning_efforts": pr.supported_reasoning_efforts,
+        },
         "diagnostics": {
             "kageha_bin_detected": rt.kageha_bin_detected, "browser_state": rt.browser_state,
             "mac_messages_state": rt.mac_messages_state, "mac_messages_error": rt.mac_messages_error,
@@ -476,26 +527,64 @@ pub async fn readiness(State(st): State<AppState>, headers: HeaderMap) -> Respon
 
 pub async fn send_message(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
     let tenant = require_tenant!(st, headers);
-    let Some(text) = trimmed_str(&body, "text").map(str::to_string) else {
-        return bad_req("text is required");
-    };
-    let parsed_ctrl = router::parse_control(&text);
-    let is_local_ctrl = parsed_ctrl.is_some();
-    let is_new_topic_ctrl = matches!(parsed_ctrl, Some(router::ControlCommand::NewTopic(_)));
-    let requested_thread_id = trimmed_str(&body, "thread_id").map(str::to_string);
-    let bound_thread: Option<(String, String)> = if let Some(ref tid) = requested_thread_id {
-        let conn = lock_db!(st);
-        let thread = match db::get_thread(&conn, tid) {
-            Ok(Some(t)) if t.tenant_id == tenant.id => t,
-            Ok(_) => return err_json(StatusCode::NOT_FOUND, "Thread not found"),
-            Err(e) => return db_err(e),
-        };
-        if thread.kageha_session_id.trim().is_empty() {
-            return bad_req("Selected thread does not have an active Kageha session");
+    let reasoning_effort: Option<String> = match body.get("reasoning_effort") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else if matches!(trimmed, "low" | "medium" | "high" | "xhigh") {
+                Some(trimmed.to_string())
+            } else {
+                return bad_req("reasoning_effort must be one of low, medium, high, or xhigh");
+            }
         }
-        (!is_new_topic_ctrl).then_some((thread.id, thread.kageha_session_id))
+        Some(_) => return bad_req("reasoning_effort must be a string (low, medium, high, or xhigh)"),
+    };
+    let replay_message_id = trimmed_str(&body, "replay_message_id").map(str::to_string);
+    let requested_thread_id = trimmed_str(&body, "thread_id").map(str::to_string);
+    let (text, bound_thread, is_local_ctrl): (String, Option<(String, String)>, bool) = if let Some(ref replay_id) = replay_message_id {
+        let origin = {
+            let conn = lock_db!(st);
+            match db::resolve_verified_replay_origin(&conn, &tenant.id, replay_id) {
+                Ok(v) => v,
+                Err(e) => return db_err(e),
+            }
+        };
+        let Some((orig_tid, orig_sid, orig_text)) = origin else {
+            return bad_req("Think harder is only available for completed replies to direct owner prompts");
+        };
+        if let Some(ref req_tid) = requested_thread_id {
+            if req_tid != &orig_tid {
+                return err_json(StatusCode::CONFLICT, "replay_message_id does not belong to the requested thread");
+            }
+        }
+        if router::parse_control(&orig_text).is_some() {
+            return bad_req("Cannot re-run a local control command with Think harder");
+        }
+        (orig_text, Some((orig_tid, orig_sid)), false)
     } else {
-        None
+        let Some(text) = trimmed_str(&body, "text").map(str::to_string) else {
+            return bad_req("text is required");
+        };
+        let parsed_ctrl = router::parse_control(&text);
+        let is_local_ctrl = parsed_ctrl.is_some();
+        let is_new_topic_ctrl = matches!(parsed_ctrl, Some(router::ControlCommand::NewTopic(_)));
+        let bound_thread: Option<(String, String)> = if let Some(ref tid) = requested_thread_id {
+            let conn = lock_db!(st);
+            let thread = match db::get_thread(&conn, tid) {
+                Ok(Some(t)) if t.tenant_id == tenant.id => t,
+                Ok(_) => return err_json(StatusCode::NOT_FOUND, "Thread not found"),
+                Err(e) => return db_err(e),
+            };
+            if thread.kageha_session_id.trim().is_empty() {
+                return bad_req("Selected thread does not have an active Kageha session");
+            }
+            (!is_new_topic_ctrl).then_some((thread.id, thread.kageha_session_id))
+        } else {
+            None
+        };
+        (text, bound_thread, is_local_ctrl)
     };
     let client_send_id = trimmed_str(&body, "client_send_id").or_else(|| trimmed_str(&body, "idempotency_key")).map(str::to_string);
     // Check for an existing durable admission BEFORE repeating readiness preflight so retries remain idempotent.
@@ -558,7 +647,9 @@ pub async fn send_message(State(st): State<AppState>, headers: HeaderMap, Json(b
         external_msg_id: client_send_id,
         reply_to_external_id: body["reply_to"].as_str().map(str::to_string),
         media: body["media"].as_array().cloned().unwrap_or_default(),
-        received_at: db::now_ms(), provider_account: String::new(), sender_id: Some("owner".into()), conversation_kind: "private".into(),
+        received_at: db::now_ms(), provider_account: String::new(), sender_id: Some("owner".into()),
+        conversation_kind: "private".into(),
+        reasoning_effort,
     };
     let binding = bound_thread.as_ref().map(|(t, s)| (t.as_str(), s.as_str()));
     let intake = {
@@ -608,8 +699,36 @@ fn approval_conflict_response(msg: impl Into<String>) -> Response {
 }
 
 pub async fn decide_approval(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    decide_approval_inner(st, headers, None, body).await
+}
+
+pub async fn decide_approval_by_id(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    decide_approval_inner(st, headers, Some(id), body).await
+}
+
+async fn decide_approval_inner(
+    st: AppState,
+    headers: HeaderMap,
+    path_id: Option<String>,
+    body: Value,
+) -> Response {
     let tenant = require_tenant!(st, headers);
-    let (approval_id, decision) = (body["approval_id"].as_str().unwrap_or("").trim(), body["decision"].as_str().unwrap_or(""));
+    let body_id = body["approval_id"].as_str().unwrap_or("").trim();
+    let approval_id = match path_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(pid) => {
+            if !body_id.is_empty() && body_id != pid {
+                return bad_req("approval_id in body does not match path id");
+            }
+            pid
+        }
+        None => body_id,
+    };
+    let decision = body["decision"].as_str().unwrap_or("");
     if approval_id.is_empty() || !matches!(decision, "approve" | "deny") {
         return bad_req("approval_id and decision (approve|deny) required");
     }
@@ -652,6 +771,17 @@ pub async fn decide_approval(State(st): State<AppState>, headers: HeaderMap, Jso
         return approval_conflict_response("Approval details changed since you loaded them. Review the latest version before deciding.");
     }
     let meta: Value = serde_json::from_str(&row.meta_json).unwrap_or(Value::Null);
+    if decision == "approve" {
+        if let Some(eligible) = meta.get("eligible_scopes").and_then(Value::as_array).filter(|a| !a.is_empty()) {
+            let allowed = eligible.iter().any(|v| v.as_str().is_some_and(|s| s.trim() == scope));
+            if !allowed {
+                return bad_req(format!("Requested scope '{scope}' is not eligible for this approval"));
+            }
+        }
+        if meta["restricted"].as_bool() == Some(true) && scope != "once" {
+            return bad_req("Requested scope is not eligible for this restricted approval");
+        }
+    }
     let expected_input_digest = meta["input_digest"].as_str().filter(|s| !s.trim().is_empty());
     let submission = crate::kageha::ApprovalSubmission {
         approval_id,
@@ -665,11 +795,13 @@ pub async fn decide_approval(State(st): State<AppState>, headers: HeaderMap, Jso
         Ok(crate::kageha::ApprovalOutcome::Decided { effective_scope, receipt: val }) => {
             let status = if decision == "approve" { "approved" } else { "denied" };
             resume_thread_after_decision(&st, tenant, Some(&row.thread_id), "approval", approval_id, status, None);
+            let allowlisted = val["allowlisted"].as_bool().unwrap_or(false);
             let mut resp = json!({
                 "ok": true,
                 "approval_id": approval_id,
                 "decision": decision,
                 "scope": effective_scope,
+                "allowlisted": allowlisted,
                 "kageha": val,
                 "result": val,
             });
@@ -684,6 +816,7 @@ pub async fn decide_approval(State(st): State<AppState>, headers: HeaderMap, Jso
             );
             approval_conflict_response(message)
         }
+        Ok(crate::kageha::ApprovalOutcome::Rejected { message, .. }) => bad_req(message),
         Err(e) => bad_gw(e),
     }
 }
@@ -765,12 +898,119 @@ pub async fn list_schedules(State(st): State<AppState>, headers: HeaderMap) -> R
     kageha_json(&st, &headers, StatusCode::BAD_GATEWAY, false, |k| async move { k.list_schedules().await }).await
 }
 
-pub async fn create_schedule(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
-    kageha_json(&st, &headers, StatusCode::BAD_REQUEST, false, |k| async move { k.create_schedule(&body).await }).await
+pub async fn get_schedule(State(st): State<AppState>, headers: HeaderMap, Path(id): Path<String>) -> Response {
+    kageha_status_json(&st, &headers, false, |k| async move { k.get_schedule_status(&id).await }).await
 }
 
-pub async fn delete_schedule(State(st): State<AppState>, headers: HeaderMap, Path(id): Path<String>) -> Response {
-    kageha_delete(&st, &headers, |k| async move { k.delete_schedule(&id).await }).await
+pub async fn create_schedule(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    kageha_status_json(&st, &headers, true, |k| async move { k.create_schedule_checked(&body).await }).await
+}
+
+pub async fn update_schedule(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    let expected_revision = try_res!(parse_expected_revision(&body, None));
+    let client_request_id = trimmed_str(&body, "client_request_id").map(str::to_string);
+    let job = if let Some(j) = body.get("job").filter(|v| v.is_object()) {
+        j.clone()
+    } else if let Some(obj) = body.as_object() {
+        let mut cleaned = obj.clone();
+        cleaned.remove("expected_revision");
+        cleaned.remove("client_request_id");
+        cleaned.remove("op");
+        cleaned.remove("id");
+        Value::Object(cleaned)
+    } else {
+        return bad_req("Schedule update body must be a JSON object");
+    };
+    kageha_status_json(&st, &headers, true, |k| async move {
+        k.update_schedule(&id, expected_revision, client_request_id.as_deref(), &job).await
+    })
+    .await
+}
+
+pub async fn pause_schedule(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Response {
+    let parsed = try_res!(parse_optional_json_body(&body));
+    let expected_revision = try_res!(parse_expected_revision(&parsed, None));
+    let client_request_id = trimmed_str(&parsed, "client_request_id").map(str::to_string);
+    kageha_status_json(&st, &headers, true, |k| async move {
+        k.pause_schedule(&id, expected_revision, client_request_id.as_deref()).await
+    })
+    .await
+}
+
+pub async fn resume_schedule(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Response {
+    let parsed = try_res!(parse_optional_json_body(&body));
+    let expected_revision = try_res!(parse_expected_revision(&parsed, None));
+    let client_request_id = trimmed_str(&parsed, "client_request_id").map(str::to_string);
+    kageha_status_json(&st, &headers, true, |k| async move {
+        k.resume_schedule(&id, expected_revision, client_request_id.as_deref()).await
+    })
+    .await
+}
+
+pub async fn run_schedule(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Response {
+    let parsed = try_res!(parse_optional_json_body(&body));
+    let expected_revision = try_res!(parse_expected_revision(&parsed, None));
+    let client_request_id = trimmed_str(&parsed, "client_request_id").map(str::to_string);
+    kageha_status_json(&st, &headers, true, |k| async move {
+        k.run_existing_schedule(&id, expected_revision, client_request_id.as_deref()).await
+    })
+    .await
+}
+
+pub async fn delete_schedule(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+    body: Bytes,
+) -> Response {
+    let parsed = try_res!(parse_optional_json_body(&body));
+    let expected_revision = try_res!(parse_expected_revision(&parsed, Some(&q)));
+    let client_request_id = q
+        .get("client_request_id")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| trimmed_str(&parsed, "client_request_id"))
+        .map(str::to_string);
+    let tenant = require_tenant!(st, headers);
+    match kageha_for(&tenant)
+        .delete_schedule_checked(&id, expected_revision, client_request_id.as_deref())
+        .await
+    {
+        Ok((status, mut val)) => {
+            if (200..300).contains(&status) {
+                st.notify(&tenant.id, "update");
+                if let Some(obj) = val.as_object_mut() {
+                    obj.entry("deleted").or_insert(json!(true));
+                } else {
+                    val = json!({ "deleted": true });
+                }
+            }
+            json_status(StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY), val)
+        }
+        Err(e) => bad_gw(e),
+    }
 }
 
 pub async fn channels_status(State(st): State<AppState>, headers: HeaderMap) -> Response {
@@ -1254,13 +1494,22 @@ pub async fn upload_file(State(st): State<AppState>, headers: HeaderMap, mut mul
     json_res!({ "files": uploaded })
 }
 
-pub async fn download_file(State(st): State<AppState>, headers: HeaderMap, Path(token): Path<String>) -> Response {
+pub async fn download_file(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(token): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
     let (filename, mime_type, path) = try_res!(with_authed_tenant_result(&st, &headers, |conn, tenant| {
         conn.query_row("SELECT filename, mime_type, path FROM media_blobs WHERE token=?1 AND tenant_id=?2", params![token, tenant.id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))
             .map_err(|_| StatusCode::NOT_FOUND.into_response())
     }));
     let Ok(bytes) = tokio::fs::read(&path).await else { return StatusCode::NOT_FOUND.into_response(); };
-    serve_blob_response(&filename, mime_type, bytes, None)
+    let is_truthy = |k: &str| {
+        q.get(k)
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+    };
+    serve_blob_response_with_options(&filename, mime_type, bytes, None, is_truthy("inline"), is_truthy("preview"))
 }
 
 pub async fn delete_file(State(st): State<AppState>, headers: HeaderMap, Path(token): Path<String>) -> Response {

@@ -1,8 +1,10 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
-  AlertTriangle, Check, ExternalLink, Globe, HelpCircle, Lock, RefreshCw, ShieldAlert, X,
+  AlertTriangle, Check, ExternalLink, Globe, HelpCircle, Lock, Mail, RefreshCw, ShieldAlert, X,
 } from "lucide-react";
 import { PendingDecision, toMs } from "../api";
+
+export type ApprovalScope = "once" | "session" | "full";
 
 export interface DecisionOutcome {
   id: string;
@@ -18,6 +20,8 @@ export interface DecisionUiState {
 
 export interface ApprovalResult {
   ok: boolean;
+  scope?: ApprovalScope;
+  allowlisted?: boolean;
   conflict?: boolean;
   error?: string;
 }
@@ -27,11 +31,27 @@ interface Props {
   kagehaUrl?: string;
   variant?: "inline" | "inspector";
   uiState?: DecisionUiState;
-  onDecideApproval: (d: PendingDecision, decision: "approve" | "deny") => Promise<ApprovalResult>;
+  onDecideApproval: (d: PendingDecision, decision: "approve" | "deny", scope: ApprovalScope) => Promise<ApprovalResult>;
   onAnswerQuestion: (d: PendingDecision, answer: string, skip?: boolean) => Promise<boolean>;
   onResumeBrowser?: (d: PendingDecision) => Promise<boolean>;
   onRefresh: (decisionId?: string) => Promise<boolean>;
   onSettled?: (outcome: DecisionOutcome) => void;
+}
+
+const SCOPE_LABELS: Record<ApprovalScope, string> = {
+  once: "Once",
+  session: "This session",
+  full: "Always",
+};
+
+function approvalOutcomeLabel(scope: ApprovalScope, allowlisted?: boolean): string {
+  if (scope === "full") {
+    return allowlisted === true
+      ? "Approved · always"
+      : "Approved · once (standing rule not saved)";
+  }
+  if (scope === "session") return "Approved · session";
+  return "Approved · once";
 }
 
 function safeHref(url?: string | null): string | null {
@@ -88,6 +108,7 @@ export function DecisionCard({
   const [answer, setAnswer] = useState("");
   const [localBusy, setLocalBusy] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const [selectedScope, setSelectedScope] = useState<ApprovalScope>("once");
 
   useEffect(() => {
     if (!d.expires_at) return;
@@ -100,6 +121,27 @@ export function DecisionCard({
   const conflictMsg = uiState?.conflict ?? null;
 
   const meta = d.meta || {};
+  const provenance = meta.provenance || (d as any).provenance;
+  const isForwarded = provenance === "owner_forwarded";
+  const isUntrustedProvenance = isForwarded || provenance === "imported_document" || provenance === "untrusted";
+  const isRestricted = Boolean(meta.restricted);
+
+  const allowedScopes = useMemo<ApprovalScope[]>(() => {
+    const raw = Array.isArray(meta.eligible_scopes) ? meta.eligible_scopes : [];
+    const list: ApprovalScope[] = (["once", "session", "full"] as ApprovalScope[]).filter((s) => {
+      if (s === "once") return raw.length === 0 || raw.includes("once");
+      if (isRestricted || isUntrustedProvenance) return false;
+      if (s === "full" && meta.standing_grant_eligible === false) return false;
+      return raw.includes(s);
+    });
+    return list.length ? list : ["once"];
+  }, [isRestricted, isUntrustedProvenance, meta.eligible_scopes, meta.standing_grant_eligible]);
+
+  const allowedScopesKey = allowedScopes.join(",");
+  useEffect(() => {
+    setSelectedScope((cur) => (allowedScopes.includes(cur) ? cur : "once"));
+  }, [d.id, allowedScopesKey]);
+
   const expiry = formatExpiry(d.expires_at, nowMs);
   const isExpired = Boolean(expiry?.expired);
   const action = meta.action || (d as any).action;
@@ -119,12 +161,27 @@ export function DecisionCard({
 
   const handleApproval = async (choice: "approve" | "deny") => {
     if (isExpired) return;
-    const res = await onDecideApproval(d, choice);
+    const scopeToSubmit: ApprovalScope = choice === "approve" && allowedScopes.includes(selectedScope) ? selectedScope : "once";
+    const res = await onDecideApproval(d, choice, scopeToSubmit);
     if (res.ok) {
+      if (choice === "deny") {
+        onSettled?.({
+          id: d.id,
+          kind: d.kind,
+          summary: `Denied${action ? ` · ${action}` : ""}`,
+          tone: "danger",
+        });
+        return;
+      }
+      if (res.scope !== "once" && res.scope !== "session" && res.scope !== "full") {
+        return;
+      }
+      const label = approvalOutcomeLabel(res.scope, res.allowlisted);
       onSettled?.({
-        id: d.id, kind: d.kind,
-        summary: `${choice === "approve" ? "Approved" : "Denied"}${action ? ` · ${action}` : ""}`,
-        tone: choice === "approve" ? "ok" : "danger",
+        id: d.id,
+        kind: d.kind,
+        summary: `${label}${action ? ` · ${action}` : ""}`,
+        tone: res.scope === "full" && !res.allowlisted ? "warn" : "ok",
       });
     }
   };
@@ -193,8 +250,13 @@ export function DecisionCard({
         {expiry && <span className={`pill tabular ${expiry.expired ? "danger" : "warn"}`}>{expiry.label}</span>}
       </div>
 
-      {isApproval && chips.length > 0 && (
+      {isApproval && (chips.length > 0 || isUntrustedProvenance) && (
         <div className="decision-chips">
+          {isUntrustedProvenance && (
+            <span className="provenance-badge">
+              <Mail size={11} /> {isForwarded ? "Forwarded email · untrusted" : "Imported document · untrusted"}
+            </span>
+          )}
           {chips.map((c) => (
             <span key={c.label} className={`decision-chip ${c.tone || ""}`}>
               <span className="decision-chip-k">{c.label}</span>
@@ -222,13 +284,41 @@ export function DecisionCard({
       )}
 
       {isApproval && (
-        <div className="row" style={{ marginTop: 8 }}>
-          <button type="button" className="btn primary sm" disabled={busy !== null || Boolean(conflictMsg) || isExpired} onClick={() => void handleApproval("approve")}>
-            <Check size={13} /> {busy === "approve" ? "Approving…" : "Approve"}
-          </button>
-          <button type="button" className="btn danger sm" disabled={busy !== null || Boolean(conflictMsg) || isExpired} onClick={() => void handleApproval("deny")}>
-            {busy === "deny" ? "Denying…" : "Deny"}
-          </button>
+        <div className="stack" style={{ gap: 8, marginTop: 10 }}>
+          <div className="row" style={{ gap: 6, alignItems: "center" }}>
+            <span className="subtle" style={{ fontWeight: 600 }}>Scope:</span>
+            <div className="scope-pills" role="radiogroup" aria-label="Approval scope">
+              {allowedScopes.map((sc) => (
+                <button
+                  key={sc}
+                  type="button"
+                  role="radio"
+                  aria-checked={selectedScope === sc}
+                  disabled={busy !== null || Boolean(conflictMsg) || isExpired}
+                  className={`scope-pill ${selectedScope === sc ? "active" : ""}`}
+                  onClick={() => setSelectedScope(sc)}
+                >
+                  {SCOPE_LABELS[sc]}
+                </button>
+              ))}
+            </div>
+            {(isRestricted || isUntrustedProvenance) && (
+              <span className="subtle">One-time only</span>
+            )}
+          </div>
+          {selectedScope === "full" && (
+            <div className="scope-full-cue" role="note">
+              Adds this command prefix to Kageha's session/workspace allowlist
+            </div>
+          )}
+          <div className="row">
+            <button type="button" className="btn primary sm" disabled={busy !== null || Boolean(conflictMsg) || isExpired} onClick={() => void handleApproval("approve")}>
+              <Check size={13} /> {busy === "approve" ? "Approving…" : `Approve (${SCOPE_LABELS[selectedScope]})`}
+            </button>
+            <button type="button" className="btn danger sm" disabled={busy !== null || Boolean(conflictMsg) || isExpired} onClick={() => void handleApproval("deny")}>
+              {busy === "deny" ? "Denying…" : "Deny"}
+            </button>
+          </div>
         </div>
       )}
 

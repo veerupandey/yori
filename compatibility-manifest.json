@@ -23,7 +23,11 @@
       "carrier_verified_takeover": "Upgrade Kageha to enable transfer-pending silencing and carrier-verified owner leg takeover.",
       "task_plan_live": "Upgrade Kageha to stream live task plan progress snapshots in Owner Desk.",
       "continuity_etag": "Upgrade Kageha to enable revision-safe memory.md editing with conflict detection.",
-      "monitoring_honest_status": "Upgrade Kageha to surface honest monitor support status instead of silent empty lists."
+      "monitoring_honest_status": "Upgrade Kageha to surface honest monitor support status instead of silent empty lists.",
+      "schedule_run_existing": "Upgrade Kageha to support revision-safe, idempotent run_existing on existing schedules.",
+      "web_diff_monitoring": "Upgrade Kageha to enable zero-token conditional HTTP web_diff watchers.",
+      "scoped_approvals": "Upgrade Kageha to enforce engine-declared eligible_scopes on approval decisions.",
+      "reasoning_effort": "Upgrade Kageha to support per-turn reasoning_effort overrides on capable models."
     },
     "expected_schedule_time_unit": "seconds"
   },

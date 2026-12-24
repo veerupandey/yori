@@ -17,6 +17,8 @@ export interface PendingDecisionMeta {
   input_digest?: string;
   eligible_scopes?: string[];
   restricted?: boolean;
+  standing_grant_eligible?: boolean;
+  provenance?: string;
   label?: string;
   purpose?: string;
   account?: string;
@@ -50,15 +52,39 @@ export interface VerifiedChannelLink {
   verified_at: number; revoked_at: number | null; expires_at: number | null; updated_at: number;
 }
 
-export interface MediaItem { token?: string; url?: string; desk_url?: string; mime_type?: string; name?: string; size_bytes?: number; }
+export interface MediaItem { token?: string; url?: string; desk_url?: string; mime_type?: string; name?: string; size_bytes?: number; provenance?: string; }
 export interface FileItem { token: string; filename: string; mime_type: string; size_bytes: number; url?: string; created_at?: number; }
 export interface DeskMessage {
   id: string; thread_id: string; channel_id: string; direction: "in" | "out";
   body: string; media?: MediaItem[]; created_at: number;
+  provenance?: string | null;
+  turn_result_status?: string | null;
+  can_think_harder?: boolean;
   steering_state?: "queued" | "applied" | "unconfirmed" | null;
   delivery_state?: string | null;
   provider_receipt?: string | null;
   delivery_channel?: string | null;
+}
+
+export interface MorningBrief {
+  id: string;
+  date_local: string;
+  title?: string;
+  body: string;
+  created_at?: number;
+  due_at?: number;
+  silent_ok?: boolean;
+  delivery_state?: string;
+}
+
+export interface ScheduleRun {
+  due?: number | string | null;
+  due_local?: string | null;
+  status?: string;
+  missed?: boolean;
+  silent?: boolean;
+  reason?: string | null;
+  turn_id?: string | null;
 }
 
 export interface LivePlanStep { title: string; status: string; }
@@ -134,7 +160,7 @@ export interface PendingRequest {
 export interface Readiness {
   runtime: { state: string; reachable: boolean; source: string; url: string; error: string | null };
   vault: { state: "locked" | "unlocked" | "unknown" };
-  chat: { state: string; default_model: string | null; ready_count: number | null };
+  chat: { state: string; default_model: string | null; ready_count: number | null; supported_reasoning_efforts?: string[] };
   diagnostics?: {
     kageha_bin_detected?: boolean; browser_state?: string;
     mac_messages_state?: string; mac_messages_error?: string | null;
@@ -159,6 +185,7 @@ export interface Overview {
   preferred_link_id?: string | null;
   usage_today?: any;
   live_plans?: Record<string, LivePlan>;
+  morning_brief?: MorningBrief | null;
   has_more_messages?: boolean;
   next_before?: MessageCursor | null;
 }
@@ -182,8 +209,11 @@ export async function api<T = any>(path: string, init?: RequestInit): Promise<T>
   return data as T;
 }
 
-export const apiSend = <T = any>(path: string, method: "POST" | "PUT" | "DELETE", body?: unknown) =>
+export const apiSend = <T = any>(path: string, method: "POST" | "PUT" | "PATCH" | "DELETE", body?: unknown) =>
   api<T>(path, { method, ...(body !== undefined ? { body: JSON.stringify(body) } : method === "POST" ? { body: "{}" } : {}) });
+
+export const makeClientRequestId = (prefix = "req") =>
+  `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 
 export function useRun(onNotice: (m: string) => void, onError: (m: string) => void, onAfter?: () => Promise<void>) {
   const [busy, setBusy] = useState<string | null>(null);

@@ -22,7 +22,7 @@ use axum::body::Bytes;
 use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::{header, Extensions, HeaderMap, StatusCode, Uri};
 use axum::response::{Html, IntoResponse, Response};
-use axum::routing::{any, delete, get, post, put};
+use axum::routing::{any, get, post, put};
 use axum::{Json, Router};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -111,11 +111,18 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/desk/stream", get(desk::event_stream))
         .route("/api/desk/send", post(desk::send_message))
         .route("/api/desk/approvals", post(desk::decide_approval))
+        .route("/api/desk/approvals/{id}", post(desk::decide_approval_by_id))
         .route("/api/desk/questions", post(desk::answer_question))
         .route("/api/desk/threads/{id}/control", post(desk::thread_control))
         .route("/api/desk/profile", get(desk::get_profile).put(desk::put_profile).delete(desk::delete_profile))
         .route("/api/desk/schedules", get(desk::list_schedules).post(desk::create_schedule))
-        .route("/api/desk/schedules/{id}", delete(desk::delete_schedule))
+        .route(
+            "/api/desk/schedules/{id}",
+            get(desk::get_schedule).patch(desk::update_schedule).delete(desk::delete_schedule),
+        )
+        .route("/api/desk/schedules/{id}/pause", post(desk::pause_schedule))
+        .route("/api/desk/schedules/{id}/resume", post(desk::resume_schedule))
+        .route("/api/desk/schedules/{id}/run", post(desk::run_schedule))
         .route("/api/desk/channels", get(desk::channels_status))
         .route("/api/desk/channels/linq", put(desk::update_linq_channel))
         .route("/api/desk/channels/telegram", put(desk::update_telegram_channel))
@@ -482,6 +489,7 @@ pub(crate) fn record_inbound_with_thread(
         msg.reply_to_external_id.as_deref(),
         msg.received_at,
         thread_binding,
+        msg.reasoning_effort.as_deref(),
     )
     .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
 }
@@ -1056,16 +1064,74 @@ async fn hook_email(
     StatusCode::OK
 }
 
-pub(crate) fn content_disposition(filename: &str, mime_type: &str) -> String {
-    let is_inline = mime_type.starts_with("image/")
-        || mime_type.starts_with("video/")
-        || mime_type.starts_with("audio/")
-        || mime_type == "application/pdf";
+pub const MAX_PREVIEW_BYTES: usize = 256 * 1024;
+
+fn is_safe_inline_media(base_mime: &str) -> bool {
+    if base_mime == "image/svg+xml" || base_mime.contains("svg") {
+        return false;
+    }
+    base_mime.starts_with("image/")
+        || base_mime.starts_with("audio/")
+        || base_mime.starts_with("video/")
+}
+
+fn is_safe_inline_document(base_mime: &str) -> bool {
+    matches!(
+        base_mime,
+        "application/pdf" | "text/csv" | "text/plain" | "text/markdown" | "application/json"
+    )
+}
+
+fn content_disposition_for_mode(filename: &str, base_mime: &str, inline_requested: bool) -> String {
+    let is_inline = is_safe_inline_media(base_mime)
+        || base_mime == "application/pdf"
+        || (inline_requested && is_safe_inline_document(base_mime));
     format!(
         "{}; filename=\"{}\"",
         if is_inline { "inline" } else { "attachment" },
-        filename.replace('"', "")
+        filename.replace(['"', '\r', '\n'], "")
     )
+}
+
+pub(crate) fn serve_blob_response_with_options(
+    filename: &str,
+    mime_type: String,
+    mut bytes: Vec<u8>,
+    cache_control: Option<&str>,
+    inline_requested: bool,
+    preview_capped: bool,
+) -> Response {
+    let base = crate::turn_runner::sanitize_mime_type(&mime_type);
+    let is_media = is_safe_inline_media(&base);
+    let is_pdf = base == "application/pdf";
+    let disposition = content_disposition_for_mode(filename, &base, inline_requested);
+    let mut truncated = false;
+    if preview_capped
+        && matches!(base.as_str(), "text/csv" | "text/plain" | "text/markdown" | "application/json")
+        && bytes.len() > MAX_PREVIEW_BYTES
+    {
+        bytes.truncate(MAX_PREVIEW_BYTES);
+        truncated = true;
+    }
+    let mut builder = Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, &base)
+        .header(header::CONTENT_DISPOSITION, disposition)
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff");
+    if is_pdf {
+        builder = builder.header(header::CONTENT_SECURITY_POLICY, "default-src 'none'; object-src 'self'");
+    } else if !is_media {
+        builder = builder.header(header::CONTENT_SECURITY_POLICY, "default-src 'none'; sandbox");
+    }
+    if truncated {
+        builder = builder.header("x-yori-preview-truncated", "true");
+    }
+    if let Some(cc) = cache_control {
+        builder = builder.header(header::CACHE_CONTROL, cc);
+    }
+    builder
+        .body(axum::body::Body::from(bytes))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 pub(crate) fn serve_blob_response(
@@ -1074,17 +1140,7 @@ pub(crate) fn serve_blob_response(
     bytes: Vec<u8>,
     cache_control: Option<&str>,
 ) -> Response {
-    let mut builder = Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, &mime_type)
-        .header(header::CONTENT_DISPOSITION, content_disposition(filename, &mime_type))
-        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff");
-    if let Some(cc) = cache_control {
-        builder = builder.header(header::CACHE_CONTROL, cc);
-    }
-    builder
-        .body(axum::body::Body::from(bytes))
-        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+    serve_blob_response_with_options(filename, mime_type, bytes, cache_control, false, false)
 }
 
 async fn serve_signed_media(

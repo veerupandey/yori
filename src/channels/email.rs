@@ -108,7 +108,9 @@ pub fn stage_inbound_attachments(db: &Db, cfg: &Config, tenant_id: &str, media: 
         let reported_mime = obj.get("mime_type").and_then(Value::as_str)
             .or_else(|| obj.get("content_type").and_then(Value::as_str))
             .unwrap_or("application/octet-stream");
-        let mime_type = crate::turn_runner::infer_mime_for_filename(&filename, reported_mime);
+        let mime_type = crate::turn_runner::sanitize_mime_type(
+            &crate::turn_runner::infer_mime_for_filename(&filename, reported_mime),
+        );
         obj.insert("name".into(), json!(filename));
         obj.insert("mime_type".into(), json!(mime_type));
 
@@ -207,7 +209,14 @@ pub fn parse_webhook(payload: &Value, tenant_id: &str, fallback_to: &str) -> Opt
         "private"
     };
 
-    let attachments = data["attachments"].as_array().map(|a| sanitize_inbound_attachments(a)).unwrap_or_default();
+    let mut attachments = data["attachments"].as_array().map(|a| sanitize_inbound_attachments(a)).unwrap_or_default();
+    if conversation_kind == "owner_forwarded" {
+        for item in &mut attachments {
+            if let Some(obj) = item.as_object_mut() {
+                obj.insert("provenance".into(), json!("owner_forwarded"));
+            }
+        }
+    }
     let allow_control = conversation_kind == "private";
 
     // Allow `verify <code>` directly in subject OR body ONLY on direct private owner mail.
@@ -342,6 +351,13 @@ pub fn admit_inbound_email(
         crate::db::IntakeOutcome::Created(mut req_row) => {
             if !raw_media.is_empty() && !matches!(msg.conversation_kind.as_str(), "spoof" | "group") {
                 stage_inbound_attachments(db, cfg, &msg.tenant_id, &mut raw_media);
+                if msg.conversation_kind == "owner_forwarded" {
+                    for item in &mut raw_media {
+                        if let Some(obj) = item.as_object_mut() {
+                            obj.insert("provenance".into(), json!("owner_forwarded"));
+                        }
+                    }
+                }
                 let media_json = serde_json::to_string(&raw_media).unwrap_or_else(|_| "[]".into());
                 let now = crate::db::now_ms();
                 if let Ok(conn) = db.lock() {
@@ -535,9 +551,11 @@ mod tests {
         assert!(msg.media[0].get("local_path").is_none());
         assert_eq!(msg.media[0]["name"], "invoice.pdf");
         assert_eq!(msg.media[0]["mime_type"], "application/pdf");
+        assert_eq!(msg.media[0]["provenance"], "owner_forwarded");
 
         stage_inbound_attachments(&db, &cfg, "default", &mut msg.media);
         assert!(msg.media[0].get("content").is_none(), "raw base64 must be stripped after staging");
+        assert_eq!(msg.media[0]["provenance"], "owner_forwarded");
         let tok = msg.media[0]["token"].as_str().expect("staged token");
         assert!(tok.starts_with("fil_"));
         assert_eq!(msg.media[0]["size_bytes"], 15);
@@ -552,6 +570,22 @@ mod tests {
 
         assert!(msg.media[1].get("token").is_none());
         assert!(msg.media[1]["download_error"].as_str().is_some_and(|e| e.contains("16 MB")));
+
+        // Comma-MIME smuggling on inbound email attachment must be sanitized to application/octet-stream.
+        let mut xss_media = vec![json!({
+            "filename": "bait.png",
+            "content_type": "image/png,text/html",
+            "content": base64::engine::general_purpose::STANDARD.encode(b"<script>alert(1)</script>")
+        })];
+        stage_inbound_attachments(&db, &cfg, "default", &mut xss_media);
+        assert_eq!(xss_media[0]["mime_type"], "application/octet-stream");
+        let xss_tok = xss_media[0]["token"].as_str().expect("staged token");
+        let stored_mime: String = db.lock().unwrap().query_row(
+            "SELECT mime_type FROM media_blobs WHERE token=?1",
+            [xss_tok],
+            |r| r.get(0),
+        ).unwrap();
+        assert_eq!(stored_mime, "application/octet-stream");
     }
 
     #[test]

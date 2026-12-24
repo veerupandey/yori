@@ -93,6 +93,31 @@ button.desk-count-pill:hover { border-color: var(--border-strong); color: var(--
 .proof-pill.warn { background: var(--warn-soft); color: var(--warn); }
 .proof-pill.danger { background: var(--danger-soft); color: var(--danger); }
 .proof-detail { font-size: 11px; color: var(--ink-secondary); background: var(--bg-subtle); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 6px 9px; word-break: break-all; }
+.provenance-badge { display: inline-flex; align-items: center; gap: 5px; font-size: 11px; font-weight: 600; padding: 2px 8px; border-radius: var(--radius-pill); background: var(--warn-soft); color: var(--warn); border: 1px solid rgba(180, 83, 9, 0.22); }
+.chat-row.in .provenance-badge { background: rgba(255, 255, 255, 0.16); color: var(--bubble-owner-ink); border-color: rgba(255, 255, 255, 0.28); }
+.msg-action-btn { display: inline-flex; align-items: center; gap: 4px; border: 1px solid transparent; background: transparent; color: var(--ink-tertiary); font-family: var(--font-sans); font-size: 11px; font-weight: 600; padding: 1px 6px; border-radius: var(--radius-pill); cursor: pointer; transition: background 120ms, color 120ms, border-color 120ms; }
+.msg-action-btn:hover:not(:disabled) { background: var(--bg-subtle); border-color: var(--border); color: var(--ink-primary); }
+.msg-action-btn.done { color: var(--success); }
+.msg-action-btn:disabled { opacity: 0.55; cursor: not-allowed; }
+
+/* Pinned Morning Brief Washi Card */
+.morning-brief-dock { padding: 12px 28px 0; flex-shrink: 0; background: var(--bg-canvas); }
+.morning-brief-card { max-width: 780px; margin: 0 auto; background: var(--bg-surface); border: 1px solid var(--border-strong); border-left: 3px solid var(--accent); border-radius: var(--radius-lg); padding: 11px 14px; box-shadow: var(--shadow-xs); }
+.morning-brief-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.morning-brief-toggle { display: inline-flex; align-items: center; gap: 8px; border: none; background: transparent; padding: 2px 0; color: var(--ink-primary); font: inherit; cursor: pointer; text-align: left; }
+.morning-brief-toggle:hover .morning-brief-title { color: var(--accent); }
+.morning-brief-title { font-family: var(--font-editorial); font-size: 17px; font-weight: 500; letter-spacing: -0.015em; }
+.morning-brief-body { margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--border); max-height: 240px; overflow-y: auto; font-size: 13.5px; }
+
+/* Scoped Approval Pills & Routine Template Chips */
+.scope-pills { display: inline-flex; align-items: center; gap: 3px; padding: 2px; border-radius: var(--radius-pill); background: var(--bg-subtle); border: 1px solid var(--border); }
+.scope-pill { border: none; background: transparent; color: var(--ink-secondary); font-family: var(--font-sans); font-size: 11.5px; font-weight: 600; padding: 3px 9px; border-radius: var(--radius-pill); cursor: pointer; transition: background 120ms, color 120ms; }
+.scope-pill:hover:not(:disabled) { color: var(--ink-primary); }
+.scope-pill.active { background: var(--bg-surface); color: var(--accent); box-shadow: var(--shadow-xs); }
+.scope-pill:disabled { opacity: 0.55; cursor: not-allowed; }
+.scope-full-cue { font-size: 12px; color: var(--warn); background: var(--warn-soft); border-radius: var(--radius-sm); padding: 6px 9px; font-weight: 500; }
+.template-chip { display: inline-flex; align-items: center; gap: 8px; padding: 7px 12px; border-radius: var(--radius-pill); border: 1px solid var(--border-strong); background: var(--bg-surface); color: var(--ink-primary); font-family: var(--font-sans); font-size: 12.5px; cursor: pointer; transition: border-color 130ms, background 130ms; }
+.template-chip:hover { border-color: var(--accent); background: var(--accent-softer); }
 
 /* Unified DecisionCard & LivePlanCard */
 .decision-card { background: var(--bg-surface); border: 1px solid var(--border-strong); border-radius: var(--radius-md); padding: 12px 14px; box-shadow: var(--shadow-xs); }
@@ -298,6 +323,10 @@ textarea:not(.composer-textarea) { resize: vertical; min-height: 82px; }
 /* Drawer, Command Palette, Lightbox, Toasts & Auth */
 .drawer-backdrop { position: fixed; inset: 0; background: var(--bg-overlay); backdrop-filter: blur(4px); z-index: 60; display: flex; justify-content: flex-end; animation: fade-in 160ms var(--ease-out); }
 .drawer-panel { width: min(500px, 100vw); height: 100%; background: var(--bg-surface); border-left: 1px solid var(--border); box-shadow: var(--shadow-drawer); display: flex; flex-direction: column; animation: slide-in-right 220ms var(--ease-out); }
+.drawer-panel.wide { width: min(680px, 100vw); }
+.preview-pdf-frame { width: 100%; height: min(70vh, 620px); border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--bg-subtle); }
+.preview-table-wrap { max-height: min(68vh, 580px); overflow: auto; }
+.preview-code { margin: 0; padding: 12px 14px; border-radius: var(--radius-md); border: 1px solid var(--border); background: var(--bg-subtle); font-size: 12px; line-height: 1.5; max-height: min(68vh, 580px); overflow: auto; white-space: pre-wrap; word-break: break-word; }
 .drawer-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; padding: 18px 20px; border-bottom: 1px solid var(--border); }
 .drawer-title { margin: 0; font-size: 17px; font-weight: 650; }
 .drawer-sub { margin: 2px 0 0; font-size: 12.5px; color: var(--ink-secondary); }
@@ -342,6 +371,7 @@ textarea:not(.composer-textarea) { resize: vertical; min-height: 82px; }
   .mobile-nav-dot { position: absolute; top: 2px; right: 8px; width: 7px; height: 7px; border-radius: 50%; background: var(--warn); }
   .view-scroll { padding: 18px 16px 28px; }
   .desk-header { padding: 12px 16px; }
+  .morning-brief-dock { padding: 10px 16px 0; }
   .thread-filter-bar { padding: 8px 16px; }
   .desk-greeting { font-size: 20px; }
   .desk-stream { padding: 14px 16px; }

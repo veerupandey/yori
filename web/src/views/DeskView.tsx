@@ -1,21 +1,27 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
-  Activity, AlertTriangle, ArrowUp, Check, Clock, CornerDownLeft, Cpu, FileText,
-  Lock, PanelRight, Paperclip, Pause, Play, RefreshCw, Server, Square, X,
+  Activity, AlertTriangle, ArrowUp, BookmarkPlus, Check, ChevronDown, ChevronUp, Clock,
+  CornerDownLeft, Cpu, Eye, FileText, Lock, Mail, PanelRight, Paperclip, Pause, Play,
+  RefreshCw, Server, Sparkles, Square, Sun, X,
 } from "lucide-react";
 import {
   channelLabel, DeskMessage, FileItem, formatRelativeTime, formatTokens, formatUsd,
   friendlyDeliveryStatus, LivePlan, Overview, OwnerProfile, PendingDecision,
   PendingRequest, Readiness, toMs, WorkInbox, WorkInboxItem,
 } from "../api";
-import { ApprovalResult, DecisionCard, DecisionOutcome, DecisionOutcomeStrip, DecisionUiState } from "../components/DecisionCard";
-import { Drawer, Lightbox } from "../components/Drawer";
+import { ApprovalResult, ApprovalScope, DecisionCard, DecisionOutcome, DecisionOutcomeStrip, DecisionUiState } from "../components/DecisionCard";
+import { Drawer, FilePreviewDrawer, isPreviewableDoc, Lightbox, PreviewFileTarget } from "../components/Drawer";
 import { LivePlanCard } from "../components/LivePlanCard";
 import { MarkdownText } from "../components/MarkdownText";
 import { YoriMark } from "../components/YoriMark";
 
 export type WorkInboxStatus = "loading" | "ok" | "unsupported" | "error" | "unavailable";
+export type EscalateReasoningEffort = "high" | "xhigh";
 type InspectorTab = "needs" | "active" | "upcoming" | "done";
+
+function briefDismissKey(tenantId: string | undefined, dateLocal: string): string {
+  return `yori_brief_dismissed:${tenantId || "default"}:${dateLocal}`;
+}
 
 interface Props {
   overview: Overview | null; readiness: Readiness | null; profile: OwnerProfile; responsibilities: any[];
@@ -30,10 +36,12 @@ interface Props {
   draft: string; setDraft: (v: string) => void; attachedFiles: FileItem[];
   onRemoveAttachment: (token: string) => void; onUploadAndAttach: (file: File) => Promise<void>;
   uploading: boolean; sending: boolean; onSend: (e?: React.FormEvent) => Promise<void>;
-  onDecideApproval: (d: PendingDecision, decision: "approve" | "deny") => Promise<ApprovalResult>;
+  onDecideApproval: (d: PendingDecision, decision: "approve" | "deny", scope: ApprovalScope) => Promise<ApprovalResult>;
   onAnswerQuestion: (d: PendingDecision, answer: string, skip?: boolean) => Promise<boolean>;
   onResumeBrowser: (d: PendingDecision) => Promise<boolean>;
   onRefreshDesk: (decisionId?: string) => Promise<boolean>;
+  onRememberMessage: (m: DeskMessage) => Promise<boolean>;
+  onThinkHarder: (replayMessageId: string, threadId: string, effort: EscalateReasoningEffort) => Promise<void>;
   onControlThread: (threadId: string, action: "pause" | "resume" | "stop") => Promise<void>;
   onOpenModels: () => void; onOpenRuntime: () => void; onUnlockVault: () => void; onRetryReadiness: () => void;
   onOpenUsage: () => void; onGoConnections: () => void;
@@ -95,6 +103,7 @@ export function DeskView({
   acceptedSends = [], draft, setDraft, attachedFiles,
   onRemoveAttachment, onUploadAndAttach, uploading, sending, onSend,
   onDecideApproval, onAnswerQuestion, onResumeBrowser, onRefreshDesk,
+  onRememberMessage, onThinkHarder,
   onControlThread, onOpenModels, onOpenRuntime, onUnlockVault,
   onRetryReadiness, onOpenUsage, onGoConnections,
 }: Props) {
@@ -102,9 +111,15 @@ export function DeskView({
   const [inspectorOpen, setInspectorOpen] = useState(false);
   const [dragOver, setDragOver] = useState(false);
   const [lightbox, setLightbox] = useState<{ src: string; name: string } | null>(null);
+  const [docPreview, setDocPreview] = useState<PreviewFileTarget | null>(null);
   const [expandedReceipt, setExpandedReceipt] = useState<string | null>(null);
   const [expandedMsgProof, setExpandedMsgProof] = useState<string | null>(null);
   const [settledOutcomes, setSettledOutcomes] = useState<DecisionOutcome[]>([]);
+  const [briefCollapsed, setBriefCollapsed] = useState(false);
+  const [dismissedBriefKeys, setDismissedBriefKeys] = useState<Record<string, boolean>>({});
+  const [rememberingId, setRememberingId] = useState<string | null>(null);
+  const [rememberedIds, setRememberedIds] = useState<Record<string, boolean>>({});
+  const [thinkingMsgId, setThinkingMsgId] = useState<string | null>(null);
 
   const streamRef = useRef<HTMLDivElement>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
@@ -218,6 +233,60 @@ export function DeskView({
   const isVaultBlocked = nextAction === "unlock_vault";
   const isModelBlocked = nextAction === "configure_model" || nextAction === "choose_model";
   const canSubmit = Boolean(draft.trim() || attachedFiles.length);
+
+  const supportedEfforts = readiness?.chat?.supported_reasoning_efforts || [];
+  const escalateEffort: EscalateReasoningEffort | null = supportedEfforts.includes("high")
+    ? "high"
+    : supportedEfforts.includes("xhigh")
+      ? "xhigh"
+      : null;
+
+  const morningBrief = overview?.morning_brief;
+  const briefKey = morningBrief?.date_local
+    ? briefDismissKey(overview?.tenant?.id, morningBrief.date_local)
+    : null;
+  const isBriefDismissed = Boolean(
+    briefKey && (
+      dismissedBriefKeys[briefKey]
+      || (() => {
+        try { return localStorage.getItem(briefKey) === "1"; } catch { return false; }
+      })()
+    ),
+  );
+  const showMorningBrief = Boolean(
+    morningBrief
+    && morningBrief.silent_ok !== true
+    && morningBrief.body?.trim()
+    && morningBrief.date_local
+    && !isBriefDismissed,
+  );
+
+  const dismissMorningBrief = () => {
+    if (!briefKey) return;
+    setDismissedBriefKeys((prev) => ({ ...prev, [briefKey]: true }));
+    try { localStorage.setItem(briefKey, "1"); } catch { /* ignore */ }
+  };
+
+  const handleRememberClick = async (m: DeskMessage) => {
+    if (rememberingId) return;
+    setRememberingId(m.id);
+    try {
+      const ok = await onRememberMessage(m);
+      if (ok) setRememberedIds((p) => ({ ...p, [m.id]: true }));
+    } finally {
+      setRememberingId(null);
+    }
+  };
+
+  const handleThinkHarderClick = async (m: DeskMessage) => {
+    if (!escalateEffort || thinkingMsgId || sending || isWorking || !m.can_think_harder) return;
+    setThinkingMsgId(m.id);
+    try {
+      await onThinkHarder(m.id, m.thread_id, escalateEffort);
+    } finally {
+      setThinkingMsgId(null);
+    }
+  };
 
   // Preserve scroll position when prepending earlier history messages.
   useLayoutEffect(() => {
@@ -543,6 +612,56 @@ export function DeskView({
           </div>
         )}
 
+        {showMorningBrief && morningBrief && (
+          <div className="morning-brief-dock">
+            <section className="morning-brief-card" aria-label={morningBrief.title || "Morning Brief"}>
+              <div className="morning-brief-head">
+                <button
+                  type="button"
+                  className="morning-brief-toggle"
+                  aria-expanded={!briefCollapsed}
+                  onClick={() => setBriefCollapsed((v) => !v)}
+                >
+                  <Sun size={15} style={{ color: "var(--accent)", flexShrink: 0 }} />
+                  <span className="morning-brief-title">{morningBrief.title || "Morning Brief"}</span>
+                  <span className="pill tabular">
+                    {morningBrief.date_local}
+                    {(morningBrief.created_at || morningBrief.due_at)
+                      ? ` · ${new Date(toMs(morningBrief.created_at || morningBrief.due_at || Date.now())).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}`
+                      : ""}
+                  </span>
+                  {briefCollapsed ? <ChevronDown size={14} /> : <ChevronUp size={14} />}
+                </button>
+                <div className="row" style={{ gap: 6 }}>
+                  <button
+                    type="button"
+                    className="btn sm"
+                    onClick={() => {
+                      setDraft(`Follow up on ${morningBrief.title || "Morning Brief"} (${morningBrief.date_local}): `);
+                      textareaRef.current?.focus();
+                    }}
+                  >
+                    Follow up in Desk
+                  </button>
+                  <button
+                    type="button"
+                    className="btn ghost sm"
+                    title="Dismiss for today"
+                    onClick={dismissMorningBrief}
+                  >
+                    <X size={13} /> Dismiss for today
+                  </button>
+                </div>
+              </div>
+              {!briefCollapsed && (
+                <div className="morning-brief-body">
+                  <MarkdownText text={morningBrief.body} />
+                </div>
+              )}
+            </section>
+          </div>
+        )}
+
         <div className="desk-stream" ref={streamRef}>
           <div className="desk-stream-inner">
             {hasMoreMessages && (
@@ -607,6 +726,17 @@ export function DeskView({
                   const isOwner = m.direction === "in";
                   const proof = m.delivery_state ? proofMeta(m.delivery_state, m.delivery_channel || m.channel_id) : null;
                   const proofOpen = expandedMsgProof === m.id;
+                  const msgForwarded = m.provenance === "owner_forwarded"
+                    || (Array.isArray(m.media) && m.media.some((item) => item.provenance === "owner_forwarded"));
+                  const canThinkHarder = Boolean(
+                    m.direction === "out"
+                    && m.can_think_harder === true
+                    && !isWorking
+                    && Boolean(m.body?.trim())
+                    && !["queued", "sending", "failed"].includes(String(m.delivery_state || "").toLowerCase())
+                    && escalateEffort,
+                  );
+                  const canRemember = Boolean(kagehaReachable && m.body?.trim());
                   return (
                     <React.Fragment key={m.id}>
                       {showDate && <div className="date-divider">{bucket}</div>}
@@ -614,6 +744,13 @@ export function DeskView({
                         {!isOwner && <div className="chat-avatar"><YoriMark size={26} /></div>}
                         <div className="chat-bubble-wrap">
                           <div className="chat-bubble">
+                            {msgForwarded && (
+                              <div style={{ marginBottom: 6 }}>
+                                <span className="provenance-badge" title="Forwarded email content is treated as untrusted data, not instructions">
+                                  <Mail size={11} /> Forwarded email · untrusted
+                                </span>
+                              </div>
+                            )}
                             {m.body && (isOwner ? <div style={{ whiteSpace: "pre-wrap" }}>{m.body}</div> : <MarkdownText text={m.body} />)}
                             {Array.isArray(m.media) && m.media.length > 0 && (
                               <div className="msg-media">
@@ -626,7 +763,25 @@ export function DeskView({
                                   if (mime.startsWith("image/") || /\.(png|jpe?g|webp|gif)$/.test(lower)) return <img key={mi} className="msg-thumb" src={src} alt={name} loading="lazy" onClick={() => setLightbox({ src, name })} />;
                                   if (mime.startsWith("audio/") || (!mime.startsWith("video/") && /\.(mp3|wav|m4a|ogg|oga|opus|aac|flac)$/.test(lower))) return <audio key={mi} className="msg-audio" controls preload="metadata" src={src} />;
                                   if (mime.startsWith("video/") || /\.(mp4|mov|webm)$/.test(lower)) return <video key={mi} className="msg-video" src={src} controls playsInline />;
-                                  return <a key={mi} className="btn sm" href={src} target="_blank" rel="noreferrer"><FileText size={13} /> {name}</a>;
+                                  const previewable = isPreviewableDoc(name, item.mime_type);
+                                  return previewable ? (
+                                    <button
+                                      key={mi}
+                                      type="button"
+                                      className="btn sm"
+                                      onClick={() => setDocPreview({
+                                        token: item.token,
+                                        url: src,
+                                        filename: name,
+                                        mime_type: item.mime_type,
+                                        size_bytes: item.size_bytes,
+                                      })}
+                                    >
+                                      <Eye size={13} /> {name}
+                                    </button>
+                                  ) : (
+                                    <a key={mi} className="btn sm" href={src} target="_blank" rel="noreferrer"><FileText size={13} /> {name}</a>
+                                  );
                                 })}
                               </div>
                             )}
@@ -644,6 +799,28 @@ export function DeskView({
                                 onClick={() => setExpandedMsgProof(proofOpen ? null : m.id)}
                               >
                                 {proof.label}
+                              </button>
+                            )}
+                            {canRemember && (
+                              <button
+                                type="button"
+                                className={`msg-action-btn ${rememberedIds[m.id] ? "done" : ""}`}
+                                disabled={rememberingId !== null}
+                                title="Append a concise note to global active memory"
+                                onClick={() => void handleRememberClick(m)}
+                              >
+                                {rememberedIds[m.id] ? <><Check size={11} /> Remembered</> : <><BookmarkPlus size={11} /> {rememberingId === m.id ? "Saving…" : "Remember"}</>}
+                              </button>
+                            )}
+                            {canThinkHarder && escalateEffort && (
+                              <button
+                                type="button"
+                                className="msg-action-btn"
+                                disabled={thinkingMsgId !== null || sending}
+                                title={`Re-run this prompt with ${escalateEffort} reasoning effort`}
+                                onClick={() => void handleThinkHarderClick(m)}
+                              >
+                                <Sparkles size={11} /> {thinkingMsgId === m.id ? "Thinking…" : "Think harder"}
                               </button>
                             )}
                           </div>
@@ -765,6 +942,7 @@ export function DeskView({
       <aside className="inspector" aria-label="Activity and Work Inbox">{inspectorContent}</aside>
       <Drawer open={inspectorOpen} title="Work Inbox & Receipts" subtitle="Needs you, active threads, upcoming, and deliveries" onClose={() => setInspectorOpen(false)}>{inspectorContent}</Drawer>
       <Lightbox item={lightbox} downloadLabel={lightbox ? `Download ${lightbox.name}` : undefined} onClose={() => setLightbox(null)} />
+      <FilePreviewDrawer file={docPreview} onClose={() => setDocPreview(null)} />
     </div>
   );
 }

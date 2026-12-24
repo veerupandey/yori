@@ -18,7 +18,14 @@ pub fn process_daily_digests(conn: &Connection, cfg: &Config, now_millis: i64) -
     for tenant in db::list_tenants(conn)? {
         let Some(hour) = tenant.digest_hour else { continue };
         let local = TimeZone::get(&tenant.timezone).unwrap_or(TimeZone::UTC).to_datetime(ts);
-        if local.hour() as u8 != hour { continue; }
+        // 10-minute grace window so Kageha's Morning Brief routine (or SILENT_OK) lands first.
+        if local.hour() as u8 != hour || local.minute() < 10 { continue; }
+        let today_local = format!("{:04}-{:02}-{:02}", local.year(), local.month(), local.day());
+        if let Some(latest) = db::get_morning_brief_snapshot(conn, &tenant.id)? {
+            if latest["date_local"].as_str() == Some(today_local.as_str()) {
+                continue;
+            }
+        }
 
         // Legacy digest_hour stays local. SQLite's single MAX selects one recent preview per count.
         let preview = |sql: &str| conn.query_row(sql, [&tenant.id], |r| {
@@ -248,6 +255,110 @@ fn already_read(item: &Value) -> bool {
     item["read"] == true || item["read_at"].is_i64()
 }
 
+pub fn is_morning_brief(item: &Value) -> bool {
+    let kind = item["kind"].as_str().unwrap_or_default().trim().to_ascii_lowercase();
+    if kind == "morning_brief" {
+        return true;
+    }
+    let matches_brief = |raw: &str| {
+        let low = raw.trim().to_ascii_lowercase();
+        low.contains("morning brief")
+            || low.contains("morning_brief")
+            || low.contains("morning-brief")
+            || low.contains("owner-briefing")
+            || low.contains("owner_briefing")
+            || low.contains("daily brief")
+    };
+    ["title", "job_name", "schedule_id", "skill", "id"]
+        .into_iter()
+        .filter_map(|k| item[k].as_str())
+        .any(matches_brief)
+}
+
+fn is_silent_notification(item: &Value, summary: &str) -> bool {
+    if item["status"].as_str().is_some_and(|s| s.eq_ignore_ascii_case("silent"))
+        || item["silent"] == true
+    {
+        return true;
+    }
+    let trimmed = summary.trim();
+    trimmed.eq_ignore_ascii_case("SILENT_OK")
+        || trimmed.eq_ignore_ascii_case("NO_UPDATE_NEEDED")
+        || trimmed.eq_ignore_ascii_case("[SILENT]")
+}
+
+fn extract_iso_date(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    let b = trimmed.as_bytes();
+    if b.len() >= 10
+        && b[0..4].iter().all(u8::is_ascii_digit)
+        && b[4] == b'-'
+        && b[5..7].iter().all(u8::is_ascii_digit)
+        && b[7] == b'-'
+        && b[8..10].iter().all(u8::is_ascii_digit)
+    {
+        Some(&trimmed[..10])
+    } else {
+        None
+    }
+}
+
+pub fn ingest_kageha_silent_runs(
+    conn: &Connection,
+    tenant: &Tenant,
+    silent_runs: &[Value],
+    unit_hint: Option<&str>,
+    now: i64,
+) -> rusqlite::Result<usize> {
+    let mut recorded = 0;
+    for item in silent_runs {
+        if item["silent"].as_bool() == Some(false) || !is_morning_brief(item) {
+            continue;
+        }
+        let norm = |k: &str| item[k].as_i64().map(|t| normalize_epoch_ms(t, unit_hint));
+        let created = norm("created_at");
+        let due = norm("due_at").or_else(|| norm("scheduled_for"));
+        let due_at = due.or(created).unwrap_or(now);
+        let date_local = if due.is_some() {
+            local_date_string(due_at, &tenant.timezone)
+        } else {
+            item["due_local"]
+                .as_str()
+                .and_then(extract_iso_date)
+                .map(str::to_string)
+                .unwrap_or_else(|| local_date_string(due_at, &tenant.timezone))
+        };
+        let id = item["id"]
+            .as_str()
+            .or_else(|| item["schedule_id"].as_str())
+            .unwrap_or_default();
+        let title = item["title"]
+            .as_str()
+            .or_else(|| item["job_name"].as_str())
+            .unwrap_or("Morning Brief");
+        let snapshot = serde_json::json!({
+            "id": id,
+            "date_local": date_local,
+            "title": title,
+            "body": "",
+            "created_at": created.unwrap_or(due_at),
+            "due_at": due_at,
+            "silent_ok": true,
+            "delivery_state": "silent",
+        });
+        if db::upsert_morning_brief_snapshot(conn, &tenant.id, &snapshot, now)? {
+            recorded += 1;
+        }
+    }
+    Ok(recorded)
+}
+
+fn local_date_string(ts_ms: i64, timezone: &str) -> String {
+    let ts = Timestamp::from_millisecond(ts_ms).unwrap_or_else(|_| Timestamp::now());
+    let local = TimeZone::get(timezone).unwrap_or(TimeZone::UTC).to_datetime(ts);
+    format!("{:04}-{:02}-{:02}", local.year(), local.month(), local.day())
+}
+
 fn ingest(
     conn: &mut Connection, cfg: &Config, tenant: &Tenant, item: &Value, media: &[Value], unit: Option<&str>, now: i64,
 ) -> rusqlite::Result<bool> {
@@ -257,15 +368,38 @@ fn ingest(
     let summary = if milestone { item["body"].as_str() } else {
         item["summary"].as_str().or_else(|| item["body"].as_str()).or_else(|| item["message"].as_str())
     }.unwrap_or_default().trim();
-    if nid.trim().is_empty() || summary.is_empty() || already_read(item) {
+    if nid.trim().is_empty() || already_read(item) {
         return Ok(false);
     }
-    let dest = resolve_proactive_destination(conn, tenant, item["origin_session_id"].as_str(), now)?;
-    let held = matches!(dest, ProactiveDest::Held { .. });
     let norm = |k: &str| item[k].as_i64().map(|t| normalize_epoch_ms(t, unit));
     let created = norm("created_at");
     let due = norm("due_at").or_else(|| norm("scheduled_for"));
     let due_at = due.or(created).unwrap_or(now);
+    let morning_brief = !milestone && is_morning_brief(item);
+    let title = item["title"].as_str().or_else(|| item["job_name"].as_str()).unwrap_or(
+        if morning_brief { "Morning Brief" } else { "Scheduled check" }
+    );
+    if is_silent_notification(item, summary) {
+        if morning_brief {
+            let snapshot = serde_json::json!({
+                "id": nid,
+                "date_local": local_date_string(due_at, &tenant.timezone),
+                "title": title,
+                "body": "",
+                "created_at": created.unwrap_or(due_at),
+                "due_at": due_at,
+                "silent_ok": true,
+                "delivery_state": "silent",
+            });
+            db::upsert_morning_brief_snapshot(conn, &tenant.id, &snapshot, now)?;
+        }
+        return Ok(true);
+    }
+    if summary.is_empty() {
+        return Ok(false);
+    }
+    let dest = resolve_proactive_destination(conn, tenant, item["origin_session_id"].as_str(), now)?;
+    let held = matches!(dest, ProactiveDest::Held { .. });
     // Legacy recurring schedules reuse one ID across runs. Milestones keep the same
     // identity across polling, restart, destination changes and missing timestamps.
     let dedupe = if !milestone && (kind == "schedule_run" || due.is_some()) {
@@ -285,9 +419,12 @@ fn ingest(
         tx.execute("UPDATE outbox SET dedupe_key=NULL WHERE tenant_id=?1 AND dedupe_key=?2 AND delivery_state='held'",
             params![tenant.id, dedupe])?;
     }
-    let title = item["title"].as_str().or_else(|| item["job_name"].as_str()).unwrap_or("Scheduled check");
     let category = if kind.eq_ignore_ascii_case("reminder") { MessageCategory::Reminder }
-        else if milestone || kind.eq_ignore_ascii_case("allowance_depleted") { MessageCategory::Event }
+        else if milestone
+            || kind.eq_ignore_ascii_case("allowance_depleted")
+            || kind.eq_ignore_ascii_case("web_diff")
+            || kind.eq_ignore_ascii_case("monitor")
+        { MessageCategory::Event }
         else { MessageCategory::Digest };
     let body = if milestone {
         summary.to_owned()
@@ -305,7 +442,9 @@ fn ingest(
             ..Default::default()
         },
     })?;
+    let mut delivery_state = "queued".to_string();
     if let Some(row) = row {
+        delivery_state = row.delivery_state.clone();
         tx.execute(
             "INSERT INTO schedule_deliveries(tenant_id, schedule_id, due_at, delivered_at, outbox_id, delivery_state)
              VALUES (?1, ?2, ?3, 0, ?4, ?5)
@@ -313,6 +452,19 @@ fn ingest(
                delivered_at=0, outbox_id=excluded.outbox_id, delivery_state=excluded.delivery_state",
             params![tenant.id, nid, due_at, row.id, row.delivery_state],
         )?;
+    }
+    if morning_brief {
+        let snapshot = serde_json::json!({
+            "id": nid,
+            "date_local": local_date_string(due_at, &tenant.timezone),
+            "title": title,
+            "body": summary,
+            "created_at": created.unwrap_or(due_at),
+            "due_at": due_at,
+            "silent_ok": false,
+            "delivery_state": delivery_state,
+        });
+        db::upsert_morning_brief_snapshot(&tx, &tenant.id, &snapshot, now)?;
     }
     tx.commit()?;
     Ok(!held)
@@ -358,6 +510,17 @@ async fn poll_tenant(db: &Db, cfg: &Config, tenant: Tenant) {
     let Ok(resp) = client.list_notifications().await else {
         return;
     };
+    if let Some(silent_runs) = resp["silent_runs"].as_array() {
+        if let Ok(conn) = db.lock() {
+            let _ = ingest_kageha_silent_runs(
+                &conn,
+                &tenant,
+                silent_runs,
+                unit_hint.as_deref(),
+                db::now_ms(),
+            );
+        }
+    }
     let Some(items) = resp["notifications"]
         .as_array()
         .or_else(|| resp["items"].as_array())
@@ -382,17 +545,13 @@ async fn poll_tenant(db: &Db, cfg: &Config, tenant: Tenant) {
 
 pub fn spawn_proactive_loop(db: Db, cfg: Arc<Config>) {
     tokio::spawn(async move {
-        let mut tick = 0u64;
         loop {
+            poll_kageha_schedules(&db, &cfg).await;
             let now = db::now_ms();
             if let Ok(conn) = db.lock() {
                 let _ = process_daily_digests(&conn, &cfg, now);
             }
-            if tick.is_multiple_of(4) {
-                poll_kageha_schedules(&db, &cfg).await;
-            }
-            tick = tick.wrapping_add(1);
-            tokio::time::sleep(Duration::from_secs(15)).await;
+            tokio::time::sleep(Duration::from_secs(60)).await;
         }
     });
 }
@@ -629,5 +788,254 @@ mod tests {
         assert_eq!(ingest_kageha_notifications(&mut conn, &Config::from_env(), &tenant, &items, Some("seconds"), now).unwrap(), vec!["n_md_1"]);
         let (body, tid): (String, Option<String>) = conn.query_row("SELECT body, thread_id FROM outbox WHERE channel_id='telegram' LIMIT 1", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
         assert!(!body.contains("**") && tid.as_deref() == Some(thr.id.as_str()));
+    }
+
+    #[test]
+    fn morning_brief_kv_snapshot_silent_ok_and_10min_grace_window() {
+        let db = db::open_memory().unwrap();
+        let mut conn = db.lock().unwrap();
+        let cfg = Config::from_env();
+        let tenant = db::ensure_default_tenant(&conn, "http://127.0.0.1:8787", "", "UTC", 22, 8).unwrap();
+        conn.execute("UPDATE tenants SET digest_hour=9 WHERE id='default'", []).unwrap();
+        let t = db::create_thread(&conn, "default", "desk", "owner", "sess_mb", "Active work").unwrap();
+        db::update_thread_state(&conn, &t.id, "working", None, None).unwrap();
+
+        let at_09_05 = "2026-07-01T09:05:00Z".parse::<Timestamp>().unwrap().as_millisecond();
+        let at_09_10 = "2026-07-01T09:10:00Z".parse::<Timestamp>().unwrap().as_millisecond();
+        let at_09_15 = "2026-07-01T09:15:00Z".parse::<Timestamp>().unwrap().as_millisecond();
+
+        // 1. Grace window: MUST NOT fire at 09:05
+        assert_eq!(process_daily_digests(&conn, &cfg, at_09_05).unwrap(), 0);
+
+        // 2. Fires at 09:10 when no Morning Brief / SILENT_OK exists for today_local
+        assert_eq!(process_daily_digests(&conn, &cfg, at_09_10).unwrap(), 1);
+
+        // 3. Next day: non-silent Morning Brief arrives at 09:02 -> stored in kv_state AND enqueued via outbound_gate
+        let day2_09_02 = "2026-07-02T09:02:00Z".parse::<Timestamp>().unwrap().as_millisecond();
+        let day2_09_15 = "2026-07-02T09:15:00Z".parse::<Timestamp>().unwrap().as_millisecond();
+        let brief_item = serde_json::json!({
+            "id": "mb_day2",
+            "kind": "morning_brief",
+            "title": "Morning Brief",
+            "summary": "## Needs your decision\n- Approve invoice",
+            "created_at": day2_09_02 / 1000,
+            "due_at": day2_09_02 / 1000
+        });
+        let read_ids = ingest_kageha_notifications(&mut conn, &cfg, &tenant, &[brief_item], Some("seconds"), day2_09_02).unwrap();
+        assert_eq!(read_ids, vec!["mb_day2"]);
+        let snap = db::get_morning_brief_snapshot(&conn, "default").unwrap().expect("snapshot saved");
+        assert_eq!(snap["date_local"], "2026-07-02");
+        assert_eq!(snap["silent_ok"], false);
+        assert_eq!(snap["title"], "Morning Brief");
+        assert!(snap["body"].as_str().unwrap().contains("Approve invoice"));
+        // Local fallback MUST NOT fire at 09:15 because day2 brief already landed
+        assert_eq!(process_daily_digests(&conn, &cfg, day2_09_15).unwrap(), 0);
+
+        // 4. Day 3: SILENT_OK morning brief marks read, enqueues ZERO outbox rows, records silent_ok=true, and suppresses 09:15 fallback
+        let day3_09_01 = "2026-07-03T09:01:00Z".parse::<Timestamp>().unwrap().as_millisecond();
+        let day3_09_15 = "2026-07-03T09:15:00Z".parse::<Timestamp>().unwrap().as_millisecond();
+        let outbox_before: i64 = conn.query_row("SELECT COUNT(*) FROM outbox", [], |r| r.get(0)).unwrap();
+        let silent_brief = serde_json::json!({
+            "id": "mb_day3_silent",
+            "kind": "schedule_run",
+            "job_name": "owner-briefing",
+            "summary": "SILENT_OK",
+            "created_at": day3_09_01 / 1000,
+            "due_at": day3_09_01 / 1000
+        });
+        let silent_ack = ingest_kageha_notifications(&mut conn, &cfg, &tenant, &[silent_brief], Some("seconds"), day3_09_01).unwrap();
+        assert_eq!(silent_ack, vec!["mb_day3_silent"]);
+        let outbox_after: i64 = conn.query_row("SELECT COUNT(*) FROM outbox", [], |r| r.get(0)).unwrap();
+        assert_eq!(outbox_after, outbox_before, "SILENT_OK must enqueue zero outbox rows");
+        let snap3 = db::get_morning_brief_snapshot(&conn, "default").unwrap().expect("silent snapshot saved");
+        assert_eq!(snap3["date_local"], "2026-07-03");
+        assert_eq!(snap3["silent_ok"], true);
+        assert_eq!(process_daily_digests(&conn, &cfg, day3_09_15).unwrap(), 0);
+        // Also verify at_09_15 on day1 does not re-fire
+        assert_eq!(process_daily_digests(&conn, &cfg, at_09_15).unwrap(), 0);
+
+        // 5. Generic status=="silent" notification with empty summary also marks read without enqueuing
+        let generic_silent = serde_json::json!({
+            "id": "watch_silent_1",
+            "kind": "web_diff",
+            "status": "silent",
+            "summary": ""
+        });
+        assert_eq!(
+            ingest_kageha_notifications(&mut conn, &cfg, &tenant, &[generic_silent], Some("seconds"), day3_09_15).unwrap(),
+            vec!["watch_silent_1"]
+        );
+        let outbox_final: i64 = conn.query_row("SELECT COUNT(*) FROM outbox", [], |r| r.get(0)).unwrap();
+        assert_eq!(outbox_final, outbox_before);
+    }
+
+    #[test]
+    fn web_diff_watcher_alerts_pass_through_outbound_gate_quiet_hours() {
+        let db = db::open_memory().unwrap();
+        let mut conn = db.lock().unwrap();
+        let cfg = Config::from_env();
+        let tenant = db::ensure_default_tenant(&conn, "http://127.0.0.1:8787", "", "UTC", 22, 8).unwrap();
+        // 02:00 UTC is inside quiet hours 22..08 -> outbound_gate must defer!
+        let quiet_ts = "2026-07-04T02:00:00Z".parse::<Timestamp>().unwrap().as_millisecond();
+        let item = serde_json::json!({
+            "id": "webdiff:abc123def456",
+            "kind": "web_diff",
+            "title": "Price page changed",
+            "summary": "Pro tier changed from $20 to $25",
+            "created_at": quiet_ts / 1000,
+            "due_at": quiet_ts / 1000
+        });
+        let ack = ingest_kageha_notifications(&mut conn, &cfg, &tenant, &[item], Some("seconds"), quiet_ts).unwrap();
+        assert_eq!(ack, vec!["webdiff:abc123def456"]);
+        let (cat, reason, next_attempt): (String, Option<String>, i64) = conn.query_row(
+            "SELECT category, suppression_reason, next_attempt_at FROM outbox WHERE result_ref='webdiff:abc123def456'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        ).unwrap();
+        assert_eq!(cat, "event");
+        assert_eq!(reason.as_deref(), Some("quiet_hours"));
+        assert!(next_attempt > quiet_ts, "quiet hours must defer web_diff alert via outbound_gate");
+    }
+
+    #[test]
+    fn ingest_kageha_silent_runs_records_silent_ok_and_suppresses_daily_digest_fallback() {
+        let db = db::open_memory().unwrap();
+        let conn = db.lock().unwrap();
+        let cfg = Config::from_env();
+        let tenant = db::ensure_default_tenant(&conn, "http://127.0.0.1:8787", "", "UTC", 22, 8).unwrap();
+        conn.execute("UPDATE tenants SET digest_hour=9 WHERE id='default'", []).unwrap();
+        let t = db::create_thread(&conn, "default", "desk", "owner", "sess_sr", "Pending work").unwrap();
+        db::update_thread_state(&conn, &t.id, "working", None, None).unwrap();
+
+        let at_09_00 = "2026-07-07T09:00:00Z".parse::<Timestamp>().unwrap().as_millisecond();
+        let at_09_15 = "2026-07-07T09:15:00Z".parse::<Timestamp>().unwrap().as_millisecond();
+        let silent_runs = vec![
+            serde_json::json!({
+                "id": "sr_other_1",
+                "schedule_id": "watch_prices",
+                "title": "Price watcher",
+                "due_at": at_09_00 / 1000,
+                "due_local": "2026-07-07T09:00:00Z",
+                "status": "silent",
+                "silent": true
+            }),
+            serde_json::json!({
+                "id": "sr_mb_1",
+                "schedule_id": "morning-brief",
+                "title": "Morning Brief",
+                "due_at": at_09_00 / 1000,
+                "due_local": "2026-07-07T09:00:00Z",
+                "status": "silent",
+                "silent": true
+            }),
+        ];
+
+        let recorded = ingest_kageha_silent_runs(&conn, &tenant, &silent_runs, Some("seconds"), at_09_00).unwrap();
+        assert_eq!(recorded, 1);
+        let outbox_count: i64 = conn.query_row("SELECT COUNT(*) FROM outbox", [], |r| r.get(0)).unwrap();
+        assert_eq!(outbox_count, 0, "silent_runs must enqueue zero outbound messages");
+
+        let snap = db::get_morning_brief_snapshot(&conn, "default").unwrap().expect("silent snapshot saved");
+        assert_eq!(snap["id"], "sr_mb_1");
+        assert_eq!(snap["date_local"], "2026-07-07");
+        assert_eq!(snap["silent_ok"], true);
+        assert_eq!(snap["delivery_state"], "silent");
+
+        // After 09:10, process_daily_digests MUST be suppressed because silent_runs already recorded today's brief.
+        assert_eq!(process_daily_digests(&conn, &cfg, at_09_15).unwrap(), 0);
+    }
+
+    #[test]
+    fn silent_ok_prefix_with_real_alert_is_not_suppressed() {
+        let db = db::open_memory().unwrap();
+        let mut conn = db.lock().unwrap();
+        let cfg = Config::from_env();
+        let tenant = db::ensure_default_tenant(&conn, "http://127.0.0.1:8787", "", "UTC", 22, 8).unwrap();
+        let now = "2026-07-08T09:02:00Z".parse::<Timestamp>().unwrap().as_millisecond();
+
+        let urgent = serde_json::json!({
+            "id": "mb_urgent_prefix",
+            "kind": "morning_brief",
+            "title": "Morning Brief",
+            "summary": "SILENT_OK — actually here is an urgent flight cancellation",
+            "created_at": now / 1000,
+            "due_at": now / 1000
+        });
+        let ack = ingest_kageha_notifications(&mut conn, &cfg, &tenant, &[urgent], Some("seconds"), now).unwrap();
+        assert_eq!(ack, vec!["mb_urgent_prefix"]);
+
+        let body: String = conn.query_row(
+            "SELECT body FROM outbox WHERE result_ref='mb_urgent_prefix'",
+            [],
+            |r| r.get(0),
+        ).unwrap();
+        assert!(body.contains("urgent flight cancellation"));
+        let snap = db::get_morning_brief_snapshot(&conn, "default").unwrap().expect("snapshot saved");
+        assert_eq!(snap["silent_ok"], false);
+        assert!(snap["body"].as_str().unwrap().contains("urgent flight cancellation"));
+    }
+
+    #[test]
+    fn morning_brief_snapshot_is_monotonic_against_older_unread_briefs() {
+        let db = db::open_memory().unwrap();
+        let mut conn = db.lock().unwrap();
+        let cfg = Config::from_env();
+        let tenant = db::ensure_default_tenant(&conn, "http://127.0.0.1:8787", "", "UTC", 22, 8).unwrap();
+
+        let today_09_30 = "2026-07-10T09:30:00Z".parse::<Timestamp>().unwrap().as_millisecond();
+        let today_09_00 = "2026-07-10T09:00:00Z".parse::<Timestamp>().unwrap().as_millisecond();
+        let yesterday_09_00 = "2026-07-09T09:00:00Z".parse::<Timestamp>().unwrap().as_millisecond();
+
+        // 1. Ingest today's 09:30 brief first.
+        let newer = serde_json::json!({
+            "id": "mb_today_0930",
+            "kind": "morning_brief",
+            "title": "Morning Brief",
+            "summary": "Today 09:30 brief",
+            "created_at": today_09_30 / 1000,
+            "due_at": today_09_30 / 1000
+        });
+        ingest_kageha_notifications(&mut conn, &cfg, &tenant, &[newer], Some("seconds"), today_09_30).unwrap();
+
+        // 2. Older unread brief from yesterday arrives afterwards -> MUST NOT overwrite today's snapshot.
+        let yesterday = serde_json::json!({
+            "id": "mb_yesterday",
+            "kind": "morning_brief",
+            "title": "Morning Brief",
+            "summary": "Yesterday brief",
+            "created_at": yesterday_09_00 / 1000,
+            "due_at": yesterday_09_00 / 1000
+        });
+        ingest_kageha_notifications(&mut conn, &cfg, &tenant, &[yesterday], Some("seconds"), today_09_30 + 1000).unwrap();
+
+        // 3. Earlier timestamp today (both as notification and as silent_run) -> MUST NOT overwrite 09:30 snapshot.
+        let earlier_today = serde_json::json!({
+            "id": "mb_today_0900",
+            "kind": "morning_brief",
+            "title": "Morning Brief",
+            "summary": "Earlier today 09:00 brief",
+            "created_at": today_09_00 / 1000,
+            "due_at": today_09_00 / 1000
+        });
+        ingest_kageha_notifications(&mut conn, &cfg, &tenant, &[earlier_today], Some("seconds"), today_09_30 + 2000).unwrap();
+        let earlier_silent = serde_json::json!({
+            "id": "sr_today_0900",
+            "schedule_id": "morning-brief",
+            "title": "Morning Brief",
+            "due_at": today_09_00 / 1000,
+            "status": "silent",
+            "silent": true
+        });
+        assert_eq!(
+            ingest_kageha_silent_runs(&conn, &tenant, &[earlier_silent], Some("seconds"), today_09_30 + 3000).unwrap(),
+            0
+        );
+
+        let snap = db::get_morning_brief_snapshot(&conn, "default").unwrap().expect("snapshot preserved");
+        assert_eq!(snap["id"], "mb_today_0930");
+        assert_eq!(snap["date_local"], "2026-07-10");
+        assert_eq!(snap["due_at"], today_09_30);
+        assert_eq!(snap["body"], "Today 09:30 brief");
+        assert_eq!(snap["silent_ok"], false);
     }
 }

@@ -29,6 +29,8 @@ pub struct InboundMessage {
     pub sender_id: Option<String>,
     #[serde(default = "default_private_kind")]
     pub conversation_kind: String,
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
 }
 
 impl InboundMessage {
@@ -50,6 +52,7 @@ impl InboundMessage {
             provider_account: String::new(),
             sender_id: None,
             conversation_kind: default_private_kind(),
+            reasoning_effort: None,
         }
     }
 

@@ -4,17 +4,17 @@ import {
   MessageSquare, Moon, PhoneCall, Plug, RefreshCw, Settings, Sun,
 } from "lucide-react";
 import {
-  api, ApiError, apiSend, DeskMessage, FileItem, LivePlan, MessageCursor,
-  MessagesPage, NavSpace, Overview, OwnerProfile, PendingDecision, Readiness,
+  api, ApiError, apiSend, ContinuityMemory, DeskMessage, FileItem, LivePlan, makeClientRequestId,
+  MessageCursor, MessagesPage, NavSpace, Overview, OwnerProfile, PendingDecision, Readiness,
   ThemeMode, WorkInbox,
 } from "./api";
 import { AppShell } from "./components/AppShell";
 import { AuthScreen } from "./components/AuthScreen";
 import { CommandAction, CommandPalette } from "./components/CommandPalette";
-import { ApprovalResult, DecisionUiState } from "./components/DecisionCard";
+import { ApprovalResult, ApprovalScope, DecisionUiState } from "./components/DecisionCard";
 import { ToastItem, ToastStack } from "./components/Toast";
 import { ConnectionsSubTab, ConnectionsView } from "./views/ConnectionsView";
-import { DeskView, WorkInboxStatus } from "./views/DeskView";
+import { DeskView, EscalateReasoningEffort, WorkInboxStatus } from "./views/DeskView";
 import { FilesView } from "./views/FilesView";
 import { MemoryView } from "./views/MemoryView";
 import { ScheduleView } from "./views/ScheduleView";
@@ -290,7 +290,10 @@ function AuthenticatedDesk({ tenantId, mode, onSessionExpired, onTenantChanged }
         setWorkInboxStatus("unavailable");
       }
     } else if (target === "schedule") {
-      if (reachable) tasks.push(fetchAndApply("/api/desk/schedules", (d) => setSchedules(Array.isArray(d) ? d : d.jobs || d.schedules || [])));
+      if (reachable) {
+        tasks.push(fetchAndApply("/api/desk/schedules", (d) => setSchedules(Array.isArray(d) ? d : d.jobs || d.schedules || [])));
+        tasks.push(fetchAndApply("/api/desk/kageha/monitoring", (d) => setMonitors(d.monitors || [])));
+      }
     } else if (target === "files") {
       tasks.push(fetchAndApply("/api/desk/files", (d) => setFiles(d.files || [])));
     } else if (target === "connections") {
@@ -541,21 +544,44 @@ function AuthenticatedDesk({ tenantId, mode, onSessionExpired, onTenantChanged }
     try { await fn(); if (okMsg) onNotice(okMsg); await refreshAll(); } catch (err: any) { onError(err.message); }
   }
 
-  async function decideApproval(d: PendingDecision, decision: "approve" | "deny"): Promise<ApprovalResult> {
+  async function decideApproval(d: PendingDecision, decision: "approve" | "deny", scope: ApprovalScope = "once"): Promise<ApprovalResult> {
     setDecisionUi((p) => ({ ...p, [d.id]: { busy: decision } }));
+    const approvalId = d.decision_id || d.id;
     try {
-      await apiSend("/api/desk/approvals", "POST", {
-        approval_id: d.decision_id,
-        decision,
-        ...(d.expected_revision != null ? { expected_revision: d.expected_revision } : {}),
-        scope: "once",
-        session_id: d.kageha_session_id,
-        thread_id: d.thread_id,
-      });
+      const data = await apiSend<{ ok?: boolean; scope?: string; allowlisted?: boolean }>(
+        `/api/desk/approvals/${encodeURIComponent(approvalId)}`,
+        "POST",
+        {
+          decision,
+          scope,
+          ...(d.expected_revision != null ? { expected_revision: d.expected_revision } : {}),
+          approval_id: approvalId,
+          session_id: d.kageha_session_id,
+          thread_id: d.thread_id,
+        },
+      );
+      if (decision === "deny") {
+        setDecisionUi((p) => { const next = { ...p }; delete next[d.id]; return next; });
+        onNotice("Denied.");
+        await refreshAll();
+        return { ok: true, allowlisted: false };
+      }
+      const eff = data?.scope;
+      if (eff !== "once" && eff !== "session" && eff !== "full") {
+        const msg = "Approval receipt missing effective scope — refresh to confirm.";
+        setDecisionUi((p) => { const next = { ...p }; delete next[d.id]; return next; });
+        onError(msg);
+        await refreshAll();
+        return { ok: false, error: msg };
+      }
+      const allowlisted = Boolean(data?.allowlisted);
+      const notice = eff === "full"
+        ? (allowlisted ? "Approved · always." : "Approved · once (standing rule not saved).")
+        : `Approved · ${eff}.`;
       setDecisionUi((p) => { const next = { ...p }; delete next[d.id]; return next; });
-      onNotice(decision === "approve" ? "Approved." : "Denied.");
+      onNotice(notice);
       await refreshAll();
-      return { ok: true };
+      return { ok: true, scope: eff, allowlisted };
     } catch (err: any) {
       if (err instanceof ApiError && err.status === 409) {
         const msg = err.message || "Updated elsewhere — refresh to see latest.";
@@ -565,6 +591,60 @@ function AuthenticatedDesk({ tenantId, mode, onSessionExpired, onTenantChanged }
       setDecisionUi((p) => { const next = { ...p }; delete next[d.id]; return next; });
       onError(err.message || "Approval failed");
       return { ok: false, error: err.message };
+    }
+  }
+
+  async function rememberDeskMessage(m: DeskMessage): Promise<boolean> {
+    const raw = (m.body || "").replace(/\s+/g, " ").trim().replace(/^[-*•]\s+/, "");
+    if (!raw) return false;
+    const snippet = raw.length > 220 ? `${raw.slice(0, 217).trimEnd()}…` : raw;
+    try {
+      const cur = await api<ContinuityMemory>("/api/desk/kageha/continuity/memory");
+      const content = typeof cur?.global_memory === "string" ? cur.global_memory : undefined;
+      const revision = typeof cur?.global_revision === "string" && cur.global_revision.length > 0 ? cur.global_revision : null;
+      if (content === undefined || !revision) {
+        onError("Active memory revision guard is unavailable on this Kageha runtime.");
+        return false;
+      }
+      const nextContent = content.trimEnd() ? `${content.trimEnd()}\n- ${snippet}\n` : `- ${snippet}\n`;
+      await apiSend("/api/desk/kageha/continuity/memory", "PUT", {
+        scope: "global",
+        content: nextContent,
+        expected_revision: revision,
+      });
+      onNotice("Saved to active memory (memory.md).");
+      return true;
+    } catch (err: any) {
+      if (err instanceof ApiError && err.status === 409) {
+        onError("Active memory changed elsewhere (409 conflict) — please retry or edit in Memory → Active Memory.");
+      } else {
+        onError(err?.message || "Failed to save to active memory.");
+      }
+      return false;
+    }
+  }
+
+  async function thinkHarderOnPrompt(replayMessageId: string, threadId: string, effort: EscalateReasoningEffort): Promise<void> {
+    if (!replayMessageId || sending) return;
+    const clientSendId = makeClientRequestId("desk-think");
+    setSending(true);
+    try {
+      const res = await apiSend<{ ok?: boolean; request_id?: string }>("/api/desk/send", "POST", {
+        replay_message_id: replayMessageId,
+        async: true,
+        client_send_id: clientSendId,
+        thread_id: threadId,
+        reasoning_effort: effort,
+      });
+      if (res.request_id) {
+        setAcceptedSends((prev) => prev.some((s) => s.requestId === res.request_id) ? prev : [...prev, { requestId: res.request_id!, clientSendId, text: `Re-running (${effort})…`, createdAt: Date.now() }]);
+      }
+      onNotice(`Re-running with ${effort} reasoning effort.`);
+      await refreshOverviewOnly();
+    } catch (err: any) {
+      onError(err?.message || `Failed to re-run with ${effort} reasoning effort`);
+    } finally {
+      setSending(false);
     }
   }
 
@@ -627,6 +707,11 @@ function AuthenticatedDesk({ tenantId, mode, onSessionExpired, onTenantChanged }
   const activeModel: string | null = readiness?.chat.default_model || integrations?.models?.default || null;
   const readyModelCount: number | null = readiness ? readiness.chat.ready_count : null;
   const delegatedVoiceReady = channels?.twilio_voice?.delegated_voice_ready === true;
+  const activeSessionId = useMemo(() => {
+    const threads = overview?.threads || [];
+    const current = activeThreadId ? threads.find((t) => t.id === activeThreadId) : threads[0];
+    return current?.kageha_session_id || null;
+  }, [activeThreadId, overview?.threads]);
   const openSettings = (tab: SettingsSubTab) => { setSpace("settings"); setSettingsSubTab(tab); };
   const openConn = (tab: ConnectionsSubTab, drawer?: string) => { setSpace("connections"); setConnSubTab(tab); if (drawer) setConnDrawer(drawer); };
 
@@ -680,6 +765,8 @@ function AuthenticatedDesk({ tenantId, mode, onSessionExpired, onTenantChanged }
             uploading={uploading} sending={sending} onSend={sendDeskMessage}
             onDecideApproval={decideApproval} onAnswerQuestion={answerQuestion} onResumeBrowser={resumeBrowserHandoff}
             onRefreshDesk={refreshDecision}
+            onRememberMessage={rememberDeskMessage}
+            onThinkHarder={thinkHarderOnPrompt}
             onControlThread={(tid, action) => runAction(() => apiSend(`/api/desk/threads/${tid}/control`, "POST", { action }))}
             onOpenModels={() => openSettings("models")} onOpenRuntime={() => openSettings("runtime")}
             onUnlockVault={() => void runAction(() => apiSend("/api/desk/kageha/provider-setup/unlock", "POST"), "Kageha credential vault unlocked.")}
@@ -687,7 +774,17 @@ function AuthenticatedDesk({ tenantId, mode, onSessionExpired, onTenantChanged }
             onOpenUsage={() => openSettings("usage")} onGoConnections={() => openConn("messaging")}
           />
         )}
-        {space === "schedule" && <ScheduleView timezone={overview?.tenant.timezone} schedules={schedules} onUpdated={refreshAll} onNotice={onNotice} onError={onError} />}
+        {space === "schedule" && (
+          <ScheduleView
+            timezone={overview?.tenant.timezone}
+            schedules={schedules}
+            monitors={monitors}
+            kagehaReachable={kagehaReachable}
+            onUpdated={refreshAll}
+            onNotice={onNotice}
+            onError={onError}
+          />
+        )}
         {space === "files" && (
           <FilesView
             files={files} uploading={uploading} onUpload={uploadFile}
@@ -708,6 +805,7 @@ function AuthenticatedDesk({ tenantId, mode, onSessionExpired, onTenantChanged }
           <MemoryView
             profile={profile} setProfile={setProfile} dirtyProfile={dirtyProfile} grants={grants}
             suggestions={suggestions} skills={skills} kagehaReachable={kagehaReachable}
+            activeSessionId={activeSessionId}
             onUpdated={refreshAll} onNotice={onNotice} onError={onError}
           />
         )}
