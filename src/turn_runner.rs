@@ -793,78 +793,33 @@ enum LiveDecision<'a> {
 fn extract_approval_meta(pending: &Value) -> Value {
     let mut map = serde_json::Map::new();
     for key in ["action", "risk_class", "binding", "resource", "input_digest", "standing_key", "provenance"] {
-        if let Some(s) = first_str(pending, &[key]) {
-            map.insert(key.into(), json!(s));
-        }
+        if let Some(s) = first_str(pending, &[key]) { map.insert(key.into(), json!(s)); }
     }
     if let Some(scopes) = pending.get("eligible_scopes").and_then(Value::as_array) {
         let clean: Vec<&str> = scopes.iter().filter_map(Value::as_str).collect();
-        if !clean.is_empty() {
-            map.insert("eligible_scopes".into(), json!(clean));
-        }
+        if !clean.is_empty() { map.insert("eligible_scopes".into(), json!(clean)); }
     }
-    if let Some(r) = pending.get("restricted").and_then(Value::as_bool) {
-        map.insert("restricted".into(), json!(r));
-    }
-    if let Some(eligible) = pending.get("standing_grant_eligible").and_then(Value::as_bool) {
-        map.insert("standing_grant_eligible".into(), json!(eligible));
+    for key in ["restricted", "standing_grant_eligible"] {
+        if let Some(b) = pending.get(key).and_then(Value::as_bool) { map.insert(key.into(), json!(b)); }
     }
     Value::Object(map)
 }
 
-fn parse_live_plan(
-    thread_id: &str,
-    session_id: &str,
-    default_turn_id: Option<&str>,
-    raw: &Value,
-) -> Option<crate::router::LivePlan> {
+fn parse_live_plan(thread_id: &str, session_id: &str, default_turn_id: Option<&str>, raw: &Value) -> Option<crate::router::LivePlan> {
     let obj = raw.as_object()?;
-    let steps: Vec<crate::router::LivePlanStep> = obj
-        .get("steps")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|s| {
-                    let title = first_str(s, &["title", "label", "text"])?;
-                    let status = first_str(s, &["status", "state"]).unwrap_or("pending");
-                    Some(crate::router::LivePlanStep {
-                        title: title.to_string(),
-                        status: status.to_string(),
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    if steps.is_empty() && obj.get("revision").is_none() {
-        return None;
-    }
-    let done = obj
-        .get("done")
-        .and_then(Value::as_u64)
-        .map(|n| n as usize)
-        .unwrap_or_else(|| steps.iter().filter(|s| s.status == "done").count());
-    let total = obj
-        .get("total")
-        .and_then(Value::as_u64)
-        .map(|n| n as usize)
-        .unwrap_or(steps.len());
-    let revision = obj
-        .get("revision")
-        .and_then(|v| v.as_i64().or_else(|| v.as_u64().and_then(|u| i64::try_from(u).ok())))
-        .unwrap_or(0);
-    let turn_id = first_str(raw, &["turn_id"])
-        .or(default_turn_id)
-        .unwrap_or("")
-        .to_string();
+    let steps: Vec<crate::router::LivePlanStep> = obj.get("steps").and_then(Value::as_array).into_iter().flatten()
+        .filter_map(|s| Some(crate::router::LivePlanStep {
+            title: first_str(s, &["title", "label", "text"])?.to_string(),
+            status: first_str(s, &["status", "state"]).unwrap_or("pending").to_string(),
+        })).collect();
+    if steps.is_empty() && obj.get("revision").is_none() { return None; }
+    let done = obj.get("done").and_then(Value::as_u64).map(|n| n as usize).unwrap_or_else(|| steps.iter().filter(|s| s.status == "done").count());
+    let total = obj.get("total").and_then(Value::as_u64).map(|n| n as usize).unwrap_or(steps.len());
+    let revision = obj.get("revision").and_then(|v| v.as_i64().or_else(|| v.as_u64().and_then(|u| i64::try_from(u).ok()))).unwrap_or(0);
     Some(crate::router::LivePlan {
-        thread_id: thread_id.to_string(),
-        session_id: session_id.to_string(),
-        turn_id,
-        revision,
-        focus: first_str(raw, &["focus"]).map(str::to_string),
-        done,
-        total,
-        steps,
+        thread_id: thread_id.into(), session_id: session_id.into(),
+        turn_id: first_str(raw, &["turn_id"]).or(default_turn_id).unwrap_or("").into(),
+        revision, focus: first_str(raw, &["focus"]).map(str::to_string), done, total, steps,
         updated_ms: obj.get("updated_ms").and_then(Value::as_i64),
         finished_ms: obj.get("finished_ms").and_then(Value::as_i64),
     })
@@ -1207,37 +1162,22 @@ async fn poll_with_budget(
                     }
                 }
                 "user_inject" => {
-                    let injected_mid = first_str(payload, &["message_id", "client_request_id"]);
+                    let mid = first_str(payload, &["message_id", "client_request_id"]);
                     if let Ok(conn) = db.lock() {
-                        let now = db::now_ms();
-                        let matched_req_id: Option<String> = if let Some(mid) = injected_mid {
-                            conn.query_row(
-                                "SELECT id FROM inbound_requests
-                                 WHERE tenant_id=?1 AND thread_id=?2 AND admission_state='steered_queued' AND client_request_id=?3
-                                 LIMIT 1",
-                                params![tenant.id, thread.id, mid],
-                                |r| r.get(0),
-                            ).ok()
-                        } else {
-                            conn.query_row(
-                                "SELECT id FROM inbound_requests
-                                 WHERE tenant_id=?1 AND thread_id=?2 AND admission_state='steered_queued'
-                                 ORDER BY created_at ASC LIMIT 1",
-                                params![tenant.id, thread.id],
-                                |r| r.get(0),
-                            ).ok()
-                        };
-                        if let Some(req_id) = matched_req_id {
+                        let req_id: Option<String> = conn.query_row(
+                            "SELECT id FROM inbound_requests WHERE tenant_id=?1 AND thread_id=?2
+                             AND admission_state='steered_queued' AND (?3 IS NULL OR client_request_id=?3)
+                             ORDER BY created_at ASC LIMIT 1",
+                            params![tenant.id, thread.id, mid], |r| r.get(0),
+                        ).ok();
+                        if let Some(req_id) = req_id {
                             if conn.execute(
-                                "UPDATE inbound_requests
-                                 SET admission_state='steered_applied', result_status='verified',
-                                     result_summary='Applied to active turn (steering)', updated_at=?1
+                                "UPDATE inbound_requests SET admission_state='steered_applied', result_status='verified',
+                                 result_summary='Applied to active turn (steering)', updated_at=?1
                                  WHERE id=?2 AND admission_state='steered_queued'",
-                                params![now, req_id],
+                                params![db::now_ms(), req_id],
                             ).unwrap_or(0) == 1 {
-                                if let Some(q) = ctx.queues {
-                                    q.emit_steering(&tenant.id, &thread.id, &req_id, "applied");
-                                }
+                                if let Some(q) = ctx.queues { q.emit_steering(&tenant.id, &thread.id, &req_id, "applied"); }
                             }
                         }
                     }
@@ -1369,26 +1309,15 @@ const MEDIA_EXT_MIME: &[(&str, &str)] = &[
 ];
 
 pub(crate) fn sanitize_mime_type(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.contains(',') {
-        return "application/octet-stream".into();
-    }
-    let base = trimmed.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
-    let Some((ty, sub)) = base.split_once('/') else {
-        return "application/octet-stream".into();
+    let t = raw.trim();
+    if t.is_empty() || t.contains(',') { return "application/octet-stream".into(); }
+    let base = t.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    let valid = |s: &str| {
+        let b = s.as_bytes();
+        !b.is_empty() && b.len() <= 127 && b[0].is_ascii_alphanumeric()
+            && b.iter().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'+' | b'-'))
     };
-    let valid_part = |s: &str| {
-        let bytes = s.as_bytes();
-        !bytes.is_empty()
-            && bytes.len() <= 127
-            && bytes[0].is_ascii_alphanumeric()
-            && bytes.iter().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'+' | b'-'))
-    };
-    if valid_part(ty) && valid_part(sub) {
-        base
-    } else {
-        "application/octet-stream".into()
-    }
+    if base.split_once('/').is_some_and(|(ty, sub)| valid(ty) && valid(sub)) { base } else { "application/octet-stream".into() }
 }
 
 fn is_visual_or_deliverable(name: &str, mime: &str) -> bool {
@@ -1920,56 +1849,31 @@ async fn finish_turn(
         params![rendered.remainder, pending_id, after, ctx.thread.id],
     ).map_err(|e| e.to_string())?;
     // Any steer queued on this turn that never received a `user_inject` confirmation becomes `steer_uncertain`.
-    let unconfirmed_steers: Vec<(String, String, String, String, Option<String>)> = tx
-        .prepare(
-            "SELECT id, channel_id, provider_account, peer_id, origin_link_id FROM inbound_requests
-             WHERE tenant_id=?1 AND thread_id=?2 AND admission_state='steered_queued'",
-        )
-        .and_then(|mut s| {
-            s.query_map(params![ctx.tenant.id, ctx.thread.id], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
-            })?
-            .collect()
-        })
-        .unwrap_or_default();
-    for (sid, ch, acct, peer, orig_link) in &unconfirmed_steers {
+    let unconfirmed_steers: Vec<(String, ReplyOrigin)> = tx.prepare(
+        "SELECT id, channel_id, provider_account, peer_id, origin_link_id FROM inbound_requests
+         WHERE tenant_id=?1 AND thread_id=?2 AND admission_state='steered_queued'",
+    ).and_then(|mut s| s.query_map(params![ctx.tenant.id, ctx.thread.id], |r| Ok((
+        r.get::<_, String>(0)?,
+        ReplyOrigin { channel_id: r.get(1)?, provider_account: r.get(2)?, peer_id: r.get(3)?, origin_link_id: r.get(4)? },
+    )))?.collect()).unwrap_or_default();
+    for (sid, steer_origin) in &unconfirmed_steers {
         let _ = tx.execute(
-            "UPDATE inbound_requests
-             SET admission_state='steer_uncertain', result_status='unconfirmed',
-                 error_detail='Turn finished before steer injection was confirmed', updated_at=?1
-             WHERE id=?2 AND admission_state='steered_queued'",
-            params![now, sid],
+            "UPDATE inbound_requests SET admission_state='steer_uncertain', result_status='unconfirmed',
+             error_detail='Turn finished before steer injection was confirmed', updated_at=?1
+             WHERE id=?2 AND admission_state='steered_queued'", params![now, sid],
         );
-        if ch != "desk" {
+        if steer_origin.channel_id != "desk" {
             let notice = "My run finished before I could confirm your mid-turn correction. Check Owner Desk to see if you still need it.";
-            let steer_origin = ReplyOrigin {
-                channel_id: ch.clone(),
-                provider_account: acct.clone(),
-                peer_id: peer.clone(),
-                origin_link_id: orig_link.clone(),
-            };
-            let dedupe = format!("steer-unconfirmed:{}:{sid}", ctx.tenant.id);
-            let _ = record_and_enqueue_reply(
-                &tx,
-                ctx,
-                None,
-                &steer_origin,
-                OutboundReply {
-                    category: MessageCategory::Reply,
-                    recorded_body: notice,
-                    recorded_media: &[],
-                    parts: &[(Some(dedupe), notice, &[])],
-                },
-                now,
-            );
+            let _ = record_and_enqueue_reply(&tx, ctx, None, steer_origin, OutboundReply {
+                category: MessageCategory::Reply, recorded_body: notice, recorded_media: &[],
+                parts: &[(Some(format!("steer-unconfirmed:{}:{sid}", ctx.tenant.id)), notice, &[])],
+            }, now);
         }
     }
     tx.commit().map_err(|e| e.to_string())?;
     if let Some(q) = ctx.queues {
         q.clear_live_plan(&ctx.tenant.id, &ctx.thread.id);
-        for (sid, _, _, _, _) in unconfirmed_steers {
-            q.emit_steering(&ctx.tenant.id, &ctx.thread.id, &sid, "unconfirmed");
-        }
+        for (sid, _) in unconfirmed_steers { q.emit_steering(&ctx.tenant.id, &ctx.thread.id, &sid, "unconfirmed"); }
     }
     Ok(reply_text)
 }
@@ -2208,32 +2112,18 @@ async fn reconcile_claim(
     // Case 2: waiting -> check if resolved externally without re-notifying while still waiting.
     if req.admission_state == "waiting" {
         let waiting_kind = req.waiting_for.as_deref().map(|w| w.split_once(':').map_or(w, |(k, _)| k));
-        let observed_waiting_rev: Option<Option<i64>> = if let Some(wid) = req.waiting_id.as_deref() {
-            let Ok(conn) = db.lock() else {
-                release_lease_after(db, &req.id, req.lease_generation, 2_000);
-                return Ok(None);
-            };
-            match conn
-                .query_row(
-                    "SELECT expected_revision FROM pending_decisions
-                     WHERE tenant_id=?1 AND thread_id=?2 AND decision_id=?3
-                       AND (?4 IS NULL OR kind=?4) AND status='pending'
-                     ORDER BY updated_at DESC LIMIT 1",
-                    params![tenant.id, thread.id, wid, waiting_kind],
-                    |r| r.get::<_, Option<i64>>(0),
-                )
-                .optional()
-            {
-                Ok(rev) => rev,
-                Err(_) => {
-                    drop(conn);
-                    release_lease_after(db, &req.id, req.lease_generation, 2_000);
-                    return Ok(None);
-                }
-            }
-        } else {
-            None
+        let query_waiting_rev = |conn: &rusqlite::Connection, wid: &str| {
+            conn.query_row(
+                "SELECT expected_revision FROM pending_decisions
+                 WHERE tenant_id=?1 AND thread_id=?2 AND decision_id=?3 AND (?4 IS NULL OR kind=?4) AND status='pending'
+                 ORDER BY updated_at DESC LIMIT 1",
+                params![tenant.id, thread.id, wid, waiting_kind], |r| r.get::<_, Option<i64>>(0),
+            ).optional()
         };
+        let observed_waiting_rev = if let Some(wid) = req.waiting_id.as_deref() {
+            let res = db.lock().ok().and_then(|c| query_waiting_rev(&c, wid).ok());
+            match res { Some(rev) => rev, None => { release_lease_after(db, &req.id, req.lease_generation, 2_000); return Ok(None); } }
+        } else { None };
         let Ok(page) = kageha.poll_events(sid, req.turn_id.as_deref(), req.last_event_seq, 100).await else {
             release_lease_after(db, &req.id, req.lease_generation, 10_000);
             return Ok(None);
@@ -2245,17 +2135,12 @@ async fn reconcile_claim(
         if event_only_secret || decision.as_ref().is_some_and(|d| d.matches_waiting(req.waiting_id.as_deref(), req.waiting_for.as_deref())) {
             // Refresh pending approvals only when missing locally or strictly advancing to a newer revision.
             if let Some(d @ LiveDecision::PendingApproval { id: Some(aid), revision, .. }) = decision {
-                let needs_refresh = match db.lock() {
-                    Ok(conn) => match db::get_pending_decision_by_id(&conn, &tenant.id, "approval", aid) {
-                        Ok(None) => true,
-                        Ok(Some(pd)) => {
-                            !matches!(pd.status.as_str(), "approved" | "denied")
-                                && revision.is_some_and(|r| pd.expected_revision.is_none_or(|old| r > old))
-                        }
-                        Err(_) => false,
-                    },
-                    Err(_) => false,
-                };
+                let needs_refresh = db.lock().ok().and_then(|c| db::get_pending_decision_by_id(&c, &tenant.id, "approval", aid).ok())
+                    .is_some_and(|pd_opt| match pd_opt {
+                        None => true,
+                        Some(pd) => !matches!(pd.status.as_str(), "approved" | "denied")
+                            && revision.is_some_and(|r| pd.expected_revision.is_none_or(|old| r > old)),
+                    });
                 if needs_refresh {
                     let public_url = db::effective_public_url(&tenant, &cfg.public_url);
                     let next_after = page["next_after"].as_i64().unwrap_or(req.last_event_seq).max(req.last_event_seq);
@@ -2267,70 +2152,28 @@ async fn reconcile_claim(
             release_lease_after(db, &req.id, req.lease_generation, 10_000);
             return Ok(None);
         }
-        let continued_tid = match decision {
-            Some(LiveDecision::ContinuedTurn(next_tid)) => Some(next_tid.to_string()),
-            _ => None,
-        };
-        let mut resumed = false;
-        if let Ok(conn) = db.lock() {
-            let now = db::now_ms();
-            if let Ok(tx) = conn.unchecked_transaction() {
-                let revision_ok = if let Some(wid) = req.waiting_id.as_deref() {
-                    match tx
-                        .query_row(
-                            "SELECT expected_revision FROM pending_decisions
-                             WHERE tenant_id=?1 AND thread_id=?2 AND decision_id=?3
-                               AND (?4 IS NULL OR kind=?4) AND status='pending'
-                             ORDER BY updated_at DESC LIMIT 1",
-                            params![tenant.id, thread.id, wid, waiting_kind],
-                            |r| r.get::<_, Option<i64>>(0),
-                        )
-                        .optional()
-                    {
-                        Ok(current_pending) => match (observed_waiting_rev, current_pending) {
-                            (Some(obs_rev), Some(curr_rev)) if obs_rev == curr_rev => {
-                                db::resolve_pending_decision_if_revision(
-                                    &tx,
-                                    &tenant.id,
-                                    &thread.id,
-                                    waiting_kind,
-                                    wid,
-                                    obs_rev,
-                                    "resolved",
-                                )
-                                .unwrap_or(0) > 0
-                            }
-                            (_, None) => true,
-                            _ => false,
-                        },
-                        Err(_) => false,
+        let continued_tid = match decision { Some(LiveDecision::ContinuedTurn(next_tid)) => Some(next_tid.to_string()), _ => None };
+        let resumed = db.lock().ok().and_then(|conn| {
+            let tx = conn.unchecked_transaction().ok()?;
+            let rev_ok = match req.waiting_id.as_deref() {
+                Some(wid) => match (observed_waiting_rev, query_waiting_rev(&tx, wid).ok()?) {
+                    (Some(obs), Some(curr)) if obs == curr => {
+                        db::resolve_pending_decision_if_revision(&tx, &tenant.id, &thread.id, waiting_kind, wid, obs, "resolved").unwrap_or(0) > 0
                     }
-                } else {
-                    true
-                };
-                if revision_ok {
-                    let changed = tx
-                        .execute(
-                            "UPDATE inbound_requests SET admission_state='accepted', waiting_for=NULL, waiting_id=NULL, turn_id=COALESCE(?4, turn_id), updated_at=?1
-                             WHERE id=?2 AND lease_generation=?3 AND admission_state='waiting'",
-                            params![now, req.id, req.lease_generation, continued_tid.as_deref()],
-                        )
-                        .unwrap_or(0);
-                    if changed > 0
-                        && db::update_thread_state(
-                            &tx,
-                            &thread.id,
-                            "working",
-                            None,
-                            continued_tid.as_deref().or(req.turn_id.as_deref()),
-                        )
-                        .is_ok()
-                    {
-                        resumed = tx.commit().is_ok();
-                    }
-                }
-            }
-        }
+                    (_, None) => true,
+                    _ => false,
+                },
+                None => true,
+            };
+            if !rev_ok { return None; }
+            let changed = tx.execute(
+                "UPDATE inbound_requests SET admission_state='accepted', waiting_for=NULL, waiting_id=NULL, turn_id=COALESCE(?4, turn_id), updated_at=?1
+                 WHERE id=?2 AND lease_generation=?3 AND admission_state='waiting'",
+                params![db::now_ms(), req.id, req.lease_generation, continued_tid.as_deref()],
+            ).unwrap_or(0);
+            (changed > 0 && db::update_thread_state(&tx, &thread.id, "working", None, continued_tid.as_deref().or(req.turn_id.as_deref())).is_ok())
+                .then(|| tx.commit().is_ok())
+        }).unwrap_or(false);
         if !resumed {
             release_lease_after(db, &req.id, req.lease_generation, 2_000);
             return Ok(None);

@@ -6,10 +6,11 @@ use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;
 use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_128_GCM};
 use ring::agreement::{agree_ephemeral, EphemeralPrivateKey, UnparsedPublicKey, ECDH_P256};
-use ring::hkdf::{KeyType, Salt, HKDF_SHA256};
+use ring::hkdf::{KeyType, Prk, Salt, HKDF_SHA256};
 use ring::rand::{SecureRandom, SystemRandom};
 use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING};
 use rusqlite::{params, Connection, OptionalExtension};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -21,201 +22,94 @@ const RECORD_SIZE: u32 = 4096;
 const VAPID_EXP_SECS: u64 = 12 * 60 * 60;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct VapidKeyPair {
-    pub pkcs8_b64: String,
-    pub public_key: String,
-}
+pub struct VapidKeyPair { pub pkcs8_b64: String, pub public_key: String }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoredSubscription {
-    pub id: String,
-    pub endpoint: String,
-    pub p256dh: String,
-    pub auth: String,
-    pub label: String,
-    pub created_at: i64,
+    pub id: String, pub endpoint: String, pub p256dh: String, pub auth: String,
+    pub label: String, pub created_at: i64,
 }
 
 struct HkdfLen(usize);
+impl KeyType for HkdfLen { fn len(&self) -> usize { self.0 } }
 
-impl KeyType for HkdfLen {
-    fn len(&self) -> usize {
-        self.0
+fn unbracket(host: &str) -> &str { host.trim_start_matches('[').trim_end_matches(']') }
+pub fn vapid_kv_key(tenant_id: &str) -> String { format!("web_push:vapid:{tenant_id}") }
+pub fn sub_kv_key(tenant_id: &str, sub_id: &str) -> String { format!("web_push:sub:{tenant_id}:{sub_id}") }
+pub fn subscription_id(endpoint: &str) -> String { auth::sha256_hex(endpoint.trim())[..16].to_string() }
+
+fn build_pinned_push_client(url: &reqwest::Url, addrs: &[SocketAddr]) -> Result<reqwest::Client, String> {
+    let mut b = reqwest::Client::builder()
+        .timeout(Duration::from_secs(20)).no_proxy().redirect(reqwest::redirect::Policy::none());
+    if let Some(host) = url.host_str().map(unbracket) {
+        if host.parse::<IpAddr>().is_err() && !addrs.is_empty() { b = b.resolve_to_addrs(host, addrs); }
     }
-}
-
-fn build_pinned_push_client(
-    endpoint_url: &reqwest::Url,
-    validated_addrs: &[SocketAddr],
-) -> Result<reqwest::Client, String> {
-    let mut builder = reqwest::Client::builder()
-        .timeout(Duration::from_secs(20))
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none());
-    if let Some(host_raw) = endpoint_url.host_str() {
-        let host = host_raw.trim_start_matches('[').trim_end_matches(']');
-        if host.parse::<IpAddr>().is_err() && !validated_addrs.is_empty() {
-            builder = builder.resolve_to_addrs(host, validated_addrs);
-        }
-    }
-    builder
-        .build()
-        .map_err(|e| format!("Failed to build pinned Web Push HTTP client: {e}"))
-}
-
-pub fn vapid_kv_key(tenant_id: &str) -> String {
-    format!("web_push:vapid:{tenant_id}")
-}
-
-pub fn sub_kv_key(tenant_id: &str, sub_id: &str) -> String {
-    format!("web_push:sub:{tenant_id}:{sub_id}")
-}
-
-pub fn subscription_id(endpoint: &str) -> String {
-    let hash = auth::sha256_hex(endpoint.trim());
-    hash[..16].to_string()
+    b.build().map_err(|e| format!("Failed to build pinned Web Push HTTP client: {e}"))
 }
 
 pub fn decode_b64url(raw: &str) -> Result<Vec<u8>, String> {
-    let trimmed = raw.trim().trim_end_matches('=');
-    if trimmed.is_empty() {
-        return Err("Base64url value is empty".into());
-    }
-    URL_SAFE_NO_PAD
-        .decode(trimmed)
-        .map_err(|e| format!("Invalid base64url encoding: {e}"))
+    let t = raw.trim().trim_end_matches('=');
+    if t.is_empty() { return Err("Base64url value is empty".into()); }
+    URL_SAFE_NO_PAD.decode(t).map_err(|e| format!("Invalid base64url encoding: {e}"))
 }
 
 pub fn validate_subscription_keys(p256dh: &str, auth_b64: &str) -> Result<([u8; 65], [u8; 16]), String> {
-    let pub_bytes = decode_b64url(p256dh).map_err(|e| format!("Invalid p256dh key: {e}"))?;
-    if pub_bytes.len() != 65 || pub_bytes[0] != 0x04 {
-        return Err("p256dh must decode to a 65-byte uncompressed P-256 public key (0x04 prefix)".into());
-    }
-    let auth_bytes = decode_b64url(auth_b64).map_err(|e| format!("Invalid auth secret: {e}"))?;
-    if auth_bytes.len() != 16 {
-        return Err("auth must decode to 16 bytes".into());
-    }
-    let mut pub_arr = [0u8; 65];
-    pub_arr.copy_from_slice(&pub_bytes);
-    let mut auth_arr = [0u8; 16];
-    auth_arr.copy_from_slice(&auth_bytes);
+    let pub_b = decode_b64url(p256dh).map_err(|e| format!("Invalid p256dh key: {e}"))?;
+    let pub_arr: [u8; 65] = pub_b.try_into().ok().filter(|b: &[u8; 65]| b[0] == 0x04)
+        .ok_or("p256dh must decode to a 65-byte uncompressed P-256 public key (0x04 prefix)")?;
+    let auth_arr: [u8; 16] = decode_b64url(auth_b64).map_err(|e| format!("Invalid auth secret: {e}"))?
+        .try_into().map_err(|_| "auth must decode to 16 bytes")?;
     Ok((pub_arr, auth_arr))
 }
 
 fn is_disallowed_ipv4(ip: Ipv4Addr) -> bool {
     let [a, b, c, d] = ip.octets();
-    ip.is_private()
-        || ip.is_loopback()
-        || ip.is_link_local()
-        || ip.is_broadcast()
-        || ip.is_documentation()
-        || ip.is_unspecified()
-        || ip.is_multicast()
-        // Shared Address Space / CGNAT (100.64.0.0/10)
-        || (a == 100 && (64..=127).contains(&b))
-        // IETF Protocol Assignments (192.0.0.0/24)
-        || (a == 192 && b == 0 && c == 0)
-        // Benchmarking (198.18.0.0/15)
-        || (a == 198 && (b == 18 || b == 19))
-        // Reserved / Future use (240.0.0.0/4) or 0.0.0.0/8
-        || a == 0
-        || a >= 240
-        // Explicit cloud metadata endpoint safeguard (already covered by link-local)
-        || (a == 169 && b == 254 && c == 169 && d == 254)
+    ip.is_private() || ip.is_loopback() || ip.is_link_local() || ip.is_broadcast()
+        || ip.is_documentation() || ip.is_unspecified() || ip.is_multicast()
+        || (a == 100 && (64..=127).contains(&b)) // CGNAT 100.64.0.0/10
+        || (a == 192 && b == 0 && c == 0)        // IETF 192.0.0.0/24
+        || (a == 198 && (b == 18 || b == 19))    // Benchmarking 198.18.0.0/15
+        || a == 0 || a >= 240                    // 0.0.0.0/8, 240.0.0.0/4
+        || [a, b, c, d] == [169, 254, 169, 254]
 }
 
 fn is_disallowed_ipv6(ip: Ipv6Addr) -> bool {
-    if let Some(v4) = ip.to_ipv4_mapped() {
-        return is_disallowed_ipv4(v4);
-    }
-    let segs = ip.segments();
-    let seg0 = segs[0];
-    ip.is_loopback()
-        || ip.is_unspecified()
-        || ip.is_multicast()
-        // IPv4-compatible deprecated ::/96
-        || segs[0..6] == [0, 0, 0, 0, 0, 0]
-        // IPv4-translated ::ffff:0:0:0/96
-        || segs[0..6] == [0, 0, 0, 0, 0xffff, 0]
-        // NAT64 Well-Known Prefix 64:ff9b::/96 (RFC 6052)
-        || (segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0 && segs[3] == 0 && segs[4] == 0 && segs[5] == 0)
-        // NAT64 Local-Use Prefix 64:ff9b:1::/48 (RFC 8215)
-        || (segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001)
-        // 6to4 2002::/16 (RFC 3056)
-        || seg0 == 0x2002
-        // Teredo 2001:0000::/32 (RFC 4380)
-        || (seg0 == 0x2001 && segs[1] == 0x0000)
-        // Discard-only 100::/64 (RFC 6666)
-        || (seg0 == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0)
-        // Benchmarking 2001:2::/48 (RFC 5180)
-        || (seg0 == 0x2001 && segs[1] == 0x0002 && segs[2] == 0x0000)
-        // Documentation 2001:db8::/32 (RFC 3849) & 3fff::/20 (RFC 9637)
-        || (seg0 == 0x2001 && segs[1] == 0x0db8)
-        || (seg0 == 0x3fff && (segs[1] & 0xf000) == 0)
-        // Unique local addresses fc00::/7
-        || (seg0 & 0xfe00) == 0xfc00
-        // Link-local fe80::/10
-        || (seg0 & 0xffc0) == 0xfe80
-        // Site-local deprecated fec0::/10
-        || (seg0 & 0xffc0) == 0xfec0
+    if let Some(v4) = ip.to_ipv4_mapped() { return is_disallowed_ipv4(v4); }
+    let s = ip.segments();
+    ip.is_loopback() || ip.is_unspecified() || ip.is_multicast()
+        || s[..6] == [0, 0, 0, 0, 0, 0] || s[..6] == [0, 0, 0, 0, 0xffff, 0] // ::/96, ::ffff:0:0:0/96
+        || s[..6] == [0x0064, 0xff9b, 0, 0, 0, 0]                            // NAT64 64:ff9b::/96
+        || s[..3] == [0x0064, 0xff9b, 0x0001]                                // NAT64 64:ff9b:1::/48
+        || s[0] == 0x2002 || (s[0] == 0x2001 && s[1] == 0x0000)              // 6to4, Teredo
+        || s[..4] == [0x0100, 0, 0, 0] || s[..3] == [0x2001, 0x0002, 0]      // Discard, Benchmarking
+        || (s[0] == 0x2001 && s[1] == 0x0db8) || (s[0] == 0x3fff && (s[1] & 0xf000) == 0) // Doc
+        || (s[0] & 0xfe00) == 0xfc00 || (s[0] & 0xffc0) == 0xfe80 || (s[0] & 0xffc0) == 0xfec0 // ULA, LL, SL
 }
 
 pub fn is_disallowed_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => is_disallowed_ipv4(v4),
-        IpAddr::V6(v6) => is_disallowed_ipv6(v6),
-    }
+    match ip { IpAddr::V4(v4) => is_disallowed_ipv4(v4), IpAddr::V6(v6) => is_disallowed_ipv6(v6) }
 }
 
 fn is_test_loopback_allowed(url: &reqwest::Url) -> bool {
-    #[cfg(test)]
-    {
-        url.scheme() == "http"
-            && url.username().is_empty()
-            && url.password().is_none()
-            && url.host_str() == Some("127.0.0.1")
-    }
-    #[cfg(not(test))]
-    {
-        let _ = url;
-        false
-    }
+    #[cfg(test)] { url.scheme() == "http" && url.username().is_empty() && url.password().is_none() && url.host_str() == Some("127.0.0.1") }
+    #[cfg(not(test))] { let _ = url; false }
 }
 
 pub fn validate_endpoint_syntax(endpoint: &str) -> Result<reqwest::Url, String> {
-    let trimmed = endpoint.trim();
-    if trimmed.is_empty() || trimmed.len() > 2048 || trimmed.chars().any(char::is_control) {
-        return Err("Push endpoint URL is invalid".into());
+    let t = endpoint.trim();
+    if t.is_empty() || t.len() > 2048 || t.chars().any(char::is_control) { return Err("Push endpoint URL is invalid".into()); }
+    let url = reqwest::Url::parse(t).map_err(|_| "Push endpoint must be a valid URL")?;
+    if !url.username().is_empty() || url.password().is_some() { return Err("Push endpoint must not include credentials".into()); }
+    let test_loop = is_test_loopback_allowed(&url);
+    if url.scheme() != "https" && !test_loop { return Err("Push endpoint must use https://".into()); }
+    let host = unbracket(url.host_str().ok_or("Push endpoint must include a host")?);
+    if test_loop { return Ok(url); }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return if is_disallowed_ip(ip) { Err("Push endpoint cannot target private, loopback, or metadata IP addresses".into()) } else { Ok(url) };
     }
-    let url = reqwest::Url::parse(trimmed).map_err(|_| "Push endpoint must be a valid URL".to_string())?;
-    if !url.username().is_empty() || url.password().is_some() {
-        return Err("Push endpoint must not include credentials".into());
-    }
-    let test_loopback = is_test_loopback_allowed(&url);
-    if url.scheme() != "https" && !test_loopback {
-        return Err("Push endpoint must use https://".into());
-    }
-    let Some(host_raw) = url.host_str() else {
-        return Err("Push endpoint must include a host".into());
-    };
-    if test_loopback {
-        return Ok(url);
-    }
-    let host_unbracketed = host_raw.trim_start_matches('[').trim_end_matches(']');
-    if let Ok(ip) = host_unbracketed.parse::<IpAddr>() {
-        if is_disallowed_ip(ip) {
-            return Err("Push endpoint cannot target private, loopback, or metadata IP addresses".into());
-        }
-        return Ok(url);
-    }
-    let lower = host_unbracketed.trim_end_matches('.').to_ascii_lowercase();
-    if lower.is_empty()
-        || lower == "localhost"
-        || lower.ends_with(".localhost")
-        || lower.ends_with(".local")
-        || lower.ends_with(".internal")
-        || lower == "metadata.google.internal"
-        || lower == "metadata"
+    let lo = host.trim_end_matches('.').to_ascii_lowercase();
+    if lo.is_empty() || matches!(lo.as_str(), "localhost" | "metadata.google.internal" | "metadata")
+        || lo.ends_with(".localhost") || lo.ends_with(".local") || lo.ends_with(".internal")
     {
         return Err("Push endpoint cannot target localhost or internal hostnames".into());
     }
@@ -225,282 +119,149 @@ pub fn validate_endpoint_syntax(endpoint: &str) -> Result<reqwest::Url, String> 
 pub async fn validate_endpoint(endpoint: &str) -> Result<(reqwest::Url, Vec<SocketAddr>), String> {
     let url = validate_endpoint_syntax(endpoint)?;
     if is_test_loopback_allowed(&url) {
-        let port = url.port_or_known_default().unwrap_or(80);
-        return Ok((url, vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)]));
+        return Ok((url.clone(), vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), url.port_or_known_default().unwrap_or(80))]));
     }
-    let host_raw = url.host_str().ok_or("Push endpoint host missing")?;
-    let host = host_raw.trim_start_matches('[').trim_end_matches(']');
+    let host = unbracket(url.host_str().ok_or("Push endpoint host missing")?);
     let port = url.port_or_known_default().unwrap_or(443);
     if let Ok(ip) = host.parse::<IpAddr>() {
-        if is_disallowed_ip(ip) {
-            return Err("Push endpoint cannot target private, loopback, or metadata IP addresses".into());
-        }
-        return Ok((url, vec![SocketAddr::new(ip, port)]));
+        return if is_disallowed_ip(ip) { Err("Push endpoint cannot target private, loopback, or metadata IP addresses".into()) }
+        else { Ok((url, vec![SocketAddr::new(ip, port)])) };
     }
-    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
-        .await
-        .map_err(|_| "Push endpoint host could not be resolved".to_string())?
-        .collect();
-    if addrs.is_empty() {
-        return Err("Push endpoint host resolved to no addresses".into());
-    }
-    for addr in &addrs {
-        if is_disallowed_ip(addr.ip()) {
-            return Err("Push endpoint resolves to a disallowed private, loopback, or metadata address".into());
-        }
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port)).await
+        .map_err(|_| "Push endpoint host could not be resolved")?.collect();
+    if addrs.is_empty() { return Err("Push endpoint host resolved to no addresses".into()); }
+    if addrs.iter().any(|a| is_disallowed_ip(a.ip())) {
+        return Err("Push endpoint resolves to a disallowed private, loopback, or metadata address".into());
     }
     Ok((url, addrs))
+}
+
+fn load_kv_json<T: DeserializeOwned>(conn: &Connection, tenant_id: &str, key: &str, label: &str) -> Result<Option<T>, String> {
+    let raw: Option<String> = conn.query_row(
+        "SELECT val_text FROM kv_state WHERE tenant_id=?1 AND ns=?2 AND k=?3",
+        params![tenant_id, WEB_PUSH_KV_NS, key], |r| r.get(0),
+    ).optional().map_err(|e| e.to_string())?;
+    raw.map(|t| serde_json::from_str(&t).map_err(|e| format!("Corrupt {label}: {e}"))).transpose()
 }
 
 pub fn generate_vapid_keypair() -> Result<VapidKeyPair, String> {
     let rng = SystemRandom::new();
     let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng)
-        .map_err(|_| "Failed to generate P-256 VAPID keypair".to_string())?;
+        .map_err(|_| "Failed to generate P-256 VAPID keypair")?;
     let kp = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), &rng)
-        .map_err(|_| "Failed to parse generated VAPID keypair".to_string())?;
-    let pub_bytes = kp.public_key().as_ref();
-    if pub_bytes.len() != 65 || pub_bytes[0] != 0x04 {
-        return Err("Unexpected VAPID public key format".into());
-    }
-    Ok(VapidKeyPair {
-        pkcs8_b64: STANDARD.encode(pkcs8.as_ref()),
-        public_key: URL_SAFE_NO_PAD.encode(pub_bytes),
-    })
+        .map_err(|_| "Failed to parse generated VAPID keypair")?;
+    let pub_b = kp.public_key().as_ref();
+    if pub_b.len() != 65 || pub_b[0] != 0x04 { return Err("Unexpected VAPID public key format".into()); }
+    Ok(VapidKeyPair { pkcs8_b64: STANDARD.encode(pkcs8.as_ref()), public_key: URL_SAFE_NO_PAD.encode(pub_b) })
 }
 
 pub fn ensure_tenant_vapid_keypair(conn: &Connection, tenant_id: &str) -> Result<VapidKeyPair, String> {
     let key = vapid_kv_key(tenant_id);
-    if let Some(existing) = load_vapid_keypair(conn, tenant_id)? {
-        return Ok(existing);
-    }
-    let generated = generate_vapid_keypair()?;
-    let raw = serde_json::to_string(&generated).map_err(|e| e.to_string())?;
-    let now = db::now_ms();
+    if let Some(existing) = load_kv_json(conn, tenant_id, &key, "VAPID keypair in kv_state")? { return Ok(existing); }
+    let raw = serde_json::to_string(&generate_vapid_keypair()?).map_err(|e| e.to_string())?;
     conn.execute(
-        "INSERT OR IGNORE INTO kv_state(tenant_id, ns, k, val_text, val_int, expires_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, 0, 0, ?5)",
-        params![tenant_id, WEB_PUSH_KV_NS, key, raw, now],
-    )
-    .map_err(|e| e.to_string())?;
-    load_vapid_keypair(conn, tenant_id)?.ok_or_else(|| "Failed to load persisted VAPID keypair".into())
-}
-
-fn load_vapid_keypair(conn: &Connection, tenant_id: &str) -> Result<Option<VapidKeyPair>, String> {
-    let key = vapid_kv_key(tenant_id);
-    let raw: Option<String> = conn
-        .query_row(
-            "SELECT val_text FROM kv_state WHERE tenant_id=?1 AND ns=?2 AND k=?3",
-            params![tenant_id, WEB_PUSH_KV_NS, key],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(|e| e.to_string())?;
-    match raw {
-        Some(text) => serde_json::from_str::<VapidKeyPair>(&text)
-            .map(Some)
-            .map_err(|e| format!("Corrupt VAPID keypair in kv_state: {e}")),
-        None => Ok(None),
-    }
+        "INSERT OR IGNORE INTO kv_state(tenant_id, ns, k, val_text, val_int, expires_at, updated_at) VALUES (?1, ?2, ?3, ?4, 0, 0, ?5)",
+        params![tenant_id, WEB_PUSH_KV_NS, key, raw, db::now_ms()],
+    ).map_err(|e| e.to_string())?;
+    load_kv_json(conn, tenant_id, &key, "VAPID keypair in kv_state")?.ok_or_else(|| "Failed to load persisted VAPID keypair".into())
 }
 
 pub fn save_subscription(
-    conn: &Connection,
-    tenant_id: &str,
-    endpoint: &str,
-    p256dh: &str,
-    auth_b64: &str,
-    label: Option<&str>,
+    conn: &Connection, tenant_id: &str, endpoint: &str, p256dh: &str, auth_b64: &str, label: Option<&str>,
 ) -> Result<StoredSubscription, String> {
-    let _ = validate_subscription_keys(p256dh, auth_b64)?;
-    let trimmed_endpoint = endpoint.trim();
-    let sub_id = subscription_id(trimmed_endpoint);
-    let display_label = label
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("Browser Push")
-        .chars()
-        .take(80)
-        .collect::<String>();
-    let now = db::now_ms();
+    validate_subscription_keys(p256dh, auth_b64)?;
+    let (trimmed_ep, now) = (endpoint.trim(), db::now_ms());
+    let sub_id = subscription_id(trimmed_ep);
+    let display_label: String = label.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("Browser Push").chars().take(80).collect();
 
     let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
-    if let Some(existing) = db::find_active_verified_link(&tx, "web_push", "", &sub_id, now).map_err(|e| e.to_string())? {
-        if existing.tenant_id != tenant_id {
-            return Err("Push subscription endpoint is already bound to another tenant".into());
-        }
-        tx.execute(
-            "UPDATE verified_channel_links SET display_label=?1, updated_at=?2 WHERE id=?3",
-            params![display_label, now, existing.id],
-        )
-        .map_err(|e| e.to_string())?;
+    if let Some(ex) = db::find_active_verified_link(&tx, "web_push", "", &sub_id, now).map_err(|e| e.to_string())? {
+        if ex.tenant_id != tenant_id { return Err("Push subscription endpoint is already bound to another tenant".into()); }
+        tx.execute("UPDATE verified_channel_links SET display_label=?1, updated_at=?2 WHERE id=?3", params![display_label, now, ex.id])
+            .map_err(|e| e.to_string())?;
     } else {
-        let link_id = format!("lnk_wp_{}", uuid::Uuid::new_v4().simple());
         tx.execute(
-            "INSERT INTO verified_channel_links(
-                id, tenant_id, owner_id, channel_id, provider_account, peer_id,
-                display_label, status, verified_at, updated_at
-             ) VALUES (?1, ?2, 'owner', 'web_push', '', ?3, ?4, 'active', ?5, ?5)",
-            params![link_id, tenant_id, sub_id, display_label, now],
-        )
-        .map_err(|e| e.to_string())?;
+            "INSERT INTO verified_channel_links(id, tenant_id, owner_id, channel_id, provider_account, peer_id, display_label, status, verified_at, updated_at)
+             VALUES (?1, ?2, 'owner', 'web_push', '', ?3, ?4, 'active', ?5, ?5)",
+            params![format!("lnk_wp_{}", uuid::Uuid::new_v4().simple()), tenant_id, sub_id, display_label, now],
+        ).map_err(|e| e.to_string())?;
     }
-
     let stored = StoredSubscription {
-        id: sub_id.clone(),
-        endpoint: trimmed_endpoint.to_string(),
-        p256dh: p256dh.trim().to_string(),
-        auth: auth_b64.trim().to_string(),
-        label: display_label,
-        created_at: now,
+        id: sub_id.clone(), endpoint: trimmed_ep.into(), p256dh: p256dh.trim().into(),
+        auth: auth_b64.trim().into(), label: display_label, created_at: now,
     };
-    let kv_key = sub_kv_key(tenant_id, &sub_id);
     let val_text = serde_json::to_string(&stored).map_err(|e| e.to_string())?;
     tx.execute(
-        "INSERT INTO kv_state(tenant_id, ns, k, val_text, val_int, expires_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, 0, 0, ?5)
+        "INSERT INTO kv_state(tenant_id, ns, k, val_text, val_int, expires_at, updated_at) VALUES (?1, ?2, ?3, ?4, 0, 0, ?5)
          ON CONFLICT(tenant_id, ns, k) DO UPDATE SET val_text=excluded.val_text, updated_at=excluded.updated_at",
-        params![tenant_id, WEB_PUSH_KV_NS, kv_key, val_text, now],
-    )
-    .map_err(|e| e.to_string())?;
+        params![tenant_id, WEB_PUSH_KV_NS, sub_kv_key(tenant_id, &sub_id), val_text, now],
+    ).map_err(|e| e.to_string())?;
     tx.commit().map_err(|e| e.to_string())?;
     Ok(stored)
 }
 
 pub fn load_subscription(conn: &Connection, tenant_id: &str, sub_id: &str) -> Result<Option<StoredSubscription>, String> {
-    let key = sub_kv_key(tenant_id, sub_id);
-    let raw: Option<String> = conn
-        .query_row(
-            "SELECT val_text FROM kv_state WHERE tenant_id=?1 AND ns=?2 AND k=?3",
-            params![tenant_id, WEB_PUSH_KV_NS, key],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(|e| e.to_string())?;
-    match raw {
-        Some(text) => serde_json::from_str::<StoredSubscription>(&text)
-            .map(Some)
-            .map_err(|e| format!("Corrupt web push subscription: {e}")),
-        None => Ok(None),
-    }
+    load_kv_json(conn, tenant_id, &sub_kv_key(tenant_id, sub_id), "web push subscription")
 }
 
 pub fn list_subscriptions(conn: &Connection, tenant_id: &str) -> Result<Vec<Value>, String> {
-    let now = db::now_ms();
-    let mut stmt = conn
-        .prepare(
-            "SELECT peer_id, display_label, verified_at
-             FROM verified_channel_links
-             WHERE tenant_id=?1 AND channel_id='web_push' AND status='active'
-               AND (expires_at IS NULL OR expires_at > ?2)
-             ORDER BY updated_at DESC",
-        )
-        .map_err(|e| e.to_string())?;
-    let rows = stmt
-        .query_map(params![tenant_id, now], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?))
-        })
-        .map_err(|e| e.to_string())?;
+    let mut stmt = conn.prepare(
+        "SELECT peer_id, display_label, verified_at FROM verified_channel_links
+         WHERE tenant_id=?1 AND channel_id='web_push' AND status='active' AND (expires_at IS NULL OR expires_at > ?2)
+         ORDER BY updated_at DESC",
+    ).map_err(|e| e.to_string())?;
+    let rows = stmt.query_map(params![tenant_id, db::now_ms()], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?))
+    }).map_err(|e| e.to_string())?;
     let mut out = Vec::new();
     for item in rows {
         let (peer_id, label, verified_at) = item.map_err(|e| e.to_string())?;
-        let created_at = load_subscription(conn, tenant_id, &peer_id)
-            .ok()
-            .flatten()
-            .map(|s| s.created_at)
-            .unwrap_or(verified_at);
-        out.push(json!({
-            "id": peer_id,
-            "label": if label.is_empty() { "Browser Push" } else { label.as_str() },
-            "created_at": created_at,
-        }));
+        let created_at = load_subscription(conn, tenant_id, &peer_id).ok().flatten().map_or(verified_at, |s| s.created_at);
+        out.push(json!({ "id": peer_id, "label": if label.is_empty() { "Browser Push" } else { &label }, "created_at": created_at }));
     }
     Ok(out)
 }
 
 pub fn find_active_subscription_link(
-    conn: &Connection,
-    tenant_id: &str,
-    sub_id: Option<&str>,
+    conn: &Connection, tenant_id: &str, sub_id: Option<&str>,
 ) -> Result<Option<db::VerifiedChannelLink>, String> {
     let now = db::now_ms();
     if let Some(id) = sub_id.map(str::trim).filter(|s| !s.is_empty()) {
-        if let Some(link) = db::find_active_verified_link(conn, "web_push", "", id, now).map_err(|e| e.to_string())? {
-            if link.tenant_id == tenant_id {
-                return Ok(Some(link));
-            }
-        }
-        return Ok(None);
+        return Ok(db::find_active_verified_link(conn, "web_push", "", id, now).map_err(|e| e.to_string())?
+            .filter(|l| l.tenant_id == tenant_id));
     }
-    let links = db::list_verified_links(conn, tenant_id).map_err(|e| e.to_string())?;
-    Ok(links
-        .into_iter()
+    Ok(db::list_verified_links(conn, tenant_id).map_err(|e| e.to_string())?.into_iter()
         .find(|l| l.channel_id == "web_push" && l.status == "active" && l.expires_at.is_none_or(|e| e > now)))
 }
 
 pub fn revoke_subscription(conn: &Connection, tenant_id: &str, target: Option<&str>) -> Result<usize, String> {
-    let now = db::now_ms();
+    let (now, clean) = (db::now_ms(), target.map(str::trim).filter(|s| !s.is_empty()));
     let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
-    let mut link_ids: Vec<(String, String)> = Vec::new();
-    if let Some(id) = target.map(str::trim).filter(|s| !s.is_empty()) {
-        let mut stmt = tx
-            .prepare(
-                "SELECT id, peer_id FROM verified_channel_links
-                 WHERE tenant_id=?1 AND channel_id='web_push' AND (peer_id=?2 OR id=?2)",
-            )
-            .map_err(|e| e.to_string())?;
-        let rows = stmt
-            .query_map(params![tenant_id, id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-            .map_err(|e| e.to_string())?;
-        for row in rows {
-            link_ids.push(row.map_err(|e| e.to_string())?);
-        }
-        tx.execute(
-            "DELETE FROM kv_state WHERE tenant_id=?1 AND ns=?2 AND k=?3",
-            params![tenant_id, WEB_PUSH_KV_NS, sub_kv_key(tenant_id, id)],
-        )
-        .map_err(|e| e.to_string())?;
+    let links: Vec<(String, String)> = {
+        let mut stmt = tx.prepare(
+            "SELECT id, peer_id FROM verified_channel_links WHERE tenant_id=?1 AND channel_id='web_push'
+             AND ((?2 IS NOT NULL AND (peer_id=?2 OR id=?2)) OR (?2 IS NULL AND status='active'))",
+        ).map_err(|e| e.to_string())?;
+        let mapped = stmt.query_map(params![tenant_id, clean], |r| Ok((r.get(0)?, r.get(1)?))).map_err(|e| e.to_string())?;
+        mapped.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
+    };
+    if let Some(id) = clean {
+        tx.execute("DELETE FROM kv_state WHERE tenant_id=?1 AND ns=?2 AND k=?3",
+            params![tenant_id, WEB_PUSH_KV_NS, sub_kv_key(tenant_id, id)]).map_err(|e| e.to_string())?;
     } else {
-        let mut stmt = tx
-            .prepare(
-                "SELECT id, peer_id FROM verified_channel_links
-                 WHERE tenant_id=?1 AND channel_id='web_push' AND status='active'",
-            )
-            .map_err(|e| e.to_string())?;
-        let rows = stmt
-            .query_map([tenant_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-            .map_err(|e| e.to_string())?;
-        for row in rows {
-            link_ids.push(row.map_err(|e| e.to_string())?);
-        }
-        tx.execute(
-            "DELETE FROM kv_state WHERE tenant_id=?1 AND ns=?2 AND k LIKE ?3",
-            params![tenant_id, WEB_PUSH_KV_NS, format!("web_push:sub:{tenant_id}:%")],
-        )
-        .map_err(|e| e.to_string())?;
+        tx.execute("DELETE FROM kv_state WHERE tenant_id=?1 AND ns=?2 AND k LIKE ?3",
+            params![tenant_id, WEB_PUSH_KV_NS, format!("web_push:sub:{tenant_id}:%")]).map_err(|e| e.to_string())?;
     }
-
     let mut revoked = 0usize;
-    for (link_id, peer_id) in &link_ids {
-        let changed = tx
-            .execute(
-                "UPDATE verified_channel_links
-                 SET status='revoked', revoked_at=COALESCE(revoked_at, ?1), updated_at=?1
-                 WHERE id=?2 AND tenant_id=?3 AND status='active'",
-                params![now, link_id, tenant_id],
-            )
-            .map_err(|e| e.to_string())?;
-        revoked += changed;
-        tx.execute(
-            "UPDATE owner_preferences SET preferred_link_id=NULL, updated_at=?1
-             WHERE tenant_id=?2 AND preferred_link_id=?3",
-            params![now, tenant_id, link_id],
-        )
-        .map_err(|e| e.to_string())?;
-        tx.execute(
-            "DELETE FROM kv_state WHERE tenant_id=?1 AND ns=?2 AND k=?3",
-            params![tenant_id, WEB_PUSH_KV_NS, sub_kv_key(tenant_id, peer_id)],
-        )
-        .map_err(|e| e.to_string())?;
+    for (link_id, peer_id) in &links {
+        revoked += tx.execute(
+            "UPDATE verified_channel_links SET status='revoked', revoked_at=COALESCE(revoked_at, ?1), updated_at=?1
+             WHERE id=?2 AND tenant_id=?3 AND status='active'", params![now, link_id, tenant_id],
+        ).map_err(|e| e.to_string())?;
+        tx.execute("UPDATE owner_preferences SET preferred_link_id=NULL, updated_at=?1 WHERE tenant_id=?2 AND preferred_link_id=?3",
+            params![now, tenant_id, link_id]).map_err(|e| e.to_string())?;
+        tx.execute("DELETE FROM kv_state WHERE tenant_id=?1 AND ns=?2 AND k=?3",
+            params![tenant_id, WEB_PUSH_KV_NS, sub_kv_key(tenant_id, peer_id)]).map_err(|e| e.to_string())?;
     }
     tx.commit().map_err(|e| e.to_string())?;
     Ok(revoked)
@@ -508,355 +269,168 @@ pub fn revoke_subscription(conn: &Connection, tenant_id: &str, target: Option<&s
 
 pub fn cleanup_kv_for_revoked_link(conn: &Connection, tenant_id: &str, channel_id: &str, peer_id: &str) {
     if channel_id == "web_push" {
-        let _ = conn.execute(
-            "DELETE FROM kv_state WHERE tenant_id=?1 AND ns=?2 AND k=?3",
-            params![tenant_id, WEB_PUSH_KV_NS, sub_kv_key(tenant_id, peer_id)],
-        );
+        let _ = conn.execute("DELETE FROM kv_state WHERE tenant_id=?1 AND ns=?2 AND k=?3",
+            params![tenant_id, WEB_PUSH_KV_NS, sub_kv_key(tenant_id, peer_id)]);
     }
 }
 
-pub fn build_vapid_auth_header(
-    vapid: &VapidKeyPair,
-    endpoint_url: &reqwest::Url,
-    subject: &str,
-    now_secs: u64,
-) -> Result<String, String> {
-    let pkcs8 = STANDARD
-        .decode(vapid.pkcs8_b64.trim())
-        .map_err(|e| format!("Invalid VAPID PKCS#8 base64: {e}"))?;
+pub fn build_vapid_auth_header(vapid: &VapidKeyPair, url: &reqwest::Url, subject: &str, now_secs: u64) -> Result<String, String> {
+    let pkcs8 = STANDARD.decode(vapid.pkcs8_b64.trim()).map_err(|e| format!("Invalid VAPID PKCS#8 base64: {e}"))?;
     let rng = SystemRandom::new();
-    let kp = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &pkcs8, &rng)
-        .map_err(|_| "Failed to load VAPID ES256 keypair".to_string())?;
-
-    let aud = endpoint_origin(endpoint_url)?;
-    let header_json = serde_json::to_vec(&json!({ "typ": "JWT", "alg": "ES256" })).map_err(|e| e.to_string())?;
-    let claims_json = serde_json::to_vec(&json!({
-        "aud": aud,
-        "exp": now_secs + VAPID_EXP_SECS,
-        "sub": subject,
-    }))
-    .map_err(|e| e.to_string())?;
-
-    let signing_input = format!(
-        "{}.{}",
-        URL_SAFE_NO_PAD.encode(header_json),
-        URL_SAFE_NO_PAD.encode(claims_json)
-    );
-    let sig = kp
-        .sign(&rng, signing_input.as_bytes())
-        .map_err(|_| "Failed to sign VAPID JWT".to_string())?;
-    let jwt = format!("{signing_input}.{}", URL_SAFE_NO_PAD.encode(sig.as_ref()));
-    Ok(format!("vapid t={jwt}, k={}", vapid.public_key))
-}
-
-fn endpoint_origin(url: &reqwest::Url) -> Result<String, String> {
+    let kp = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &pkcs8, &rng).map_err(|_| "Failed to load VAPID ES256 keypair")?;
     let host = url.host_str().ok_or("Push endpoint missing host")?;
-    let scheme = url.scheme();
-    let origin = match url.port() {
-        Some(port) => format!("{scheme}://{host}:{port}"),
-        None => format!("{scheme}://{host}"),
-    };
-    Ok(origin)
+    let aud = match url.port() { Some(p) => format!("{}://{host}:{p}", url.scheme()), None => format!("{}://{host}", url.scheme()) };
+    let hdr = serde_json::to_vec(&json!({ "typ": "JWT", "alg": "ES256" })).map_err(|e| e.to_string())?;
+    let claims = serde_json::to_vec(&json!({ "aud": aud, "exp": now_secs + VAPID_EXP_SECS, "sub": subject })).map_err(|e| e.to_string())?;
+    let signing_input = format!("{}.{}", URL_SAFE_NO_PAD.encode(hdr), URL_SAFE_NO_PAD.encode(claims));
+    let sig = kp.sign(&rng, signing_input.as_bytes()).map_err(|_| "Failed to sign VAPID JWT")?;
+    Ok(format!("vapid t={signing_input}.{}, k={}", URL_SAFE_NO_PAD.encode(sig.as_ref()), vapid.public_key))
 }
 
-/// Encrypts `plaintext` according to RFC 8291 (`aes128gcm` content coding for Web Push)
-/// using ephemeral P-256 ECDH, HKDF-SHA256, and AES-128-GCM.
-pub fn encrypt_aes128gcm(
-    ua_public: &[u8; 65],
-    auth_secret: &[u8; 16],
-    plaintext: &[u8],
-) -> Result<Vec<u8>, String> {
-    if plaintext.len() > MAX_PLAINTEXT_BYTES {
-        return Err("Web Push payload exceeds maximum single-record size".into());
-    }
+fn hkdf_expand<const N: usize>(prk: &Prk, info: &[&[u8]], label: &str) -> Result<[u8; N], String> {
+    let mut out = [0u8; N];
+    prk.expand(info, HkdfLen(N)).and_then(|okm| okm.fill(&mut out)).map_err(|_| format!("HKDF-Expand for {label} failed"))?;
+    Ok(out)
+}
+
+/// Encrypts `plaintext` per RFC 8291 (`aes128gcm`) using ephemeral P-256 ECDH, HKDF-SHA256, and AES-128-GCM.
+pub fn encrypt_aes128gcm(ua_public: &[u8; 65], auth_secret: &[u8; 16], plaintext: &[u8]) -> Result<Vec<u8>, String> {
+    if plaintext.len() > MAX_PLAINTEXT_BYTES { return Err("Web Push payload exceeds maximum single-record size".into()); }
     let rng = SystemRandom::new();
-    let as_private = EphemeralPrivateKey::generate(&ECDH_P256, &rng)
-        .map_err(|_| "Failed to generate ephemeral P-256 ECDH key".to_string())?;
-    let as_pub_obj = as_private
-        .compute_public_key()
-        .map_err(|_| "Failed to compute ephemeral P-256 public key".to_string())?;
-    let as_public: [u8; 65] = as_pub_obj
-        .as_ref()
-        .try_into()
-        .map_err(|_| "Unexpected ephemeral P-256 public key length".to_string())?;
-
-    let peer_pub = UnparsedPublicKey::new(&ECDH_P256, ua_public);
-    let ecdh_secret: Vec<u8> = agree_ephemeral(as_private, &peer_pub, |shared| shared.to_vec())
-        .map_err(|_| "ECDH P-256 key agreement failed (invalid subscriber p256dh point)".to_string())?;
-
+    let as_priv = EphemeralPrivateKey::generate(&ECDH_P256, &rng).map_err(|_| "Failed to generate ephemeral P-256 ECDH key")?;
+    let as_pub: [u8; 65] = as_priv.compute_public_key().map_err(|_| "Failed to compute ephemeral P-256 public key")?
+        .as_ref().try_into().map_err(|_| "Unexpected ephemeral P-256 public key length")?;
+    let ecdh = agree_ephemeral(as_priv, &UnparsedPublicKey::new(&ECDH_P256, ua_public), |s| s.to_vec())
+        .map_err(|_| "ECDH P-256 key agreement failed (invalid subscriber p256dh point)")?;
     let mut salt = [0u8; 16];
-    rng.fill(&mut salt)
-        .map_err(|_| "Failed to generate random salt".to_string())?;
-
-    encrypt_aes128gcm_with_materials(&ecdh_secret, &as_public, ua_public, auth_secret, &salt, plaintext)
+    rng.fill(&mut salt).map_err(|_| "Failed to generate random salt")?;
+    encrypt_aes128gcm_with_materials(&ecdh, &as_pub, ua_public, auth_secret, &salt, plaintext)
 }
 
 fn encrypt_aes128gcm_with_materials(
-    ecdh_secret: &[u8],
-    as_public: &[u8; 65],
-    ua_public: &[u8; 65],
-    auth_secret: &[u8; 16],
-    salt: &[u8; 16],
-    plaintext: &[u8],
+    ecdh: &[u8], as_pub: &[u8; 65], ua_pub: &[u8; 65], auth_secret: &[u8; 16], salt: &[u8; 16], plaintext: &[u8],
 ) -> Result<Vec<u8>, String> {
-    if plaintext.len() > MAX_PLAINTEXT_BYTES {
-        return Err("Web Push payload exceeds maximum single-record size".into());
-    }
-    // RFC 8291 Section 3.3: PRK_key = HKDF-Extract(auth_secret, ecdh_secret)
-    let auth_salt = Salt::new(HKDF_SHA256, auth_secret);
-    let prk_key = auth_salt.extract(ecdh_secret);
-    let key_info: [&[u8]; 3] = [b"WebPush: info\0", ua_public, as_public];
-    let mut ikm = [0u8; 32];
-    prk_key
-        .expand(&key_info, HkdfLen(32))
-        .and_then(|okm| okm.fill(&mut ikm))
-        .map_err(|_| "HKDF-Expand for Web Push IKM failed".to_string())?;
+    if plaintext.len() > MAX_PLAINTEXT_BYTES { return Err("Web Push payload exceeds maximum single-record size".into()); }
+    let prk_key = Salt::new(HKDF_SHA256, auth_secret).extract(ecdh);
+    let ikm: [u8; 32] = hkdf_expand(&prk_key, &[b"WebPush: info\0", ua_pub, as_pub], "Web Push IKM")?;
+    let prk = Salt::new(HKDF_SHA256, salt).extract(&ikm);
+    let cek: [u8; 16] = hkdf_expand(&prk, &[b"Content-Encoding: aes128gcm\0"], "CEK")?;
+    let nonce: [u8; 12] = hkdf_expand(&prk, &[b"Content-Encoding: nonce\0"], "nonce")?;
 
-    // RFC 8188 Section 2.2 & 2.3: PRK = HKDF-Extract(salt, IKM)
-    let content_salt = Salt::new(HKDF_SHA256, salt);
-    let prk = content_salt.extract(&ikm);
-    let mut cek = [0u8; 16];
-    prk.expand(&[b"Content-Encoding: aes128gcm\0"], HkdfLen(16))
-        .and_then(|okm| okm.fill(&mut cek))
-        .map_err(|_| "HKDF-Expand for CEK failed".to_string())?;
-    let mut nonce_bytes = [0u8; 12];
-    prk.expand(&[b"Content-Encoding: nonce\0"], HkdfLen(12))
-        .and_then(|okm| okm.fill(&mut nonce_bytes))
-        .map_err(|_| "HKDF-Expand for nonce failed".to_string())?;
-
-    // RFC 8188 single final record: plaintext || 0x02
     let mut record = Vec::with_capacity(plaintext.len() + 1 + AES_128_GCM.tag_len());
     record.extend_from_slice(plaintext);
     record.push(0x02);
+    let key = LessSafeKey::new(UnboundKey::new(&AES_128_GCM, &cek).map_err(|_| "Invalid AES-128-GCM key")?);
+    key.seal_in_place_append_tag(Nonce::assume_unique_for_key(nonce), Aad::empty(), &mut record)
+        .map_err(|_| "AES-128-GCM encryption failed")?;
 
-    let unbound = UnboundKey::new(&AES_128_GCM, &cek).map_err(|_| "Invalid AES-128-GCM key".to_string())?;
-    let key = LessSafeKey::new(unbound);
-    let nonce = Nonce::assume_unique_for_key(nonce_bytes);
-    key.seal_in_place_append_tag(nonce, Aad::empty(), &mut record)
-        .map_err(|_| "AES-128-GCM encryption failed".to_string())?;
-
-    // RFC 8188 86-byte header: salt (16) || rs (4) || idlen (1) || as_public (65)
-    let mut out = Vec::with_capacity(16 + 4 + 1 + 65 + record.len());
+    let mut out = Vec::with_capacity(86 + record.len());
     out.extend_from_slice(salt);
     out.extend_from_slice(&RECORD_SIZE.to_be_bytes());
     out.push(65u8);
-    out.extend_from_slice(as_public);
+    out.extend_from_slice(as_pub);
     out.extend_from_slice(&record);
     Ok(out)
 }
 
-fn truncate_utf8(s: &str, max_bytes: usize) -> String {
-    if s.len() <= max_bytes {
-        return s.to_string();
-    }
-    let mut end = max_bytes.saturating_sub(1);
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}…", &s[..end])
-}
-
-fn push_title_for_category(category: &str) -> &'static str {
-    match category {
-        "approval" => "Yori — Approval needed",
-        "question" => "Yori — Question",
-        "reminder" => "Yori — Reminder",
-        "digest" => "Yori — Daily brief",
-        _ => "Yori",
-    }
+fn floor_char(s: &str, mut idx: usize) -> usize {
+    while idx > 0 && !s.is_char_boundary(idx) { idx -= 1; }
+    idx
 }
 
 fn build_push_payload_bytes(row: &OutboxRow) -> Vec<u8> {
-    let title = push_title_for_category(&row.category);
-    let trimmed = row.body.trim();
-    let tag = format!("yori-{}", row.id);
-    let serialize = |body: &str| {
-        serde_json::to_vec(&json!({
-            "title": title,
-            "body": body,
-            "url": "/desk/",
-            "category": row.category,
-            "tag": tag,
-        }))
-        .unwrap_or_else(|_| br#"{"title":"Yori","body":"New update","url":"/desk/"}"#.to_vec())
+    let title = match row.category.as_str() {
+        "approval" => "Yori — Approval needed", "question" => "Yori — Question",
+        "reminder" => "Yori — Reminder", "digest" => "Yori — Daily brief", _ => "Yori",
     };
+    let fallback = br#"{"title":"Yori","body":"New update","url":"/desk/"}"#.to_vec();
+    let (trimmed, tag) = (row.body.trim(), format!("yori-{}", row.id));
+    let ser = |body: &str| serde_json::to_vec(&json!({ "title": title, "body": body, "url": "/desk/", "category": row.category, "tag": tag }))
+        .unwrap_or_else(|_| fallback.clone());
+    let candidate_for = |n: usize| if n < trimmed.len() { format!("{}…", &trimmed[..n]) } else { trimmed[..n].to_string() };
 
-    let initial = truncate_utf8(trimmed, 2400);
-    let initial_bytes = serialize(&initial);
-    if initial_bytes.len() <= MAX_PLAINTEXT_BYTES {
-        return initial_bytes;
-    }
-
-    let empty_bytes = serialize("");
-    if empty_bytes.len() > MAX_PLAINTEXT_BYTES {
-        return br#"{"title":"Yori","body":"New update","url":"/desk/"}"#.to_vec();
-    }
-
-    let mut hi = trimmed.len().min(2400);
-    while hi > 0 && !trimmed.is_char_boundary(hi) {
-        hi -= 1;
-    }
+    let mut hi = floor_char(trimmed, trimmed.len().min(2400));
+    let initial = ser(&candidate_for(hi));
+    if initial.len() <= MAX_PLAINTEXT_BYTES { return initial; }
+    let mut best = ser("");
+    if best.len() > MAX_PLAINTEXT_BYTES { return fallback; }
     let mut lo = 0usize;
-    let mut best = empty_bytes;
     while lo < hi {
-        let mut mid = lo + (hi - lo).div_ceil(2);
-        while mid > lo && !trimmed.is_char_boundary(mid) {
-            mid -= 1;
-        }
+        let mut mid = floor_char(trimmed, lo + (hi - lo).div_ceil(2));
         if mid == lo {
             let step = trimmed[lo..].chars().next().map_or(0, char::len_utf8);
-            if step == 0 || lo + step > hi {
-                break;
-            }
+            if step == 0 || lo + step > hi { break; }
             mid = lo + step;
         }
-        let candidate = if mid < trimmed.len() {
-            format!("{}…", &trimmed[..mid])
-        } else {
-            trimmed[..mid].to_string()
-        };
-        let encoded = serialize(&candidate);
-        if encoded.len() <= MAX_PLAINTEXT_BYTES {
-            best = encoded;
-            lo = mid;
-        } else {
-            let mut next_hi = mid.saturating_sub(1);
-            while next_hi > lo && !trimmed.is_char_boundary(next_hi) {
-                next_hi -= 1;
-            }
-            hi = next_hi;
-        }
+        let encoded = ser(&candidate_for(mid));
+        if encoded.len() <= MAX_PLAINTEXT_BYTES { best = encoded; lo = mid; }
+        else { hi = floor_char(trimmed, mid.saturating_sub(1)); }
     }
     best
 }
 
 fn is_valid_vapid_subject(raw: &str) -> bool {
     let s = raw.trim();
-    if s.is_empty() || s.chars().any(|c| c.is_control() || c.is_whitespace()) {
-        return false;
-    }
+    if s.is_empty() || s.chars().any(|c| c.is_control() || c.is_whitespace()) { return false; }
     if let Some(addr) = s.strip_prefix("mailto:") {
-        return addr
-            .split_once('@')
-            .is_some_and(|(local, domain)| !local.is_empty() && !domain.is_empty() && !domain.contains('@'));
+        return addr.split_once('@').is_some_and(|(l, d)| !l.is_empty() && !d.is_empty() && !d.contains('@'));
     }
-    if s.starts_with("https://") {
-        return reqwest::Url::parse(s).ok().is_some_and(|u| {
-            u.scheme() == "https" && u.host_str().is_some() && u.username().is_empty() && u.password().is_none()
-        });
-    }
-    false
+    s.starts_with("https://") && reqwest::Url::parse(s).ok().is_some_and(|u| {
+        u.scheme() == "https" && u.host_str().is_some() && u.username().is_empty() && u.password().is_none()
+    })
 }
 
 fn vapid_subject_with_env(public_url: &str, env_subject: Option<&str>) -> String {
-    let trimmed = public_url.trim().trim_end_matches('/');
-    if trimmed.starts_with("https://") && is_valid_vapid_subject(trimmed) {
-        return trimmed.to_string();
-    }
+    let t = public_url.trim().trim_end_matches('/');
+    if t.starts_with("https://") && is_valid_vapid_subject(t) { return t.into(); }
     if let Some(sub) = env_subject.map(str::trim).filter(|s| is_valid_vapid_subject(s)) {
-        return sub.trim_end_matches('/').to_string();
+        return sub.trim_end_matches('/').into();
     }
     "mailto:assistant@yori.local".into()
 }
 
-fn vapid_subject(public_url: &str) -> String {
-    let env_subject = std::env::var("YORI_VAPID_SUBJECT").ok();
-    vapid_subject_with_env(public_url, env_subject.as_deref())
-}
-
-pub async fn dispatch_outbox_row(
-    db: &Db,
-    cfg: &Config,
-    row: &OutboxRow,
-) -> Result<Option<String>, ChannelSendError> {
+pub async fn dispatch_outbox_row(db: &Db, cfg: &Config, row: &OutboxRow) -> Result<Option<String>, ChannelSendError> {
     let (vapid, sub, subject) = {
-        let conn = db
-            .lock()
-            .map_err(|_| ChannelSendError::Retryable("Database unavailable".into()))?;
-        let tenant = db::get_tenant(&conn, &row.tenant_id)
-            .map_err(|e| ChannelSendError::Retryable(e.to_string()))?
+        let conn = db.lock().map_err(|_| ChannelSendError::Retryable("Database unavailable".into()))?;
+        let tenant = db::get_tenant(&conn, &row.tenant_id).map_err(|e| ChannelSendError::Retryable(e.to_string()))?
             .ok_or_else(|| ChannelSendError::Permanent("Tenant not found".into()))?;
         let vapid = ensure_tenant_vapid_keypair(&conn, &row.tenant_id).map_err(ChannelSendError::Permanent)?;
         let Some(sub) = load_subscription(&conn, &row.tenant_id, &row.peer_id).map_err(ChannelSendError::Permanent)? else {
-            let revoked_ok = revoke_subscription(&conn, &row.tenant_id, Some(&row.peer_id)).is_ok();
-            let detail = if revoked_ok {
+            let msg = if revoke_subscription(&conn, &row.tenant_id, Some(&row.peer_id)).is_ok() {
                 "Web Push subscription not found; subscription revoked"
             } else {
                 "Web Push subscription not found; subscription gone (revocation cleanup failed)"
             };
-            return Err(ChannelSendError::Permanent(detail.into()));
+            return Err(ChannelSendError::Permanent(msg.into()));
         };
-        let pub_url = db::effective_public_url(&tenant, &cfg.public_url);
-        (vapid, sub, vapid_subject(&pub_url))
+        let env_sub = std::env::var("YORI_VAPID_SUBJECT").ok();
+        (vapid, sub, vapid_subject_with_env(&db::effective_public_url(&tenant, &cfg.public_url), env_sub.as_deref()))
     };
 
-    let (endpoint_url, validated_addrs) = validate_endpoint(&sub.endpoint)
-        .await
-        .map_err(ChannelSendError::Permanent)?;
-    let pinned_client = build_pinned_push_client(&endpoint_url, &validated_addrs)
-        .map_err(ChannelSendError::Permanent)?;
-    let (ua_pub, auth_secret) = validate_subscription_keys(&sub.p256dh, &sub.auth)
-        .map_err(ChannelSendError::Permanent)?;
-    let plaintext = build_push_payload_bytes(row);
-    let encrypted = encrypt_aes128gcm(&ua_pub, &auth_secret, &plaintext).map_err(ChannelSendError::Permanent)?;
+    let (url, addrs) = validate_endpoint(&sub.endpoint).await.map_err(ChannelSendError::Permanent)?;
+    let client = build_pinned_push_client(&url, &addrs).map_err(ChannelSendError::Permanent)?;
+    let (ua_pub, auth_secret) = validate_subscription_keys(&sub.p256dh, &sub.auth).map_err(ChannelSendError::Permanent)?;
+    let encrypted = encrypt_aes128gcm(&ua_pub, &auth_secret, &build_push_payload_bytes(row)).map_err(ChannelSendError::Permanent)?;
+    let now_secs = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+    let auth_header = build_vapid_auth_header(&vapid, &url, &subject, now_secs).map_err(ChannelSendError::Permanent)?;
+    let urgency = if matches!(row.category.as_str(), "approval" | "question") { "high" } else { "normal" };
 
-    let now_secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    let auth_header = build_vapid_auth_header(&vapid, &endpoint_url, &subject, now_secs)
-        .map_err(ChannelSendError::Permanent)?;
-    let urgency = if matches!(row.category.as_str(), "approval" | "question") {
-        "high"
-    } else {
-        "normal"
-    };
-
-    let res = pinned_client
-        .post(endpoint_url)
-        .header("Authorization", auth_header)
-        .header("Content-Encoding", "aes128gcm")
-        .header("Content-Type", "application/octet-stream")
-        .header("TTL", "86400")
-        .header("Urgency", urgency)
-        .body(encrypted)
-        .send()
-        .await
-        .map_err(|e| classify_reqwest_error("Web Push send", e))?;
-
+    let res = client.post(url).header("Authorization", auth_header).header("Content-Encoding", "aes128gcm")
+        .header("Content-Type", "application/octet-stream").header("TTL", "86400").header("Urgency", urgency)
+        .body(encrypted).send().await.map_err(|e| classify_reqwest_error("Web Push send", e))?;
     let status = res.status().as_u16();
-    let location = res
-        .headers()
-        .get(reqwest::header::LOCATION)
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-
+    let loc = res.headers().get(reqwest::header::LOCATION).and_then(|v| v.to_str().ok()).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
     if (200..300).contains(&status) {
-        let receipt = location.unwrap_or_else(|| format!("webpush:{status}:{}", row.peer_id));
-        return Ok(Some(receipt));
+        return Ok(Some(loc.unwrap_or_else(|| format!("webpush:{status}:{}", row.peer_id))));
     }
-
     let body = res.text().await.unwrap_or_default();
-    if status == 404 || status == 410 {
-        let revoked_ok = match db.lock() {
-            Ok(conn) => {
-                let mut ok = revoke_subscription(&conn, &row.tenant_id, Some(&row.peer_id)).is_ok();
-                if let Some(link_id) = row.destination_link_id.as_deref() {
-                    if revoke_subscription(&conn, &row.tenant_id, Some(link_id)).is_err() {
-                        ok = false;
-                    }
-                }
-                ok
-            }
-            Err(_) => false,
-        };
-        let detail = if revoked_ok {
-            format!("Web Push HTTP {status}: subscription revoked")
-        } else {
-            format!("Web Push HTTP {status}: subscription gone (revocation cleanup failed)")
-        };
+    if matches!(status, 404 | 410) {
+        let ok = db.lock().is_ok_and(|c| {
+            revoke_subscription(&c, &row.tenant_id, Some(&row.peer_id)).is_ok()
+                && row.destination_link_id.as_deref().is_none_or(|lid| revoke_subscription(&c, &row.tenant_id, Some(lid)).is_ok())
+        });
+        let detail = if ok { format!("Web Push HTTP {status}: subscription revoked") }
+            else { format!("Web Push HTTP {status}: subscription gone (revocation cleanup failed)") };
         return Err(ChannelSendError::Permanent(detail));
     }
     Err(classify_http_status("Web Push", status, &body))

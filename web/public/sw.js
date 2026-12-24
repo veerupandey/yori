@@ -1,168 +1,57 @@
-/* Yori Personal Desk — Minimal Vanilla Service Worker
- *
- * Security & Caching Invariant:
- * - ONLY caches static shell assets under /desk/.
- * - Explicitly bypasses /api/, /hooks/, /health, and all non-GET requests.
- * - NEVER caches API responses, SSE streams, or authentication state.
- */
-
+// Yori Desk SW: caches ONLY static /desk/ shell assets; bypasses /api/, /hooks/, /health, non-GET.
 const CACHE_NAME = "yori-desk-shell-v1";
-const SHELL_ASSETS = [
-  "/desk/",
-  "/desk/manifest.webmanifest",
-  "/desk/icon-192.png",
-  "/desk/icon-512.png",
-  "/desk/apple-touch-icon.png",
-];
+const SHELL_ASSETS = ["/desk/", "/desk/manifest.webmanifest", "/desk/icon-192.png", "/desk/icon-512.png", "/desk/apple-touch-icon.png"];
 
-self.addEventListener("install", (event) => {
-  event.waitUntil(
-    caches
-      .open(CACHE_NAME)
-      .then((cache) =>
-        Promise.all(
-          SHELL_ASSETS.map((url) =>
-            cache.add(url).catch(() => {
-              /* ignore individual precache misses during dev */
-            })
-          )
-        )
-      )
-      .then(() => self.skipWaiting())
-  );
-});
-
-self.addEventListener("activate", (event) => {
-  event.waitUntil(
-    caches
-      .keys()
-      .then((keys) =>
-        Promise.all(
-          keys
-            .filter((k) => k.startsWith("yori-desk-shell-") && k !== CACHE_NAME)
-            .map((k) => caches.delete(k))
-        )
-      )
-      .then(() => self.clients.claim())
-  );
-});
-
-function isBypassedPath(pathname) {
-  return (
-    pathname.startsWith("/api/") ||
-    pathname === "/api" ||
-    pathname.startsWith("/hooks/") ||
-    pathname === "/hooks" ||
-    pathname === "/health" ||
-    pathname.startsWith("/health/")
-  );
-}
-
-self.addEventListener("fetch", (event) => {
-  const req = event.request;
-  if (req.method !== "GET") return;
-
-  const url = new URL(req.url);
-  if (url.origin !== self.location.origin) return;
-  if (isBypassedPath(url.pathname)) return;
-  if (!url.pathname.startsWith("/desk/")) return;
-
-  // Never cache the service worker script itself.
-  if (url.pathname === "/desk/sw.js") return;
-
-  // Navigation requests: network-first with cached shell fallback.
-  if (req.mode === "navigate") {
-    event.respondWith(
-      fetch(req)
-        .then((res) => {
-          if (res && res.ok && res.type === "basic") {
-            const copy = res.clone();
-            caches.open(CACHE_NAME).then((cache) => cache.put("/desk/", copy)).catch(() => {});
-          }
-          return res;
-        })
-        .catch(() => caches.match("/desk/"))
-    );
-    return;
+const isBypassed = (p) => /^\/(api|hooks|health)(\/|$)/.test(p);
+const cacheOk = (key, res) => {
+  if (res?.ok && res.type === "basic") {
+    const copy = res.clone();
+    caches.open(CACHE_NAME).then((c) => c.put(key, copy)).catch(() => {});
   }
-
-  // Static shell assets (/desk/assets/*, icons, manifest): cache-first with background refresh.
-  event.respondWith(
-    caches.match(req).then((cached) => {
-      const networkFetch = fetch(req)
-        .then((res) => {
-          if (res && res.ok && res.type === "basic") {
-            const copy = res.clone();
-            caches.open(CACHE_NAME).then((cache) => cache.put(req, copy)).catch(() => {});
-          }
-          return res;
-        })
-        .catch(() => cached);
-      return cached || networkFetch;
-    })
-  );
-});
-
-function safeDeskUrl(raw) {
+  return res;
+};
+const safeDeskUrl = (raw) => {
   try {
     const u = new URL(String(raw || "/desk/"), self.location.origin);
     if (u.origin === self.location.origin && u.pathname.startsWith("/desk/")) return u.href;
   } catch {}
   return new URL("/desk/", self.location.origin).href;
-}
+};
 
-self.addEventListener("push", (event) => {
-  let payload = {};
-  try {
-    payload = event.data ? event.data.json() : {};
-  } catch {
-    payload = { body: event.data ? event.data.text() : "" };
+self.addEventListener("install", (e) => e.waitUntil(caches.open(CACHE_NAME).then((c) => Promise.all(SHELL_ASSETS.map((u) => c.add(u).catch(() => {})))).then(() => self.skipWaiting())));
+self.addEventListener("activate", (e) => e.waitUntil(caches.keys().then((ks) => Promise.all(ks.filter((k) => k.startsWith("yori-desk-shell-") && k !== CACHE_NAME).map((k) => caches.delete(k)))).then(() => self.clients.claim())));
+self.addEventListener("fetch", (e) => {
+  const req = e.request;
+  if (req.method !== "GET") return;
+  const u = new URL(req.url);
+  if (u.origin !== self.location.origin || isBypassed(u.pathname) || !u.pathname.startsWith("/desk/") || u.pathname === "/desk/sw.js") return;
+  if (req.mode === "navigate") {
+    e.respondWith(fetch(req).then((r) => cacheOk("/desk/", r)).catch(() => caches.match("/desk/")));
+    return;
   }
-
-  const title =
-    typeof payload.title === "string" && payload.title.trim().length > 0
-      ? payload.title.trim()
-      : "Yori";
-  const body = typeof payload.body === "string" ? payload.body : "";
-  const url = safeDeskUrl(typeof payload.url === "string" ? payload.url : "/desk/");
-  const tag = typeof payload.tag === "string" ? payload.tag : undefined;
-
-  event.waitUntil(
-    self.registration.showNotification(title, {
-      body,
-      icon: "/desk/icon-192.png",
-      badge: "/desk/icon-192.png",
-      tag,
-      data: { url },
-    })
-  );
+  e.respondWith(caches.match(req).then((cached) => {
+    const net = fetch(req).then((r) => cacheOk(req, r)).catch(() => cached);
+    return cached || net;
+  }));
 });
-
-self.addEventListener("notificationclick", (event) => {
-  event.notification.close();
-  const data = event.notification && event.notification.data ? event.notification.data : {};
-  const targetUrl = safeDeskUrl(typeof data.url === "string" ? data.url : "/desk/");
-  const defaultDeskUrl = new URL("/desk/", self.location.origin).href;
-
-  event.waitUntil(
-    self.clients
-      .matchAll({ type: "window", includeUncontrolled: true })
-      .then((clients) => {
-        for (const client of clients) {
-          if (client.url.startsWith(defaultDeskUrl) && "focus" in client) {
-            if (targetUrl !== defaultDeskUrl && "navigate" in client) {
-              return client
-                .navigate(targetUrl)
-                .then((navigated) => (navigated ? navigated.focus() : client.focus()))
-                .catch(() => client.focus());
-            }
-            return client.focus();
-          }
-        }
-        if (self.clients.openWindow) {
-          return self.clients.openWindow(targetUrl);
-        }
-        return undefined;
-      })
-  );
+self.addEventListener("push", (e) => {
+  let p = {};
+  try { p = e.data ? e.data.json() : {}; } catch { p = { body: e.data ? e.data.text() : "" }; }
+  e.waitUntil(self.registration.showNotification(
+    typeof p.title === "string" && p.title.trim() ? p.title.trim() : "Yori",
+    { body: typeof p.body === "string" ? p.body : "", icon: "/desk/icon-192.png", badge: "/desk/icon-192.png", tag: typeof p.tag === "string" ? p.tag : undefined, data: { url: safeDeskUrl(typeof p.url === "string" ? p.url : "/desk/") } },
+  ));
+});
+self.addEventListener("notificationclick", (e) => {
+  e.notification.close();
+  const target = safeDeskUrl(typeof e.notification?.data?.url === "string" ? e.notification.data.url : "/desk/");
+  const base = new URL("/desk/", self.location.origin).href;
+  e.waitUntil(self.clients.matchAll({ type: "window", includeUncontrolled: true }).then((cs) => {
+    for (const c of cs) {
+      if (c.url.startsWith(base) && "focus" in c) {
+        return target !== base && "navigate" in c ? c.navigate(target).then((n) => (n ? n.focus() : c.focus())).catch(() => c.focus()) : c.focus();
+      }
+    }
+    return self.clients.openWindow ? self.clients.openWindow(target) : undefined;
+  }));
 });

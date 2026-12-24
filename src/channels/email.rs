@@ -69,17 +69,12 @@ fn has_multiple_recipients(data: &Value) -> bool {
 fn sanitize_inbound_attachments(raw: &[Value]) -> Vec<Value> {
     raw.iter().take(MAX_ATTACHMENTS).filter_map(|item| {
         let mut obj = item.as_object()?.clone();
-        obj.remove("token");
-        obj.remove("path");
-        obj.remove("local_path");
-        if obj.get("name").and_then(Value::as_str).is_none_or(|s| s.trim().is_empty()) {
-            if let Some(f) = obj.get("filename").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
-                obj.insert("name".into(), json!(f));
-            }
-        }
-        if obj.get("mime_type").and_then(Value::as_str).is_none_or(|s| s.trim().is_empty()) {
-            if let Some(ct) = obj.get("content_type").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
-                obj.insert("mime_type".into(), json!(ct));
+        for k in ["token", "path", "local_path"] { obj.remove(k); }
+        for (dst, src) in [("name", "filename"), ("mime_type", "content_type")] {
+            if obj.get(dst).and_then(Value::as_str).is_none_or(|s| s.trim().is_empty()) {
+                if let Some(v) = obj.get(src).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                    obj.insert(dst.into(), json!(v));
+                }
             }
         }
         Some(Value::Object(obj))
@@ -89,76 +84,54 @@ fn sanitize_inbound_attachments(raw: &[Value]) -> Vec<Value> {
 pub const MAX_INBOUND_EMAIL_ATTACHMENT_BYTES: usize = 16 * 1024 * 1024;
 const EMAIL_MEDIA_TTL_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 
+fn decode_bounded_attachment(filename: &str, raw_b64: &str) -> Result<Vec<u8>, String> {
+    let compact: String = raw_b64.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    if compact.is_empty() { return Err(format!("{filename}: attachment content is empty")); }
+    if compact.len() > (MAX_INBOUND_EMAIL_ATTACHMENT_BYTES * 4 / 3) + 64 {
+        return Err(format!("{filename} exceeds the 16 MB upload limit"));
+    }
+    let bytes = base64::engine::general_purpose::STANDARD.decode(&compact)
+        .map_err(|_| format!("{filename}: invalid base64 attachment encoding"))?;
+    if bytes.is_empty() { return Err(format!("{filename}: attachment content is empty")); }
+    if bytes.len() > MAX_INBOUND_EMAIL_ATTACHMENT_BYTES { return Err(format!("{filename} exceeds the 16 MB upload limit")); }
+    Ok(bytes)
+}
+
 /// Decodes bounded base64 inline email attachments (`<= 16 MB`) into tenant-scoped `media_blobs`,
 /// strips untrusted keys (`path`/`local_path`/unverified `token`), and normalizes `name`/`mime_type`.
 pub fn stage_inbound_attachments(db: &Db, cfg: &Config, tenant_id: &str, media: &mut [Value]) {
-    let media_dir = cfg.media_dir();
-    let mut dir_ready = false;
+    let (media_dir, mut dir_ready) = (cfg.media_dir(), false);
     for item in media.iter_mut() {
         let Some(obj) = item.as_object_mut() else { continue };
-        obj.remove("path");
-        obj.remove("local_path");
-        let name_raw = obj.get("name").and_then(Value::as_str)
-            .or_else(|| obj.get("filename").and_then(Value::as_str))
+        for k in ["path", "local_path"] { obj.remove(k); }
+        let name_raw = obj.get("name").and_then(Value::as_str).or_else(|| obj.get("filename").and_then(Value::as_str))
             .map(str::trim).filter(|s| !s.is_empty()).unwrap_or("attachment.bin");
-        let clean_name: String = name_raw.chars()
-            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ' '))
-            .take(120).collect();
-        let filename = match clean_name.trim() { "" => "attachment.bin".to_string(), s => s.to_string() };
+        let clean: String = name_raw.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ' ')).take(120).collect();
+        let filename = match clean.trim() { "" => "attachment.bin".to_string(), s => s.to_string() };
         let reported_mime = obj.get("mime_type").and_then(Value::as_str)
-            .or_else(|| obj.get("content_type").and_then(Value::as_str))
-            .unwrap_or("application/octet-stream");
-        let mime_type = crate::turn_runner::sanitize_mime_type(
-            &crate::turn_runner::infer_mime_for_filename(&filename, reported_mime),
-        );
+            .or_else(|| obj.get("content_type").and_then(Value::as_str)).unwrap_or("application/octet-stream");
+        let mime_type = crate::turn_runner::sanitize_mime_type(&crate::turn_runner::infer_mime_for_filename(&filename, reported_mime));
         obj.insert("name".into(), json!(filename));
         obj.insert("mime_type".into(), json!(mime_type));
-
-        let Some(raw_b64) = obj.remove("content").and_then(|v| v.as_str().map(str::to_string)) else {
-            obj.remove("token");
-            continue;
-        };
         obj.remove("token");
-        let compact: String = raw_b64.chars().filter(|c| !c.is_ascii_whitespace()).collect();
-        if compact.is_empty() {
-            obj.insert("download_error".into(), json!(format!("{filename}: attachment content is empty")));
-            continue;
-        }
-        if compact.len() > (MAX_INBOUND_EMAIL_ATTACHMENT_BYTES * 4 / 3) + 64 {
-            obj.insert("download_error".into(), json!(format!("{filename} exceeds the 16 MB upload limit")));
-            continue;
-        }
-        let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(&compact) else {
-            obj.insert("download_error".into(), json!(format!("{filename}: invalid base64 attachment encoding")));
-            continue;
+
+        let Some(raw_b64) = obj.remove("content").and_then(|v| v.as_str().map(str::to_string)) else { continue };
+        let bytes = match decode_bounded_attachment(&filename, &raw_b64) {
+            Ok(b) => b,
+            Err(err) => { obj.insert("download_error".into(), json!(err)); continue; }
         };
-        if bytes.is_empty() {
-            obj.insert("download_error".into(), json!(format!("{filename}: attachment content is empty")));
-            continue;
-        }
-        if bytes.len() > MAX_INBOUND_EMAIL_ATTACHMENT_BYTES {
-            obj.insert("download_error".into(), json!(format!("{filename} exceeds the 16 MB upload limit")));
-            continue;
-        }
-        if !dir_ready {
-            let _ = std::fs::create_dir_all(&media_dir);
-            dir_ready = true;
-        }
+        if !dir_ready { let _ = std::fs::create_dir_all(&media_dir); dir_ready = true; }
         let token = format!("fil_{}", crate::auth::random_token(16));
         let disk_path = media_dir.join(&token);
         if std::fs::write(&disk_path, &bytes).is_err() {
             obj.insert("download_error".into(), json!(format!("{filename}: failed to stage attachment to disk")));
             continue;
         }
-        let size_bytes = bytes.len() as i64;
-        let expires_at = crate::db::now_ms() + EMAIL_MEDIA_TTL_MS;
-        let inserted = db.lock().is_ok_and(|conn| {
-            conn.execute(
-                "INSERT INTO media_blobs(token, tenant_id, filename, mime_type, path, size_bytes, expires_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                rusqlite::params![token, tenant_id, filename, mime_type, disk_path.to_string_lossy().to_string(), size_bytes, expires_at],
-            ).is_ok()
-        });
+        let (size_bytes, expires_at) = (bytes.len() as i64, crate::db::now_ms() + EMAIL_MEDIA_TTL_MS);
+        let inserted = db.lock().is_ok_and(|conn| conn.execute(
+            "INSERT INTO media_blobs(token, tenant_id, filename, mime_type, path, size_bytes, expires_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            rusqlite::params![token, tenant_id, filename, mime_type, disk_path.to_string_lossy().to_string(), size_bytes, expires_at],
+        ).is_ok());
         if inserted {
             obj.insert("token".into(), json!(token));
             obj.insert("size_bytes".into(), json!(size_bytes));
@@ -306,87 +279,55 @@ pub async fn send(
 /// and Hub `/api/hub/email/inbound`. Deduplicates via `record_inbound_event` BEFORE decoding
 /// or writing base64 attachments into `media_blobs`, staging attachments only on `Created`.
 pub fn admit_inbound_email(
-    db: &Db,
-    cfg: &Config,
-    msg: &mut InboundMessage,
-    event_id: Option<&str>,
-    resolve_link: bool,
+    db: &Db, cfg: &Config, msg: &mut InboundMessage, event_id: Option<&str>, resolve_link: bool,
 ) -> Result<crate::db::IntakeOutcome, axum::http::StatusCode> {
     let mut raw_media = std::mem::take(&mut msg.media);
+    let can_stage = !raw_media.is_empty() && !matches!(msg.conversation_kind.as_str(), "spoof" | "group");
     let (intake, staging_lease) = {
         let conn = db.lock().map_err(|_| axum::http::StatusCode::SERVICE_UNAVAILABLE)?;
         if resolve_link {
-            if let Ok(Some(link)) = crate::db::find_active_verified_link(
-                &conn, &msg.channel_id, &msg.provider_account, &msg.peer_id, crate::db::now_ms(),
-            ) {
+            if let Ok(Some(link)) = crate::db::find_active_verified_link(&conn, &msg.channel_id, &msg.provider_account, &msg.peer_id, crate::db::now_ms()) {
                 msg.tenant_id = link.tenant_id;
             }
         }
-        if crate::db::get_tenant(&conn, &msg.tenant_id)
-            .ok()
-            .flatten()
-            .is_none_or(|t| t.status != "active")
-        {
+        if crate::db::get_tenant(&conn, &msg.tenant_id).ok().flatten().is_none_or(|t| t.status != "active") {
             return Err(axum::http::StatusCode::FORBIDDEN);
         }
         let intake = crate::api::record_inbound_event(&conn, msg, event_id)?;
-        let should_stage = matches!(&intake, crate::db::IntakeOutcome::Created(_))
-            && !raw_media.is_empty()
-            && !matches!(msg.conversation_kind.as_str(), "spoof" | "group");
-        let lease = if should_stage {
-            if let crate::db::IntakeOutcome::Created(ref row) = intake {
-                crate::db::claim_inbound_request_lease(&conn, &row.id, "email-stage", 30_000, crate::db::now_ms())
-                    .ok()
-                    .flatten()
-            } else {
-                None
+        let lease = match &intake {
+            crate::db::IntakeOutcome::Created(row) if can_stage => {
+                crate::db::claim_inbound_request_lease(&conn, &row.id, "email-stage", 30_000, crate::db::now_ms()).ok().flatten()
             }
-        } else {
-            None
+            _ => None,
         };
         (intake, lease)
     };
-    match intake {
-        crate::db::IntakeOutcome::Duplicate(row) => Ok(crate::db::IntakeOutcome::Duplicate(row)),
-        crate::db::IntakeOutcome::Created(mut req_row) => {
-            if !raw_media.is_empty() && !matches!(msg.conversation_kind.as_str(), "spoof" | "group") {
-                stage_inbound_attachments(db, cfg, &msg.tenant_id, &mut raw_media);
-                if msg.conversation_kind == "owner_forwarded" {
-                    for item in &mut raw_media {
-                        if let Some(obj) = item.as_object_mut() {
-                            obj.insert("provenance".into(), json!("owner_forwarded"));
-                        }
-                    }
-                }
-                let media_json = serde_json::to_string(&raw_media).unwrap_or_else(|_| "[]".into());
-                let now = crate::db::now_ms();
-                if let Ok(conn) = db.lock() {
-                    if let Some(ref leased) = staging_lease {
-                        let _ = conn.execute(
-                            "UPDATE inbound_requests
-                             SET media_json=?1, lease_owner=NULL, lease_expires_at=0, next_check_at=?2, updated_at=?2
-                             WHERE id=?3 AND tenant_id=?4 AND lease_generation=?5",
-                            rusqlite::params![media_json, now, req_row.id, msg.tenant_id, leased.lease_generation],
-                        );
-                    } else {
-                        let _ = conn.execute(
-                            "UPDATE inbound_requests SET media_json=?1, updated_at=?2 WHERE id=?3 AND tenant_id=?4",
-                            rusqlite::params![media_json, now, req_row.id, msg.tenant_id],
-                        );
-                    }
-                    if let Ok(Some(fresh)) = crate::db::get_inbound_request(&conn, &req_row.id) {
-                        req_row = fresh;
-                    } else {
-                        req_row.media_json = media_json;
-                    }
-                } else {
-                    req_row.media_json = media_json;
-                }
-                msg.media = raw_media;
-            }
-            Ok(crate::db::IntakeOutcome::Created(req_row))
+    let crate::db::IntakeOutcome::Created(mut req_row) = intake else { return Ok(intake); };
+    if can_stage {
+        stage_inbound_attachments(db, cfg, &msg.tenant_id, &mut raw_media);
+        if msg.conversation_kind == "owner_forwarded" {
+            for item in &mut raw_media { if let Some(obj) = item.as_object_mut() { obj.insert("provenance".into(), json!("owner_forwarded")); } }
         }
+        let (media_json, now) = (serde_json::to_string(&raw_media).unwrap_or_else(|_| "[]".into()), crate::db::now_ms());
+        if let Ok(conn) = db.lock() {
+            if let Some(ref leased) = staging_lease {
+                let _ = conn.execute(
+                    "UPDATE inbound_requests SET media_json=?1, lease_owner=NULL, lease_expires_at=0, next_check_at=?2, updated_at=?2
+                     WHERE id=?3 AND tenant_id=?4 AND lease_generation=?5",
+                    rusqlite::params![media_json, now, req_row.id, msg.tenant_id, leased.lease_generation],
+                );
+            } else {
+                let _ = conn.execute("UPDATE inbound_requests SET media_json=?1, updated_at=?2 WHERE id=?3 AND tenant_id=?4",
+                    rusqlite::params![media_json, now, req_row.id, msg.tenant_id]);
+            }
+            if let Ok(Some(fresh)) = crate::db::get_inbound_request(&conn, &req_row.id) { req_row = fresh; }
+            else { req_row.media_json = media_json; }
+        } else {
+            req_row.media_json = media_json;
+        }
+        msg.media = raw_media;
     }
+    Ok(crate::db::IntakeOutcome::Created(req_row))
 }
 
 pub fn spawn_poller(db: Db, cfg: Arc<Config>, queues: Arc<ChannelQueues>) {

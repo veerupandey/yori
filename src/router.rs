@@ -26,26 +26,15 @@ fn lock_db(db: &Db) -> Result<std::sync::MutexGuard<'_, rusqlite::Connection>, S
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct LivePlanStep {
-    pub title: String,
-    pub status: String,
-}
+pub struct LivePlanStep { pub title: String, pub status: String }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LivePlan {
-    pub thread_id: String,
-    pub session_id: String,
-    pub turn_id: String,
-    pub revision: i64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub focus: Option<String>,
-    pub done: usize,
-    pub total: usize,
-    pub steps: Vec<LivePlanStep>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub updated_ms: Option<i64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub finished_ms: Option<i64>,
+    pub thread_id: String, pub session_id: String, pub turn_id: String, pub revision: i64,
+    #[serde(skip_serializing_if = "Option::is_none")] pub focus: Option<String>,
+    pub done: usize, pub total: usize, pub steps: Vec<LivePlanStep>,
+    #[serde(skip_serializing_if = "Option::is_none")] pub updated_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")] pub finished_ms: Option<i64>,
 }
 
 /// Per-(tenant, channel, peer) routing lock (released before Kageha polling),
@@ -59,49 +48,28 @@ pub struct ChannelQueues {
 
 impl ChannelQueues {
     fn get_or_create(&self, key: String) -> Arc<AsyncMutex<()>> {
-        self.locks
-            .lock()
-            .unwrap()
-            .entry(key)
-            .or_insert_with(|| Arc::new(AsyncMutex::new(())))
-            .clone()
+        self.locks.lock().unwrap().entry(key).or_insert_with(|| Arc::new(AsyncMutex::new(()))).clone()
     }
-
     pub fn lock_for(&self, tenant_id: &str, channel_id: &str, peer_id: &str) -> Arc<AsyncMutex<()>> {
         self.get_or_create(format!("peer:{tenant_id}:{channel_id}:{peer_id}"))
     }
-
     pub fn session_lock(&self, tenant_id: &str, session_id: &str) -> Arc<AsyncMutex<()>> {
         self.get_or_create(format!("sess:{tenant_id}:{session_id}"))
     }
-
-    pub fn attach_events(&self, tx: tokio::sync::broadcast::Sender<crate::api::DeskEvent>) {
-        let _ = self.events.set(tx);
-    }
-
+    pub fn attach_events(&self, tx: tokio::sync::broadcast::Sender<crate::api::DeskEvent>) { let _ = self.events.set(tx); }
     pub fn emit_event(&self, ev: crate::api::DeskEvent) {
-        if !crate::api::SSE_EVENT_ALLOWLIST.contains(&ev.kind) {
-            return;
-        }
-        if let Some(tx) = self.events.get() {
-            let _ = tx.send(ev);
+        if crate::api::SSE_EVENT_ALLOWLIST.contains(&ev.kind) {
+            if let Some(tx) = self.events.get() { let _ = tx.send(ev); }
         }
     }
-
-    pub fn notify(&self, tenant_id: &str, kind: &'static str) {
-        self.emit_event(crate::api::DeskEvent::simple(tenant_id, kind));
-    }
+    pub fn notify(&self, tenant_id: &str, kind: &'static str) { self.emit_event(crate::api::DeskEvent::simple(tenant_id, kind)); }
 
     pub fn update_live_plan(&self, tenant_id: &str, plan: LivePlan) -> bool {
         let key = (tenant_id.to_string(), plan.thread_id.clone());
         let mut map = self.live_plans.lock().unwrap();
-        if let Some(existing) = map.get(&key) {
-            let same_turn = existing.turn_id == plan.turn_id
-                || existing.turn_id.is_empty()
-                || plan.turn_id.is_empty();
-            if same_turn && plan.revision <= existing.revision {
-                return false;
-            }
+        if let Some(ex) = map.get(&key) {
+            let same_turn = ex.turn_id == plan.turn_id || ex.turn_id.is_empty() || plan.turn_id.is_empty();
+            if same_turn && plan.revision <= ex.revision { return false; }
         }
         let payload = json!(plan);
         map.insert(key, plan);
@@ -111,42 +79,29 @@ impl ChannelQueues {
     }
 
     pub fn clear_live_plan(&self, tenant_id: &str, thread_id: &str) {
-        let removed = self.live_plans.lock().unwrap().remove(&(tenant_id.to_string(), thread_id.to_string())).is_some();
-        if removed {
-            self.emit_event(crate::api::DeskEvent::with_json(
-                tenant_id, "task_plan", &json!({ "thread_id": thread_id, "cleared": true }),
-            ));
+        if self.live_plans.lock().unwrap().remove(&(tenant_id.to_string(), thread_id.to_string())).is_some() {
+            self.emit_event(crate::api::DeskEvent::with_json(tenant_id, "task_plan", &json!({ "thread_id": thread_id, "cleared": true })));
         }
     }
 
     pub fn clear_live_plans_for_tenant(&self, tenant_id: &str) {
         let cleared: Vec<String> = {
             let mut map = self.live_plans.lock().unwrap();
-            let keys: Vec<(String, String)> = map.keys().filter(|(t, _)| t == tenant_id).cloned().collect();
+            let keys: Vec<_> = map.keys().filter(|(t, _)| t == tenant_id).cloned().collect();
             keys.into_iter().filter_map(|k| map.remove(&k).map(|_| k.1)).collect()
         };
         for tid in cleared {
-            self.emit_event(crate::api::DeskEvent::with_json(
-                tenant_id, "task_plan", &json!({ "thread_id": tid, "cleared": true }),
-            ));
+            self.emit_event(crate::api::DeskEvent::with_json(tenant_id, "task_plan", &json!({ "thread_id": tid, "cleared": true })));
         }
     }
 
     pub fn live_plans_for_tenant(&self, tenant_id: &str) -> HashMap<String, LivePlan> {
-        self.live_plans
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|((t, _), _)| t == tenant_id)
-            .map(|((_, tid), plan)| (tid.clone(), plan.clone()))
-            .collect()
+        self.live_plans.lock().unwrap().iter().filter(|((t, _), _)| t == tenant_id).map(|((_, tid), p)| (tid.clone(), p.clone())).collect()
     }
 
     pub fn emit_steering(&self, tenant_id: &str, thread_id: &str, request_id: &str, state: &str) {
         self.emit_event(crate::api::DeskEvent::with_json(
-            tenant_id,
-            "steering",
-            &json!({ "thread_id": thread_id, "request_id": request_id, "state": state }),
+            tenant_id, "steering", &json!({ "thread_id": thread_id, "request_id": request_id, "state": state }),
         ));
     }
 }
@@ -1044,32 +999,20 @@ async fn handle_approval_control(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn mark_approval_stale_and_refresh(
-    db: &Db,
-    cfg: &Arc<Config>,
-    queues: &Arc<ChannelQueues>,
-    tenant_id: &str,
-    session_id: &str,
-    approval_id: &str,
-    expected_revision: Option<i64>,
-    request_id: Option<&str>,
+    db: &Db, cfg: &Arc<Config>, queues: &Arc<ChannelQueues>,
+    tenant_id: &str, session_id: &str, approval_id: &str, expected_revision: Option<i64>, request_id: Option<&str>,
 ) {
     if let Ok(conn) = db.lock() {
-        let _ = db::mark_pending_decision_stale(
-            &conn, tenant_id, session_id, "approval", approval_id, expected_revision,
-        );
+        let _ = db::mark_pending_decision_stale(&conn, tenant_id, session_id, "approval", approval_id, expected_revision);
         if let Some(rid) = request_id {
-            let _ = conn.execute(
-                "UPDATE inbound_requests SET next_check_at=?1, updated_at=?1 WHERE id=?2 AND tenant_id=?3",
-                rusqlite::params![db::now_ms(), rid, tenant_id],
-            );
+            let _ = conn.execute("UPDATE inbound_requests SET next_check_at=?1, updated_at=?1 WHERE id=?2 AND tenant_id=?3",
+                rusqlite::params![db::now_ms(), rid, tenant_id]);
         }
     }
     queues.notify(tenant_id, "update");
     if let Some(rid) = request_id.map(str::to_string) {
         let (db, cfg, queues) = (db.clone(), cfg.clone(), queues.clone());
-        tokio::spawn(async move {
-            let _ = turn_runner::reconcile_request_by_id_with_queues(&db, &cfg, &queues, &rid).await;
-        });
+        tokio::spawn(async move { let _ = turn_runner::reconcile_request_by_id_with_queues(&db, &cfg, &queues, &rid).await; });
     }
 }
 

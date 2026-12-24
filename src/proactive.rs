@@ -256,152 +256,81 @@ fn already_read(item: &Value) -> bool {
 }
 
 pub fn is_morning_brief(item: &Value) -> bool {
-    let kind = item["kind"].as_str().unwrap_or_default().trim().to_ascii_lowercase();
-    if kind == "morning_brief" {
-        return true;
-    }
-    let matches_brief = |raw: &str| {
+    if item["kind"].as_str().is_some_and(|k| k.trim().eq_ignore_ascii_case("morning_brief")) { return true; }
+    ["title", "job_name", "schedule_id", "skill", "id"].into_iter().filter_map(|k| item[k].as_str()).any(|raw| {
         let low = raw.trim().to_ascii_lowercase();
-        low.contains("morning brief")
-            || low.contains("morning_brief")
-            || low.contains("morning-brief")
-            || low.contains("owner-briefing")
-            || low.contains("owner_briefing")
-            || low.contains("daily brief")
-    };
-    ["title", "job_name", "schedule_id", "skill", "id"]
-        .into_iter()
-        .filter_map(|k| item[k].as_str())
-        .any(matches_brief)
+        ["morning brief", "morning_brief", "morning-brief", "owner-briefing", "owner_briefing", "daily brief"].iter().any(|n| low.contains(n))
+    })
 }
 
 fn is_silent_notification(item: &Value, summary: &str) -> bool {
-    if item["status"].as_str().is_some_and(|s| s.eq_ignore_ascii_case("silent"))
-        || item["silent"] == true
-    {
-        return true;
-    }
-    let trimmed = summary.trim();
-    trimmed.eq_ignore_ascii_case("SILENT_OK")
-        || trimmed.eq_ignore_ascii_case("NO_UPDATE_NEEDED")
-        || trimmed.eq_ignore_ascii_case("[SILENT]")
+    item["status"].as_str().is_some_and(|s| s.eq_ignore_ascii_case("silent")) || item["silent"] == true
+        || matches!(summary.trim().to_ascii_uppercase().as_str(), "SILENT_OK" | "NO_UPDATE_NEEDED" | "[SILENT]")
 }
 
 fn extract_iso_date(raw: &str) -> Option<&str> {
-    let trimmed = raw.trim();
-    let b = trimmed.as_bytes();
-    if b.len() >= 10
-        && b[0..4].iter().all(u8::is_ascii_digit)
-        && b[4] == b'-'
-        && b[5..7].iter().all(u8::is_ascii_digit)
-        && b[7] == b'-'
-        && b[8..10].iter().all(u8::is_ascii_digit)
-    {
-        Some(&trimmed[..10])
-    } else {
-        None
-    }
+    let t = raw.trim();
+    let b = t.as_bytes();
+    (b.len() >= 10 && b[4] == b'-' && b[7] == b'-'
+        && [0..4, 5..7, 8..10].into_iter().all(|r| b[r].iter().all(u8::is_ascii_digit)))
+        .then(|| &t[..10])
 }
 
-pub fn ingest_kageha_silent_runs(
-    conn: &Connection,
-    tenant: &Tenant,
-    silent_runs: &[Value],
-    unit_hint: Option<&str>,
-    now: i64,
-) -> rusqlite::Result<usize> {
+#[allow(clippy::too_many_arguments)]
+fn morning_brief_snapshot(id: &str, date_local: String, title: &str, body: &str, created_at: i64, due_at: i64, silent_ok: bool, delivery_state: &str) -> Value {
+    serde_json::json!({
+        "id": id, "date_local": date_local, "title": title, "body": body,
+        "created_at": created_at, "due_at": due_at, "silent_ok": silent_ok, "delivery_state": delivery_state,
+    })
+}
+
+pub fn ingest_kageha_silent_runs(conn: &Connection, tenant: &Tenant, silent_runs: &[Value], unit_hint: Option<&str>, now: i64) -> rusqlite::Result<usize> {
     let mut recorded = 0;
     for item in silent_runs {
-        if item["silent"].as_bool() == Some(false) || !is_morning_brief(item) {
-            continue;
-        }
+        if item["silent"].as_bool() == Some(false) || !is_morning_brief(item) { continue; }
         let norm = |k: &str| item[k].as_i64().map(|t| normalize_epoch_ms(t, unit_hint));
-        let created = norm("created_at");
-        let due = norm("due_at").or_else(|| norm("scheduled_for"));
+        let (created, due) = (norm("created_at"), norm("due_at").or_else(|| norm("scheduled_for")));
         let due_at = due.or(created).unwrap_or(now);
-        let date_local = if due.is_some() {
-            local_date_string(due_at, &tenant.timezone)
-        } else {
-            item["due_local"]
-                .as_str()
-                .and_then(extract_iso_date)
-                .map(str::to_string)
-                .unwrap_or_else(|| local_date_string(due_at, &tenant.timezone))
-        };
-        let id = item["id"]
-            .as_str()
-            .or_else(|| item["schedule_id"].as_str())
-            .unwrap_or_default();
-        let title = item["title"]
-            .as_str()
-            .or_else(|| item["job_name"].as_str())
-            .unwrap_or("Morning Brief");
-        let snapshot = serde_json::json!({
-            "id": id,
-            "date_local": date_local,
-            "title": title,
-            "body": "",
-            "created_at": created.unwrap_or(due_at),
-            "due_at": due_at,
-            "silent_ok": true,
-            "delivery_state": "silent",
-        });
-        if db::upsert_morning_brief_snapshot(conn, &tenant.id, &snapshot, now)? {
-            recorded += 1;
-        }
+        let date_local = if due.is_some() { local_date_string(due_at, &tenant.timezone) }
+            else { item["due_local"].as_str().and_then(extract_iso_date).map(str::to_string).unwrap_or_else(|| local_date_string(due_at, &tenant.timezone)) };
+        let id = item["id"].as_str().or_else(|| item["schedule_id"].as_str()).unwrap_or_default();
+        let title = item["title"].as_str().or_else(|| item["job_name"].as_str()).unwrap_or("Morning Brief");
+        let snap = morning_brief_snapshot(id, date_local, title, "", created.unwrap_or(due_at), due_at, true, "silent");
+        if db::upsert_morning_brief_snapshot(conn, &tenant.id, &snap, now)? { recorded += 1; }
     }
     Ok(recorded)
 }
 
 fn local_date_string(ts_ms: i64, timezone: &str) -> String {
-    let ts = Timestamp::from_millisecond(ts_ms).unwrap_or_else(|_| Timestamp::now());
-    let local = TimeZone::get(timezone).unwrap_or(TimeZone::UTC).to_datetime(ts);
+    let local = TimeZone::get(timezone).unwrap_or(TimeZone::UTC).to_datetime(Timestamp::from_millisecond(ts_ms).unwrap_or_else(|_| Timestamp::now()));
     format!("{:04}-{:02}-{:02}", local.year(), local.month(), local.day())
 }
 
 fn ingest(
     conn: &mut Connection, cfg: &Config, tenant: &Tenant, item: &Value, media: &[Value], unit: Option<&str>, now: i64,
 ) -> rusqlite::Result<bool> {
-    let nid = item["id"].as_str().unwrap_or_default();
-    let kind = item["kind"].as_str().unwrap_or_default();
+    let (nid, kind) = (item["id"].as_str().unwrap_or_default(), item["kind"].as_str().unwrap_or_default());
     let milestone = kind == "owner_notify";
     let summary = if milestone { item["body"].as_str() } else {
         item["summary"].as_str().or_else(|| item["body"].as_str()).or_else(|| item["message"].as_str())
     }.unwrap_or_default().trim();
-    if nid.trim().is_empty() || already_read(item) {
-        return Ok(false);
-    }
+    if nid.trim().is_empty() || already_read(item) { return Ok(false); }
     let norm = |k: &str| item[k].as_i64().map(|t| normalize_epoch_ms(t, unit));
-    let created = norm("created_at");
-    let due = norm("due_at").or_else(|| norm("scheduled_for"));
+    let (created, due) = (norm("created_at"), norm("due_at").or_else(|| norm("scheduled_for")));
     let due_at = due.or(created).unwrap_or(now);
     let morning_brief = !milestone && is_morning_brief(item);
-    let title = item["title"].as_str().or_else(|| item["job_name"].as_str()).unwrap_or(
-        if morning_brief { "Morning Brief" } else { "Scheduled check" }
-    );
+    let title = item["title"].as_str().or_else(|| item["job_name"].as_str())
+        .unwrap_or(if morning_brief { "Morning Brief" } else { "Scheduled check" });
     if is_silent_notification(item, summary) {
         if morning_brief {
-            let snapshot = serde_json::json!({
-                "id": nid,
-                "date_local": local_date_string(due_at, &tenant.timezone),
-                "title": title,
-                "body": "",
-                "created_at": created.unwrap_or(due_at),
-                "due_at": due_at,
-                "silent_ok": true,
-                "delivery_state": "silent",
-            });
-            db::upsert_morning_brief_snapshot(conn, &tenant.id, &snapshot, now)?;
+            let snap = morning_brief_snapshot(nid, local_date_string(due_at, &tenant.timezone), title, "", created.unwrap_or(due_at), due_at, true, "silent");
+            db::upsert_morning_brief_snapshot(conn, &tenant.id, &snap, now)?;
         }
         return Ok(true);
     }
-    if summary.is_empty() {
-        return Ok(false);
-    }
+    if summary.is_empty() { return Ok(false); }
     let dest = resolve_proactive_destination(conn, tenant, item["origin_session_id"].as_str(), now)?;
     let held = matches!(dest, ProactiveDest::Held { .. });
-    // Legacy recurring schedules reuse one ID across runs. Milestones keep the same
-    // identity across polling, restart, destination changes and missing timestamps.
     let dedupe = if !milestone && (kind == "schedule_run" || due.is_some()) {
         format!("notif:{}:{nid}:{due_at}", tenant.id)
     } else {
@@ -415,56 +344,35 @@ fn ingest(
     ).optional()?;
     if let Some(state) = existing {
         if held || state != "held" { return Ok(!held); }
-        // Preserve the held audit row while releasing its identity to the verified destination.
-        tx.execute("UPDATE outbox SET dedupe_key=NULL WHERE tenant_id=?1 AND dedupe_key=?2 AND delivery_state='held'",
-            params![tenant.id, dedupe])?;
+        tx.execute("UPDATE outbox SET dedupe_key=NULL WHERE tenant_id=?1 AND dedupe_key=?2 AND delivery_state='held'", params![tenant.id, dedupe])?;
     }
     let category = if kind.eq_ignore_ascii_case("reminder") { MessageCategory::Reminder }
-        else if milestone
-            || kind.eq_ignore_ascii_case("allowance_depleted")
-            || kind.eq_ignore_ascii_case("web_diff")
-            || kind.eq_ignore_ascii_case("monitor")
-        { MessageCategory::Event }
+        else if milestone || ["allowance_depleted", "web_diff", "monitor"].iter().any(|k| kind.eq_ignore_ascii_case(k)) { MessageCategory::Event }
         else { MessageCategory::Digest };
-    let body = if milestone {
-        summary.to_owned()
-    } else if category == MessageCategory::Reminder && now - due_at > STALE_REMINDER_MS {
-        format!("Missed reminder (was due {}): {title}\n{summary}", format_local_time(due_at, &tenant.timezone))
-    } else {
-        format!("{title}:\n{summary}")
-    };
+    let body = if milestone { summary.to_owned() }
+        else if category == MessageCategory::Reminder && now - due_at > STALE_REMINDER_MS {
+            format!("Missed reminder (was due {}): {title}\n{summary}", format_local_time(due_at, &tenant.timezone))
+        } else { format!("{title}:\n{summary}") };
     let row = enqueue_for_dest(&tx, cfg, tenant, &dest, now, ProactiveItem {
         thread_id_override: None, category, dedupe_key: &dedupe, body: &body, media, source_due_at: due_at,
         meta: DeliveryMeta {
             result_ref: Some(nid), notification_created_at: created, expires_at: norm("expires_at"),
             responsibility_id: item["responsibility_id"].as_str(),
-            responsibility_revision: item["responsibility_revision"].as_i64(),
-            ..Default::default()
+            responsibility_revision: item["responsibility_revision"].as_i64(), ..Default::default()
         },
     })?;
     let mut delivery_state = "queued".to_string();
     if let Some(row) = row {
         delivery_state = row.delivery_state.clone();
         tx.execute(
-            "INSERT INTO schedule_deliveries(tenant_id, schedule_id, due_at, delivered_at, outbox_id, delivery_state)
-             VALUES (?1, ?2, ?3, 0, ?4, ?5)
-             ON CONFLICT(tenant_id, schedule_id, due_at) DO UPDATE SET
-               delivered_at=0, outbox_id=excluded.outbox_id, delivery_state=excluded.delivery_state",
+            "INSERT INTO schedule_deliveries(tenant_id, schedule_id, due_at, delivered_at, outbox_id, delivery_state) VALUES (?1, ?2, ?3, 0, ?4, ?5)
+             ON CONFLICT(tenant_id, schedule_id, due_at) DO UPDATE SET delivered_at=0, outbox_id=excluded.outbox_id, delivery_state=excluded.delivery_state",
             params![tenant.id, nid, due_at, row.id, row.delivery_state],
         )?;
     }
     if morning_brief {
-        let snapshot = serde_json::json!({
-            "id": nid,
-            "date_local": local_date_string(due_at, &tenant.timezone),
-            "title": title,
-            "body": summary,
-            "created_at": created.unwrap_or(due_at),
-            "due_at": due_at,
-            "silent_ok": false,
-            "delivery_state": delivery_state,
-        });
-        db::upsert_morning_brief_snapshot(&tx, &tenant.id, &snapshot, now)?;
+        let snap = morning_brief_snapshot(nid, local_date_string(due_at, &tenant.timezone), title, summary, created.unwrap_or(due_at), due_at, false, &delivery_state);
+        db::upsert_morning_brief_snapshot(&tx, &tenant.id, &snap, now)?;
     }
     tx.commit()?;
     Ok(!held)
@@ -502,32 +410,14 @@ async fn poll_kageha_schedules(db: &Db, cfg: &Config) {
 
 async fn poll_tenant(db: &Db, cfg: &Config, tenant: Tenant) {
     let client = KagehaClient::for_tenant(cfg, &tenant);
-    let unit_hint = client
-        .capabilities()
-        .await
-        .ok()
-        .and_then(|c| c.schedule_time_unit);
-    let Ok(resp) = client.list_notifications().await else {
-        return;
-    };
+    let unit_hint = client.capabilities().await.ok().and_then(|c| c.schedule_time_unit);
+    let Ok(resp) = client.list_notifications().await else { return };
     if let Some(silent_runs) = resp["silent_runs"].as_array() {
         if let Ok(conn) = db.lock() {
-            let _ = ingest_kageha_silent_runs(
-                &conn,
-                &tenant,
-                silent_runs,
-                unit_hint.as_deref(),
-                db::now_ms(),
-            );
+            let _ = ingest_kageha_silent_runs(&conn, &tenant, silent_runs, unit_hint.as_deref(), db::now_ms());
         }
     }
-    let Some(items) = resp["notifications"]
-        .as_array()
-        .or_else(|| resp["items"].as_array())
-        .or_else(|| resp.as_array())
-    else {
-        return;
-    };
+    let Some(items) = resp["notifications"].as_array().or_else(|| resp["items"].as_array()).or_else(|| resp.as_array()) else { return };
     for item in items {
         let read = if item["kind"] == "owner_notify" {
             let session = item["origin_session_id"].as_str().unwrap_or_default();
@@ -537,9 +427,7 @@ async fn poll_tenant(db: &Db, cfg: &Config, tenant: Tenant) {
                 &mut conn, cfg, &tenant, std::slice::from_ref(item), unit_hint.as_deref(), db::now_ms(),
             ).is_ok_and(|ids| !ids.is_empty()))
         };
-        if read {
-            let _ = client.mark_notification_read(item["id"].as_str().unwrap_or_default()).await;
-        }
+        if read { let _ = client.mark_notification_read(item["id"].as_str().unwrap_or_default()).await; }
     }
 }
 

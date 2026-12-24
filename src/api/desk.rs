@@ -251,25 +251,17 @@ where
 }
 
 fn parse_optional_json_body(bytes: &[u8]) -> Result<Value, Response> {
-    if bytes.iter().all(|b| b.is_ascii_whitespace()) {
-        return Ok(json!({}));
-    }
-    serde_json::from_slice::<Value>(bytes).map_err(|e| bad_req(format!("Invalid JSON body: {e}")))
+    if bytes.iter().all(u8::is_ascii_whitespace) { Ok(json!({})) }
+    else { serde_json::from_slice::<Value>(bytes).map_err(|e| bad_req(format!("Invalid JSON body: {e}"))) }
 }
 
 fn parse_expected_revision(body: &Value, q: Option<&HashMap<String, String>>) -> Result<Option<i64>, Response> {
-    if let Some(raw) = q.and_then(|m| m.get("expected_revision")).map(String::as_str).map(str::trim).filter(|s| !s.is_empty()) {
-        return raw
-            .parse::<i64>()
-            .map(Some)
-            .map_err(|_| bad_req("expected_revision query parameter must be an integer"));
+    if let Some(raw) = q.and_then(|m| m.get("expected_revision")).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        return raw.parse::<i64>().map(Some).map_err(|_| bad_req("expected_revision query parameter must be an integer"));
     }
     match body.get("expected_revision") {
         None | Some(Value::Null) => Ok(None),
-        Some(v) => v
-            .as_i64()
-            .or_else(|| v.as_u64().and_then(|u| i64::try_from(u).ok()))
-            .map(Some)
+        Some(v) => v.as_i64().or_else(|| v.as_u64().and_then(|u| i64::try_from(u).ok())).map(Some)
             .ok_or_else(|| bad_req("expected_revision must be an integer")),
     }
 }
@@ -373,29 +365,21 @@ pub async fn event_stream(State(st): State<AppState>, headers: HeaderMap) -> Res
     Sse::new(SseStream(mpsc_rx)).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("ping")).into_response()
 }
 
-pub async fn overview(
-    State(st): State<AppState>,
-    headers: HeaderMap,
-    Query(q): Query<HashMap<String, String>>,
-) -> Response {
+pub async fn overview(State(st): State<AppState>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Response {
     with_authed_tenant(&st, &headers, |conn, tenant| {
         let public_url = db::effective_public_url(tenant, &st.cfg.public_url);
-        let thread_filter = q.get("thread_id").map(String::as_str).map(str::trim).filter(|s| !s.is_empty());
+        let thread_filter = q.get("thread_id").map(|s| s.trim()).filter(|s| !s.is_empty());
         let limit = q.get("limit").and_then(|s| s.parse::<usize>().ok()).unwrap_or(40);
         let msg_page = db::query_desk_messages(conn, &tenant.id, thread_filter, None, None, limit)
             .unwrap_or(db::DeskMessagesPage { messages: Vec::new(), has_more: false, next_before: None });
         let pending_decisions: Vec<Value> = db::list_pending_decisions(conn, &tenant.id, None).unwrap_or_default().into_iter().map(|d| {
-            let meta: Value = serde_json::from_str(&d.meta_json)
-                .ok()
-                .filter(Value::is_object)
-                .unwrap_or_else(|| json!({}));
-            let title: Option<&str> = match d.kind.as_str() {
+            let meta = serde_json::from_str::<Value>(&d.meta_json).ok().filter(Value::is_object).unwrap_or_else(|| json!({}));
+            let title = match d.kind.as_str() {
                 "secret_handoff" => Some(trimmed_str(&meta, "label").unwrap_or("Secure input required")),
                 "approval" => trimmed_str(&meta, "action"),
                 "browser_handoff" => Some(trimmed_str(&meta, "title").unwrap_or("Browser handoff")),
                 _ => trimmed_str(&meta, "title"),
             };
-            let purpose = trimmed_str(&meta, "purpose");
             let sid = d.kageha_session_id.trim();
             let handoff_url = (!sid.is_empty()).then(|| match d.kind.as_str() {
                 "browser_handoff" => Some(auth::handoff_url(&public_url, &st.cfg.auth_secret, &tenant.id, sid, &d.thread_id)),
@@ -403,10 +387,8 @@ pub async fn overview(
                 _ => None,
             }).flatten();
             let mut v = json!(d);
-            v["title"] = json!(title);
-            v["purpose"] = json!(purpose);
-            v["handoff_url"] = json!(handoff_url);
-            v["meta"] = meta;
+            v["title"] = json!(title); v["purpose"] = json!(trimmed_str(&meta, "purpose"));
+            v["handoff_url"] = json!(handoff_url); v["meta"] = meta;
             v
         }).collect();
         let deliveries = query_json_rows(
@@ -421,32 +403,20 @@ pub async fn overview(
             })),
         );
         let usage_today = db::query_usage_report(conn, &tenant.id, "today", Some(db::now_ms() - 86_400_000), 0).map(|r| r["summary"].clone()).unwrap_or(Value::Null);
-        let cutoff = db::now_ms() - 300_000;
-        let pending_requests: Vec<Value> = conn
-            .prepare(
-                "SELECT id, client_request_id, provider_event_id, local_message_id, raw_text, admission_state, result_status, error_detail, created_at, updated_at
-                 FROM inbound_requests
-                 WHERE tenant_id=?1
-                   AND ((channel_id='desk' AND (admission_state IN ('received','routing','submitting','uncertain','accepted','waiting','steered_queued')
-                                                OR (admission_state='rejected' AND updated_at > ?2)))
-                        OR (admission_state='steer_uncertain' AND updated_at > ?2))
-                 ORDER BY created_at DESC LIMIT 12",
-            )
-            .and_then(|mut s| {
-                s.query_map(params![tenant.id, cutoff], |r| Ok(json!({
-                    "id": r.get::<_, String>(0)?, "client_request_id": r.get::<_, String>(1)?,
-                    "client_send_id": r.get::<_, Option<String>>(2)?, "local_message_id": r.get::<_, Option<String>>(3)?,
-                    "text": r.get::<_, String>(4)?, "admission_state": r.get::<_, String>(5)?,
-                    "result_status": r.get::<_, Option<String>>(6)?, "error_detail": r.get::<_, Option<String>>(7)?,
-                    "created_at": r.get::<_, i64>(8)?, "updated_at": r.get::<_, i64>(9)?,
-                })))?.collect()
-            })
-            .unwrap_or_default();
-        let live_plans = st.queues.live_plans_for_tenant(&tenant.id);
-        let morning_brief = db::get_morning_brief_snapshot(conn, &tenant.id)
-            .ok()
-            .flatten()
-            .filter(|snap| snap["silent_ok"].as_bool() != Some(true));
+        let pending_requests: Vec<Value> = conn.prepare(
+            "SELECT id, client_request_id, provider_event_id, local_message_id, raw_text, admission_state, result_status, error_detail, created_at, updated_at
+             FROM inbound_requests WHERE tenant_id=?1
+               AND ((channel_id='desk' AND (admission_state IN ('received','routing','submitting','uncertain','accepted','waiting','steered_queued')
+                     OR (admission_state='rejected' AND updated_at > ?2))) OR (admission_state='steer_uncertain' AND updated_at > ?2))
+             ORDER BY created_at DESC LIMIT 12",
+        ).and_then(|mut s| s.query_map(params![tenant.id, db::now_ms() - 300_000], |r| Ok(json!({
+            "id": r.get::<_, String>(0)?, "client_request_id": r.get::<_, String>(1)?,
+            "client_send_id": r.get::<_, Option<String>>(2)?, "local_message_id": r.get::<_, Option<String>>(3)?,
+            "text": r.get::<_, String>(4)?, "admission_state": r.get::<_, String>(5)?,
+            "result_status": r.get::<_, Option<String>>(6)?, "error_detail": r.get::<_, Option<String>>(7)?,
+            "created_at": r.get::<_, i64>(8)?, "updated_at": r.get::<_, i64>(9)?,
+        })))?.collect()).unwrap_or_default();
+        let morning_brief = db::get_morning_brief_snapshot(conn, &tenant.id).ok().flatten().filter(|s| s["silent_ok"] != true);
         json_res!({
             "tenant": {
                 "id": tenant.id, "slug": tenant.slug, "timezone": tenant.timezone,
@@ -454,40 +424,26 @@ pub async fn overview(
                 "digest_hour": tenant.digest_hour, "autonomy": tenant.autonomy,
                 "kageha_url": crate::config::redact_url_credentials(&tenant.kageha_url),
                 "kageha_url_has_credentials": crate::config::url_has_credentials(&tenant.kageha_url),
-                "kageha_source": tenant.kageha_source,
-                "public_url": crate::config::redact_url_credentials(&public_url),
+                "kageha_source": tenant.kageha_source, "public_url": crate::config::redact_url_credentials(&public_url),
             },
             "mode": st.cfg.mode, "threads": db::list_threads_for_tenant(conn, &tenant.id, 30).unwrap_or_default(),
-            "reminders": [], "events": [],
-            "morning_brief": morning_brief,
-            "messages": msg_page.messages,
-            "has_more_messages": msg_page.has_more,
-            "next_before": msg_page.next_before,
-            "live_plans": live_plans,
-            "pending_decisions": pending_decisions,
-            "pending_requests": pending_requests,
-            "deliveries": deliveries, "links": db::list_verified_links(conn, &tenant.id).unwrap_or_default(),
+            "reminders": [], "events": [], "morning_brief": morning_brief,
+            "messages": msg_page.messages, "has_more_messages": msg_page.has_more, "next_before": msg_page.next_before,
+            "live_plans": st.queues.live_plans_for_tenant(&tenant.id),
+            "pending_decisions": pending_decisions, "pending_requests": pending_requests, "deliveries": deliveries,
+            "links": db::list_verified_links(conn, &tenant.id).unwrap_or_default(),
             "preferred_link_id": db::get_preferred_link_id(conn, &tenant.id).ok().flatten(), "usage_today": usage_today,
         })
     })
 }
 
-pub async fn list_messages(
-    State(st): State<AppState>,
-    headers: HeaderMap,
-    Query(q): Query<HashMap<String, String>>,
-) -> Response {
+pub async fn list_messages(State(st): State<AppState>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Response {
     with_authed_tenant(&st, &headers, |conn, tenant| {
-        let thread_id = q.get("thread_id").map(String::as_str).map(str::trim).filter(|s| !s.is_empty());
+        let qstr = |k| q.get(k).map(|s| s.trim()).filter(|s| !s.is_empty());
         let before_ts = q.get("before_ts").and_then(|s| s.parse::<i64>().ok());
-        let before_id = q.get("before_id").map(String::as_str).map(str::trim).filter(|s| !s.is_empty());
         let limit = q.get("limit").and_then(|s| s.parse::<usize>().ok()).unwrap_or(40);
-        match db::query_desk_messages(conn, &tenant.id, thread_id, before_ts, before_id, limit) {
-            Ok(page) => json_res!({
-                "messages": page.messages,
-                "has_more": page.has_more,
-                "next_before": page.next_before,
-            }),
+        match db::query_desk_messages(conn, &tenant.id, qstr("thread_id"), before_ts, qstr("before_id"), limit) {
+            Ok(p) => json_res!({ "messages": p.messages, "has_more": p.has_more, "next_before": p.next_before }),
             Err(e) => db_err(e),
         }
     })
@@ -495,31 +451,18 @@ pub async fn list_messages(
 
 pub async fn readiness(State(st): State<AppState>, headers: HeaderMap) -> Response {
     let tenant = require_tenant!(st, headers);
-    let rt = if tenant.id == db::DEFAULT_TENANT {
-        st.runtime.lock().ok().map(|r| r.clone()).unwrap_or_default()
-    } else {
-        crate::api::RuntimeDiagnostics { kageha_source: tenant.kageha_source.clone(), ..Default::default() }
-    };
-    let env_keys = if st.cfg.mode == crate::config::Mode::Local && tenant.id == db::DEFAULT_TENANT {
-        crate::cli::detected_llm_env_keys()
-    } else {
-        Vec::new()
-    };
+    let rt = if tenant.id == db::DEFAULT_TENANT { st.runtime.lock().ok().map(|r| r.clone()).unwrap_or_default() }
+        else { crate::api::RuntimeDiagnostics { kageha_source: tenant.kageha_source.clone(), ..Default::default() } };
+    let env_keys = if st.cfg.mode == crate::config::Mode::Local && tenant.id == db::DEFAULT_TENANT { crate::cli::detected_llm_env_keys() } else { Vec::new() };
     let pr = kageha_for(&tenant).evaluate_readiness(4, &rt.kageha_state, rt.kageha_error.clone()).await;
     json_res!({
         "runtime": {
             "state": pr.runtime_state, "reachable": pr.reachable, "source": tenant.kageha_source,
             "url": crate::config::redact_url_credentials(&tenant.kageha_url),
-            "has_credentials": crate::config::url_has_credentials(&tenant.kageha_url),
-            "error": pr.error,
+            "has_credentials": crate::config::url_has_credentials(&tenant.kageha_url), "error": pr.error,
         },
         "vault": { "state": pr.vault_state },
-        "chat": {
-            "state": pr.chat_state,
-            "default_model": pr.default_model,
-            "ready_count": pr.ready_count,
-            "supported_reasoning_efforts": pr.supported_reasoning_efforts,
-        },
+        "chat": { "state": pr.chat_state, "default_model": pr.default_model, "ready_count": pr.ready_count, "supported_reasoning_efforts": pr.supported_reasoning_efforts },
         "diagnostics": {
             "kageha_bin_detected": rt.kageha_bin_detected, "browser_state": rt.browser_state,
             "mac_messages_state": rt.mac_messages_state, "mac_messages_error": rt.mac_messages_error,
@@ -529,85 +472,58 @@ pub async fn readiness(State(st): State<AppState>, headers: HeaderMap) -> Respon
     })
 }
 
+fn check_client_send_thread_conflict(bound: &Option<(String, String)>, existing_tid: &Option<String>) -> Result<(), Response> {
+    if let (Some((req_tid, _)), Some(ex_tid)) = (bound, existing_tid) {
+        if req_tid != ex_tid { return Err(err_json(StatusCode::CONFLICT, "client_send_id was already used for a different thread")); }
+    }
+    Ok(())
+}
+
 pub async fn send_message(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
     let tenant = require_tenant!(st, headers);
-    let reasoning_effort: Option<String> = match body.get("reasoning_effort") {
+    let reasoning_effort = match body.get("reasoning_effort") {
         None | Some(Value::Null) => None,
-        Some(Value::String(s)) => {
-            let trimmed = s.trim();
-            if trimmed.is_empty() {
-                None
-            } else if matches!(trimmed, "low" | "medium" | "high" | "xhigh") {
-                Some(trimmed.to_string())
-            } else {
-                return bad_req("reasoning_effort must be one of low, medium, high, or xhigh");
-            }
-        }
+        Some(Value::String(s)) => match s.trim() {
+            "" => None,
+            v @ ("low" | "medium" | "high" | "xhigh") => Some(v.to_string()),
+            _ => return bad_req("reasoning_effort must be one of low, medium, high, or xhigh"),
+        },
         Some(_) => return bad_req("reasoning_effort must be a string (low, medium, high, or xhigh)"),
     };
-    let replay_message_id = trimmed_str(&body, "replay_message_id").map(str::to_string);
     let requested_thread_id = trimmed_str(&body, "thread_id").map(str::to_string);
-    let (text, bound_thread, is_local_ctrl): (String, Option<(String, String)>, bool) = if let Some(ref replay_id) = replay_message_id {
-        let origin = {
-            let conn = lock_db!(st);
-            match db::resolve_verified_replay_origin(&conn, &tenant.id, replay_id) {
-                Ok(v) => v,
-                Err(e) => return db_err(e),
-            }
+    let (text, bound_thread, is_local_ctrl) = if let Some(replay_id) = trimmed_str(&body, "replay_message_id") {
+        let origin = match db::resolve_verified_replay_origin(&*lock_db!(st), &tenant.id, replay_id) {
+            Ok(Some(v)) => v,
+            Ok(None) => return bad_req("Think harder is only available for completed replies to direct owner prompts"),
+            Err(e) => return db_err(e),
         };
-        let Some((orig_tid, orig_sid, orig_text)) = origin else {
-            return bad_req("Think harder is only available for completed replies to direct owner prompts");
-        };
-        if let Some(ref req_tid) = requested_thread_id {
-            if req_tid != &orig_tid {
-                return err_json(StatusCode::CONFLICT, "replay_message_id does not belong to the requested thread");
-            }
+        if requested_thread_id.as_deref().is_some_and(|req_tid| req_tid != origin.0) {
+            return err_json(StatusCode::CONFLICT, "replay_message_id does not belong to the requested thread");
         }
-        if router::parse_control(&orig_text).is_some() {
-            return bad_req("Cannot re-run a local control command with Think harder");
-        }
-        (orig_text, Some((orig_tid, orig_sid)), false)
+        if router::parse_control(&origin.2).is_some() { return bad_req("Cannot re-run a local control command with Think harder"); }
+        (origin.2, Some((origin.0, origin.1)), false)
     } else {
-        let Some(text) = trimmed_str(&body, "text").map(str::to_string) else {
-            return bad_req("text is required");
-        };
+        let Some(text) = trimmed_str(&body, "text").map(str::to_string) else { return bad_req("text is required"); };
         let parsed_ctrl = router::parse_control(&text);
-        let is_local_ctrl = parsed_ctrl.is_some();
-        let is_new_topic_ctrl = matches!(parsed_ctrl, Some(router::ControlCommand::NewTopic(_)));
-        let bound_thread: Option<(String, String)> = if let Some(ref tid) = requested_thread_id {
-            let conn = lock_db!(st);
-            let thread = match db::get_thread(&conn, tid) {
+        let bound = if let Some(ref tid) = requested_thread_id {
+            let thread = match db::get_thread(&*lock_db!(st), tid) {
                 Ok(Some(t)) if t.tenant_id == tenant.id => t,
                 Ok(_) => return err_json(StatusCode::NOT_FOUND, "Thread not found"),
                 Err(e) => return db_err(e),
             };
-            if thread.kageha_session_id.trim().is_empty() {
-                return bad_req("Selected thread does not have an active Kageha session");
-            }
-            (!is_new_topic_ctrl).then_some((thread.id, thread.kageha_session_id))
-        } else {
-            None
-        };
-        (text, bound_thread, is_local_ctrl)
+            if thread.kageha_session_id.trim().is_empty() { return bad_req("Selected thread does not have an active Kageha session"); }
+            (!matches!(parsed_ctrl, Some(router::ControlCommand::NewTopic(_)))).then_some((thread.id, thread.kageha_session_id))
+        } else { None };
+        (text, bound, parsed_ctrl.is_some())
     };
     let client_send_id = trimmed_str(&body, "client_send_id").or_else(|| trimmed_str(&body, "idempotency_key")).map(str::to_string);
+    let is_async = body["async"] == true;
     // Check for an existing durable admission BEFORE repeating readiness preflight so retries remain idempotent.
-    if body["async"] == true {
+    if is_async {
         if let Some(ref csid) = client_send_id {
-            let existing = st.db.lock().ok().and_then(|conn| {
-                db::find_inbound_by_event(&conn, &tenant.id, "desk", "", "owner", csid)
-                    .ok()
-                    .flatten()
-            });
-            if let Some(row) = existing {
-                if let (Some((ref req_tid, _)), Some(ref existing_tid)) = (&bound_thread, &row.thread_id) {
-                    if req_tid != existing_tid {
-                        return err_json(StatusCode::CONFLICT, "client_send_id was already used for a different thread");
-                    }
-                }
-                return json_status(StatusCode::ACCEPTED, json!({
-                    "ok": true, "request_id": row.id, "thread_id": row.thread_id
-                }));
+            if let Some(row) = st.db.lock().ok().and_then(|c| db::find_inbound_by_event(&c, &tenant.id, "desk", "", "owner", csid).ok().flatten()) {
+                try_res!(check_client_send_thread_conflict(&bound_thread, &row.thread_id));
+                return json_status(StatusCode::ACCEPTED, json!({ "ok": true, "request_id": row.id, "thread_id": row.thread_id }));
             }
         }
     }
@@ -618,156 +534,91 @@ pub async fn send_message(State(st): State<AppState>, headers: HeaderMap, Json(b
                 "error": "Kageha runtime isn't connected yet. Open Settings -> Runtime to install or connect Kageha."
             }));
         }
-        if body["async"] == true {
+        if is_async {
             let pr = kageha_for(&tenant).evaluate_readiness(3, "unconfigured", None).await;
-            match pr.next_action {
-                "setup_runtime" | "check_runtime" => return json_status(StatusCode::SERVICE_UNAVAILABLE, json!({
-                    "ok": false, "code": "kageha_unreachable",
-                    "error": "Yori couldn't reach Kageha right now. Check Settings -> Runtime."
-                })),
-                "update_runtime_credentials" => return json_status(StatusCode::BAD_GATEWAY, json!({
-                    "ok": false, "code": "kageha_auth_rejected",
-                    "error": "Kageha rejected authentication. Update your runtime token in Settings -> Runtime."
-                })),
-                "unlock_vault" => return json_status(StatusCode::BAD_REQUEST, json!({
-                    "ok": false, "code": "vault_locked",
-                    "error": "Kageha's credential vault is locked. Unlock it to start chatting."
-                })),
-                "configure_model" => return json_status(StatusCode::BAD_REQUEST, json!({
-                    "ok": false, "code": "no_ready_model",
-                    "error": "No AI model is connected yet. Open Settings -> AI Models to connect one."
-                })),
-                "choose_model" => return json_status(StatusCode::BAD_REQUEST, json!({
-                    "ok": false, "code": "no_default_model",
-                    "error": "No valid default AI model is selected. Open Settings -> AI Models to pick a default model."
-                })),
-                _ => {}
+            let preflight_err = match pr.next_action {
+                "setup_runtime" | "check_runtime" => Some((StatusCode::SERVICE_UNAVAILABLE, "kageha_unreachable", "Yori couldn't reach Kageha right now. Check Settings -> Runtime.")),
+                "update_runtime_credentials" => Some((StatusCode::BAD_GATEWAY, "kageha_auth_rejected", "Kageha rejected authentication. Update your runtime token in Settings -> Runtime.")),
+                "unlock_vault" => Some((StatusCode::BAD_REQUEST, "vault_locked", "Kageha's credential vault is locked. Unlock it to start chatting.")),
+                "configure_model" => Some((StatusCode::BAD_REQUEST, "no_ready_model", "No AI model is connected yet. Open Settings -> AI Models to connect one.")),
+                "choose_model" => Some((StatusCode::BAD_REQUEST, "no_default_model", "No valid default AI model is selected. Open Settings -> AI Models to pick a default model.")),
+                _ => None,
+            };
+            if let Some((status, code, error)) = preflight_err {
+                return json_status(status, json!({ "ok": false, "code": code, "error": error }));
             }
         }
     }
     let tid = tenant.id.clone();
     let msg = InboundMessage {
         tenant_id: tenant.id, channel_id: "desk".into(), peer_id: "owner".into(), text,
-        external_msg_id: client_send_id,
-        reply_to_external_id: body["reply_to"].as_str().map(str::to_string),
-        media: body["media"].as_array().cloned().unwrap_or_default(),
-        received_at: db::now_ms(), provider_account: String::new(), sender_id: Some("owner".into()),
-        conversation_kind: "private".into(),
-        reasoning_effort,
+        external_msg_id: client_send_id, reply_to_external_id: body["reply_to"].as_str().map(str::to_string),
+        media: body["media"].as_array().cloned().unwrap_or_default(), received_at: db::now_ms(),
+        provider_account: String::new(), sender_id: Some("owner".into()), conversation_kind: "private".into(), reasoning_effort,
     };
     let binding = bound_thread.as_ref().map(|(t, s)| (t.as_str(), s.as_str()));
-    let intake = {
-        let conn = lock_db!(st);
-        try_res!(super::record_inbound_with_thread(&conn, &msg, binding).map_err(IntoResponse::into_response))
-    };
+    let intake = try_res!(super::record_inbound_with_thread(&*lock_db!(st), &msg, binding).map_err(IntoResponse::into_response));
     if let db::IntakeOutcome::Duplicate(ref row) = intake {
-        if let (Some((ref req_tid, _)), Some(ref existing_tid)) = (&bound_thread, &row.thread_id) {
-            if req_tid != existing_tid {
-                return err_json(StatusCode::CONFLICT, "client_send_id was already used for a different thread");
-            }
-        }
+        try_res!(check_client_send_thread_conflict(&bound_thread, &row.thread_id));
     }
-    if body["async"] == true {
+    if is_async {
         let (request_id, resp_tid) = match intake {
-            db::IntakeOutcome::Created(row) => {
-                let (id, r_tid) = (row.id.clone(), row.thread_id.clone());
-                super::spawn_durable_inbound(&st, row, msg, false);
-                (id, r_tid)
-            }
+            db::IntakeOutcome::Created(row) => { let (id, t) = (row.id.clone(), row.thread_id.clone()); super::spawn_durable_inbound(&st, row, msg, false); (id, t) }
             db::IntakeOutcome::Duplicate(row) => (row.id, row.thread_id),
         };
-        return json_status(StatusCode::ACCEPTED, json!({
-            "ok": true, "request_id": request_id, "thread_id": resp_tid
-        }));
+        return json_status(StatusCode::ACCEPTED, json!({ "ok": true, "request_id": request_id, "thread_id": resp_tid }));
     }
     let res = match intake {
-        db::IntakeOutcome::Created(row) => {
-            router::handle_durable_inbound(st.db.clone(), st.cfg.clone(), st.queues.clone(), row, msg).await
-        }
+        db::IntakeOutcome::Created(row) => router::handle_durable_inbound(st.db.clone(), st.cfg.clone(), st.queues.clone(), row, msg).await,
         db::IntakeOutcome::Duplicate(row) => Ok(row.result_summary.unwrap_or_default()),
     };
     st.notify(tid, "update");
-    match res {
-        Ok(reply) => json_res!({ "ok": true, "reply": reply }),
-        Err(e) => bad_gw(e),
-    }
+    match res { Ok(reply) => json_res!({ "ok": true, "reply": reply }), Err(e) => bad_gw(e) }
 }
 
 fn approval_conflict_response(msg: impl Into<String>) -> Response {
-    json_status(StatusCode::CONFLICT, json!({
-        "ok": false,
-        "conflict": true,
-        "code": "approval_conflict",
-        "error": msg.into(),
-    }))
+    json_status(StatusCode::CONFLICT, json!({ "ok": false, "conflict": true, "code": "approval_conflict", "error": msg.into() }))
 }
 
 pub async fn decide_approval(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
     decide_approval_inner(st, headers, None, body).await
 }
-
-pub async fn decide_approval_by_id(
-    State(st): State<AppState>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-    Json(body): Json<Value>,
-) -> Response {
+pub async fn decide_approval_by_id(State(st): State<AppState>, headers: HeaderMap, Path(id): Path<String>, Json(body): Json<Value>) -> Response {
     decide_approval_inner(st, headers, Some(id), body).await
 }
 
-async fn decide_approval_inner(
-    st: AppState,
-    headers: HeaderMap,
-    path_id: Option<String>,
-    body: Value,
-) -> Response {
+async fn decide_approval_inner(st: AppState, headers: HeaderMap, path_id: Option<String>, body: Value) -> Response {
     let tenant = require_tenant!(st, headers);
     let body_id = body["approval_id"].as_str().unwrap_or("").trim();
     let approval_id = match path_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(pid) => {
-            if !body_id.is_empty() && body_id != pid {
-                return bad_req("approval_id in body does not match path id");
-            }
-            pid
-        }
+        Some(pid) if !body_id.is_empty() && body_id != pid => return bad_req("approval_id in body does not match path id"),
+        Some(pid) => pid,
         None => body_id,
     };
     let decision = body["decision"].as_str().unwrap_or("");
     if approval_id.is_empty() || !matches!(decision, "approve" | "deny") {
         return bad_req("approval_id and decision (approve|deny) required");
     }
-    let scope = body["scope"].as_str().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("once");
-    if !matches!(scope, "once" | "session" | "full") {
-        return bad_req("scope must be once, session, or full");
-    }
+    let scope = trimmed_str(&body, "scope").unwrap_or("once");
+    if !matches!(scope, "once" | "session" | "full") { return bad_req("scope must be once, session, or full"); }
     let client_expected_rev = body.get("expected_revision")
         .and_then(|v| v.as_i64().or_else(|| v.as_u64().and_then(|u| i64::try_from(u).ok())));
 
-    let row = {
-        let conn = lock_db!(st);
-        match db::get_pending_decision_by_id(&conn, &tenant.id, "approval", approval_id) {
-            Ok(Some(r)) => r,
-            Ok(None) => return approval_conflict_response("This approval is no longer pending."),
-            Err(e) => return db_err(e),
-        }
+    let row = match db::get_pending_decision_by_id(&*lock_db!(st), &tenant.id, "approval", approval_id) {
+        Ok(Some(r)) => r,
+        Ok(None) => return approval_conflict_response("This approval is no longer pending."),
+        Err(e) => return db_err(e),
     };
-    if row.status != "pending" {
-        return approval_conflict_response(format!("This approval is already {}.", row.status));
-    }
-    if let Some(exp) = row.expires_at {
-        let exp_ms = crate::proactive::normalize_epoch_ms(exp, None);
-        if exp_ms > 0 && db::now_ms() >= exp_ms {
-            if let Ok(conn) = st.db.lock() {
-                let _ = db::resolve_pending_decision(&conn, &tenant.id, &row.kageha_session_id, "approval", approval_id, "expired");
-            }
-            st.notify(&tenant.id, "update");
-            return approval_conflict_response("This approval has expired and was not executed.");
+    if row.status != "pending" { return approval_conflict_response(format!("This approval is already {}.", row.status)); }
+    if row.expires_at.map(|e| crate::proactive::normalize_epoch_ms(e, None)).is_some_and(|ms| ms > 0 && db::now_ms() >= ms) {
+        if let Ok(conn) = st.db.lock() {
+            let _ = db::resolve_pending_decision(&conn, &tenant.id, &row.kageha_session_id, "approval", approval_id, "expired");
         }
+        st.notify(&tenant.id, "update");
+        return approval_conflict_response("This approval has expired and was not executed.");
     }
     let Some(expected_revision) = row.expected_revision else {
-        router::mark_approval_stale_and_refresh(
-            &st.db, &st.cfg, &st.queues, &tenant.id, &row.kageha_session_id, approval_id, None, row.request_id.as_deref(),
-        );
+        router::mark_approval_stale_and_refresh(&st.db, &st.cfg, &st.queues, &tenant.id, &row.kageha_session_id, approval_id, None, row.request_id.as_deref());
         return approval_conflict_response("This approval predates revision checks and must be refreshed before deciding.");
     };
     if client_expected_rev.is_some_and(|rev| rev != expected_revision) {
@@ -777,47 +628,30 @@ async fn decide_approval_inner(
     let meta: Value = serde_json::from_str(&row.meta_json).unwrap_or(Value::Null);
     if decision == "approve" {
         if let Some(eligible) = meta.get("eligible_scopes").and_then(Value::as_array).filter(|a| !a.is_empty()) {
-            let allowed = eligible.iter().any(|v| v.as_str().is_some_and(|s| s.trim() == scope));
-            if !allowed {
+            if !eligible.iter().any(|v| v.as_str().is_some_and(|s| s.trim() == scope)) {
                 return bad_req(format!("Requested scope '{scope}' is not eligible for this approval"));
             }
         }
-        if meta["restricted"].as_bool() == Some(true) && scope != "once" {
+        if meta["restricted"] == true && scope != "once" {
             return bad_req("Requested scope is not eligible for this restricted approval");
         }
     }
-    let expected_input_digest = meta["input_digest"].as_str().filter(|s| !s.trim().is_empty());
-    let submission = crate::kageha::ApprovalSubmission {
-        approval_id,
-        session_id: &row.kageha_session_id,
-        approved: decision == "approve",
-        expected_revision,
-        scope,
-        expected_input_digest,
+    let sub = crate::kageha::ApprovalSubmission {
+        approval_id, session_id: &row.kageha_session_id, approved: decision == "approve",
+        expected_revision, scope, expected_input_digest: trimmed_str(&meta, "input_digest"),
     };
-    match kageha_for(&tenant).submit_approval(&submission).await {
+    match kageha_for(&tenant).submit_approval(&sub).await {
         Ok(crate::kageha::ApprovalOutcome::Decided { effective_scope, receipt: val }) => {
-            let status = if decision == "approve" { "approved" } else { "denied" };
-            resume_thread_after_decision(&st, tenant, Some(&row.thread_id), "approval", approval_id, status, None);
-            let allowlisted = val["allowlisted"].as_bool().unwrap_or(false);
+            resume_thread_after_decision(&st, tenant, Some(&row.thread_id), "approval", approval_id, if decision == "approve" { "approved" } else { "denied" }, None);
             let mut resp = json!({
-                "ok": true,
-                "approval_id": approval_id,
-                "decision": decision,
-                "scope": effective_scope,
-                "allowlisted": allowlisted,
-                "kageha": val,
-                "result": val,
+                "ok": true, "approval_id": approval_id, "decision": decision, "scope": effective_scope,
+                "allowlisted": val["allowlisted"].as_bool().unwrap_or(false), "kageha": val, "result": val,
             });
-            if effective_scope != scope {
-                resp["requested_scope"] = json!(scope);
-            }
+            if effective_scope != scope { resp["requested_scope"] = json!(scope); }
             ok_json(resp)
         }
         Ok(crate::kageha::ApprovalOutcome::Conflict { message, .. }) => {
-            router::mark_approval_stale_and_refresh(
-                &st.db, &st.cfg, &st.queues, &tenant.id, &row.kageha_session_id, approval_id, Some(expected_revision), row.request_id.as_deref(),
-            );
+            router::mark_approval_stale_and_refresh(&st.db, &st.cfg, &st.queues, &tenant.id, &row.kageha_session_id, approval_id, Some(expected_revision), row.request_id.as_deref());
             approval_conflict_response(message)
         }
         Ok(crate::kageha::ApprovalOutcome::Rejected { message, .. }) => bad_req(message),
@@ -910,111 +744,53 @@ pub async fn create_schedule(State(st): State<AppState>, headers: HeaderMap, Jso
     kageha_status_json(&st, &headers, true, |k| async move { k.create_schedule_checked(&body).await }).await
 }
 
-pub async fn update_schedule(
-    State(st): State<AppState>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-    Json(body): Json<Value>,
+async fn schedule_action_res(
+    st: &AppState, headers: &HeaderMap, op: &'static str, id: String, body: &Value,
+    q: Option<&HashMap<String, String>>, job: Option<Value>,
 ) -> Response {
-    let expected_revision = try_res!(parse_expected_revision(&body, None));
-    let client_request_id = trimmed_str(&body, "client_request_id").map(str::to_string);
-    let job = if let Some(j) = body.get("job").filter(|v| v.is_object()) {
-        j.clone()
-    } else if let Some(obj) = body.as_object() {
+    let expected_revision = try_res!(parse_expected_revision(body, q));
+    let crid = q.and_then(|m| m.get("client_request_id")).map(|s| s.trim()).filter(|s| !s.is_empty())
+        .or_else(|| trimmed_str(body, "client_request_id")).map(str::to_string);
+    kageha_status_json(st, headers, true, |k| async move {
+        let (status, mut val) = k.schedule_mutation(op, &id, expected_revision, crid.as_deref(), job.as_ref()).await?;
+        if op == "delete" && (200..300).contains(&status) {
+            if let Some(obj) = val.as_object_mut() { obj.entry("deleted").or_insert(json!(true)); }
+            else { val = json!({ "deleted": true }); }
+        }
+        Ok((status, val))
+    }).await
+}
+
+pub async fn update_schedule(State(st): State<AppState>, headers: HeaderMap, Path(id): Path<String>, Json(body): Json<Value>) -> Response {
+    let job = if let Some(j) = body.get("job").filter(|v| v.is_object()) { j.clone() }
+    else if let Some(obj) = body.as_object() {
         let mut cleaned = obj.clone();
-        cleaned.remove("expected_revision");
-        cleaned.remove("client_request_id");
-        cleaned.remove("op");
-        cleaned.remove("id");
+        for k in ["expected_revision", "client_request_id", "op", "id"] { cleaned.remove(k); }
         Value::Object(cleaned)
-    } else {
-        return bad_req("Schedule update body must be a JSON object");
-    };
-    kageha_status_json(&st, &headers, true, |k| async move {
-        k.update_schedule(&id, expected_revision, client_request_id.as_deref(), &job).await
-    })
-    .await
+    } else { return bad_req("Schedule update body must be a JSON object"); };
+    schedule_action_res(&st, &headers, "update", id, &body, None, Some(job)).await
 }
 
-pub async fn pause_schedule(
-    State(st): State<AppState>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-    body: Bytes,
-) -> Response {
+pub async fn pause_schedule(State(st): State<AppState>, headers: HeaderMap, Path(id): Path<String>, body: Bytes) -> Response {
     let parsed = try_res!(parse_optional_json_body(&body));
-    let expected_revision = try_res!(parse_expected_revision(&parsed, None));
-    let client_request_id = trimmed_str(&parsed, "client_request_id").map(str::to_string);
-    kageha_status_json(&st, &headers, true, |k| async move {
-        k.pause_schedule(&id, expected_revision, client_request_id.as_deref()).await
-    })
-    .await
+    schedule_action_res(&st, &headers, "pause", id, &parsed, None, None).await
 }
 
-pub async fn resume_schedule(
-    State(st): State<AppState>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-    body: Bytes,
-) -> Response {
+pub async fn resume_schedule(State(st): State<AppState>, headers: HeaderMap, Path(id): Path<String>, body: Bytes) -> Response {
     let parsed = try_res!(parse_optional_json_body(&body));
-    let expected_revision = try_res!(parse_expected_revision(&parsed, None));
-    let client_request_id = trimmed_str(&parsed, "client_request_id").map(str::to_string);
-    kageha_status_json(&st, &headers, true, |k| async move {
-        k.resume_schedule(&id, expected_revision, client_request_id.as_deref()).await
-    })
-    .await
+    schedule_action_res(&st, &headers, "resume", id, &parsed, None, None).await
 }
 
-pub async fn run_schedule(
-    State(st): State<AppState>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-    body: Bytes,
-) -> Response {
+pub async fn run_schedule(State(st): State<AppState>, headers: HeaderMap, Path(id): Path<String>, body: Bytes) -> Response {
     let parsed = try_res!(parse_optional_json_body(&body));
-    let expected_revision = try_res!(parse_expected_revision(&parsed, None));
-    let client_request_id = trimmed_str(&parsed, "client_request_id").map(str::to_string);
-    kageha_status_json(&st, &headers, true, |k| async move {
-        k.run_existing_schedule(&id, expected_revision, client_request_id.as_deref()).await
-    })
-    .await
+    schedule_action_res(&st, &headers, "run_existing", id, &parsed, None, None).await
 }
 
 pub async fn delete_schedule(
-    State(st): State<AppState>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-    Query(q): Query<HashMap<String, String>>,
-    body: Bytes,
+    State(st): State<AppState>, headers: HeaderMap, Path(id): Path<String>, Query(q): Query<HashMap<String, String>>, body: Bytes,
 ) -> Response {
     let parsed = try_res!(parse_optional_json_body(&body));
-    let expected_revision = try_res!(parse_expected_revision(&parsed, Some(&q)));
-    let client_request_id = q
-        .get("client_request_id")
-        .map(String::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| trimmed_str(&parsed, "client_request_id"))
-        .map(str::to_string);
-    let tenant = require_tenant!(st, headers);
-    match kageha_for(&tenant)
-        .delete_schedule_checked(&id, expected_revision, client_request_id.as_deref())
-        .await
-    {
-        Ok((status, mut val)) => {
-            if (200..300).contains(&status) {
-                st.notify(&tenant.id, "update");
-                if let Some(obj) = val.as_object_mut() {
-                    obj.entry("deleted").or_insert(json!(true));
-                } else {
-                    val = json!({ "deleted": true });
-                }
-            }
-            json_status(StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY), val)
-        }
-        Err(e) => bad_gw(e),
-    }
+    schedule_action_res(&st, &headers, "delete", id, &parsed, Some(&q), None).await
 }
 
 pub async fn channels_status(State(st): State<AppState>, headers: HeaderMap) -> Response {
@@ -1466,22 +1242,50 @@ pub async fn list_files(State(st): State<AppState>, headers: HeaderMap) -> Respo
     })
 }
 
-/// Extracts a safe canonical MIME type from a multipart field.
-/// Reads the raw `Content-Type` header first and delegates directly to
-/// `turn_runner::infer_mime_for_filename` so malformed/smuggled headers such as
-/// `image/png,text/html` or `application/octet-stream;x=1,text/html` are strictly
-/// forced to `application/octet-stream` and NEVER promoted by filename extension.
+/// Extracts a safe canonical MIME type from a multipart field, preserving raw `Content-Type`
+/// so malformed/comma-smuggled headers are strictly forced to `application/octet-stream`.
 fn multipart_field_mime(field: &axum::extract::multipart::Field<'_>, filename: &str) -> String {
     match field.headers().get(axum::http::header::CONTENT_TYPE) {
-        Some(hdr) => match hdr.to_str() {
-            Ok(raw) => turn_runner::sanitize_mime_type(&turn_runner::infer_mime_for_filename(filename, raw)),
-            Err(_) => "application/octet-stream".to_string(),
-        },
-        None => turn_runner::sanitize_mime_type(&turn_runner::infer_mime_for_filename(
-            filename,
-            "application/octet-stream",
-        )),
+        Some(hdr) => hdr.to_str().map_or_else(|_| "application/octet-stream".into(), |raw| {
+            turn_runner::sanitize_mime_type(&turn_runner::infer_mime_for_filename(filename, raw))
+        }),
+        None => turn_runner::sanitize_mime_type(&turn_runner::infer_mime_for_filename(filename, "application/octet-stream")),
     }
+}
+
+async fn stage_multipart_file(
+    st: &AppState, tenant_id: &str, media_dir: &std::path::Path, field: axum::extract::multipart::Field<'_>,
+    fallback_name: &str, too_large_msg: &str,
+) -> Result<Option<(String, std::path::PathBuf, Value)>, Response> {
+    let filtered: String = field.file_name().unwrap_or(fallback_name).chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ' ')).take(120).collect();
+    let filename = match filtered.trim() { "" => fallback_name.to_string(), s => s.to_string() };
+    let mime_type = multipart_field_mime(&field, &filename);
+    let bytes = match field.bytes().await {
+        Ok(b) if b.len() <= MAX_UPLOAD_BYTES => b,
+        Ok(_) => return Err(err_json(StatusCode::PAYLOAD_TOO_LARGE, too_large_msg)),
+        Err(e) => return Err(bad_req(e.to_string())),
+    };
+    if bytes.is_empty() { return Ok(None); }
+    let token = format!("fil_{}", auth::random_token(16));
+    let disk_path = media_dir.join(&token);
+    if let Err(e) = tokio::fs::write(&disk_path, &bytes).await {
+        let _ = tokio::fs::remove_file(&disk_path).await;
+        return Err(db_err(e));
+    }
+    let (expires_at, size_bytes) = (db::now_ms() + MEDIA_TTL_MS, bytes.len() as i64);
+    let insert_res = st.db.lock().map_err(|_| "Database lock failed".to_string()).and_then(|conn| {
+        conn.execute(
+            "INSERT INTO media_blobs(token, tenant_id, filename, mime_type, path, size_bytes, expires_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![token, tenant_id, filename, mime_type, disk_path.to_string_lossy().to_string(), size_bytes, expires_at],
+        ).map_err(|e| e.to_string())
+    });
+    if let Err(e) = insert_res {
+        let _ = tokio::fs::remove_file(&disk_path).await;
+        return Err(db_err(e));
+    }
+    let entry = file_entry_json(&token, &filename, &mime_type, size_bytes, expires_at);
+    Ok(Some((token, disk_path, entry)))
 }
 
 pub async fn upload_file(State(st): State<AppState>, headers: HeaderMap, mut multipart: Multipart) -> Response {
@@ -1491,30 +1295,11 @@ pub async fn upload_file(State(st): State<AppState>, headers: HeaderMap, mut mul
     let _ = std::fs::create_dir_all(&media_dir);
     loop {
         let field = match multipart.next_field().await {
-            Ok(Some(f)) => f,
-            Ok(None) => break,
-            Err(e) => return bad_req(format!("Upload failed: {e}")),
+            Ok(Some(f)) => f, Ok(None) => break, Err(e) => return bad_req(format!("Upload failed: {e}")),
         };
-        let filtered: String = field.file_name().unwrap_or("upload.bin").chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ' ')).take(120).collect();
-        let filename = match filtered.trim() { "" => "upload.bin".to_string(), s => s.to_string() };
-        let mime_type = multipart_field_mime(&field, &filename);
-        let bytes = match field.bytes().await {
-            Ok(b) if b.len() <= MAX_UPLOAD_BYTES => b,
-            Ok(_) => return err_json(StatusCode::PAYLOAD_TOO_LARGE, "File exceeds 16 MB limit"),
-            Err(e) => return bad_req(e.to_string()),
-        };
-        if bytes.is_empty() { continue; }
-        let token = format!("fil_{}", auth::random_token(16));
-        let disk_path = media_dir.join(&token);
-        if let Err(e) = tokio::fs::write(&disk_path, &bytes).await { return db_err(e); }
-        let (expires_at, size_bytes) = (db::now_ms() + MEDIA_TTL_MS, bytes.len() as i64);
-        if let Ok(conn) = st.db.lock() {
-            let _ = conn.execute(
-                "INSERT INTO media_blobs(token, tenant_id, filename, mime_type, path, size_bytes, expires_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![token, tenant.id, filename, mime_type, disk_path.to_string_lossy().to_string(), size_bytes, expires_at],
-            );
+        if let Some((_, _, entry)) = try_res!(stage_multipart_file(&st, &tenant.id, &media_dir, field, "upload.bin", "File exceeds 16 MB limit").await) {
+            uploaded.push(entry);
         }
-        uploaded.push(file_entry_json(&token, &filename, &mime_type, size_bytes, expires_at));
     }
     if uploaded.is_empty() { return bad_req("No file uploaded"); }
     st.notify(&tenant.id, "update");
@@ -1712,29 +1497,11 @@ pub async fn proxy_kageha(State(st): State<AppState>, headers: HeaderMap, method
     if st.cfg.mode == crate::config::Mode::Hub && method == Method::POST && is_mcp_authorize_subpath(clean_sub) {
         let public_url = db::effective_public_url(&tenant, &st.cfg.public_url);
         if public_url.starts_with("https://") {
-            let parsed_obj = if forward_body.iter().all(u8::is_ascii_whitespace) {
-                Some(json!({}))
-            } else {
-                serde_json::from_slice::<Value>(&forward_body).ok().filter(Value::is_object)
-            };
-            if let Some(mut val) = parsed_obj {
-                let has_callback = trimmed_str(&val, "callback_url").is_some();
-                if !has_callback {
-                    if let Some(obj) = val.as_object_mut() {
-                        obj.insert(
-                            "callback_url".into(),
-                            json!(format!(
-                                "{}/t/{}/api/mcp/oauth/callback",
-                                public_url.trim_end_matches('/'),
-                                tenant.slug
-                            )),
-                        );
-                    }
-                    if let Ok(encoded) = serde_json::to_vec(&val) {
-                        forward_body = encoded;
-                        ct = Some("application/json".into());
-                    }
-                }
+            let parsed = if forward_body.iter().all(u8::is_ascii_whitespace) { Some(json!({})) }
+                else { serde_json::from_slice::<Value>(&forward_body).ok().filter(Value::is_object) };
+            if let Some(mut val) = parsed.filter(|v| trimmed_str(v, "callback_url").is_none()) {
+                val["callback_url"] = json!(format!("{}/t/{}/api/mcp/oauth/callback", public_url.trim_end_matches('/'), tenant.slug));
+                if let Ok(encoded) = serde_json::to_vec(&val) { forward_body = encoded; ct = Some("application/json".into()); }
             }
         }
     }
@@ -2113,400 +1880,156 @@ fn filter_mcp_oauth_query(q: &HashMap<String, String>) -> Option<String> {
     {
         let mut pairs = url.query_pairs_mut();
         for key in ["state", "code", "iss", "error", "error_description"] {
-            if let Some(val) = q.get(key) {
-                pairs.append_pair(key, val);
-                added = true;
-            }
+            if let Some(val) = q.get(key) { pairs.append_pair(key, val); added = true; }
         }
     }
     added.then(|| url.query().unwrap_or("").to_string())
 }
 
 fn safe_oauth_callback_response(status: StatusCode, content_type: &str, body: Vec<u8>) -> Response {
-    Response::builder()
-        .status(status)
-        .header(header::CONTENT_TYPE, content_type)
-        .header(header::CACHE_CONTROL, "no-store")
-        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
-        .body(axum::body::Body::from(body))
-        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+    Response::builder().status(status).header(header::CONTENT_TYPE, content_type)
+        .header(header::CACHE_CONTROL, "no-store").header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .body(axum::body::Body::from(body)).unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
-async fn forward_mcp_oauth_callback(
-    st: AppState,
-    tenant_key: String,
-    q: HashMap<String, String>,
-) -> Response {
+async fn forward_mcp_oauth_callback(st: AppState, tenant_key: String, q: HashMap<String, String>) -> Response {
+    let plain = |s, msg: &str| safe_oauth_callback_response(s, "text/plain; charset=utf-8", msg.as_bytes().to_vec());
     let tenant = {
         let conn = lock_db!(st);
-        let resolved_id: Option<String> = conn
-            .query_row(
-                "SELECT id FROM tenants WHERE id=?1 OR slug=?1 LIMIT 1",
-                [&tenant_key],
-                |r| r.get(0),
-            )
-            .ok();
-        match resolved_id.and_then(|id| db::get_tenant(&conn, &id).ok().flatten()) {
+        let id: Option<String> = conn.query_row("SELECT id FROM tenants WHERE id=?1 OR slug=?1 LIMIT 1", [&tenant_key], |r| r.get(0)).ok();
+        match id.and_then(|id| db::get_tenant(&conn, &id).ok().flatten()) {
             Some(t) => t,
-            None => {
-                return safe_oauth_callback_response(
-                    StatusCode::NOT_FOUND,
-                    "text/plain; charset=utf-8",
-                    b"Workspace not found.".to_vec(),
-                );
-            }
+            None => return plain(StatusCode::NOT_FOUND, "Workspace not found."),
         }
     };
-    if tenant.status != "active" {
-        return safe_oauth_callback_response(
-            StatusCode::FORBIDDEN,
-            "text/plain; charset=utf-8",
-            b"Workspace is inactive.".to_vec(),
-        );
-    }
+    if tenant.status != "active" { return plain(StatusCode::FORBIDDEN, "Workspace is inactive."); }
     let (kageha_url, kageha_token, _) = db::effective_kageha(&st.cfg, &tenant);
-    if kageha_url.trim().is_empty() {
-        return safe_oauth_callback_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "text/plain; charset=utf-8",
-            b"Assistant runtime is not configured.".to_vec(),
-        );
-    }
-    let filtered_query = filter_mcp_oauth_query(&q);
-    match KagehaClient::new(kageha_url, kageha_token)
-        .proxy_raw(
-            reqwest::Method::GET,
-            "mcp/oauth/callback",
-            filtered_query.as_deref(),
-            Vec::new(),
-            None,
-        )
-        .await
-    {
+    if kageha_url.trim().is_empty() { return plain(StatusCode::SERVICE_UNAVAILABLE, "Assistant runtime is not configured."); }
+    let fq = filter_mcp_oauth_query(&q);
+    match KagehaClient::new(kageha_url, kageha_token).proxy_raw(reqwest::Method::GET, "mcp/oauth/callback", fq.as_deref(), Vec::new(), None).await {
         Ok((status, ct, _, bytes)) => {
-            if (200..300).contains(&status) {
-                st.notify(&tenant.id, "update");
-            }
-            let safe_ct = match ct.as_deref().map(|s| s.split(';').next().unwrap_or("").trim().to_ascii_lowercase()) {
-                Some(ref s) if s == "text/html" => "text/html; charset=utf-8",
-                _ => "text/plain; charset=utf-8",
-            };
-            let code = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
-            safe_oauth_callback_response(code, safe_ct, bytes)
+            if (200..300).contains(&status) { st.notify(&tenant.id, "update"); }
+            let is_html = ct.as_deref().and_then(|s| s.split(';').next()).is_some_and(|s| s.trim().eq_ignore_ascii_case("text/html"));
+            let safe_ct = if is_html { "text/html; charset=utf-8" } else { "text/plain; charset=utf-8" };
+            safe_oauth_callback_response(StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY), safe_ct, bytes)
         }
-        Err(_) => safe_oauth_callback_response(
-            StatusCode::BAD_GATEWAY,
-            "text/plain; charset=utf-8",
-            b"Could not reach assistant runtime to complete OAuth callback.".to_vec(),
-        ),
+        Err(_) => plain(StatusCode::BAD_GATEWAY, "Could not reach assistant runtime to complete OAuth callback."),
     }
 }
 
-pub async fn public_mcp_oauth_callback(
-    State(st): State<AppState>,
-    Query(q): Query<HashMap<String, String>>,
-) -> Response {
-    let tenant_key = q
-        .get("tenant")
-        .map(String::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(db::DEFAULT_TENANT)
-        .to_string();
-    forward_mcp_oauth_callback(st, tenant_key, q).await
+pub async fn public_mcp_oauth_callback(State(st): State<AppState>, Query(q): Query<HashMap<String, String>>) -> Response {
+    let key = q.get("tenant").map(|s| s.trim()).filter(|s| !s.is_empty()).unwrap_or(db::DEFAULT_TENANT).to_string();
+    forward_mcp_oauth_callback(st, key, q).await
 }
 
-pub async fn public_tenant_mcp_oauth_callback(
-    State(st): State<AppState>,
-    Path(tenant_key): Path<String>,
-    Query(q): Query<HashMap<String, String>>,
-) -> Response {
+pub async fn public_tenant_mcp_oauth_callback(State(st): State<AppState>, Path(tenant_key): Path<String>, Query(q): Query<HashMap<String, String>>) -> Response {
     forward_mcp_oauth_callback(st, tenant_key, q).await
 }
 
 fn compose_shared_text(title: &str, text: &str, url: &str) -> String {
-    let mut parts: Vec<&str> = Vec::new();
-    let title = title.trim();
-    let text = text.trim();
-    let url = url.trim();
-    if !title.is_empty() && title != text && title != url {
-        parts.push(title);
-    }
-    if !text.is_empty() {
-        parts.push(text);
-    }
-    if !url.is_empty() && !text.contains(url) {
-        parts.push(url);
-    }
+    let (title, text, url) = (title.trim(), text.trim(), url.trim());
+    let mut parts = Vec::new();
+    if !title.is_empty() && title != text && title != url { parts.push(title); }
+    if !text.is_empty() { parts.push(text); }
+    if !url.is_empty() && !text.contains(url) { parts.push(url); }
     parts.join("\n")
 }
 
 async fn cleanup_staged_blobs(st: &AppState, tenant_id: &str, staged: &[(String, std::path::PathBuf)]) {
-    if staged.is_empty() {
-        return;
-    }
+    if staged.is_empty() { return; }
     if let Ok(conn) = st.db.lock() {
-        for (token, _) in staged {
-            let _ = conn.execute(
-                "DELETE FROM media_blobs WHERE token=?1 AND tenant_id=?2",
-                params![token, tenant_id],
-            );
-        }
+        for (token, _) in staged { let _ = conn.execute("DELETE FROM media_blobs WHERE token=?1 AND tenant_id=?2", params![token, tenant_id]); }
     }
-    for (_, path) in staged {
-        let _ = tokio::fs::remove_file(path).await;
-    }
+    for (_, path) in staged { let _ = tokio::fs::remove_file(path).await; }
 }
 
-pub async fn share_target(
-    State(st): State<AppState>,
-    headers: HeaderMap,
-    req: axum::extract::Request,
-) -> Response {
+pub async fn share_target(State(st): State<AppState>, headers: HeaderMap, req: axum::extract::Request) -> Response {
     let Ok(tenant) = authed_tenant(&st, &headers) else {
-        return (
-            StatusCode::SEE_OTHER,
-            [(header::LOCATION, "/desk/"), (header::CACHE_CONTROL, "no-store")],
-        )
-            .into_response();
+        return (StatusCode::SEE_OTHER, [(header::LOCATION, "/desk/"), (header::CACHE_CONTROL, "no-store")]).into_response();
     };
     let mut multipart = match Multipart::from_request(req, &st).await {
-        Ok(mp) => mp,
-        Err(e) => return bad_req(format!("Invalid share payload: {e}")),
+        Ok(mp) => mp, Err(e) => return bad_req(format!("Invalid share payload: {e}")),
     };
-
-    let mut title = String::new();
-    let mut text = String::new();
-    let mut url = String::new();
-    let mut files: Vec<Value> = Vec::new();
-    let mut staged_cleanup: Vec<(String, std::path::PathBuf)> = Vec::new();
+    let (mut title, mut text, mut url, mut files, mut staged) = (String::new(), String::new(), String::new(), Vec::new(), Vec::new());
     let media_dir = st.cfg.media_dir();
     let _ = std::fs::create_dir_all(&media_dir);
-
     loop {
         let field = match multipart.next_field().await {
-            Ok(Some(field)) => field,
-            Ok(None) => break,
-            Err(_) => {
-                cleanup_staged_blobs(&st, &tenant.id, &staged_cleanup).await;
-                return bad_req("Shared upload failed or exceeded size limit");
-            }
+            Ok(Some(f)) => f, Ok(None) => break,
+            Err(_) => { cleanup_staged_blobs(&st, &tenant.id, &staged).await; return bad_req("Shared upload failed or exceeded size limit"); }
         };
-        let field_name = field.name().unwrap_or("").to_string();
-        let raw_filename = field.file_name().map(str::to_string);
-        let is_file = raw_filename.is_some() || matches!(field_name.as_str(), "files" | "file");
-        if is_file {
+        let fname = field.name().unwrap_or("").to_string();
+        if field.file_name().is_some() || matches!(fname.as_str(), "files" | "file") {
             if files.len() >= MAX_SHARE_FILES {
-                cleanup_staged_blobs(&st, &tenant.id, &staged_cleanup).await;
+                cleanup_staged_blobs(&st, &tenant.id, &staged).await;
                 return bad_req("At most 4 files may be shared at once");
             }
-            let filtered: String = raw_filename
-                .as_deref()
-                .unwrap_or("shared.bin")
-                .chars()
-                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ' '))
-                .take(120)
-                .collect();
-            let filename = match filtered.trim() {
-                "" => "shared.bin".to_string(),
-                s => s.to_string(),
-            };
-            let mime_type = multipart_field_mime(&field, &filename);
-            let bytes = match field.bytes().await {
-                Ok(b) if b.len() <= MAX_UPLOAD_BYTES => b,
-                Ok(_) => {
-                    cleanup_staged_blobs(&st, &tenant.id, &staged_cleanup).await;
-                    return err_json(StatusCode::PAYLOAD_TOO_LARGE, "Shared file exceeds 16 MB limit");
-                }
-                Err(e) => {
-                    cleanup_staged_blobs(&st, &tenant.id, &staged_cleanup).await;
-                    return bad_req(e.to_string());
-                }
-            };
-            if bytes.is_empty() {
-                continue;
+            match stage_multipart_file(&st, &tenant.id, &media_dir, field, "shared.bin", "Shared file exceeds 16 MB limit").await {
+                Ok(Some((tok, path, entry))) => { staged.push((tok, path)); files.push(entry); }
+                Ok(None) => {}
+                Err(resp) => { cleanup_staged_blobs(&st, &tenant.id, &staged).await; return resp; }
             }
-            let token = format!("fil_{}", auth::random_token(16));
-            let disk_path = media_dir.join(&token);
-            if let Err(e) = tokio::fs::write(&disk_path, &bytes).await {
-                let _ = tokio::fs::remove_file(&disk_path).await;
-                cleanup_staged_blobs(&st, &tenant.id, &staged_cleanup).await;
-                return db_err(e);
-            }
-            let (expires_at, size_bytes) = (db::now_ms() + MEDIA_TTL_MS, bytes.len() as i64);
-            let insert_res = st.db.lock().map_err(|_| "Database lock failed".to_string()).and_then(|conn| {
-                conn.execute(
-                    "INSERT INTO media_blobs(token, tenant_id, filename, mime_type, path, size_bytes, expires_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                    params![
-                        token,
-                        tenant.id,
-                        filename,
-                        mime_type,
-                        disk_path.to_string_lossy().to_string(),
-                        size_bytes,
-                        expires_at
-                    ],
-                )
-                .map_err(|e| e.to_string())
-            });
-            if let Err(e) = insert_res {
-                let _ = tokio::fs::remove_file(&disk_path).await;
-                cleanup_staged_blobs(&st, &tenant.id, &staged_cleanup).await;
-                return db_err(e);
-            }
-            staged_cleanup.push((token.clone(), disk_path));
-            files.push(file_entry_json(&token, &filename, &mime_type, size_bytes, expires_at));
-        } else if matches!(field_name.as_str(), "title" | "text" | "url") {
+        } else if matches!(fname.as_str(), "title" | "text" | "url") {
             let bytes = match field.bytes().await {
                 Ok(b) if b.len() <= MAX_SHARE_TEXT_BYTES => b,
-                Ok(_) => {
-                    cleanup_staged_blobs(&st, &tenant.id, &staged_cleanup).await;
-                    return err_json(StatusCode::PAYLOAD_TOO_LARGE, "Shared text field is too large");
-                }
-                Err(e) => {
-                    cleanup_staged_blobs(&st, &tenant.id, &staged_cleanup).await;
-                    return bad_req(e.to_string());
-                }
+                Ok(_) => { cleanup_staged_blobs(&st, &tenant.id, &staged).await; return err_json(StatusCode::PAYLOAD_TOO_LARGE, "Shared text field is too large"); }
+                Err(e) => { cleanup_staged_blobs(&st, &tenant.id, &staged).await; return bad_req(e.to_string()); }
             };
             let val = String::from_utf8_lossy(&bytes).trim().to_string();
-            match field_name.as_str() {
-                "title" => title = val,
-                "text" => text = val,
-                "url" => url = val,
-                _ => {}
-            }
+            match fname.as_str() { "title" => title = val, "text" => text = val, "url" => url = val, _ => {} }
         }
     }
-
-    let combined_text = compose_shared_text(&title, &text, &url);
-    let draft_id = auth::random_token(16);
-    let now = db::now_ms();
+    let (draft_id, now) = (auth::random_token(16), db::now_ms());
     let expires_at = now + SHARE_DRAFT_TTL_MS;
-    let draft_json = json!({
-        "text": combined_text,
-        "files": files,
-        "expires_at": expires_at,
-    })
-    .to_string();
-    let kv_key = format!("share_draft:{}:{draft_id}", tenant.id);
-    let save_err = match st.db.lock() {
-        Ok(conn) => {
-            let _ = conn.execute(
-                "DELETE FROM kv_state WHERE ns=?1 AND expires_at > 0 AND expires_at <= ?2",
-                params![SHARE_DRAFT_KV_NS, now],
-            );
-            conn.execute(
-                "INSERT INTO kv_state(tenant_id, ns, k, val_text, val_int, expires_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6)
-                 ON CONFLICT(tenant_id, ns, k) DO UPDATE SET val_text=excluded.val_text, expires_at=excluded.expires_at, updated_at=excluded.updated_at",
-                params![tenant.id, SHARE_DRAFT_KV_NS, kv_key, draft_json, expires_at, now],
-            )
-            .err()
-            .map(|e| e.to_string())
-        }
-        Err(_) => Some("Database lock failed".to_string()),
-    };
-    if let Some(e) = save_err {
-        cleanup_staged_blobs(&st, &tenant.id, &staged_cleanup).await;
-        return db_err(e);
-    }
-    let location = format!("/desk/#desk?share_draft={draft_id}");
-    (
-        StatusCode::SEE_OTHER,
-        [(header::LOCATION, location), (header::CACHE_CONTROL, "no-store".to_string())],
-    )
-        .into_response()
+    let draft_json = json!({ "text": compose_shared_text(&title, &text, &url), "files": files, "expires_at": expires_at }).to_string();
+    let save_err = st.db.lock().map_err(|_| "Database lock failed".to_string()).and_then(|conn| {
+        let _ = conn.execute("DELETE FROM kv_state WHERE ns=?1 AND expires_at > 0 AND expires_at <= ?2", params![SHARE_DRAFT_KV_NS, now]);
+        conn.execute(
+            "INSERT INTO kv_state(tenant_id, ns, k, val_text, val_int, expires_at, updated_at) VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6)
+             ON CONFLICT(tenant_id, ns, k) DO UPDATE SET val_text=excluded.val_text, expires_at=excluded.expires_at, updated_at=excluded.updated_at",
+            params![tenant.id, SHARE_DRAFT_KV_NS, format!("share_draft:{}:{draft_id}", tenant.id), draft_json, expires_at, now],
+        ).map_err(|e| e.to_string())
+    }).err();
+    if let Some(e) = save_err { cleanup_staged_blobs(&st, &tenant.id, &staged).await; return db_err(e); }
+    (StatusCode::SEE_OTHER, [(header::LOCATION, format!("/desk/#desk?share_draft={draft_id}")), (header::CACHE_CONTROL, "no-store".into())]).into_response()
 }
 
-pub async fn get_share_draft(
-    State(st): State<AppState>,
-    headers: HeaderMap,
-    Path(draft_id): Path<String>,
-) -> Response {
+pub async fn get_share_draft(State(st): State<AppState>, headers: HeaderMap, Path(draft_id): Path<String>) -> Response {
     use rusqlite::OptionalExtension;
     with_authed_tenant(&st, &headers, |conn, tenant| {
         let now = db::now_ms();
-        if let Err(e) = conn.execute(
-            "DELETE FROM kv_state WHERE ns=?1 AND expires_at > 0 AND expires_at <= ?2",
-            params![SHARE_DRAFT_KV_NS, now],
-        ) {
-            return db_err(e);
-        }
-        let kv_key = format!("share_draft:{}:{draft_id}", tenant.id);
-        let found: Option<(String, i64)> = match conn
-            .query_row(
-                "DELETE FROM kv_state WHERE tenant_id=?1 AND ns=?2 AND k=?3 RETURNING val_text, expires_at",
-                params![tenant.id, SHARE_DRAFT_KV_NS, kv_key],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()
-        {
-            Ok(row) => row,
-            Err(e) => return db_err(e),
-        };
-        let Some((raw, expires_at)) = found else {
-            return err_json(StatusCode::NOT_FOUND, "Share draft not found or already consumed");
-        };
-        if expires_at > 0 && now > expires_at {
-            return err_json(StatusCode::NOT_FOUND, "Share draft expired");
-        }
-        let parsed: Value = serde_json::from_str(&raw).unwrap_or_else(|_| json!({}));
-        let payload = json!({
-            "text": parsed["text"].as_str().unwrap_or(""),
-            "files": parsed["files"].as_array().cloned().unwrap_or_default(),
-        });
+        if let Err(e) = conn.execute("DELETE FROM kv_state WHERE ns=?1 AND expires_at > 0 AND expires_at <= ?2", params![SHARE_DRAFT_KV_NS, now]) { return db_err(e); }
+        let found: Option<(String, i64)> = match conn.query_row(
+            "DELETE FROM kv_state WHERE tenant_id=?1 AND ns=?2 AND k=?3 RETURNING val_text, expires_at",
+            params![tenant.id, SHARE_DRAFT_KV_NS, format!("share_draft:{}:{draft_id}", tenant.id)], |r| Ok((r.get(0)?, r.get(1)?)),
+        ).optional() { Ok(r) => r, Err(e) => return db_err(e) };
+        let Some((raw, expires_at)) = found else { return err_json(StatusCode::NOT_FOUND, "Share draft not found or already consumed"); };
+        if expires_at > 0 && now > expires_at { return err_json(StatusCode::NOT_FOUND, "Share draft expired"); }
+        let p: Value = serde_json::from_str(&raw).unwrap_or_else(|_| json!({}));
+        let payload = json!({ "text": p["text"].as_str().unwrap_or(""), "files": p["files"].as_array().cloned().unwrap_or_default() });
         (StatusCode::OK, [(header::CACHE_CONTROL, "no-store")], Json(payload)).into_response()
     })
 }
 
 pub async fn push_vapid_key(State(st): State<AppState>, headers: HeaderMap) -> Response {
     with_authed_tenant(&st, &headers, |conn, tenant| {
-        let vapid = match web_push::ensure_tenant_vapid_keypair(conn, &tenant.id) {
-            Ok(v) => v,
-            Err(e) => return db_err(e),
-        };
-        let subscriptions = match web_push::list_subscriptions(conn, &tenant.id) {
-            Ok(s) => s,
-            Err(e) => return db_err(e),
-        };
-        json_res!({
-            "public_key": vapid.public_key,
-            "subscriptions": subscriptions,
-        })
+        let vapid = match web_push::ensure_tenant_vapid_keypair(conn, &tenant.id) { Ok(v) => v, Err(e) => return db_err(e) };
+        let subs = match web_push::list_subscriptions(conn, &tenant.id) { Ok(s) => s, Err(e) => return db_err(e) };
+        json_res!({ "public_key": vapid.public_key, "subscriptions": subs })
     })
 }
 
-pub async fn push_subscribe(
-    State(st): State<AppState>,
-    headers: HeaderMap,
-    Json(body): Json<Value>,
-) -> Response {
+pub async fn push_subscribe(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
     let tenant = require_tenant!(st, headers);
-    let Some(endpoint) = trimmed_str(&body, "endpoint") else {
-        return bad_req("endpoint is required");
-    };
-    let Some(p256dh) = body["keys"]["p256dh"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
-        return bad_req("keys.p256dh is required");
-    };
-    let Some(auth_key) = body["keys"]["auth"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
-        return bad_req("keys.auth is required");
-    };
-    let label = trimmed_str(&body, "label");
-
-    if let Err(e) = web_push::validate_endpoint(endpoint).await {
-        return bad_req(e);
-    }
-    if let Err(e) = web_push::validate_subscription_keys(p256dh, auth_key) {
-        return bad_req(e);
-    }
-
+    let Some(endpoint) = trimmed_str(&body, "endpoint") else { return bad_req("endpoint is required"); };
+    let Some(p256dh) = trimmed_str(&body["keys"], "p256dh") else { return bad_req("keys.p256dh is required"); };
+    let Some(auth_key) = trimmed_str(&body["keys"], "auth") else { return bad_req("keys.auth is required"); };
+    if let Err(e) = web_push::validate_endpoint(endpoint).await { return bad_req(e); }
+    if let Err(e) = web_push::validate_subscription_keys(p256dh, auth_key) { return bad_req(e); }
     let stored = {
         let conn = lock_db!(st);
-        if let Err(e) = web_push::ensure_tenant_vapid_keypair(&conn, &tenant.id) {
-            return db_err(e);
-        }
-        match web_push::save_subscription(&conn, &tenant.id, endpoint, p256dh, auth_key, label) {
+        if let Err(e) = web_push::ensure_tenant_vapid_keypair(&conn, &tenant.id) { return db_err(e); }
+        match web_push::save_subscription(&conn, &tenant.id, endpoint, p256dh, auth_key, trimmed_str(&body, "label")) {
             Ok(s) => s,
             Err(e) if e.contains("another tenant") => return err_json(StatusCode::CONFLICT, e),
             Err(e) => return bad_req(e),
@@ -2516,70 +2039,41 @@ pub async fn push_subscribe(
     json_res!({ "ok": true, "id": stored.id })
 }
 
-pub async fn push_unsubscribe(
-    State(st): State<AppState>,
-    headers: HeaderMap,
-    Query(q): Query<HashMap<String, String>>,
-    body: Bytes,
-) -> Response {
+fn push_revoke_res(st: &AppState, headers: &HeaderMap, target: Option<&str>, include_id: bool) -> Response {
+    with_authed_tenant(st, headers, |conn, tenant| {
+        match web_push::revoke_subscription(conn, &tenant.id, target) {
+            Ok(count) => {
+                st.notify(&tenant.id, "update");
+                if include_id { json_res!({ "ok": true, "id": target.unwrap_or(""), "revoked": count }) }
+                else { json_res!({ "ok": true, "revoked": count }) }
+            }
+            Err(e) => db_err(e),
+        }
+    })
+}
+
+pub async fn push_unsubscribe(State(st): State<AppState>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>, body: Bytes) -> Response {
     let parsed = try_res!(parse_optional_json_body(&body));
-    let target = q
-        .get("id")
-        .map(String::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
+    let target = q.get("id").map(|s| s.trim()).filter(|s| !s.is_empty()).map(str::to_string)
         .or_else(|| trimmed_str(&parsed, "id").map(str::to_string))
         .or_else(|| trimmed_str(&parsed, "endpoint").map(web_push::subscription_id));
-    with_authed_tenant(&st, &headers, |conn, tenant| {
-        match web_push::revoke_subscription(conn, &tenant.id, target.as_deref()) {
-            Ok(count) => {
-                st.notify(&tenant.id, "update");
-                json_res!({ "ok": true, "revoked": count })
-            }
-            Err(e) => db_err(e),
-        }
-    })
+    push_revoke_res(&st, &headers, target.as_deref(), false)
 }
 
-pub async fn push_unsubscribe_by_id(
-    State(st): State<AppState>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-) -> Response {
-    with_authed_tenant(&st, &headers, |conn, tenant| {
-        match web_push::revoke_subscription(conn, &tenant.id, Some(&id)) {
-            Ok(count) => {
-                st.notify(&tenant.id, "update");
-                json_res!({ "ok": true, "id": id, "revoked": count })
-            }
-            Err(e) => db_err(e),
-        }
-    })
+pub async fn push_unsubscribe_by_id(State(st): State<AppState>, headers: HeaderMap, Path(id): Path<String>) -> Response {
+    push_revoke_res(&st, &headers, Some(&id), true)
 }
 
-pub async fn push_test(
-    State(st): State<AppState>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
+pub async fn push_test(State(st): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
     let parsed = try_res!(parse_optional_json_body(&body));
-    let requested_id = trimmed_str(&parsed, "subscription_id")
-        .or_else(|| trimmed_str(&parsed, "id"))
-        .map(str::to_string);
+    let req_id = trimmed_str(&parsed, "subscription_id").or_else(|| trimmed_str(&parsed, "id")).map(str::to_string);
     with_authed_tenant(&st, &headers, |conn, tenant| {
-        let link = match web_push::find_active_subscription_link(conn, &tenant.id, requested_id.as_deref()) {
+        let link = match web_push::find_active_subscription_link(conn, &tenant.id, req_id.as_deref()) {
             Ok(Some(l)) => l,
-            Ok(None) => {
-                return if requested_id.is_some() {
-                    err_json(StatusCode::NOT_FOUND, "Browser push subscription not found")
-                } else {
-                    bad_req("No active browser push subscription found")
-                };
-            }
+            Ok(None) => return if req_id.is_some() { err_json(StatusCode::NOT_FOUND, "Browser push subscription not found") } else { bad_req("No active browser push subscription found") },
             Err(e) => return db_err(e),
         };
-        if requested_id.is_some() {
+        if req_id.is_some() {
             match web_push::load_subscription(conn, &tenant.id, &link.peer_id) {
                 Ok(Some(_)) => {}
                 Ok(None) => return err_json(StatusCode::NOT_FOUND, "Browser push subscription not found"),
@@ -2591,35 +2085,20 @@ pub async fn push_test(
         match outbound_gate::enqueue_gated_with_meta(
             conn,
             &OutboundRequest {
-                tenant,
-                channel_id: "web_push",
-                peer_id: &link.peer_id,
-                thread_id: None,
-                category: MessageCategory::Event,
-                dedupe_key: Some(&dedupe),
-                body: "Yori test notification — browser push is connected.",
-                media: &[],
-                source_due_at: Some(now),
-                proactive_cap_per_hour: st.cfg.proactive_cap_per_hour,
+                tenant, channel_id: "web_push", peer_id: &link.peer_id, thread_id: None,
+                category: MessageCategory::Event, dedupe_key: Some(&dedupe),
+                body: "Yori test notification — browser push is connected.", media: &[],
+                source_due_at: Some(now), proactive_cap_per_hour: st.cfg.proactive_cap_per_hour,
             },
             &outbound_gate::DeliveryMeta {
-                result_ref: Some(&dedupe),
-                notification_created_at: Some(now),
-                destination_link_id: Some(&link.id),
-                provider_account: &link.provider_account,
-                ..Default::default()
+                result_ref: Some(&dedupe), notification_created_at: Some(now),
+                destination_link_id: Some(&link.id), provider_account: &link.provider_account, ..Default::default()
             },
             now,
         ) {
             Ok(Some(row)) => {
                 st.notify(&tenant.id, "update");
-                json_res!({
-                    "ok": true,
-                    "subscription_id": link.peer_id,
-                    "delivery_state": row.delivery_state,
-                    "outbox_id": row.id,
-                    "suppression_reason": row.suppression_reason,
-                })
+                json_res!({ "ok": true, "subscription_id": link.peer_id, "delivery_state": row.delivery_state, "outbox_id": row.id, "suppression_reason": row.suppression_reason })
             }
             Ok(None) => err_json(StatusCode::CONFLICT, "Duplicate test push notification"),
             Err(e) => db_err(e),

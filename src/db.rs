@@ -1555,127 +1555,71 @@ pub fn set_channel_cursor(conn: &Connection, tenant_id: &str, channel_id: &str, 
 }
 
 pub const MORNING_BRIEF_KV_NS: &str = "morning_brief";
-
-pub fn morning_brief_kv_key(tenant_id: &str) -> String {
-    format!("morning_brief:latest:{tenant_id}")
-}
+pub fn morning_brief_kv_key(tenant_id: &str) -> String { format!("morning_brief:latest:{tenant_id}") }
 
 pub fn get_morning_brief_snapshot(conn: &Connection, tenant_id: &str) -> rusqlite::Result<Option<Value>> {
-    let key = morning_brief_kv_key(tenant_id);
-    let raw: Option<String> = conn
-        .query_row(
-            "SELECT val_text FROM kv_state WHERE tenant_id=?1 AND ns=?2 AND k=?3",
-            params![tenant_id, MORNING_BRIEF_KV_NS, key],
-            |r| r.get(0),
-        )
-        .optional()?;
+    let raw: Option<String> = conn.query_row(
+        "SELECT val_text FROM kv_state WHERE tenant_id=?1 AND ns=?2 AND k=?3",
+        params![tenant_id, MORNING_BRIEF_KV_NS, morning_brief_kv_key(tenant_id)], |r| r.get(0),
+    ).optional()?;
     Ok(raw.and_then(|s| serde_json::from_str::<Value>(&s).ok()).filter(Value::is_object))
 }
 
-fn morning_brief_order_key(snapshot: &Value) -> (&str, i64, i64) {
-    (
-        snapshot["date_local"].as_str().unwrap_or(""),
-        snapshot["due_at"].as_i64().unwrap_or(0),
-        snapshot["created_at"].as_i64().unwrap_or(0),
-    )
+fn morning_brief_order_key(s: &Value) -> (&str, i64, i64) {
+    (s["date_local"].as_str().unwrap_or(""), s["due_at"].as_i64().unwrap_or(0), s["created_at"].as_i64().unwrap_or(0))
 }
 
 pub fn upsert_morning_brief_snapshot(conn: &Connection, tenant_id: &str, snapshot: &Value, now: i64) -> rusqlite::Result<bool> {
-    if let Some(existing) = get_morning_brief_snapshot(conn, tenant_id)? {
-        if morning_brief_order_key(snapshot) < morning_brief_order_key(&existing) {
-            return Ok(false);
-        }
+    if get_morning_brief_snapshot(conn, tenant_id)?.is_some_and(|ex| morning_brief_order_key(snapshot) < morning_brief_order_key(&ex)) {
+        return Ok(false);
     }
-    let key = morning_brief_kv_key(tenant_id);
     let text = serde_json::to_string(snapshot).unwrap_or_else(|_| "{}".into());
     conn.execute(
-        "INSERT INTO kv_state(tenant_id, ns, k, val_text, val_int, expires_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, 0, 0, ?5)
+        "INSERT INTO kv_state(tenant_id, ns, k, val_text, val_int, expires_at, updated_at) VALUES (?1, ?2, ?3, ?4, 0, 0, ?5)
          ON CONFLICT(tenant_id, ns, k) DO UPDATE SET val_text=excluded.val_text, updated_at=excluded.updated_at",
-        params![tenant_id, MORNING_BRIEF_KV_NS, key, text, now],
+        params![tenant_id, MORNING_BRIEF_KV_NS, morning_brief_kv_key(tenant_id), text, now],
     )?;
     Ok(true)
 }
 
 #[allow(clippy::too_many_arguments)]
 pub fn upsert_pending_decision(
-    conn: &Connection,
-    tenant_id: &str,
-    request_id: Option<&str>,
-    thread_id: &str,
-    kageha_session_id: &str,
-    turn_id: Option<&str>,
-    kind: &str,
-    decision_id: &str,
-    detail: &str,
-    expires_at: Option<i64>,
-    expected_revision: Option<i64>,
-    meta_json: Option<&str>,
+    conn: &Connection, tenant_id: &str, request_id: Option<&str>, thread_id: &str, kageha_session_id: &str,
+    turn_id: Option<&str>, kind: &str, decision_id: &str, detail: &str, expires_at: Option<i64>,
+    expected_revision: Option<i64>, meta_json: Option<&str>,
 ) -> rusqlite::Result<String> {
-    let id = format!("dec_{}", uuid::Uuid::new_v4().simple());
-    let now = now_ms();
+    let (id, now) = (format!("dec_{}", uuid::Uuid::new_v4().simple()), now_ms());
     let meta = meta_json.filter(|s| !s.trim().is_empty()).unwrap_or("{}");
     conn.execute(
-        "INSERT INTO pending_decisions(
-            id, tenant_id, request_id, thread_id, kageha_session_id, turn_id,
-            kind, decision_id, detail, status, expected_revision, meta_json, expires_at, created_at, updated_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'pending', ?10, ?11, ?12, ?13, ?14)
-         ON CONFLICT(tenant_id, kageha_session_id, kind, decision_id)
-         DO UPDATE SET
+        "INSERT INTO pending_decisions(id, tenant_id, request_id, thread_id, kageha_session_id, turn_id,
+            kind, decision_id, detail, status, expected_revision, meta_json, expires_at, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'pending', ?10, ?11, ?12, ?13, ?14)
+         ON CONFLICT(tenant_id, kageha_session_id, kind, decision_id) DO UPDATE SET
             request_id=COALESCE(excluded.request_id, pending_decisions.request_id),
             turn_id=COALESCE(excluded.turn_id, pending_decisions.turn_id),
-            detail=excluded.detail,
-            status='pending',
+            detail=excluded.detail, status='pending',
             expected_revision=COALESCE(excluded.expected_revision, pending_decisions.expected_revision),
             meta_json=CASE WHEN excluded.meta_json != '{}' THEN excluded.meta_json ELSE pending_decisions.meta_json END,
-            expires_at=COALESCE(excluded.expires_at, pending_decisions.expires_at),
-            updated_at=excluded.updated_at
+            expires_at=COALESCE(excluded.expires_at, pending_decisions.expires_at), updated_at=excluded.updated_at
          WHERE pending_decisions.status NOT IN ('approved', 'denied')
-           AND (
-             (
-               pending_decisions.expected_revision IS NULL
-               AND (pending_decisions.status != 'stale' OR excluded.expected_revision IS NOT NULL)
-             ) OR (
-               pending_decisions.expected_revision IS NOT NULL
-               AND excluded.expected_revision IS NOT NULL
-               AND (
-                 excluded.expected_revision > pending_decisions.expected_revision
-                 OR (
-                   excluded.expected_revision = pending_decisions.expected_revision
-                   AND pending_decisions.status = 'pending'
-                 )
-               )
-             )
-           )",
+           AND ((pending_decisions.expected_revision IS NULL AND (pending_decisions.status != 'stale' OR excluded.expected_revision IS NOT NULL))
+             OR (pending_decisions.expected_revision IS NOT NULL AND excluded.expected_revision IS NOT NULL
+                 AND (excluded.expected_revision > pending_decisions.expected_revision
+                   OR (excluded.expected_revision = pending_decisions.expected_revision AND pending_decisions.status = 'pending'))))",
         params![id, tenant_id, request_id, thread_id, kageha_session_id, turn_id, kind, decision_id, detail, expected_revision, meta, expires_at, now, now],
     )?;
     Ok(id)
 }
 
-pub fn get_pending_decision_by_id(
-    conn: &Connection,
-    tenant_id: &str,
-    kind: &str,
-    decision_id: &str,
-) -> rusqlite::Result<Option<PendingDecisionRow>> {
+pub fn get_pending_decision_by_id(conn: &Connection, tenant_id: &str, kind: &str, decision_id: &str) -> rusqlite::Result<Option<PendingDecisionRow>> {
     conn.query_row(
-        &format!(
-            "SELECT {PENDING_DECISION_COLS} FROM pending_decisions pd
-             WHERE pd.tenant_id=?1 AND pd.kind=?2 AND pd.decision_id=?3
-             ORDER BY CASE pd.status WHEN 'pending' THEN 0 ELSE 1 END, pd.updated_at DESC
-             LIMIT 1"
-        ),
-        params![tenant_id, kind, decision_id],
-        map_pending_decision,
-    )
-    .optional()
+        &format!("SELECT {PENDING_DECISION_COLS} FROM pending_decisions pd WHERE pd.tenant_id=?1 AND pd.kind=?2 AND pd.decision_id=?3
+                  ORDER BY CASE pd.status WHEN 'pending' THEN 0 ELSE 1 END, pd.updated_at DESC LIMIT 1"),
+        params![tenant_id, kind, decision_id], map_pending_decision,
+    ).optional()
 }
 
-pub fn list_pending_decisions(
-    conn: &Connection,
-    tenant_id: &str,
-    kind_filter: Option<&str>,
-) -> rusqlite::Result<Vec<PendingDecisionRow>> {
+pub fn list_pending_decisions(conn: &Connection, tenant_id: &str, kind_filter: Option<&str>) -> rusqlite::Result<Vec<PendingDecisionRow>> {
     list_pending_decisions_for_peer(conn, tenant_id, "desk", "owner", kind_filter)
 }
 
@@ -1683,279 +1627,141 @@ const PENDING_DECISION_COLS: &str = "pd.id, pd.tenant_id, pd.request_id, pd.thre
 
 fn map_pending_decision(r: &rusqlite::Row<'_>) -> rusqlite::Result<PendingDecisionRow> {
     Ok(PendingDecisionRow {
-        id: r.get(0)?,
-        tenant_id: r.get(1)?,
-        request_id: r.get(2)?,
-        thread_id: r.get(3)?,
-        kageha_session_id: r.get(4)?,
-        turn_id: r.get(5)?,
-        kind: r.get(6)?,
-        decision_id: r.get(7)?,
-        detail: r.get(8)?,
-        status: r.get(9)?,
-        expected_revision: r.get(10).ok().flatten(),
+        id: r.get(0)?, tenant_id: r.get(1)?, request_id: r.get(2)?, thread_id: r.get(3)?,
+        kageha_session_id: r.get(4)?, turn_id: r.get(5)?, kind: r.get(6)?, decision_id: r.get(7)?,
+        detail: r.get(8)?, status: r.get(9)?, expected_revision: r.get(10).ok().flatten(),
         meta_json: r.get::<_, Option<String>>(11).ok().flatten().unwrap_or_else(|| "{}".into()),
-        expires_at: r.get(12)?,
-        created_at: r.get(13)?,
-        updated_at: r.get(14)?,
+        expires_at: r.get(12)?, created_at: r.get(13)?, updated_at: r.get(14)?,
     })
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub struct DeskMessageCursor {
-    pub created_at: i64,
-    pub id: String,
-}
+pub struct DeskMessageCursor { pub created_at: i64, pub id: String }
 
 #[derive(Debug, Clone, Serialize)]
-pub struct DeskMessagesPage {
-    pub messages: Vec<Value>,
-    pub has_more: bool,
-    pub next_before: Option<DeskMessageCursor>,
-}
+pub struct DeskMessagesPage { pub messages: Vec<Value>, pub has_more: bool, pub next_before: Option<DeskMessageCursor> }
 
 pub fn query_desk_messages(
-    conn: &Connection,
-    tenant_id: &str,
-    thread_id: Option<&str>,
-    before_ts: Option<i64>,
-    before_id: Option<&str>,
-    limit: usize,
+    conn: &Connection, tenant_id: &str, thread_id: Option<&str>, before_ts: Option<i64>, before_id: Option<&str>, limit: usize,
 ) -> rusqlite::Result<DeskMessagesPage> {
     let clamped = limit.clamp(1, 100);
     let clean_tid = thread_id.map(str::trim).filter(|s| !s.is_empty());
     let clean_bid = before_id.map(str::trim).filter(|s| !s.is_empty());
     let mut stmt = conn.prepare(
         "WITH page AS (
-             SELECT id, thread_id, channel_id, direction, body, media_json, created_at, turn_id
-             FROM messages
-             WHERE tenant_id = ?1
-               AND (?2 IS NULL OR thread_id = ?2)
+             SELECT id, thread_id, channel_id, direction, body, media_json, created_at, turn_id FROM messages
+             WHERE tenant_id = ?1 AND (?2 IS NULL OR thread_id = ?2)
                AND (?3 IS NULL OR created_at < ?3 OR (created_at = ?3 AND ?4 IS NOT NULL AND id < ?4))
-             ORDER BY created_at DESC, id DESC
-             LIMIT ?5
+             ORDER BY created_at DESC, id DESC LIMIT ?5
          )
          SELECT p.id, p.thread_id, p.channel_id, p.direction, p.body, p.media_json, p.created_at,
-                (SELECT CASE ir.admission_state
-                    WHEN 'steered_queued' THEN 'queued'
-                    WHEN 'steered_applied' THEN 'applied'
-                    WHEN 'steer_uncertain' THEN 'unconfirmed'
-                    ELSE NULL END
-                 FROM inbound_requests ir
-                 WHERE ir.tenant_id = ?1 AND ir.local_message_id = p.id
-                 ORDER BY ir.created_at DESC LIMIT 1) AS steering_state,
-                o.delivery_state,
-                o.provider_receipt,
-                o.channel_id AS delivery_channel,
+                (SELECT CASE ir.admission_state WHEN 'steered_queued' THEN 'queued' WHEN 'steered_applied' THEN 'applied' WHEN 'steer_uncertain' THEN 'unconfirmed' ELSE NULL END
+                 FROM inbound_requests ir WHERE ir.tenant_id = ?1 AND ir.local_message_id = p.id ORDER BY ir.created_at DESC LIMIT 1),
+                o.delivery_state, o.provider_receipt, o.channel_id,
                 (SELECT CASE WHEN ir.conversation_kind = 'owner_forwarded' THEN 'owner_forwarded' ELSE NULL END
-                 FROM inbound_requests ir
-                 WHERE ir.tenant_id = ?1 AND ir.local_message_id = p.id
-                 ORDER BY ir.created_at DESC LIMIT 1) AS provenance,
-                (SELECT ir.result_status
-                 FROM inbound_requests ir
-                 WHERE ir.tenant_id = ?1 AND p.direction = 'out' AND p.turn_id IS NOT NULL
-                   AND ir.thread_id = p.thread_id AND ir.turn_id = p.turn_id
-                 ORDER BY ir.created_at DESC LIMIT 1) AS turn_result_status,
-                (SELECT 1
-                 FROM inbound_requests ir
-                 WHERE ir.tenant_id = ?1 AND p.direction = 'out' AND p.turn_id IS NOT NULL
-                   AND ir.thread_id = p.thread_id AND ir.turn_id = p.turn_id
-                   AND ir.result_status = 'verified'
-                   AND ir.conversation_kind = 'private'
-                   AND trim(ir.raw_text) != ''
-                 LIMIT 1) AS can_think_harder
+                 FROM inbound_requests ir WHERE ir.tenant_id = ?1 AND ir.local_message_id = p.id ORDER BY ir.created_at DESC LIMIT 1),
+                (SELECT ir.result_status FROM inbound_requests ir
+                 WHERE ir.tenant_id = ?1 AND p.direction = 'out' AND p.turn_id IS NOT NULL AND ir.thread_id = p.thread_id AND ir.turn_id = p.turn_id
+                 ORDER BY ir.created_at DESC LIMIT 1),
+                (SELECT 1 FROM inbound_requests ir
+                 WHERE ir.tenant_id = ?1 AND p.direction = 'out' AND p.turn_id IS NOT NULL AND ir.thread_id = p.thread_id AND ir.turn_id = p.turn_id
+                   AND ir.result_status = 'verified' AND ir.conversation_kind = 'private' AND trim(ir.raw_text) != '' LIMIT 1)
          FROM page p
          LEFT JOIN outbox o ON o.id = (
-             SELECT o2.id FROM outbox o2
-             WHERE o2.tenant_id = ?1 AND o2.message_id = p.id
-             ORDER BY CASE o2.delivery_state
-                 WHEN 'failed' THEN 1
-                 WHEN 'unconfirmed' THEN 2
-                 WHEN 'held' THEN 3
-                 WHEN 'suppressed' THEN 4
-                 WHEN 'queued' THEN 5
-                 WHEN 'sending' THEN 5
-                 WHEN 'accepted' THEN 6
-                 WHEN 'delivered' THEN 7
-                 ELSE 8 END ASC,
+             SELECT o2.id FROM outbox o2 WHERE o2.tenant_id = ?1 AND o2.message_id = p.id
+             ORDER BY CASE o2.delivery_state WHEN 'failed' THEN 1 WHEN 'unconfirmed' THEN 2 WHEN 'held' THEN 3
+                 WHEN 'suppressed' THEN 4 WHEN 'queued' THEN 5 WHEN 'sending' THEN 5 WHEN 'accepted' THEN 6 WHEN 'delivered' THEN 7 ELSE 8 END ASC,
                o2.part_index DESC, o2.created_at DESC LIMIT 1
-         )
-         ORDER BY p.created_at DESC, p.id DESC",
+         ) ORDER BY p.created_at DESC, p.id DESC",
     )?;
-    let mut rows: Vec<Value> = stmt
-        .query_map(params![tenant_id, clean_tid, before_ts, clean_bid, (clamped + 1) as i64], |r| {
-            let media_raw = r.get::<_, String>(5).unwrap_or_else(|_| "[]".into());
-            let mut obj = json!({
-                "id": r.get::<_, String>(0)?,
-                "thread_id": r.get::<_, String>(1)?,
-                "channel_id": r.get::<_, String>(2)?,
-                "direction": r.get::<_, String>(3)?,
-                "body": r.get::<_, String>(4)?,
-                "media": serde_json::from_str::<Value>(&media_raw).unwrap_or_else(|_| json!([])),
-                "created_at": r.get::<_, i64>(6)?,
-            });
-            if let Some(st) = r.get::<_, Option<String>>(7)? {
-                obj["steering_state"] = json!(st);
-            }
-            if let Some(ds) = r.get::<_, Option<String>>(8)? {
-                obj["delivery_state"] = json!(ds);
-            }
-            if let Some(pr) = r.get::<_, Option<String>>(9)? {
-                obj["provider_receipt"] = json!(pr);
-            }
-            if let Some(dc) = r.get::<_, Option<String>>(10)? {
-                obj["delivery_channel"] = json!(dc);
-            }
-            if let Some(prov) = r.get::<_, Option<String>>(11)? {
-                obj["provenance"] = json!(prov);
-            }
-            if let Some(trs) = r.get::<_, Option<String>>(12)? {
-                obj["turn_result_status"] = json!(trs);
-            }
-            if r.get::<_, Option<i64>>(13)?.is_some() {
-                obj["can_think_harder"] = json!(true);
-            }
-            Ok(obj)
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut rows: Vec<Value> = stmt.query_map(params![tenant_id, clean_tid, before_ts, clean_bid, (clamped + 1) as i64], |r| {
+        let media_raw = r.get::<_, String>(5).unwrap_or_else(|_| "[]".into());
+        let mut obj = json!({
+            "id": r.get::<_, String>(0)?, "thread_id": r.get::<_, String>(1)?, "channel_id": r.get::<_, String>(2)?,
+            "direction": r.get::<_, String>(3)?, "body": r.get::<_, String>(4)?,
+            "media": serde_json::from_str::<Value>(&media_raw).unwrap_or_else(|_| json!([])), "created_at": r.get::<_, i64>(6)?,
+        });
+        for (idx, key) in [(7, "steering_state"), (8, "delivery_state"), (9, "provider_receipt"), (10, "delivery_channel"), (11, "provenance"), (12, "turn_result_status")] {
+            if let Some(v) = r.get::<_, Option<String>>(idx)? { obj[key] = json!(v); }
+        }
+        if r.get::<_, Option<i64>>(13)?.is_some() { obj["can_think_harder"] = json!(true); }
+        Ok(obj)
+    })?.collect::<rusqlite::Result<Vec<_>>>()?;
     let has_more = rows.len() > clamped;
-    if has_more {
-        rows.truncate(clamped);
-    }
-    let next_before = if has_more {
-        rows.last().and_then(|m| {
-            Some(DeskMessageCursor {
-                created_at: m["created_at"].as_i64()?,
-                id: m["id"].as_str()?.to_string(),
-            })
-        })
-    } else {
-        None
-    };
+    if has_more { rows.truncate(clamped); }
+    let next_before = has_more.then(|| rows.last().and_then(|m| Some(DeskMessageCursor {
+        created_at: m["created_at"].as_i64()?, id: m["id"].as_str()?.to_string(),
+    }))).flatten();
     Ok(DeskMessagesPage { messages: rows, has_more, next_before })
 }
 
 /// Resolves an authoritative originating owner prompt for "Think harder" replay ONLY when
 /// `message_id` is an outbound reply bound to a `verified` completed turn whose originating
 /// request had `conversation_kind = 'private'` (strictly excluding forwarded/untrusted/failed turns).
-pub fn resolve_verified_replay_origin(
-    conn: &Connection,
-    tenant_id: &str,
-    message_id: &str,
-) -> rusqlite::Result<Option<(String, String, String)>> {
+pub fn resolve_verified_replay_origin(conn: &Connection, tenant_id: &str, message_id: &str) -> rusqlite::Result<Option<(String, String, String)>> {
     conn.query_row(
-        "SELECT m.thread_id, t.kageha_session_id, ir.raw_text
-         FROM messages m
+        "SELECT m.thread_id, t.kageha_session_id, ir.raw_text FROM messages m
          JOIN threads t ON t.tenant_id = m.tenant_id AND t.id = m.thread_id
-         JOIN inbound_requests ir ON ir.tenant_id = m.tenant_id
-           AND ir.thread_id = m.thread_id
-           AND ir.turn_id = m.turn_id
-         WHERE m.tenant_id = ?1
-           AND m.id = ?2
-           AND m.direction = 'out'
-           AND m.turn_id IS NOT NULL
-           AND ir.result_status = 'verified'
-           AND ir.conversation_kind = 'private'
-           AND trim(ir.raw_text) != ''
-           AND trim(t.kageha_session_id) != ''
-         ORDER BY ir.created_at DESC
-         LIMIT 1",
-        params![tenant_id, message_id],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-    )
-    .optional()
+         JOIN inbound_requests ir ON ir.tenant_id = m.tenant_id AND ir.thread_id = m.thread_id AND ir.turn_id = m.turn_id
+         WHERE m.tenant_id = ?1 AND m.id = ?2 AND m.direction = 'out' AND m.turn_id IS NOT NULL
+           AND ir.result_status = 'verified' AND ir.conversation_kind = 'private'
+           AND trim(ir.raw_text) != '' AND trim(t.kageha_session_id) != ''
+         ORDER BY ir.created_at DESC LIMIT 1",
+        params![tenant_id, message_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    ).optional()
 }
 
 /// Lists pending decisions visible to the requesting sender.
 /// Authenticated Owner Desk sessions see all tenant decisions; external channels are strictly
 /// scoped to their own `(channel_id, peer_id)` threads until verified cross-channel owner links exist.
 pub fn list_pending_decisions_for_peer(
-    conn: &Connection,
-    tenant_id: &str,
-    channel_id: &str,
-    peer_id: &str,
-    kind_filter: Option<&str>,
+    conn: &Connection, tenant_id: &str, channel_id: &str, peer_id: &str, kind_filter: Option<&str>,
 ) -> rusqlite::Result<Vec<PendingDecisionRow>> {
     let mut stmt = conn.prepare(&format!(
         "SELECT {PENDING_DECISION_COLS} FROM pending_decisions pd
          WHERE pd.tenant_id=?1 AND pd.status='pending' AND (?4 IS NULL OR pd.kind=?4)
-           AND (?2='desk' OR EXISTS (
-             SELECT 1 FROM threads t WHERE t.id=pd.thread_id AND t.tenant_id=pd.tenant_id
-               AND t.channel_id=?2 AND t.peer_id=?3))
+           AND (?2='desk' OR EXISTS (SELECT 1 FROM threads t WHERE t.id=pd.thread_id AND t.tenant_id=pd.tenant_id AND t.channel_id=?2 AND t.peer_id=?3))
          ORDER BY pd.updated_at DESC"
     ))?;
-    let rows = stmt.query_map(params![tenant_id, channel_id, peer_id, kind_filter], map_pending_decision)?;
-    rows.collect()
+    let rows = stmt.query_map(params![tenant_id, channel_id, peer_id, kind_filter], map_pending_decision)?.collect();
+    rows
 }
 
 pub fn resolve_pending_decision(
-    conn: &Connection,
-    tenant_id: &str,
-    kageha_session_id: &str,
-    kind: &str,
-    decision_id: &str,
-    new_status: &str,
+    conn: &Connection, tenant_id: &str, kageha_session_id: &str, kind: &str, decision_id: &str, new_status: &str,
 ) -> rusqlite::Result<usize> {
     conn.execute(
         "UPDATE pending_decisions SET status=?1, updated_at=?2
          WHERE tenant_id=?3 AND kageha_session_id=?4 AND kind=?5 AND decision_id=?6 AND status='pending'",
-        params![
-            new_status,
-            now_ms(),
-            tenant_id,
-            kageha_session_id,
-            kind,
-            decision_id
-        ],
+        params![new_status, now_ms(), tenant_id, kageha_session_id, kind, decision_id],
     )
 }
 
 /// Resolves a pending decision only when its stored `expected_revision` matches `expected_revision`
 /// (using SQLite `IS` so `None` matches `NULL`), preventing recovery from resolving a newer revision.
 pub fn resolve_pending_decision_if_revision(
-    conn: &Connection,
-    tenant_id: &str,
-    thread_id: &str,
-    kind: Option<&str>,
-    decision_id: &str,
-    expected_revision: Option<i64>,
-    new_status: &str,
+    conn: &Connection, tenant_id: &str, thread_id: &str, kind: Option<&str>, decision_id: &str,
+    expected_revision: Option<i64>, new_status: &str,
 ) -> rusqlite::Result<usize> {
     conn.execute(
         "UPDATE pending_decisions SET status=?1, updated_at=?2
-         WHERE tenant_id=?3 AND thread_id=?4 AND decision_id=?5
-           AND (?6 IS NULL OR kind=?6)
-           AND status='pending'
-           AND expected_revision IS ?7",
+         WHERE tenant_id=?3 AND thread_id=?4 AND decision_id=?5 AND (?6 IS NULL OR kind=?6)
+           AND status='pending' AND expected_revision IS ?7",
         params![new_status, now_ms(), tenant_id, thread_id, decision_id, kind, expected_revision],
     )
 }
 
 /// Marks a pending decision `stale` only when its stored `expected_revision` matches
-/// `expected_revision` (or is `NULL` when `None`), so a delayed conflict on an older
-/// revision can never clobber a newer pending revision.
+/// `expected_revision` (using SQLite `IS` so `None` matches `NULL`).
 pub fn mark_pending_decision_stale(
-    conn: &Connection,
-    tenant_id: &str,
-    kageha_session_id: &str,
-    kind: &str,
-    decision_id: &str,
-    expected_revision: Option<i64>,
+    conn: &Connection, tenant_id: &str, kageha_session_id: &str, kind: &str, decision_id: &str, expected_revision: Option<i64>,
 ) -> rusqlite::Result<usize> {
-    match expected_revision {
-        Some(rev) => conn.execute(
-            "UPDATE pending_decisions SET status='stale', updated_at=?1
-             WHERE tenant_id=?2 AND kageha_session_id=?3 AND kind=?4 AND decision_id=?5
-               AND status='pending' AND expected_revision=?6",
-            params![now_ms(), tenant_id, kageha_session_id, kind, decision_id, rev],
-        ),
-        None => conn.execute(
-            "UPDATE pending_decisions SET status='stale', updated_at=?1
-             WHERE tenant_id=?2 AND kageha_session_id=?3 AND kind=?4 AND decision_id=?5
-               AND status='pending' AND expected_revision IS NULL",
-            params![now_ms(), tenant_id, kageha_session_id, kind, decision_id],
-        ),
-    }
+    conn.execute(
+        "UPDATE pending_decisions SET status='stale', updated_at=?1
+         WHERE tenant_id=?2 AND kageha_session_id=?3 AND kind=?4 AND decision_id=?5
+           AND status='pending' AND expected_revision IS ?6",
+        params![now_ms(), tenant_id, kageha_session_id, kind, decision_id, expected_revision],
+    )
 }
 
 sql_row!(map_verified_link, VERIFIED_LINK_COLS, VerifiedChannelLink, |r, i|
@@ -1963,136 +1769,67 @@ sql_row!(map_verified_link, VERIFIED_LINK_COLS, VerifiedChannelLink, |r, i|
     status, verified_at, revoked_at, expires_at, updated_at, sender_id => r.get(i).unwrap_or_default(),
 );
 
-pub fn list_verified_links(
-    conn: &Connection,
-    tenant_id: &str,
-) -> rusqlite::Result<Vec<VerifiedChannelLink>> {
-    let mut stmt = conn.prepare(&format!(
-        "SELECT {VERIFIED_LINK_COLS} FROM verified_channel_links WHERE tenant_id=?1 ORDER BY updated_at DESC"
-    ))?;
+pub fn list_verified_links(conn: &Connection, tenant_id: &str) -> rusqlite::Result<Vec<VerifiedChannelLink>> {
+    let mut stmt = conn.prepare(&format!("SELECT {VERIFIED_LINK_COLS} FROM verified_channel_links WHERE tenant_id=?1 ORDER BY updated_at DESC"))?;
     let rows = stmt.query_map([tenant_id], map_verified_link)?.collect();
     rows
 }
 
 pub fn find_active_verified_link(
-    conn: &Connection,
-    channel_id: &str,
-    provider_account: &str,
-    peer_id: &str,
-    now: i64,
+    conn: &Connection, channel_id: &str, provider_account: &str, peer_id: &str, now: i64,
 ) -> rusqlite::Result<Option<VerifiedChannelLink>> {
     conn.query_row(
-        &format!(
-            "SELECT {VERIFIED_LINK_COLS} FROM verified_channel_links
-             WHERE channel_id=?1 AND provider_account=?2 AND peer_id=?3
-               AND status='active'
-               AND (expires_at IS NULL OR expires_at > ?4)
-             LIMIT 1"
-        ),
-        params![channel_id, provider_account, peer_id, now],
-        map_verified_link,
-    )
-    .optional()
+        &format!("SELECT {VERIFIED_LINK_COLS} FROM verified_channel_links
+                  WHERE channel_id=?1 AND provider_account=?2 AND peer_id=?3 AND status='active' AND (expires_at IS NULL OR expires_at > ?4) LIMIT 1"),
+        params![channel_id, provider_account, peer_id, now], map_verified_link,
+    ).optional()
 }
 
-pub fn is_verified_link_active_by_id(
-    conn: &Connection,
-    tenant_id: &str,
-    link_id: &str,
-    now: i64,
-) -> rusqlite::Result<bool> {
+pub fn is_verified_link_active_by_id(conn: &Connection, tenant_id: &str, link_id: &str, now: i64) -> rusqlite::Result<bool> {
     conn.query_row(
-        "SELECT EXISTS(
-            SELECT 1 FROM verified_channel_links
-            WHERE id=?1 AND tenant_id=?2 AND status='active'
-              AND (expires_at IS NULL OR expires_at > ?3)
-         )",
-        params![link_id, tenant_id, now],
-        |r| r.get(0),
+        "SELECT EXISTS(SELECT 1 FROM verified_channel_links WHERE id=?1 AND tenant_id=?2 AND status='active' AND (expires_at IS NULL OR expires_at > ?3))",
+        params![link_id, tenant_id, now], |r| r.get(0),
     )
 }
 
 pub fn retire_expired_verified_links(conn: &Connection, now: i64) -> rusqlite::Result<usize> {
-    conn.execute(
-        "UPDATE verified_channel_links
-         SET status='expired', updated_at=?1
-         WHERE status='active' AND expires_at IS NOT NULL AND expires_at <= ?1",
-        params![now],
-    )
+    conn.execute("UPDATE verified_channel_links SET status='expired', updated_at=?1 WHERE status='active' AND expires_at IS NOT NULL AND expires_at <= ?1", params![now])
 }
 
 /// Returns true if this `(tenant_id, channel_id, provider_account, peer_id)` previously had a verified link
 /// that is now revoked or expired (and has no currently active replacement link).
 pub fn is_channel_peer_revoked_or_expired(
-    conn: &Connection,
-    tenant_id: &str,
-    channel_id: &str,
-    provider_account: &str,
-    peer_id: &str,
-    now: i64,
+    conn: &Connection, tenant_id: &str, channel_id: &str, provider_account: &str, peer_id: &str, now: i64,
 ) -> rusqlite::Result<bool> {
-    if let Some(active) = find_active_verified_link(conn, channel_id, provider_account, peer_id, now)? {
-        if active.tenant_id == tenant_id {
-            return Ok(false);
-        }
+    if find_active_verified_link(conn, channel_id, provider_account, peer_id, now)?.is_some_and(|a| a.tenant_id == tenant_id) {
+        return Ok(false);
     }
     conn.query_row(
-        "SELECT EXISTS(
-            SELECT 1 FROM verified_channel_links
-            WHERE tenant_id=?1 AND channel_id=?2 AND provider_account=?3 AND peer_id=?4
-              AND (status != 'active' OR (expires_at IS NOT NULL AND expires_at <= ?5))
-         )",
-        params![tenant_id, channel_id, provider_account, peer_id, now],
-        |r| r.get(0),
+        "SELECT EXISTS(SELECT 1 FROM verified_channel_links WHERE tenant_id=?1 AND channel_id=?2 AND provider_account=?3 AND peer_id=?4
+         AND (status != 'active' OR (expires_at IS NOT NULL AND expires_at <= ?5)))",
+        params![tenant_id, channel_id, provider_account, peer_id, now], |r| r.get(0),
     )
 }
 
-pub fn get_preferred_link_id(
-    conn: &Connection,
-    tenant_id: &str,
-) -> rusqlite::Result<Option<String>> {
-    conn.query_row(
-        "SELECT preferred_link_id FROM owner_preferences WHERE tenant_id=?1",
-        [tenant_id],
-        |r| r.get(0),
-    )
-    .optional()
-    .map(|o| o.flatten())
+pub fn get_preferred_link_id(conn: &Connection, tenant_id: &str) -> rusqlite::Result<Option<String>> {
+    conn.query_row("SELECT preferred_link_id FROM owner_preferences WHERE tenant_id=?1", [tenant_id], |r| r.get(0)).optional().map(Option::flatten)
 }
 
-pub fn set_preferred_link(
-    conn: &Connection,
-    tenant_id: &str,
-    link_id: Option<&str>,
-) -> rusqlite::Result<()> {
+pub fn set_preferred_link(conn: &Connection, tenant_id: &str, link_id: Option<&str>) -> rusqlite::Result<()> {
     if let Some(lid) = link_id {
-        if !is_verified_link_active_by_id(conn, tenant_id, lid, now_ms())? {
-            return Err(rusqlite::Error::QueryReturnedNoRows);
-        }
+        if !is_verified_link_active_by_id(conn, tenant_id, lid, now_ms())? { return Err(rusqlite::Error::QueryReturnedNoRows); }
     }
     conn.execute(
-        "INSERT INTO owner_preferences(tenant_id, preferred_link_id, updated_at)
-         VALUES (?1, ?2, ?3)
+        "INSERT INTO owner_preferences(tenant_id, preferred_link_id, updated_at) VALUES (?1, ?2, ?3)
          ON CONFLICT(tenant_id) DO UPDATE SET preferred_link_id=excluded.preferred_link_id, updated_at=excluded.updated_at",
         params![tenant_id, link_id, now_ms()],
     )?;
     Ok(())
 }
 
-pub fn get_verified_link_by_id(
-    conn: &Connection,
-    tenant_id: &str,
-    link_id: &str,
-) -> rusqlite::Result<Option<VerifiedChannelLink>> {
-    conn.query_row(
-        &format!(
-            "SELECT {VERIFIED_LINK_COLS} FROM verified_channel_links
-             WHERE tenant_id=?1 AND id=?2"
-        ),
-        params![tenant_id, link_id],
-        map_verified_link,
-    )
-    .optional()
+pub fn get_verified_link_by_id(conn: &Connection, tenant_id: &str, link_id: &str) -> rusqlite::Result<Option<VerifiedChannelLink>> {
+    conn.query_row(&format!("SELECT {VERIFIED_LINK_COLS} FROM verified_channel_links WHERE tenant_id=?1 AND id=?2"),
+        params![tenant_id, link_id], map_verified_link).optional()
 }
 
 pub fn record_inbound_usage(
