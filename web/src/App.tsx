@@ -6,7 +6,7 @@ import {
 import {
   api, ApiError, apiSend, ContinuityMemory, DeskMessage, FileItem, LivePlan, makeClientRequestId,
   MessageCursor, MessagesPage, NavSpace, Overview, OwnerProfile, PendingDecision, Readiness,
-  ThemeMode, WorkInbox,
+  ShareDraftResponse, ThemeMode, WorkInbox,
 } from "./api";
 import { AppShell } from "./components/AppShell";
 import { AuthScreen } from "./components/AuthScreen";
@@ -140,6 +140,8 @@ function AuthenticatedDesk({ tenantId, mode, onSessionExpired, onTenantChanged }
   const activeThreadRef = useRef<string | null>(null);
   const hasLoadedOlderRef = useRef(false);
   const draftKeyRef = useRef<{ sig: string; id: string } | null>(null);
+  const consumedShareDraftsRef = useRef<Set<string>>(new Set());
+  const inFlightShareDraftsRef = useRef<Set<string>>(new Set());
   const draftRef = useRef(draft);
   const attachedRef = useRef(attachedFiles);
   activeThreadRef.current = activeThreadId;
@@ -356,9 +358,106 @@ function AuthenticatedDesk({ tenantId, mode, onSessionExpired, onTenantChanged }
 
   const refreshAll = useCallback(async () => { await refreshCore(space); }, [refreshCore, space]);
 
+  const consumeShareDraft = useCallback(async () => {
+    const searchParams = new URLSearchParams(window.location.search);
+    const rawHash = window.location.hash.replace(/^#/, "");
+    const qIdx = rawHash.indexOf("?");
+    const hashParams = qIdx >= 0
+      ? new URLSearchParams(rawHash.slice(qIdx + 1))
+      : rawHash.startsWith("share_draft=")
+        ? new URLSearchParams(rawHash)
+        : null;
+
+    const draftId = (searchParams.get("share_draft") || hashParams?.get("share_draft") || "").trim();
+    if (!draftId) return;
+
+    const clearShareDraftParam = () => {
+      const sp = new URLSearchParams(window.location.search);
+      const curRawHash = window.location.hash.replace(/^#/, "");
+      const curQIdx = curRawHash.indexOf("?");
+      const curHashPath = curQIdx >= 0 ? curRawHash.slice(0, curQIdx) : curRawHash;
+      const curHashParams = curQIdx >= 0
+        ? new URLSearchParams(curRawHash.slice(curQIdx + 1))
+        : curRawHash.startsWith("share_draft=")
+          ? new URLSearchParams(curRawHash)
+          : null;
+
+      let changed = false;
+      if (sp.get("share_draft") === draftId) {
+        sp.delete("share_draft");
+        changed = true;
+      }
+      if (curHashParams && curHashParams.get("share_draft") === draftId) {
+        curHashParams.delete("share_draft");
+        changed = true;
+      }
+      if (!changed) return;
+
+      const nextSearch = sp.toString();
+      const nextHashQuery = curHashParams ? curHashParams.toString() : "";
+      const normalizedHashPath = curRawHash.startsWith("share_draft=") ? "desk" : (curHashPath || "desk");
+      const nextHash = `#${normalizedHashPath}${nextHashQuery ? `?${nextHashQuery}` : ""}`;
+      window.history.replaceState(null, "", `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ""}${nextHash}`);
+    };
+
+    if (consumedShareDraftsRef.current.has(draftId)) {
+      clearShareDraftParam();
+      return;
+    }
+    if (inFlightShareDraftsRef.current.has(draftId)) return;
+    inFlightShareDraftsRef.current.add(draftId);
+    setSpace("desk");
+
+    try {
+      const data = await api<ShareDraftResponse>(`/api/desk/share-draft/${encodeURIComponent(draftId)}`);
+      const sharedText = typeof data?.text === "string" ? data.text.trim() : "";
+      const sharedFiles: FileItem[] = Array.isArray(data?.files)
+        ? data.files
+            .filter((f) => Boolean(f && f.token))
+            .map((f) => ({
+              token: f.token,
+              filename: f.filename || f.name || "shared-file",
+              mime_type: f.mime_type || "application/octet-stream",
+              size_bytes: typeof f.size_bytes === "number" ? f.size_bytes : 0,
+              url: f.url || f.desk_url,
+            }))
+        : [];
+      if (sharedText) {
+        setDraft((prev) => (prev.trim() ? `${prev.trimEnd()}\n\n${sharedText}` : sharedText));
+      }
+      if (sharedFiles.length > 0) {
+        setAttachedFiles((prev) => {
+          const seen = new Set(prev.map((x) => x.token));
+          const merged = [...prev];
+          for (const f of sharedFiles) {
+            if (!seen.has(f.token)) {
+              seen.add(f.token);
+              merged.push(f);
+            }
+          }
+          return merged;
+        });
+      }
+      consumedShareDraftsRef.current.add(draftId);
+      clearShareDraftParam();
+      onNotice("Shared draft loaded — review and send when ready.");
+    } catch (err: any) {
+      if (err instanceof ApiError && err.status === 404) {
+        consumedShareDraftsRef.current.add(draftId);
+        clearShareDraftParam();
+      }
+      onError(err?.message || "Shared draft expired or could not be loaded.");
+    } finally {
+      inFlightShareDraftsRef.current.delete(draftId);
+    }
+  }, [onError, onNotice]);
+
   useEffect(() => {
     const applyHash = (fromEvent: boolean) => {
-      const raw = window.location.hash.replace(/^#/, "").trim();
+      void consumeShareDraft();
+      const rawFull = window.location.hash.replace(/^#/, "").trim();
+      const qIdx = rawFull.indexOf("?");
+      const raw = (qIdx >= 0 ? rawFull.slice(0, qIdx) : rawFull).trim();
       if (!raw || raw.includes("=")) return;
       const [head, sub, third] = raw.split("/").filter(Boolean);
       if (head === "desk") {
@@ -383,7 +482,7 @@ function AuthenticatedDesk({ tenantId, mode, onSessionExpired, onTenantChanged }
     const onHash = () => applyHash(true);
     window.addEventListener("hashchange", onHash);
     return () => window.removeEventListener("hashchange", onHash);
-  }, [refreshOverviewOnly, resetForThread]);
+  }, [consumeShareDraft, refreshOverviewOnly, resetForThread]);
 
   useEffect(() => { void refreshCore("desk"); }, [refreshCore]);
   useEffect(() => {
@@ -771,7 +870,7 @@ function AuthenticatedDesk({ tenantId, mode, onSessionExpired, onTenantChanged }
             onOpenModels={() => openSettings("models")} onOpenRuntime={() => openSettings("runtime")}
             onUnlockVault={() => void runAction(() => apiSend("/api/desk/kageha/provider-setup/unlock", "POST"), "Kageha credential vault unlocked.")}
             onRetryReadiness={() => void refreshCore("desk")}
-            onOpenUsage={() => openSettings("usage")} onGoConnections={() => openConn("messaging")}
+            onOpenUsage={() => openSettings("usage")} onGoConnections={(tab) => openConn(tab || "messaging")}
           />
         )}
         {space === "schedule" && (

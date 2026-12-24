@@ -1,9 +1,12 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
-  AlertTriangle, BookOpen, Check, FileText, History, Lock, Plus, RefreshCw,
+  Activity, AlertTriangle, BookOpen, Check, FileText, History, Lock, Plus, RefreshCw,
   RotateCcw, Shield, Sparkles, User, Users, X,
 } from "lucide-react";
-import { api, ApiError, apiSend, ContinuityMemory, OwnerProfile, useRun } from "../api";
+import {
+  ActivityCursor, ActivityItem, ActivityKind, ActivityMetrics, ActivityResponse, api, ApiError, apiSend,
+  ContinuityMemory, formatRelativeTime, OwnerProfile, toMs, useRun,
+} from "../api";
 import { Card, FieldList, Switch, TabBar } from "../components/UiKit";
 
 type MemoryTab = "profile" | "active" | "rules";
@@ -97,6 +100,23 @@ function parseRuleExpiryDays(draft: Record<string, any> | null): { valid: boolea
   return { valid: true, days: parsed, error: null };
 }
 
+function activityKindMeta(kind: string): { label: string; tone: string } {
+  switch (kind) {
+    case "approval": return { label: "Approval", tone: "warn" };
+    case "grant": return { label: "Grant", tone: "accent" };
+    case "schedule": return { label: "Schedule", tone: "" };
+    default: return { label: kind || "Event", tone: "" };
+  }
+}
+
+function activityStatusTone(status?: string | null): string {
+  const s = String(status || "").toLowerCase();
+  if (["approved", "active", "completed", "ok", "succeeded", "delivered", "sent"].includes(s)) return "ok";
+  if (["denied", "revoked", "failed", "error", "rejected"].includes(s)) return "danger";
+  if (["pending", "expired", "held", "missed", "skipped", "paused"].includes(s)) return "warn";
+  return "";
+}
+
 export function MemoryView({
   profile, setProfile, dirtyProfile, grants, suggestions, skills, kagehaReachable, activeSessionId,
   onUpdated, onNotice, onError,
@@ -128,6 +148,19 @@ export function MemoryView({
   const [contactName, setContactName] = useState("");
   const [contactRole, setContactRole] = useState("");
   const [contactInfo, setContactInfo] = useState("");
+
+  // Activity & Receipt Ledger state
+  const [activityKind, setActivityKind] = useState<ActivityKind>("all");
+  const [activityItems, setActivityItems] = useState<ActivityItem[]>([]);
+  const [activityHasMore, setActivityHasMore] = useState(false);
+  const [activityCursor, setActivityCursor] = useState<ActivityCursor | null>(null);
+  const [activityNextBeforeTs, setActivityNextBeforeTs] = useState<number | null>(null);
+  const [activityMetrics, setActivityMetrics] = useState<ActivityMetrics | null>(null);
+  const [activityLoading, setActivityLoading] = useState(false);
+  const [activityLoadingMore, setActivityLoadingMore] = useState(false);
+  const [activityUnavailable, setActivityUnavailable] = useState(false);
+  const [activityError, setActivityError] = useState<string | null>(null);
+  const activitySeqRef = useRef(0);
 
   const { busy, setBusy, run } = useRun(onNotice, onError);
 
@@ -191,6 +224,89 @@ export function MemoryView({
   useEffect(() => {
     if (kagehaReachable) void loadMemory(false);
   }, [kagehaReachable, loadMemory]);
+
+  const loadActivity = useCallback(async (
+    kind: ActivityKind,
+    cursor: { ts: number; kind?: string; id?: string } | null = null,
+  ) => {
+    if (!kagehaReachable) return;
+    const seq = ++activitySeqRef.current;
+    const isLoadMore = cursor != null;
+    if (!isLoadMore) {
+      setActivityLoading(true);
+      setActivityCursor(null);
+      setActivityNextBeforeTs(null);
+    } else {
+      setActivityLoadingMore(true);
+    }
+    setActivityError(null);
+    try {
+      const params = new URLSearchParams({ limit: "30", kind });
+      if (cursor != null) {
+        params.set("before_ts", String(cursor.ts));
+        if (cursor.kind) params.set("before_kind", cursor.kind);
+        if (cursor.id) params.set("before_id", cursor.id);
+      }
+      const res = await api<ActivityResponse>(`/api/desk/kageha/activity?${params.toString()}`);
+      if (seq !== activitySeqRef.current) return;
+      const incoming = Array.isArray(res?.items) ? res.items : [];
+      setActivityUnavailable(false);
+      setActivityHasMore(Boolean(res?.has_more));
+      const nextCur = res?.next_cursor
+        && typeof res.next_cursor.ts === "number"
+        && typeof res.next_cursor.kind === "string"
+        && typeof res.next_cursor.id === "string"
+        ? res.next_cursor
+        : null;
+      setActivityCursor(nextCur);
+      setActivityNextBeforeTs(typeof res?.next_before_ts === "number" ? res.next_before_ts : null);
+      if (res?.metrics) setActivityMetrics(res.metrics);
+      if (!isLoadMore) {
+        const seen = new Set<string>();
+        const deduped: ActivityItem[] = [];
+        for (const item of incoming) {
+          const key = `${item.kind}:${item.id}`;
+          if (!seen.has(key)) {
+            seen.add(key);
+            deduped.push(item);
+          }
+        }
+        setActivityItems(deduped);
+      } else {
+        setActivityItems((prev) => {
+          const seen = new Set(prev.map((x) => `${x.kind}:${x.id}`));
+          const appended: ActivityItem[] = [];
+          for (const item of incoming) {
+            const key = `${item.kind}:${item.id}`;
+            if (!seen.has(key)) {
+              seen.add(key);
+              appended.push(item);
+            }
+          }
+          return [...prev, ...appended];
+        });
+      }
+    } catch (err: any) {
+      if (seq !== activitySeqRef.current) return;
+      if (err instanceof ApiError && err.status === 404) {
+        setActivityUnavailable(true);
+        setActivityItems([]);
+      } else {
+        setActivityError(err?.message || "Failed to load activity ledger.");
+      }
+    } finally {
+      if (seq === activitySeqRef.current) {
+        setActivityLoading(false);
+        setActivityLoadingMore(false);
+      }
+    }
+  }, [kagehaReachable]);
+
+  useEffect(() => {
+    if (tab === "rules" && kagehaReachable) {
+      void loadActivity(activityKind, null);
+    }
+  }, [tab, kagehaReachable, activityKind, loadActivity]);
 
   async function saveGlobalMemory(e: React.FormEvent) {
     e.preventDefault();
@@ -336,7 +452,7 @@ export function MemoryView({
         ...(facts.length ? { permitted_facts: facts } : {}),
       });
       setRuleDraft(null);
-      await onUpdated();
+      await Promise.all([onUpdated(), loadActivity(activityKind, null)]);
     }, "Standing rule activated.");
   }
 
@@ -818,7 +934,7 @@ export function MemoryView({
                           disabled={busy !== null}
                           onClick={() => run(`rg:${g.id}`, async () => {
                             await apiSend(`/api/desk/kageha/grants/${encodeURIComponent(g.id)}/revoke`, "POST");
-                            await onUpdated();
+                            await Promise.all([onUpdated(), loadActivity(activityKind, null)]);
                           }, "Standing rule revoked.")}
                         >
                           Revoke
@@ -848,6 +964,141 @@ export function MemoryView({
                     </div>
                   ))}
                 </div>
+              )}
+            </Card>
+
+            <Card
+              title="Activity & Receipt Ledger"
+              icon={<Activity size={16} />}
+              right={
+                kagehaReachable && !activityUnavailable && (
+                  <div className="row" style={{ gap: 6 }}>
+                    {activityMetrics && (
+                      <span className="pill tabular">
+                        {activityMetrics.approvals_24h} approvals · 24h
+                      </span>
+                    )}
+                    <button
+                      type="button"
+                      className="btn ghost sm"
+                      disabled={activityLoading || activityLoadingMore}
+                      onClick={() => void loadActivity(activityKind, null)}
+                    >
+                      <RefreshCw size={12} className={activityLoading ? "spin" : ""} /> Refresh
+                    </button>
+                  </div>
+                )
+              }
+              desc="Redacted audit trail of approvals, standing grants, and scheduled runs."
+            >
+              {!kagehaReachable ? (
+                <p className="muted" style={{ margin: 0 }}>Connect Kageha runtime to inspect the activity ledger.</p>
+              ) : activityUnavailable ? (
+                <p className="muted" style={{ margin: 0 }}>Activity ledger is not available on this Kageha runtime version.</p>
+              ) : (
+                <>
+                  {activityMetrics?.high_friction === true && (
+                    <div className="banner" role="status" style={{ marginBottom: 12 }}>
+                      <div className="banner-left">
+                        <AlertTriangle size={15} />
+                        <span>
+                          {activityMetrics.approvals_24h} approvals in the last 24h — consider creating a bounded standing rule above to reduce friction.
+                        </span>
+                      </div>
+                      <button type="button" className="btn sm" onClick={() => openRuleDraft()}>
+                        <Plus size={12} /> Add Rule
+                      </button>
+                    </div>
+                  )}
+
+                  <div className="activity-filters" role="group" aria-label="Filter activity ledger">
+                    {([
+                      ["all", "All"],
+                      ["approval", "Approvals"],
+                      ["grant", "Grants"],
+                      ["schedule", "Schedules"],
+                    ] as Array<[ActivityKind, string]>).map(([k, label]) => (
+                      <button
+                        key={k}
+                        type="button"
+                        className={`activity-filter-pill ${activityKind === k ? "active" : ""}`}
+                        aria-pressed={activityKind === k}
+                        onClick={() => setActivityKind(k)}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+
+                  {activityError && (
+                    <div className="subcard" role="alert" style={{ marginBottom: 10, borderColor: "var(--danger)" }}>
+                      <span className="subtle" style={{ color: "var(--danger)" }}>{activityError}</span>
+                    </div>
+                  )}
+
+                  {activityLoading && activityItems.length === 0 ? (
+                    <p className="muted" style={{ margin: 0 }}>Loading activity ledger…</p>
+                  ) : activityItems.length === 0 ? (
+                    <p className="muted" style={{ margin: 0 }}>No recorded activity for this filter yet.</p>
+                  ) : (
+                    <>
+                      {activityItems.map((item) => {
+                        const km = activityKindMeta(item.kind);
+                        const stTone = activityStatusTone(item.status);
+                        const fullTs = new Date(toMs(item.ts)).toLocaleString();
+                        const revId = item.revocable_grant_id;
+                        return (
+                          <div className="list-item between" key={`${item.kind}:${item.id}`}>
+                            <div style={{ minWidth: 0, flex: 1 }}>
+                              <div className="row" style={{ gap: 6 }}>
+                                <span className={`pill ${km.tone}`}>{km.label}</span>
+                                <strong style={{ fontSize: 13.5 }}>{item.title}</strong>
+                                {item.status && <span className={`pill ${stTone}`}>{item.status}</span>}
+                                {item.scope && <span className="pill">{item.scope}</span>}
+                              </div>
+                              {item.detail && <div className="muted" style={{ marginTop: 3, fontSize: 12.5 }}>{item.detail}</div>}
+                              <div className="subtle tabular" style={{ marginTop: 3 }} title={fullTs}>
+                                {formatRelativeTime(item.ts)}
+                                {item.provenance ? ` · ${item.provenance}` : ""}
+                              </div>
+                            </div>
+                            {revId && (
+                              <button
+                                type="button"
+                                className="btn danger sm"
+                                disabled={busy !== null}
+                                onClick={() => {
+                                  if (!window.confirm("Revoke this standing grant immediately?")) return;
+                                  void run(`act_rev:${revId}`, async () => {
+                                    await apiSend(`/api/desk/kageha/grants/${encodeURIComponent(revId)}`, "DELETE");
+                                    await Promise.all([onUpdated(), loadActivity(activityKind, null)]);
+                                  }, "Standing grant revoked.");
+                                }}
+                              >
+                                {busy === `act_rev:${revId}` ? "Revoking…" : "Revoke"}
+                              </button>
+                            )}
+                          </div>
+                        );
+                      })}
+                      {activityHasMore && (activityCursor != null || activityNextBeforeTs != null) && (
+                        <div className="load-earlier-wrap" style={{ marginTop: 10 }}>
+                          <button
+                            type="button"
+                            className="btn sm"
+                            disabled={activityLoadingMore}
+                            onClick={() => {
+                              const next = activityCursor ?? (activityNextBeforeTs != null ? { ts: activityNextBeforeTs } : null);
+                              if (next) void loadActivity(activityKind, next);
+                            }}
+                          >
+                            {activityLoadingMore ? "Loading more…" : "Load more"}
+                          </button>
+                        </div>
+                      )}
+                    </>
+                  )}
+                </>
               )}
             </Card>
 

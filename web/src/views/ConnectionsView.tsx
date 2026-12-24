@@ -1,10 +1,10 @@
-import React, { useEffect, useState } from "react";
+import React, { useCallback, useEffect, useState } from "react";
 import {
-  Calendar, Check, CheckCircle2, Eye, Globe, HardDrive,
+  AlertTriangle, Bell, BellOff, Calendar, Check, CheckCircle2, Eye, Globe, HardDrive,
   KeyRound, Link2, Mail, MessageCircle, MessageSquare, Phone,
   Plus, Send, Server, ShieldCheck, Smartphone, Star, Trash2, Unlink,
 } from "lucide-react";
-import { api, apiSend, channelLabel, useFields, useRun, VerifiedChannelLink } from "../api";
+import { api, apiSend, channelLabel, friendlyDeliveryStatus, useFields, useRun, VerifiedChannelLink } from "../api";
 import { Drawer } from "../components/Drawer";
 import { Card, CopyRow, FieldList, FieldSpec, StatusBox, Switch, TabBar } from "../components/UiKit";
 
@@ -43,14 +43,122 @@ const submit = (fn: () => void) => (e: React.FormEvent) => { e.preventDefault();
 const kagehaInt = <T = any>(path: string, method: "POST" | "PUT" | "DELETE" = "POST", body?: unknown) =>
   apiSend<T>(`/api/desk/kageha/integrations/${path}`, method, body);
 
-function scopePillFor(id: string, provider: any): React.ReactNode {
+interface PushSubscriptionItem {
+  id: string;
+  label?: string;
+  created_at?: number;
+}
+interface VapidKeyResponse {
+  public_key?: string;
+  subscriptions?: PushSubscriptionItem[];
+}
+interface PushTestResponse {
+  ok?: boolean;
+  delivery_state?: string;
+  suppression_reason?: string | null;
+  provider_receipt?: string | null;
+  message?: string;
+}
+
+function urlBase64ToUint8Array(base64String: string): Uint8Array<ArrayBuffer> {
+  const padding = "=".repeat((4 - (base64String.length % 4)) % 4);
+  const base64 = (base64String + padding).replace(/-/g, "+").replace(/_/g, "/");
+  const rawData = window.atob(base64);
+  const buffer = new ArrayBuffer(rawData.length);
+  const outputArray = new Uint8Array(buffer);
+  for (let i = 0; i < rawData.length; i += 1) {
+    outputArray[i] = rawData.charCodeAt(i);
+  }
+  return outputArray;
+}
+
+function arrayBufferToBase64Url(buf: ArrayBuffer | null): string {
+  if (!buf) return "";
+  const bytes = new Uint8Array(buf);
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += 1) binary += String.fromCharCode(bytes[i]);
+  return window.btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+async function subscriptionIdForEndpoint(endpoint: string): Promise<string | null> {
+  const trimmed = endpoint.trim();
+  if (!trimmed || typeof crypto === "undefined" || !crypto.subtle) return null;
+  try {
+    const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(trimmed));
+    const bytes = new Uint8Array(hash);
+    let hex = "";
+    for (let i = 0; i < 8 && i < bytes.length; i += 1) {
+      hex += bytes[i].toString(16).padStart(2, "0");
+    }
+    return hex.toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
+function applicationServerKeysMatch(existingKey: ArrayBuffer | null | undefined, expectedKey: Uint8Array): boolean {
+  if (!existingKey) return false;
+  const actual = new Uint8Array(existingKey);
+  if (actual.length !== expectedKey.length) return false;
+  for (let i = 0; i < actual.length; i += 1) {
+    if (actual[i] !== expectedKey[i]) return false;
+  }
+  return true;
+}
+
+function extractPushKeys(sub: PushSubscription): { p256dh: string; auth: string } {
+  const json = typeof sub.toJSON === "function" ? sub.toJSON() : null;
+  const p256dh = json?.keys?.p256dh || arrayBufferToBase64Url(sub.getKey?.("p256dh") || null);
+  const auth = json?.keys?.auth || arrayBufferToBase64Url(sub.getKey?.("auth") || null);
+  return { p256dh, auth };
+}
+
+function browserPushLabel(): string {
+  const ua = typeof navigator !== "undefined" ? navigator.userAgent : "";
+  if (/Edg\//.test(ua)) return "Browser Push (Edge)";
+  if (/Chrome\//.test(ua) && !/Chromium\//.test(ua)) return "Browser Push (Chrome)";
+  if (/Firefox\//.test(ua)) return "Browser Push (Firefox)";
+  if (/Safari\//.test(ua)) return "Browser Push (Safari)";
+  return "Browser Push";
+}
+
+function capabilityPillsFor(provider: any): Array<{ label: string; accent: boolean }> {
   const ops: string[] | undefined = Array.isArray(provider?.supported_operations) ? provider.supported_operations : undefined;
-  if (ops && ops.length > 0) {
-    const hasSend = ops.some((o) => /send/i.test(o));
-    const hasWrite = ops.some((o) => /write|create|update|delete|modify|post|edit|draft/i.test(o));
-    if (hasSend) return <span className="pill accent">Read + Send</span>;
-    if (hasWrite) return <span className="pill accent">Read + Write</span>;
-    return <span className="pill">Read-only</span>;
+  if (!ops || ops.length === 0) return [];
+  const pills: Array<{ label: string; accent: boolean }> = [];
+  const seen = new Set<string>();
+  const add = (label: string, accent = false) => {
+    if (!seen.has(label)) {
+      seen.add(label);
+      pills.push({ label, accent });
+    }
+  };
+  for (const raw of ops) {
+    const op = String(raw || "").toLowerCase().trim();
+    if (!op) continue;
+    if (op === "read" || op.startsWith("read_")) add("Read", false);
+    else if (op === "search" || op.startsWith("search_")) add("Search", false);
+    else if (op === "send" || op.startsWith("send_")) add("Send", true);
+    else if (op === "list_events" || op === "list") add("List Events", false);
+    else if (["create_event", "update_event", "delete_event", "write_event", "write_events"].includes(op)) add("Write Events", true);
+    else if (/write|create|update|delete|modify|post|edit|draft/.test(op)) add("Write", true);
+    else add(op.replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase()), false);
+  }
+  return pills;
+}
+
+function scopePillFor(id: string, provider: any): React.ReactNode {
+  const caps = capabilityPillsFor(provider);
+  if (caps.length > 0) {
+    return (
+      <div className="row" style={{ gap: 4 }}>
+        {caps.map((c) => (
+          <span key={c.label} className={`pill ${c.accent ? "accent" : ""}`} style={{ fontSize: 11, padding: "2px 7px" }}>
+            {c.label}
+          </span>
+        ))}
+      </div>
+    );
   }
   if (id === "gmail" && provider?.connected) {
     return <span className={`pill ${provider.send_enabled ? "accent" : ""}`}>{provider.send_enabled ? "Read + Send" : "Read-only"}</span>;
@@ -182,6 +290,126 @@ export function ConnectionsView({ mode, subTab, onSubTabChange, externalDrawer, 
   const [pingResult, setPingResult] = useState<Record<string, any>>({});
   const [tunnel, setTunnel] = useState<TunnelInfo | null>(null);
   const [bridgeToken, setBridgeToken] = useState<string | null>(null);
+  const [calReconnectRequired, setCalReconnectRequired] = useState<Record<string, boolean>>({});
+  const [mcpOauthFeedback, setMcpOauthFeedback] = useState<Record<string, { ok: boolean; text: string }>>({});
+
+  // Browser Web Push state
+  const pushSupported = typeof window !== "undefined"
+    && typeof Notification !== "undefined"
+    && "serviceWorker" in navigator
+    && "PushManager" in window;
+  const pushSecureOrigin = typeof window !== "undefined"
+    && (window.isSecureContext || ["localhost", "127.0.0.1", "::1", "[::1]"].includes(window.location.hostname));
+  const [pushPermission, setPushPermission] = useState<NotificationPermission | "unsupported">(() =>
+    typeof Notification !== "undefined" ? Notification.permission : "unsupported"
+  );
+  const [pushPublicKey, setPushPublicKey] = useState<string | null>(null);
+  const [pushSubs, setPushSubs] = useState<PushSubscriptionItem[]>([]);
+  const [pushBrowserEndpoint, setPushBrowserEndpoint] = useState<string | null>(null);
+  const [localPushSubId, setLocalPushSubId] = useState<string | null>(null);
+  const [pushLoadError, setPushLoadError] = useState<string | null>(null);
+  const [pushTestResult, setPushTestResult] = useState<PushTestResponse | null>(null);
+
+  const loadPushState = useCallback(async () => {
+    try {
+      const data = await api<VapidKeyResponse>("/api/desk/push/vapid-key");
+      setPushPublicKey(typeof data?.public_key === "string" ? data.public_key : null);
+      setPushSubs(Array.isArray(data?.subscriptions) ? data.subscriptions : []);
+      setPushLoadError(null);
+    } catch (err: any) {
+      setPushLoadError(err?.message || "Web Push is unavailable on this server.");
+    }
+    if (pushSupported) {
+      setPushPermission(Notification.permission);
+      try {
+        const reg = await navigator.serviceWorker.getRegistration("/desk/");
+        const sub = await reg?.pushManager.getSubscription();
+        const endpoint = sub?.endpoint || null;
+        setPushBrowserEndpoint(endpoint);
+        setLocalPushSubId(endpoint ? await subscriptionIdForEndpoint(endpoint) : null);
+      } catch {
+        setPushBrowserEndpoint(null);
+        setLocalPushSubId(null);
+      }
+    }
+  }, [pushSupported]);
+
+  useEffect(() => {
+    if (subTab === "messaging") void loadPushState();
+  }, [subTab, loadPushState]);
+
+  const enableBrowserPush = () => run("push_en", async () => {
+    if (!pushSupported) throw new Error("This browser does not support Web Push notifications.");
+    if (!pushSecureOrigin) throw new Error("Browser Push requires HTTPS or localhost.");
+    if (!pushPublicKey) throw new Error("Server VAPID public key is unavailable.");
+    const perm = await Notification.requestPermission();
+    setPushPermission(perm);
+    if (perm !== "granted") {
+      throw new Error(perm === "denied" ? "Notifications are blocked in your browser site settings." : "Notification permission was not granted.");
+    }
+    let reg = await navigator.serviceWorker.getRegistration("/desk/");
+    if (!reg) reg = await navigator.serviceWorker.register("/desk/sw.js", { scope: "/desk/" });
+    const readyReg = await navigator.serviceWorker.ready;
+    const activeReg = reg || readyReg;
+    const expectedKey = urlBase64ToUint8Array(pushPublicKey);
+    const existingSub = await activeReg.pushManager.getSubscription();
+    let sub: PushSubscription;
+    if (existingSub && applicationServerKeysMatch(existingSub.options?.applicationServerKey, expectedKey)) {
+      sub = existingSub;
+    } else {
+      if (existingSub) await existingSub.unsubscribe();
+      sub = await activeReg.pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey: expectedKey,
+      });
+    }
+    const keys = extractPushKeys(sub);
+    if (!sub.endpoint || !keys.p256dh || !keys.auth) {
+      throw new Error("Browser returned an incomplete push subscription.");
+    }
+    await apiSend("/api/desk/push/subscribe", "POST", {
+      endpoint: sub.endpoint,
+      keys,
+      label: browserPushLabel(),
+    });
+    setPushBrowserEndpoint(sub.endpoint);
+    setLocalPushSubId(await subscriptionIdForEndpoint(sub.endpoint));
+    setPushTestResult(null);
+    await loadPushState();
+  }, "Browser Push enabled for this device.");
+
+  const disableBrowserPush = (subId: string) => run(`push_off:${subId}`, async () => {
+    if (pushSupported) {
+      try {
+        const reg = await navigator.serviceWorker.getRegistration("/desk/");
+        const existingSub = await reg?.pushManager.getSubscription();
+        if (existingSub && (await subscriptionIdForEndpoint(existingSub.endpoint)) === subId) {
+          await existingSub.unsubscribe();
+          setPushBrowserEndpoint(null);
+          setLocalPushSubId(null);
+        }
+      } catch { /* proceed to revoke server subscription */ }
+    }
+    await apiSend(`/api/desk/push/subscribe/${encodeURIComponent(subId)}`, "DELETE");
+    setPushTestResult(null);
+    await loadPushState();
+  }, "Browser Push unsubscribed.");
+
+  const sendTestPush = (targetId?: string | null) => run(targetId ? `push_test:${targetId}` : "push_test", async () => {
+    const resolvedId = targetId || localPushSubId || null;
+    const body = resolvedId ? { subscription_id: resolvedId, id: resolvedId } : {};
+    const res = await apiSend<PushTestResponse>("/api/desk/push/test", "POST", body);
+    setPushTestResult(res);
+    const state = res?.delivery_state || (res?.ok ? "queued" : "failed");
+    const detail = res?.suppression_reason ? ` (${res.suppression_reason})` : "";
+    if (state === "held") {
+      onNotice(`Test push held: ${res?.suppression_reason || "quiet hours / rate limit"}.`);
+    } else if (res?.ok === false || state === "failed" || state === "rejected") {
+      onError(`Test push ${state}${detail}.`);
+    } else {
+      onNotice(`Test push ${state}${detail}.`);
+    }
+  });
 
   const [linq, tg, wa, emailCh] = [channels.linq || {}, channels.telegram || {}, channels.whatsapp_qr || {}, channels.email || {}];
   const [gmail, emailCmd] = [integrations.providers?.gmail || {}, integrations.email_commands || {}];
@@ -303,6 +531,133 @@ export function ConnectionsView({ mode, subTab, onSubTabChange, externalDrawer, 
                 );
               })}
             </Card>
+            <Card
+              title="Browser Push Notifications"
+              icon={<Bell size={17} />}
+              right={
+                pushSubs.length > 0 ? (
+                  <span className="pill ok">{pushSubs.length} subscribed</span>
+                ) : pushPermission === "denied" ? (
+                  <span className="pill warn">Blocked</span>
+                ) : (
+                  <span className="pill">Off</span>
+                )
+              }
+              desc="Receive proactive alerts directly in this browser via VAPID Web Push, governed by Yori's quiet hours and outbound safety gate."
+            >
+              {!pushSupported ? (
+                <div className="subcard">
+                  <div className="muted" style={{ fontSize: 12.5 }}>
+                    Browser Push notifications are not supported in this browser (requires Service Worker, PushManager, and Notification APIs).
+                  </div>
+                </div>
+              ) : !pushSecureOrigin ? (
+                <div className="subcard" style={{ borderColor: "var(--warn)" }}>
+                  <div className="row" style={{ gap: 8, fontSize: 12.5 }}>
+                    <AlertTriangle size={15} style={{ color: "var(--warn)", flexShrink: 0 }} />
+                    <span>Browser Push requires a secure origin (<strong>HTTPS</strong> or <code>localhost</code>). Enable HTTPS tunnel or open Desk on localhost to subscribe.</span>
+                  </div>
+                </div>
+              ) : pushLoadError ? (
+                <div className="subcard">
+                  <div className="muted" style={{ fontSize: 12.5 }}>{pushLoadError}</div>
+                </div>
+              ) : (
+                <div className="stack" style={{ gap: 10 }}>
+                  {pushPermission === "denied" && (
+                    <div className="subcard" style={{ borderColor: "var(--warn)", marginTop: 0 }}>
+                      <div className="row" style={{ gap: 8, fontSize: 12.5 }}>
+                        <BellOff size={15} style={{ color: "var(--warn)", flexShrink: 0 }} />
+                        <span>Notifications are blocked for this site. Allow notifications in your browser's site settings, then click Enable Push.</span>
+                      </div>
+                    </div>
+                  )}
+                  <div className="between">
+                    <div className="subtle">
+                      {pushBrowserEndpoint
+                        ? "This browser has an active push subscription."
+                        : "Enable push on this browser to get notified even when Desk is in the background."}
+                    </div>
+                    <div className="row" style={{ gap: 6 }}>
+                      <button
+                        type="button"
+                        className="btn primary sm"
+                        disabled={busy !== null || !pushPublicKey || pushPermission === "denied"}
+                        onClick={() => void enableBrowserPush()}
+                      >
+                        <Bell size={13} /> {busy === "push_en" ? "Enabling…" : pushBrowserEndpoint ? "Re-sync Browser Push" : "Enable Push"}
+                      </button>
+                      {pushSubs.length > 0 && (() => {
+                        const defaultTarget = localPushSubId && pushSubs.some((s) => s.id === localPushSubId)
+                          ? localPushSubId
+                          : pushSubs[0]?.id || null;
+                        const testTag = defaultTarget ? `push_test:${defaultTarget}` : "push_test";
+                        return (
+                          <button
+                            type="button"
+                            className="btn sm"
+                            disabled={busy !== null}
+                            onClick={() => void sendTestPush(defaultTarget)}
+                          >
+                            {busy === testTag ? "Sending…" : "Send Test Push"}
+                          </button>
+                        );
+                      })()}
+                    </div>
+                  </div>
+                  {pushTestResult && (() => {
+                    const st = friendlyDeliveryStatus(pushTestResult.delivery_state || (pushTestResult.ok ? "queued" : "failed"));
+                    return (
+                      <div className="subcard between" style={{ marginTop: 0 }}>
+                        <div className="subtle">
+                          Test push status: <strong>{pushTestResult.delivery_state || "unknown"}</strong>
+                          {pushTestResult.suppression_reason ? ` · ${pushTestResult.suppression_reason}` : ""}
+                          {pushTestResult.provider_receipt ? ` · receipt ${pushTestResult.provider_receipt}` : ""}
+                        </div>
+                        <span className={`pill ${st.tone}`}>{st.label}</span>
+                      </div>
+                    );
+                  })()}
+                  {pushSubs.length > 0 && (
+                    <div className="stack" style={{ gap: 0 }}>
+                      {pushSubs.map((s) => (
+                        <div className="list-item between" key={s.id}>
+                          <div>
+                            <div className="row" style={{ gap: 6 }}>
+                              <strong>{s.label || "Browser Push"}</strong>
+                              <span className="pill ok">Active</span>
+                              {localPushSubId === s.id && <span className="pill accent">This browser</span>}
+                            </div>
+                            <div className="subtle tabular" style={{ marginTop: 2 }}>
+                              ID: <code style={{ fontSize: 11.5 }}>{s.id}</code>
+                              {s.created_at ? ` · added ${new Date(s.created_at > 1e11 ? s.created_at : s.created_at * 1000).toLocaleDateString()}` : ""}
+                            </div>
+                          </div>
+                          <div className="row" style={{ gap: 6 }}>
+                            <button
+                              type="button"
+                              className="btn sm"
+                              disabled={busy !== null}
+                              onClick={() => void sendTestPush(s.id)}
+                            >
+                              {busy === `push_test:${s.id}` ? "Sending…" : "Test"}
+                            </button>
+                            <button
+                              type="button"
+                              className="btn danger sm"
+                              disabled={busy !== null}
+                              onClick={() => void disableBrowserPush(s.id)}
+                            >
+                              <BellOff size={13} /> {busy === `push_off:${s.id}` ? "Removing…" : "Unsubscribe"}
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+            </Card>
             {renderTiles("channel", [
               { id: "telegram", name: "Telegram", desc: tg.bot_username ? `@${tg.bot_username} · ${tg.polling ? "live polling" : "webhook"}` : "Easiest · BotFather + 1-tap verify (zero tunnel)", ready: Boolean(tg.configured || tg.connected), foot: !tg.configured ? <span className="pill">Zero tunnel</span> : undefined, icon: <Send size={18} /> },
               { id: "whatsapp_qr", name: "WhatsApp", desc: wa.connected ? `Connected${wa.me ? ` (${wa.me.split(":")[0]})` : ""}` : wa.sidecar_available === false ? "Optional Node sidecar not installed" : "Linked-device QR bridge (zero tunnel)", ready: Boolean(wa.connected), foot: wa.sidecar_available === false ? <span className="pill warn">Sidecar needed</span> : <span className="pill">Zero tunnel</span>, icon: <MessageSquare size={18} /> },
@@ -320,18 +675,72 @@ export function ConnectionsView({ mode, subTab, onSubTabChange, externalDrawer, 
               <>
                 {renderTiles("app", appTiles)}
                 <Card title="MCP Tool Servers" icon={<Server size={16} />} right={<button type="button" className="btn primary sm" onClick={() => setDrawer("mcp")}><Plus size={14} /> Add MCP Server</button>}>
-                  {!mcpServers.length ? <p className="muted" style={{ margin: 0 }}>No external MCP servers yet. Yori can build and register them automatically, or add one here.</p> : mcpServers.map((s: any) => (
-                    <div className="list-item between" key={s.name}>
-                      <div>
-                        <div className="row" style={{ gap: 6 }}><strong>{s.name}</strong><span className="pill">{s.transport || "http"}</span>{s.enabled !== false && <span className="pill ok">Enabled</span>}</div>
-                        <div className="subtle mono" style={{ marginTop: 2 }}>{s.url || [s.command, ...(s.args || [])].join(" ")}</div>
+                  {!mcpServers.length ? <p className="muted" style={{ margin: 0 }}>No external MCP servers yet. Yori can build and register them automatically, or add one here.</p> : mcpServers.map((s: any) => {
+                    const cbKey = `mcpOauthCb:${s.name}`;
+                    const cbVal = v(cbKey);
+                    const fb = mcpOauthFeedback[s.name];
+                    return (
+                      <div className="list-item" key={s.name}>
+                        <div className="between">
+                          <div>
+                            <div className="row" style={{ gap: 6 }}>
+                              <strong>{s.name}</strong>
+                              <span className="pill">{s.transport || "http"}</span>
+                              {s.oauth_pending === true && <span className="pill warn">OAuth Pending</span>}
+                              {s.enabled !== false && s.oauth_pending !== true && <span className="pill ok">Enabled</span>}
+                            </div>
+                            <div className="subtle mono" style={{ marginTop: 2 }}>{s.url || [s.command, ...(s.args || [])].join(" ")}</div>
+                          </div>
+                          <div className="row" style={{ gap: 6 }}>
+                            <button type="button" className="btn sm" onClick={() => { set("mcpKeyName", ""); set("mcpKeyVal", ""); setDrawer(`mcp_keys:${s.name}`); }}><KeyRound size={13} /> Keys</button>
+                            <button type="button" className="btn ghost icon-only" title="Remove MCP server" disabled={busy !== null} onClick={() => run(`mcp_del:${s.name}`, () => apiSend(`/api/desk/kageha/mcp/${encodeURIComponent(s.name)}`, "DELETE"), `Removed MCP server ${s.name}.`)}><Trash2 size={14} /></button>
+                          </div>
+                        </div>
+                        {s.oauth_pending === true && (
+                          <form
+                            className="mcp-oauth-fallback"
+                            onSubmit={submit(() => {
+                              const url = cbVal.trim();
+                              if (!url) return;
+                              void run(`mcp_oauth:${s.name}`, async () => {
+                                try {
+                                  await apiSend(`/api/desk/kageha/mcp/${encodeURIComponent(s.name)}/oauth/complete`, "POST", { callback_url: url });
+                                  set(cbKey, "");
+                                  setMcpOauthFeedback((p) => ({ ...p, [s.name]: { ok: true, text: `Authorized ${s.name}.` } }));
+                                  onNotice(`Completed OAuth for MCP server ${s.name}.`);
+                                } catch (err: any) {
+                                  const msg = err?.message || "Failed to complete OAuth callback.";
+                                  setMcpOauthFeedback((p) => ({ ...p, [s.name]: { ok: false, text: msg } }));
+                                  throw err;
+                                }
+                              });
+                            })}
+                          >
+                            <div className="subtle" style={{ fontSize: 12 }}>
+                              OAuth sign-in is pending. If the redirect didn’t finish automatically, paste the full redirect URL from your browser address bar:
+                            </div>
+                            <div className="row" style={{ gap: 6 }}>
+                              <input
+                                style={{ flex: 1, minWidth: 200 }}
+                                aria-label={`Paste Redirect URL for ${s.name}`}
+                                placeholder="Paste Redirect URL (https://...?code=...&state=...)"
+                                value={cbVal}
+                                onChange={(e) => set(cbKey, e.target.value)}
+                              />
+                              <button type="submit" className="btn primary sm" disabled={busy !== null || !cbVal.trim()}>
+                                {busy === `mcp_oauth:${s.name}` ? "Completing…" : "Complete Auth"}
+                              </button>
+                            </div>
+                            {fb && (
+                              <div className="subtle" role={fb.ok ? "status" : "alert"} style={{ color: fb.ok ? "var(--success)" : "var(--danger)" }}>
+                                {fb.text}
+                              </div>
+                            )}
+                          </form>
+                        )}
                       </div>
-                      <div className="row" style={{ gap: 6 }}>
-                        <button type="button" className="btn sm" onClick={() => { set("mcpKeyName", ""); set("mcpKeyVal", ""); setDrawer(`mcp_keys:${s.name}`); }}><KeyRound size={13} /> Keys</button>
-                        <button type="button" className="btn ghost icon-only" title="Remove MCP server" disabled={busy !== null} onClick={() => run(`mcp_del:${s.name}`, () => apiSend(`/api/desk/kageha/mcp/${encodeURIComponent(s.name)}`, "DELETE"), `Removed MCP server ${s.name}.`)}><Trash2 size={14} /></button>
-                      </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </Card>
               </>
             )}
@@ -599,18 +1008,82 @@ export function ConnectionsView({ mode, subTab, onSubTabChange, externalDrawer, 
           </div>
         )}
 
-        {activeOther && (
-          <div className="stack">
-            <p className="muted" style={{ marginTop: 0 }}>{activeOther.note}</p>
-            <CopyRow text={`${integrationBase}/${activeOther.id}/callback`} label="Callback URL" onNotice={onNotice} />
-            {activeOther.token && <FieldList f={f} set={set} specs={[{ k: `tok_${activeOther.id}`, l: "Personal Access Token", t: "password", ph: "ghp_..." }]} />}
-            <div className="row">
-              <button type="button" className="btn primary" disabled={busy !== null} onClick={() => run(`conn:${activeOther.id}`, async () => { const tok = v(`tok_${activeOther.id}`).trim(); openOAuth(await kagehaInt(`${activeOther.id}/connect`, "POST", tok ? { token: tok } : {}), `/api/desk/kageha/integrations/${activeOther.id}/sign-in`, activeOther.label); })}><Check size={14} /> Connect {activeOther.label}</button>
-              <a className="btn sm" href={activeOther.consoleUrl} target="_blank" rel="noreferrer">Developer Console</a>
+        {activeOther && (() => {
+          const pInfo = prov(activeOther.id);
+          const isCalendar = activeOther.id.startsWith("google-calendar");
+          const calWriteEnabled = Boolean(pInfo.calendar_write_enabled);
+          const calWriteGranted = Boolean(pInfo.calendar_write_granted);
+          const needsCalReconnect = Boolean(
+            calReconnectRequired[activeOther.id]
+            || (calWriteEnabled && !calWriteGranted)
+          );
+          const caps = capabilityPillsFor(pInfo);
+          return (
+            <div className="stack">
+              <p className="muted" style={{ marginTop: 0 }}>{activeOther.note}</p>
+              {caps.length > 0 && (
+                <div className="subcard between" style={{ marginTop: 0 }}>
+                  <span className="subtle" style={{ fontWeight: 600 }}>Verified Capabilities</span>
+                  <div className="row" style={{ gap: 4 }}>
+                    {caps.map((c) => <span key={c.label} className={`pill ${c.accent ? "accent" : ""}`}>{c.label}</span>)}
+                  </div>
+                </div>
+              )}
+              {isCalendar && (
+                <div className="subcard stack" style={{ marginTop: 0, gap: 8, borderColor: needsCalReconnect ? "var(--warn)" : undefined }}>
+                  <div className="between">
+                    <div>
+                      <strong style={{ fontSize: 13 }}>Enable Calendar Event Writes</strong>
+                      <div className="subtle" style={{ marginTop: 2 }}>
+                        Opt-in write scope. External attendee invitations still require your explicit approval.
+                      </div>
+                    </div>
+                    <Switch
+                      checked={calWriteEnabled}
+                      label="Enable Calendar Event Writes"
+                      disabled={busy !== null}
+                      onClick={() => run(`cal_w:${activeOther.id}`, async () => {
+                        const nextEnabled = !calWriteEnabled;
+                        const res = await kagehaInt<{ ok?: boolean; calendar_write_enabled?: boolean; reconnect_required?: boolean }>(
+                          `${encodeURIComponent(activeOther.id)}/calendar-write`,
+                          "POST",
+                          { enabled: nextEnabled },
+                        );
+                        setCalReconnectRequired((p) => ({ ...p, [activeOther.id]: Boolean(res?.reconnect_required) }));
+                        if (res?.reconnect_required) {
+                          onNotice("Calendar event writes enabled — reconnect Google Calendar to grant write scope.");
+                        } else {
+                          onNotice(nextEnabled ? "Calendar event writes enabled." : "Calendar event writes disabled (read-only).");
+                        }
+                      })}
+                    />
+                  </div>
+                  <div className="row" style={{ gap: 6 }}>
+                    {calWriteGranted ? (
+                      <span className="pill ok">Write scope granted</span>
+                    ) : calWriteEnabled ? (
+                      <span className="pill warn">Reconnect required for write scope</span>
+                    ) : (
+                      <span className="pill">Read-only scope</span>
+                    )}
+                  </div>
+                  {needsCalReconnect && (
+                    <div className="subtle" role="status" style={{ color: "var(--warn)" }}>
+                      Reconnect required: click <strong>{pInfo.connected ? `Reconnect ${activeOther.label}` : `Connect ${activeOther.label}`}</strong> below to authorize <code>calendar.events</code> write permission.
+                    </div>
+                  )}
+                </div>
+              )}
+              <CopyRow text={`${integrationBase}/${activeOther.id}/callback`} label="Callback URL" onNotice={onNotice} />
+              {activeOther.token && <FieldList f={f} set={set} specs={[{ k: `tok_${activeOther.id}`, l: "Personal Access Token", t: "password", ph: "ghp_..." }]} />}
+              <div className="row">
+                <button type="button" className="btn primary" disabled={busy !== null} onClick={() => run(`conn:${activeOther.id}`, async () => { const tok = v(`tok_${activeOther.id}`).trim(); openOAuth(await kagehaInt(`${activeOther.id}/connect`, "POST", tok ? { token: tok } : {}), `/api/desk/kageha/integrations/${activeOther.id}/sign-in`, activeOther.label); })}><Check size={14} /> {pInfo.connected ? `Reconnect ${activeOther.label}` : `Connect ${activeOther.label}`}</button>
+                <a className="btn sm" href={activeOther.consoleUrl} target="_blank" rel="noreferrer">Developer Console</a>
+              </div>
+              {oauthSetupCard("Custom OAuth Credentials (optional)", `set:${activeOther.id}`, `${activeOther.id}/setup`, [{ k: `cid_${activeOther.id}`, l: "Client ID", ph: "Client ID" }, { k: `csec_${activeOther.id}`, l: "Client Secret", t: "password", ph: "Client Secret" }], `csec_${activeOther.id}`, () => ({ client_id: v(`cid_${activeOther.id}`).trim(), client_secret: v(`csec_${activeOther.id}`).trim(), redirect_uri: `${integrationBase}/${activeOther.id}/callback` }), `Saved ${activeOther.label} credentials.`, "Save OAuth Credentials", false)}
             </div>
-            {oauthSetupCard("Custom OAuth Credentials (optional)", `set:${activeOther.id}`, `${activeOther.id}/setup`, [{ k: `cid_${activeOther.id}`, l: "Client ID", ph: "Client ID" }, { k: `csec_${activeOther.id}`, l: "Client Secret", t: "password", ph: "Client Secret" }], `csec_${activeOther.id}`, () => ({ client_id: v(`cid_${activeOther.id}`).trim(), client_secret: v(`csec_${activeOther.id}`).trim(), redirect_uri: `${integrationBase}/${activeOther.id}/callback` }), `Saved ${activeOther.label} credentials.`, "Save OAuth Credentials", false)}
-          </div>
-        )}
+          );
+        })()}
 
         {drawer === "mcp" && (
           <form className="stack" onSubmit={submit(() => void run("mcp_add", async () => {

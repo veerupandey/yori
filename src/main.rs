@@ -3035,6 +3035,9 @@ mod integration_tests {
             web_diff_monitoring: true,
             scoped_approvals: true,
             reasoning_effort: true,
+            mcp_oauth_paste_back: true,
+            calendar_write_opt_in: true,
+            activity_ledger: true,
             schedule_time_unit: Some("seconds".into()),
         };
         let full_report = full_caps.evaluate_compatibility();

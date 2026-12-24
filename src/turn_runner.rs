@@ -1365,7 +1365,7 @@ const MEDIA_EXT_MIME: &[(&str, &str)] = &[
     (".xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
     (".docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
     (".pptx", "application/vnd.openxmlformats-officedocument.presentationml.presentation"),
-    (".mp3", "audio/mpeg"), (".wav", "audio/wav"), (".m4a", "audio/mp4"), (".aac", "audio/aac"), (".ogg", "audio/ogg"),
+    (".mp3", "audio/mpeg"), (".wav", "audio/wav"), (".m4a", "audio/mp4"), (".aac", "audio/aac"), (".ogg", "audio/ogg"), (".opus", "audio/opus"),
 ];
 
 pub(crate) fn sanitize_mime_type(raw: &str) -> String {

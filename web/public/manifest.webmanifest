@@ -1,8 +1,47 @@
 {
-  "name": "Yori — Owner Desk",
+  "id": "/desk/",
+  "name": "Yori — Personal Desk",
   "short_name": "Yori",
+  "description": "Personal assistant desk powered by Yori & Kageha",
   "start_url": "/desk/",
+  "scope": "/desk/",
   "display": "standalone",
-  "background_color": "#f7f5f0",
-  "theme_color": "#1c1917"
+  "background_color": "#f6f4ef",
+  "theme_color": "#1f5b4c",
+  "icons": [
+    {
+      "src": "/desk/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/desk/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/desk/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ],
+  "share_target": {
+    "action": "/api/desk/share-target",
+    "method": "POST",
+    "enctype": "multipart/form-data",
+    "params": {
+      "title": "title",
+      "text": "text",
+      "url": "url",
+      "files": [
+        {
+          "name": "files",
+          "accept": ["image/*", "audio/*", "application/pdf", "text/*"]
+        }
+      ]
+    }
+  }
 }

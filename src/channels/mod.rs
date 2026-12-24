@@ -3,6 +3,7 @@ pub mod linq;
 pub mod mac_messages;
 pub mod telegram;
 pub mod twilio;
+pub mod web_push;
 pub mod whatsapp_qr;
 
 use crate::config::Config;
@@ -362,6 +363,7 @@ async fn dispatch_one(http: &reqwest::Client, db: &Db, cfg: &Config, row: &Outbo
             Err(e) if e.contains("-1743") || e.contains("Automation") => DispatchOutcome::Permanent(e),
             Err(e) => DispatchOutcome::Unconfirmed(e),
         },
+        "web_push" => web_push::dispatch_outbox_row(db, cfg, row).await.into(),
         "desk" => DispatchOutcome::Accepted(None),
         other => DispatchOutcome::Permanent(format!("Unsupported channel adapter: {other}")),
     }

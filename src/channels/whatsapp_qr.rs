@@ -1,4 +1,6 @@
-use crate::channels::{pick_str, send_json_checked, ChannelSendError, InboundMessage};
+use crate::channels::{
+    classify_http_status, classify_reqwest_error, pick_str, ChannelSendError, InboundMessage,
+};
 use crate::config::WhatsappQrConfig;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -157,6 +159,40 @@ fn sidecar_req(http: &reqwest::Client, method: reqwest::Method, cfg: &WhatsappQr
     }
 }
 
+pub fn prepare_outbound_media(media: &[Value]) -> Vec<Value> {
+    media
+        .iter()
+        .map(|item| {
+            let mut next = item.clone();
+            if let Some(obj) = next.as_object_mut() {
+                if !obj.contains_key("voice_note") {
+                    let mime = obj
+                        .get("mime_type")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .split(';')
+                        .next()
+                        .unwrap_or("")
+                        .trim()
+                        .to_ascii_lowercase();
+                    let name = obj
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    let is_voice_ogg = mime == "audio/ogg"
+                        || mime == "audio/opus"
+                        || (mime.starts_with("audio/") && (name.ends_with(".ogg") || name.ends_with(".opus")));
+                    if is_voice_ogg {
+                        obj.insert("voice_note".into(), json!(true));
+                    }
+                }
+            }
+            next
+        })
+        .collect()
+}
+
 pub async fn send(
     http: &reqwest::Client,
     cfg: &WhatsappQrConfig,
@@ -164,10 +200,48 @@ pub async fn send(
     body: &str,
     media: &[Value],
 ) -> Result<Option<String>, ChannelSendError> {
-    if !cfg.enabled { return Err(ChannelSendError::Permanent("WhatsApp QR sidecar is disabled".into())); }
-    let req = sidecar_req(http, reqwest::Method::POST, cfg, "send").json(&json!({ "to": peer_id, "text": body, "media": media }));
-    let val = send_json_checked(req, "WhatsApp QR sidecar", "WhatsApp QR").await?;
-    Ok(pick_str(&[&val["id"], &val["message_id"]]).map(str::to_string))
+    if !cfg.enabled {
+        return Err(ChannelSendError::Permanent("WhatsApp QR sidecar is disabled".into()));
+    }
+    let tagged_media = prepare_outbound_media(media);
+    let expect_receipt = !body.trim().is_empty() || !tagged_media.is_empty();
+    let req = sidecar_req(http, reqwest::Method::POST, cfg, "send")
+        .json(&json!({ "to": peer_id, "text": body, "media": tagged_media }));
+    let res = req
+        .send()
+        .await
+        .map_err(|e| classify_reqwest_error("WhatsApp QR sidecar", e))?;
+    let status = res.status().as_u16();
+    let txt = res.text().await.unwrap_or_default();
+    let parsed = serde_json::from_str::<Value>(&txt).ok();
+    if !(200..300).contains(&status) {
+        if parsed.as_ref().is_some_and(|v| v["partial"].as_bool() == Some(true)) {
+            let err_msg = parsed
+                .as_ref()
+                .and_then(|v| v["error"].as_str())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(&txt);
+            return Err(ChannelSendError::Uncertain(format!(
+                "WhatsApp QR partial delivery (HTTP {status}): {err_msg}"
+            )));
+        }
+        return Err(classify_http_status("WhatsApp QR", status, &txt));
+    }
+    let val = parsed.unwrap_or(Value::Null);
+    let receipt = pick_str(&[&val["id"], &val["message_id"]])
+        .map(str::to_string)
+        .or_else(|| {
+            val["receipts"]
+                .as_array()
+                .and_then(|arr| arr.iter().find_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty())))
+                .map(str::to_string)
+        });
+    if expect_receipt && receipt.is_none() {
+        return Err(ChannelSendError::Uncertain(
+            "WhatsApp QR sidecar returned HTTP 200 without a delivery receipt".into(),
+        ));
+    }
+    Ok(receipt)
 }
 
 pub async fn probe_running(http: &reqwest::Client, cfg: &WhatsappQrConfig) -> bool {
@@ -179,5 +253,91 @@ pub async fn status(http: &reqwest::Client, cfg: &WhatsappQrConfig) -> Value {
     match sidecar_req(http, reqwest::Method::GET, cfg, "status").send().await {
         Ok(r) if r.status().is_success() => r.json::<Value>().await.unwrap_or_else(|_| json!({ "enabled": true, "connected": false })),
         _ => json!({ "enabled": true, "connected": false, "error": "sidecar offline" }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prepare_outbound_media_tags_ogg_and_opus_as_voice_note() {
+        let items = vec![
+            json!({"local_path": "/tmp/a.ogg", "name": "a.ogg", "mime_type": "audio/ogg; codecs=opus"}),
+            json!({"local_path": "/tmp/b.opus", "name": "b.opus", "mime_type": "audio/opus"}),
+            json!({"local_path": "/tmp/c.mp3", "name": "c.mp3", "mime_type": "audio/mpeg"}),
+            json!({"local_path": "/tmp/d.ogg", "name": "d.ogg", "mime_type": "audio/ogg", "voice_note": false}),
+        ];
+        let out = prepare_outbound_media(&items);
+        assert_eq!(out[0]["voice_note"], json!(true));
+        assert_eq!(out[1]["voice_note"], json!(true));
+        assert!(out[2].get("voice_note").is_none());
+        assert_eq!(out[3]["voice_note"], json!(false));
+    }
+
+    #[tokio::test]
+    async fn send_maps_partial_delivery_and_missing_receipt_to_uncertain() {
+        use axum::http::StatusCode;
+        use axum::routing::post;
+        use axum::{Json, Router};
+
+        let make_cfg = |addr: std::net::SocketAddr| WhatsappQrConfig {
+            enabled: true,
+            sidecar_url: format!("http://{addr}"),
+            shared_secret: None,
+        };
+        let http = reqwest::Client::new();
+
+        // 1. Non-2xx with partial: true -> Uncertain (even on 4xx or 502)
+        let partial_addr = crate::integration_tests::spawn_router(Router::new().route(
+            "/send",
+            post(|| async {
+                (
+                    StatusCode::BAD_GATEWAY,
+                    Json(json!({ "error": "media send failed", "partial": true, "receipts": ["msg_1"] })),
+                )
+            }),
+        ))
+        .await;
+        match send(&http, &make_cfg(partial_addr), "15551234567", "hello", &[]).await {
+            Err(ChannelSendError::Uncertain(m)) => assert!(m.contains("partial delivery"), "unexpected: {m}"),
+            other => panic!("expected Uncertain on partial: true, got {other:?}"),
+        }
+
+        // 2. HTTP 200 with missing receipt when parts were sent -> Uncertain
+        let no_receipt_addr = crate::integration_tests::spawn_router(Router::new().route(
+            "/send",
+            post(|| async { (StatusCode::OK, Json(json!({ "ok": true, "id": null, "receipts": [] }))) }),
+        ))
+        .await;
+        match send(&http, &make_cfg(no_receipt_addr), "15551234567", "hello", &[]).await {
+            Err(ChannelSendError::Uncertain(m)) => assert!(m.contains("without a delivery receipt"), "unexpected: {m}"),
+            other => panic!("expected Uncertain on missing receipt, got {other:?}"),
+        }
+
+        // 3. HTTP 400 missing media without partial: true -> Permanent
+        let missing_addr = crate::integration_tests::spawn_router(Router::new().route(
+            "/send",
+            post(|| async {
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": "Missing media file: /tmp/gone.ogg" })),
+                )
+            }),
+        ))
+        .await;
+        match send(&http, &make_cfg(missing_addr), "15551234567", "hello", &[]).await {
+            Err(ChannelSendError::Permanent(m)) => assert!(m.contains("Missing media file"), "unexpected: {m}"),
+            other => panic!("expected Permanent on 400 missing media, got {other:?}"),
+        }
+
+        // 4. HTTP 200 with real receipt -> Ok(Some(id))
+        let ok_addr = crate::integration_tests::spawn_router(Router::new().route(
+            "/send",
+            post(|| async { (StatusCode::OK, Json(json!({ "ok": true, "id": "wa_rcpt_9", "receipts": ["wa_rcpt_9"] }))) }),
+        ))
+        .await;
+        let ok_res = send(&http, &make_cfg(ok_addr), "15551234567", "hello", &[]).await.unwrap();
+        assert_eq!(ok_res.as_deref(), Some("wa_rcpt_9"));
     }
 }

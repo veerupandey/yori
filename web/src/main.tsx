@@ -9,3 +9,11 @@ createRoot(document.getElementById("root")!).render(
     <App />
   </React.StrictMode>
 );
+
+if ("serviceWorker" in navigator) {
+  window.addEventListener("load", () => {
+    navigator.serviceWorker.register("/desk/sw.js", { scope: "/desk/" }).catch(() => {
+      /* Service Worker registration is best-effort (e.g., unsupported or non-HTTPS origin). */
+    });
+  });
+}

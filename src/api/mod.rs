@@ -22,7 +22,7 @@ use axum::body::Bytes;
 use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::{header, Extensions, HeaderMap, StatusCode, Uri};
 use axum::response::{Html, IntoResponse, Response};
-use axum::routing::{any, get, post, put};
+use axum::routing::{any, delete, get, post, put};
 use axum::{Json, Router};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -151,8 +151,21 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/desk/integrations/{provider}/apply-defaults", post(desk::apply_oauth_defaults))
         .route("/api/desk/kageha/{*path}", any(desk::proxy_kageha))
         // Public OAuth callbacks & signed provider webhooks proxied strictly to Kageha
+        .route("/api/mcp/oauth/callback", get(desk::public_mcp_oauth_callback))
+        .route("/t/{tenant}/api/mcp/oauth/callback", get(desk::public_tenant_mcp_oauth_callback))
         .route("/api/integrations/{*path}", any(desk::public_integration_proxy))
         .route("/t/{tenant}/api/integrations/{*path}", any(desk::public_tenant_integration_proxy))
+        // Authenticated PWA Web Share Target & single-use draft consumer
+        .route(
+            "/api/desk/share-target",
+            post(desk::share_target).layer(axum::extract::DefaultBodyLimit::max(66 * 1024 * 1024)),
+        )
+        .route("/api/desk/share-draft/{draft_id}", get(desk::get_share_draft))
+        // Authenticated VAPID Web Push endpoints
+        .route("/api/desk/push/vapid-key", get(desk::push_vapid_key))
+        .route("/api/desk/push/subscribe", post(desk::push_subscribe).delete(desk::push_unsubscribe))
+        .route("/api/desk/push/subscribe/{id}", delete(desk::push_unsubscribe_by_id))
+        .route("/api/desk/push/test", post(desk::push_test))
         .route("/api/desk/files", get(desk::list_files))
         .route("/api/desk/files", post(desk::upload_file).layer(axum::extract::DefaultBodyLimit::max(18 * 1024 * 1024)))
         .route("/api/desk/files/{token}", get(desk::download_file).delete(desk::delete_file))
@@ -1191,10 +1204,32 @@ async fn serve_desk_index() -> Response {
     .into_response()
 }
 
+pub(crate) fn desk_asset_response(clean: &str, mime: &'static str, bytes: &'static [u8]) -> Response {
+    let effective_mime = if clean == "manifest.webmanifest" {
+        "application/manifest+json; charset=utf-8"
+    } else {
+        mime
+    };
+    let mut builder = Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, effective_mime);
+    if clean == "sw.js" {
+        builder = builder
+            .header(header::CACHE_CONTROL, "no-cache")
+            .header("Service-Worker-Allowed", "/desk/");
+    }
+    builder
+        .body(axum::body::Body::from(bytes))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
 async fn serve_desk_asset(Path(path): Path<String>) -> Response {
     let clean = path.trim_start_matches('/');
     if let Some((mime, bytes)) = embedded_asset(clean) {
-        return (StatusCode::OK, [(header::CONTENT_TYPE, mime)], bytes).into_response();
+        return desk_asset_response(clean, mime, bytes);
+    }
+    if clean == "sw.js" || clean == "manifest.webmanifest" {
+        return StatusCode::NOT_FOUND.into_response();
     }
     serve_desk_index().await
 }
@@ -1243,11 +1278,17 @@ mod tests {
         let client = reqwest::Client::new();
         let request = |method, path: &str| client.request(method, format!("http://{addr}/api/desk/kageha/{path}"))
             .bearer_auth("test-bootstrap").response();
-        for path in ["work-inbox", "continuity/memory", "eval/summary", "eval/insights"] {
+        for path in ["work-inbox", "continuity/memory", "eval/summary", "eval/insights", "activity?limit=10"] {
             assert_eq!(request(reqwest::Method::GET, path).await.status(), 200, "{path}");
         }
-        assert_eq!(request(reqwest::Method::POST, "continuity/consolidate").await.status(), 200);
-        for path in ["sessions", "allowance", "allowance/consent", "voice/calls", "eval/other"] {
+        for path in [
+            "continuity/consolidate",
+            "mcp/demo/oauth/complete",
+            "integrations/google-calendar/calendar-write",
+        ] {
+            assert_eq!(request(reqwest::Method::POST, path).await.status(), 200, "{path}");
+        }
+        for path in ["sessions", "allowance", "allowance/consent", "voice/calls", "eval/other", "activity"] {
             assert_eq!(request(reqwest::Method::POST, path).await.status(), 403, "{path}");
         }
     }
@@ -1380,5 +1421,503 @@ mod tests {
         assert!(!is_loopback_origin_url("https://localhost:443@evil.com"));
         assert!(!is_loopback_origin_url("http://127.0.0.1@evil.com/desk/"));
         assert!(!is_loopback_origin_url("https://evil.com"));
+    }
+
+    #[tokio::test]
+    async fn public_mcp_oauth_callback_forwards_safe_params_without_leaking_credentials() {
+        use std::sync::Mutex;
+        let seen_query: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let seen_c = seen_query.clone();
+        let upstream = spawn_router(Router::new().route(
+            "/api/mcp/oauth/callback",
+            get(move |uri: Uri| {
+                let seen = seen_c.clone();
+                async move {
+                    *seen.lock().unwrap() = uri.query().map(str::to_string);
+                    (StatusCode::OK, [(header::CONTENT_TYPE, "text/html; charset=utf-8")], "<h1>Connected</h1>")
+                }
+            }),
+        ))
+        .await;
+        let state = test_state(Mode::Local);
+        db::ensure_default_tenant(&state.db.lock().unwrap(), &format!("http://{upstream}"), "secret-kageha-tok", "UTC", 22, 8).unwrap();
+        let addr = spawn_test_server(state).await;
+        let client = reqwest::Client::new();
+
+        let res = client
+            .get(format!("http://{addr}/api/mcp/oauth/callback?state=st_1&code=cd_2&iss=https%3A%2F%2Fauth.example&extra=drop_me"))
+            .response()
+            .await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.headers().get(header::CONTENT_TYPE).unwrap(), "text/html; charset=utf-8");
+        let body = res.text().await.unwrap();
+        assert!(body.contains("Connected"));
+        let forwarded = seen_query.lock().unwrap().clone().unwrap();
+        assert!(forwarded.contains("state=st_1"));
+        assert!(forwarded.contains("code=cd_2"));
+        assert!(forwarded.contains("iss=https%3A%2F%2Fauth.example"));
+        assert!(!forwarded.contains("extra"));
+    }
+
+    #[tokio::test]
+    async fn pwa_headers_and_authenticated_share_target_and_single_use_draft() {
+        // 1. Service worker & manifest response headers
+        let sw_resp = desk_asset_response("sw.js", "application/javascript; charset=utf-8", b"// sw");
+        assert_eq!(sw_resp.headers().get(header::CACHE_CONTROL).unwrap(), "no-cache");
+        assert_eq!(sw_resp.headers().get("service-worker-allowed").unwrap(), "/desk/");
+        let manifest_resp = desk_asset_response("manifest.webmanifest", "application/json; charset=utf-8", b"{}");
+        assert_eq!(
+            manifest_resp.headers().get(header::CONTENT_TYPE).unwrap(),
+            "application/manifest+json; charset=utf-8"
+        );
+
+        // 2. Share target auth + staging + single-use draft
+        let tmp = tempfile::tempdir().unwrap();
+        let db = db::open_memory().unwrap();
+        {
+            let conn = db.lock().unwrap();
+            db::ensure_default_tenant(&conn, "http://127.0.0.1:8787", "", "UTC", 22, 8).unwrap();
+        }
+        let mut cfg = Config::from_env();
+        cfg.mode = Mode::Local;
+        cfg.data_dir = tmp.path().to_path_buf();
+        let state = crate::integration_tests::test_state(db.clone(), Arc::new(cfg), Default::default(), "share-tok", 16);
+        let addr = spawn_test_server(state).await;
+
+        let no_redir = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+
+        // Unauthenticated POST -> 303 to /desk/ with zero staged blobs or kv drafts
+        let unauth_form = reqwest::multipart::Form::new()
+            .text("title", "Secret")
+            .part("files", reqwest::multipart::Part::bytes(b"hello".to_vec()).file_name("a.txt"));
+        let unauth_res = no_redir
+            .post(format!("http://{addr}/api/desk/share-target"))
+            .multipart(unauth_form)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth_res.status(), StatusCode::SEE_OTHER);
+        assert_eq!(unauth_res.headers().get(header::LOCATION).unwrap(), "/desk/");
+        {
+            let conn = db.lock().unwrap();
+            let blob_cnt: i64 = conn.query_row("SELECT COUNT(*) FROM media_blobs", [], |r| r.get(0)).unwrap();
+            let kv_cnt: i64 = conn.query_row("SELECT COUNT(*) FROM kv_state WHERE ns='share_draft'", [], |r| r.get(0)).unwrap();
+            assert_eq!(blob_cnt, 0, "unauthenticated share_target must never stage blobs");
+            assert_eq!(kv_cnt, 0, "unauthenticated share_target must never stage drafts");
+        }
+
+        // Authenticated POST -> stages sanitized file + 303 redirect to /desk/#desk?share_draft={id}
+        let auth_form = reqwest::multipart::Form::new()
+            .text("title", "Quarterly Report")
+            .text("text", "Take a look")
+            .text("url", "https://example.com/q4")
+            .part(
+                "files",
+                reqwest::multipart::Part::bytes(b"%PDF-1.4\nhello".to_vec())
+                    .file_name("report.pdf")
+                    .mime_str("application/pdf")
+                    .unwrap(),
+            );
+        let auth_res = no_redir
+            .post(format!("http://{addr}/api/desk/share-target"))
+            .bearer_auth("share-tok")
+            .multipart(auth_form)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(auth_res.status(), StatusCode::SEE_OTHER);
+        let loc = auth_res.headers().get(header::LOCATION).unwrap().to_str().unwrap().to_string();
+        let draft_id = loc
+            .strip_prefix("/desk/#desk?share_draft=")
+            .expect("redirect must target /desk/#desk?share_draft=<id>");
+        assert!(!draft_id.is_empty());
+
+        // Never auto-sends shared content
+        {
+            let conn = db.lock().unwrap();
+            let req_cnt: i64 = conn.query_row("SELECT COUNT(*) FROM inbound_requests", [], |r| r.get(0)).unwrap();
+            assert_eq!(req_cnt, 0, "share_target must never auto-send");
+        }
+
+        // Single-use GET /api/desk/share-draft/{id}
+        let draft_res = no_redir
+            .get(format!("http://{addr}/api/desk/share-draft/{draft_id}"))
+            .bearer_auth("share-tok")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(draft_res.status(), StatusCode::OK);
+        let draft_json: Value = draft_res.json().await.unwrap();
+        assert_eq!(draft_json["text"], "Quarterly Report\nTake a look\nhttps://example.com/q4");
+        assert_eq!(draft_json["files"].as_array().unwrap().len(), 1);
+        assert_eq!(draft_json["files"][0]["filename"], "report.pdf");
+        assert_eq!(draft_json["files"][0]["mime_type"], "application/pdf");
+
+        // Second GET must return 404 (single-use)
+        let replay = no_redir
+            .get(format!("http://{addr}/api/desk/share-draft/{draft_id}"))
+            .bearer_auth("share-tok")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(replay.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn desk_push_subscribe_test_and_delete_api_uses_outbound_gate() {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use base64::Engine;
+        use ring::agreement::{EphemeralPrivateKey, ECDH_P256};
+        use ring::rand::{SecureRandom, SystemRandom};
+
+        let state = test_state(Mode::Local);
+        {
+            let conn = state.db.lock().unwrap();
+            // Disable quiet hours so test push queues immediately without deferral
+            conn.execute("UPDATE tenants SET quiet_start=0, quiet_end=0 WHERE id='default'", []).unwrap();
+        }
+        let db = state.db.clone();
+        let addr = spawn_test_server(state).await;
+        let client = reqwest::Client::new();
+
+        // 1. GET /api/desk/push/vapid-key auto-generates per-tenant VAPID key
+        let key_res: Value = client
+            .get(format!("http://{addr}/api/desk/push/vapid-key"))
+            .bearer_auth("test-bootstrap")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let pub_key = key_res["public_key"].as_str().unwrap();
+        assert_eq!(URL_SAFE_NO_PAD.decode(pub_key).unwrap().len(), 65);
+        assert_eq!(key_res["subscriptions"].as_array().unwrap().len(), 0);
+
+        // 2. POST /api/desk/push/subscribe rejects SSRF endpoint
+        let rng = SystemRandom::new();
+        let ua_priv = EphemeralPrivateKey::generate(&ECDH_P256, &rng).unwrap();
+        let ua_pub = ua_priv.compute_public_key().unwrap();
+        let mut auth_bytes = [0u8; 16];
+        rng.fill(&mut auth_bytes).unwrap();
+        let p256dh = URL_SAFE_NO_PAD.encode(ua_pub.as_ref());
+        let auth_b64 = URL_SAFE_NO_PAD.encode(auth_bytes);
+
+        let ssrf_res = client
+            .post(format!("http://{addr}/api/desk/push/subscribe"))
+            .bearer_auth("test-bootstrap")
+            .json(&json!({
+                "endpoint": "https://169.254.169.254/latest/meta-data/",
+                "keys": { "p256dh": p256dh, "auth": auth_b64 },
+            }))
+            .response()
+            .await;
+        assert_eq!(ssrf_res.status(), StatusCode::BAD_REQUEST);
+
+        // 3. Valid subscribe (test-only loopback mock endpoint)
+        let sub_res = client
+            .post(format!("http://{addr}/api/desk/push/subscribe"))
+            .bearer_auth("test-bootstrap")
+            .json(&json!({
+                "endpoint": "http://127.0.0.1:41999/push/sub1",
+                "keys": { "p256dh": p256dh, "auth": auth_b64 },
+                "label": "MacBook Safari",
+            }))
+            .response()
+            .await;
+        assert_eq!(sub_res.status(), StatusCode::OK);
+        let sub_json: Value = sub_res.json().await.unwrap();
+        assert_eq!(sub_json["ok"], true);
+        let sub_id = sub_json["id"].as_str().unwrap().to_string();
+
+        // 4. POST /api/desk/push/test enqueues strictly via outbound_gate
+        let test_res = client
+            .post(format!("http://{addr}/api/desk/push/test"))
+            .bearer_auth("test-bootstrap")
+            .json(&json!({ "id": sub_id }))
+            .response()
+            .await;
+        assert_eq!(test_res.status(), StatusCode::OK);
+        let test_json: Value = test_res.json().await.unwrap();
+        assert_eq!(test_json["ok"], true);
+        assert_eq!(test_json["delivery_state"], "queued");
+        let outbox_id = test_json["outbox_id"].as_str().unwrap();
+        {
+            let conn = db.lock().unwrap();
+            let ch: String = conn
+                .query_row("SELECT channel_id FROM outbox WHERE id=?1", [outbox_id], |r| r.get(0))
+                .unwrap();
+            assert_eq!(ch, "web_push");
+        }
+
+        // 5. DELETE /api/desk/push/subscribe/{id} revokes link + deletes kv_state sub
+        let del_res = client
+            .delete(format!("http://{addr}/api/desk/push/subscribe/{sub_id}"))
+            .bearer_auth("test-bootstrap")
+            .response()
+            .await;
+        assert_eq!(del_res.status(), StatusCode::OK);
+        let after_key: Value = client
+            .get(format!("http://{addr}/api/desk/push/vapid-key"))
+            .bearer_auth("test-bootstrap")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(after_key["subscriptions"].as_array().unwrap().len(), 0);
+        assert!(crate::channels::web_push::load_subscription(&db.lock().unwrap(), "default", &sub_id).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn targeted_push_test_validates_subscription_id_and_falls_back_when_omitted() {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use base64::Engine;
+        use ring::agreement::{EphemeralPrivateKey, ECDH_P256};
+        use ring::rand::{SecureRandom, SystemRandom};
+
+        let state = test_state(Mode::Local);
+        {
+            let conn = state.db.lock().unwrap();
+            conn.execute("UPDATE tenants SET quiet_start=0, quiet_end=0 WHERE id='default'", []).unwrap();
+        }
+        let db = state.db.clone();
+        let addr = spawn_test_server(state).await;
+        let client = reqwest::Client::new();
+
+        let rng = SystemRandom::new();
+        let ua_priv = EphemeralPrivateKey::generate(&ECDH_P256, &rng).unwrap();
+        let ua_pub = ua_priv.compute_public_key().unwrap();
+        let mut auth_bytes = [0u8; 16];
+        rng.fill(&mut auth_bytes).unwrap();
+        let p256dh = URL_SAFE_NO_PAD.encode(ua_pub.as_ref());
+        let auth_b64 = URL_SAFE_NO_PAD.encode(auth_bytes);
+
+        let sub1: Value = client
+            .post(format!("http://{addr}/api/desk/push/subscribe"))
+            .bearer_auth("test-bootstrap")
+            .json(&json!({
+                "endpoint": "http://127.0.0.1:41991/push/device-a",
+                "keys": { "p256dh": p256dh, "auth": auth_b64 },
+                "label": "Device A",
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let sub1_id = sub1["id"].as_str().unwrap().to_string();
+
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+
+        let sub2: Value = client
+            .post(format!("http://{addr}/api/desk/push/subscribe"))
+            .bearer_auth("test-bootstrap")
+            .json(&json!({
+                "endpoint": "http://127.0.0.1:41992/push/device-b",
+                "keys": { "p256dh": p256dh, "auth": auth_b64 },
+                "label": "Device B",
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let sub2_id = sub2["id"].as_str().unwrap().to_string();
+        assert_ne!(sub1_id, sub2_id);
+
+        // 1. Unknown subscription_id -> 404
+        let missing = client
+            .post(format!("http://{addr}/api/desk/push/test"))
+            .bearer_auth("test-bootstrap")
+            .json(&json!({ "subscription_id": "nonexistent_sub" }))
+            .response()
+            .await;
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+        // 2. Targeted subscription_id (older device A) enqueues strictly for sub1_id
+        let targeted = client
+            .post(format!("http://{addr}/api/desk/push/test"))
+            .bearer_auth("test-bootstrap")
+            .json(&json!({ "subscription_id": sub1_id }))
+            .response()
+            .await;
+        assert_eq!(targeted.status(), StatusCode::OK);
+        let t_json: Value = targeted.json().await.unwrap();
+        assert_eq!(t_json["subscription_id"], sub1_id);
+        let outbox1 = t_json["outbox_id"].as_str().unwrap().to_string();
+        {
+            let conn = db.lock().unwrap();
+            let peer: String = conn
+                .query_row("SELECT peer_id FROM outbox WHERE id=?1", [&outbox1], |r| r.get(0))
+                .unwrap();
+            assert_eq!(peer, sub1_id);
+        }
+
+        // 3. Omitted subscription_id falls back to latest active subscription (sub2_id)
+        let latest = client
+            .post(format!("http://{addr}/api/desk/push/test"))
+            .bearer_auth("test-bootstrap")
+            .body("")
+            .response()
+            .await;
+        assert_eq!(latest.status(), StatusCode::OK);
+        let l_json: Value = latest.json().await.unwrap();
+        assert_eq!(l_json["subscription_id"], sub2_id);
+        let outbox2 = l_json["outbox_id"].as_str().unwrap().to_string();
+        {
+            let conn = db.lock().unwrap();
+            let peer: String = conn
+                .query_row("SELECT peer_id FROM outbox WHERE id=?1", [&outbox2], |r| r.get(0))
+                .unwrap();
+            assert_eq!(peer, sub2_id);
+        }
+    }
+
+    #[tokio::test]
+    async fn share_target_cleans_up_on_multipart_error_and_share_draft_is_atomic() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = db::open_memory().unwrap();
+        {
+            let conn = db.lock().unwrap();
+            db::ensure_default_tenant(&conn, "http://127.0.0.1:8787", "", "UTC", 22, 8).unwrap();
+        }
+        let mut cfg = Config::from_env();
+        cfg.mode = Mode::Local;
+        cfg.data_dir = tmp.path().to_path_buf();
+        let state = crate::integration_tests::test_state(db.clone(), Arc::new(cfg), Default::default(), "share-tok", 16);
+        let addr = spawn_test_server(state).await;
+
+        let no_redir = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+
+        // 1. Truncated multipart upload after staging 1 valid file must return 400 and clean up staged file + DB row
+        let boundary = "----yoriTruncatedBoundary";
+        let truncated_body = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"files\"; filename=\"ok.txt\"\r\nContent-Type: text/plain\r\n\r\nhello world\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"files\"; filename=\"cut.txt\"\r\nContent-Type: text/plain\r\n\r\npartial-without-closing-boundary"
+        );
+        let bad_res = no_redir
+            .post(format!("http://{addr}/api/desk/share-target"))
+            .bearer_auth("share-tok")
+            .header(header::CONTENT_TYPE, format!("multipart/form-data; boundary={boundary}"))
+            .body(truncated_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_res.status(), StatusCode::BAD_REQUEST);
+        {
+            let conn = db.lock().unwrap();
+            let blob_cnt: i64 = conn.query_row("SELECT COUNT(*) FROM media_blobs", [], |r| r.get(0)).unwrap();
+            let kv_cnt: i64 = conn.query_row("SELECT COUNT(*) FROM kv_state WHERE ns='share_draft'", [], |r| r.get(0)).unwrap();
+            assert_eq!(blob_cnt, 0, "failed multipart share must clean up all media_blobs rows");
+            assert_eq!(kv_cnt, 0, "failed multipart share must not persist a draft");
+        }
+        let media_dir = tmp.path().join("media");
+        let remaining_files = std::fs::read_dir(&media_dir)
+            .map(|rd| rd.flatten().count())
+            .unwrap_or(0);
+        assert_eq!(remaining_files, 0, "failed multipart share must remove all staged files from disk");
+
+        // 2. Concurrent GET /api/desk/share-draft/{id} is atomic: exactly one 200 and one 404
+        let form = reqwest::multipart::Form::new().text("text", "Atomic single-use draft");
+        let created = no_redir
+            .post(format!("http://{addr}/api/desk/share-target"))
+            .bearer_auth("share-tok")
+            .multipart(form)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(created.status(), StatusCode::SEE_OTHER);
+        let draft_id = created
+            .headers()
+            .get(header::LOCATION)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .strip_prefix("/desk/#desk?share_draft=")
+            .unwrap()
+            .to_string();
+
+        let url = format!("http://{addr}/api/desk/share-draft/{draft_id}");
+        let (r1, r2) = tokio::join!(
+            no_redir.get(&url).bearer_auth("share-tok").send(),
+            no_redir.get(&url).bearer_auth("share-tok").send(),
+        );
+        let mut statuses = vec![r1.unwrap().status(), r2.unwrap().status()];
+        statuses.sort_by_key(|s| s.as_u16());
+        assert_eq!(statuses, vec![StatusCode::OK, StatusCode::NOT_FOUND]);
+    }
+
+    #[tokio::test]
+    async fn hub_proxy_kageha_injects_tenant_mcp_oauth_callback_url() {
+        use std::sync::Mutex;
+        let seen_bodies: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_c = seen_bodies.clone();
+        let upstream = spawn_router(Router::new().route(
+            "/api/mcp/linear/authorize",
+            post(move |Json(body): Json<Value>| {
+                let seen = seen_c.clone();
+                async move {
+                    seen.lock().unwrap().push(body.clone());
+                    Json(json!({ "ok": true, "received": body }))
+                }
+            }),
+        ))
+        .await;
+
+        let mut cfg = Config::from_env();
+        cfg.mode = Mode::Hub;
+        cfg.public_url = "https://hub.yori.example/".into();
+        let db = db::open_memory().unwrap();
+        let raw_sess = {
+            let conn = db.lock().unwrap();
+            conn.execute(
+                "INSERT INTO tenants(id, slug, kageha_url, kageha_token, timezone, quiet_start, quiet_end, created_at, status)
+                 VALUES ('t_acme', 'acme-team', ?1, 'k-tok', 'UTC', 22, 8, 1, 'active')",
+                [format!("http://{upstream}")],
+            )
+            .unwrap();
+            auth::create_session(&conn, "t_acme", "owner").unwrap()
+        };
+        let state = crate::integration_tests::test_state(db, Arc::new(cfg), Default::default(), "unused", 16);
+        let addr = spawn_test_server(state).await;
+        let client = reqwest::Client::new();
+
+        // 1. Omitted callback_url -> injected tenant-qualified callback URL
+        let res1: Value = client
+            .post(format!("http://{addr}/api/desk/kageha/mcp/linear/authorize"))
+            .bearer_auth(&raw_sess)
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            res1["received"]["callback_url"],
+            "https://hub.yori.example/t/acme-team/api/mcp/oauth/callback"
+        );
+
+        // 2. Explicit callback_url -> preserved untouched
+        let res2: Value = client
+            .post(format!("http://{addr}/api/desk/kageha/mcp/linear/authorize"))
+            .bearer_auth(&raw_sess)
+            .json(&json!({ "callback_url": "https://custom.example/cb" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(res2["received"]["callback_url"], "https://custom.example/cb");
     }
 }

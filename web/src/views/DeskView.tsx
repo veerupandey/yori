@@ -1,8 +1,8 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   Activity, AlertTriangle, ArrowUp, BookmarkPlus, Check, ChevronDown, ChevronUp, Clock,
-  CornerDownLeft, Cpu, Eye, FileText, Lock, Mail, PanelRight, Paperclip, Pause, Play,
-  RefreshCw, Server, Sparkles, Square, Sun, X,
+  CornerDownLeft, Cpu, Eye, FileText, Lock, Mail, Mic, PanelRight, Paperclip, Pause, Play,
+  Plug, RefreshCw, Server, Sparkles, Square, Sun, X,
 } from "lucide-react";
 import {
   channelLabel, DeskMessage, FileItem, formatRelativeTime, formatTokens, formatUsd,
@@ -44,7 +44,7 @@ interface Props {
   onThinkHarder: (replayMessageId: string, threadId: string, effort: EscalateReasoningEffort) => Promise<void>;
   onControlThread: (threadId: string, action: "pause" | "resume" | "stop") => Promise<void>;
   onOpenModels: () => void; onOpenRuntime: () => void; onUnlockVault: () => void; onRetryReadiness: () => void;
-  onOpenUsage: () => void; onGoConnections: () => void;
+  onOpenUsage: () => void; onGoConnections: (tab?: "messaging" | "apps") => void;
 }
 
 const STARTERS = [
@@ -96,6 +96,36 @@ function formatInboxTs(raw?: number | string | null): string | null {
   return Number.isNaN(parsed) ? String(raw) : new Date(parsed).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
 }
 
+function needsIntegrationReconnect(body: string): boolean {
+  if (!body) return false;
+  return (
+    /\b(authorization_required|reconnect_required|reconnect required|needs?\s+reconnect(?:ion)?|please\s+reconnect)\b/i.test(body)
+    || /\b(integration|connector|account|gmail|calendar|google\s+calendar|google\s+drive|github|mcp)\b[^\n]{0,48}\b(disconnected|not\s+connected|expired|revoked|unauthorized|re-?authenticate|re-?authorize|reconnect)\b/i.test(body)
+    || /\b(disconnected|not\s+connected)\b[^\n]{0,36}\b(integration|connector|account|gmail|calendar|drive|github|mcp)\b/i.test(body)
+    || /\boauth\b[^\n]{0,36}\b(expired|pending|required|reconnect)\b/i.test(body)
+  );
+}
+
+function pickVoiceMimeType(): { mimeType: string; ext: string } {
+  if (typeof MediaRecorder !== "undefined" && typeof MediaRecorder.isTypeSupported === "function") {
+    if (MediaRecorder.isTypeSupported("audio/ogg;codecs=opus")) {
+      return { mimeType: "audio/ogg;codecs=opus", ext: "ogg" };
+    }
+    if (MediaRecorder.isTypeSupported("audio/webm;codecs=opus")) {
+      return { mimeType: "audio/webm;codecs=opus", ext: "webm" };
+    }
+    if (MediaRecorder.isTypeSupported("audio/webm")) {
+      return { mimeType: "audio/webm", ext: "webm" };
+    }
+  }
+  return { mimeType: "", ext: "webm" };
+}
+
+function formatElapsed(sec: number): string {
+  const safe = Math.max(0, Math.floor(sec));
+  return `${Math.floor(safe / 60)}:${String(safe % 60).padStart(2, "0")}`;
+}
+
 export function DeskView({
   overview, readiness, profile, responsibilities, activeModel, kagehaReachable,
   workInbox, workInboxStatus, livePlans, steeringStates, decisionUi,
@@ -120,6 +150,26 @@ export function DeskView({
   const [rememberingId, setRememberingId] = useState<string | null>(null);
   const [rememberedIds, setRememberedIds] = useState<Record<string, boolean>>({});
   const [thinkingMsgId, setThinkingMsgId] = useState<string | null>(null);
+
+  // Voice-note recording state & cleanup refs
+  const canRecordVoice = typeof window !== "undefined"
+    && typeof MediaRecorder !== "undefined"
+    && Boolean(navigator.mediaDevices?.getUserMedia);
+  const [voiceState, setVoiceState] = useState<"idle" | "recording" | "preview">("idle");
+  const [recordingPhase, setRecordingPhase] = useState<"idle" | "acquiring" | "recording">("idle");
+  const [voiceElapsedSec, setVoiceElapsedSec] = useState(0);
+  const [voicePreview, setVoicePreview] = useState<{ url: string; file: File; durationSec: number } | null>(null);
+  const [voiceError, setVoiceError] = useState<string | null>(null);
+  const mountedRef = useRef(true);
+  const recordGenRef = useRef(0);
+  const recordingPhaseRef = useRef<"idle" | "acquiring" | "recording">("idle");
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const mediaStreamRef = useRef<MediaStream | null>(null);
+  const voiceChunksRef = useRef<Blob[]>([]);
+  const voiceCancelledRef = useRef(false);
+  const voiceTimerRef = useRef<number | null>(null);
+  const voiceElapsedRef = useRef(0);
+  const voicePreviewUrlRef = useRef<string | null>(null);
 
   const streamRef = useRef<HTMLDivElement>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
@@ -313,6 +363,207 @@ export function DeskView({
     el.style.height = "auto";
     el.style.height = `${Math.min(el.scrollHeight, 180)}px`;
   }, [draft]);
+
+  const stopVoiceStreamTracks = () => {
+    if (mediaStreamRef.current) {
+      for (const track of mediaStreamRef.current.getTracks()) {
+        try { track.stop(); } catch { /* ignore */ }
+      }
+      mediaStreamRef.current = null;
+    }
+  };
+
+  const clearVoiceTimer = () => {
+    if (voiceTimerRef.current !== null) {
+      window.clearInterval(voiceTimerRef.current);
+      voiceTimerRef.current = null;
+    }
+  };
+
+  const revokeVoicePreviewUrl = () => {
+    if (voicePreviewUrlRef.current) {
+      URL.revokeObjectURL(voicePreviewUrlRef.current);
+      voicePreviewUrlRef.current = null;
+    }
+  };
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      recordGenRef.current += 1;
+      mountedRef.current = false;
+      voiceCancelledRef.current = true;
+      recordingPhaseRef.current = "idle";
+      clearVoiceTimer();
+      const rec = mediaRecorderRef.current;
+      mediaRecorderRef.current = null;
+      if (rec && rec.state !== "inactive") {
+        try { rec.stop(); } catch { /* ignore */ }
+      }
+      stopVoiceStreamTracks();
+      revokeVoicePreviewUrl();
+    };
+  }, []);
+
+  const startVoiceRecording = async () => {
+    if (!canRecordVoice || voiceState !== "idle" || recordingPhase !== "idle" || recordingPhaseRef.current !== "idle") return;
+    const gen = ++recordGenRef.current;
+    recordingPhaseRef.current = "acquiring";
+    setRecordingPhase("acquiring");
+    setVoiceError(null);
+    revokeVoicePreviewUrl();
+    setVoicePreview(null);
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      if (!mountedRef.current || gen !== recordGenRef.current) {
+        stream.getTracks().forEach((t) => {
+          try { t.stop(); } catch { /* ignore */ }
+        });
+        return;
+      }
+      mediaStreamRef.current = stream;
+      const picked = pickVoiceMimeType();
+      const recorder = picked.mimeType
+        ? new MediaRecorder(stream, { mimeType: picked.mimeType })
+        : new MediaRecorder(stream);
+      mediaRecorderRef.current = recorder;
+      voiceChunksRef.current = [];
+      voiceCancelledRef.current = false;
+      voiceElapsedRef.current = 0;
+      setVoiceElapsedSec(0);
+
+      recorder.ondataavailable = (ev: BlobEvent) => {
+        if (ev.data && ev.data.size > 0) voiceChunksRef.current.push(ev.data);
+      };
+
+      recorder.onerror = () => {
+        clearVoiceTimer();
+        stream.getTracks().forEach((t) => {
+          try { t.stop(); } catch { /* ignore */ }
+        });
+        if (mediaStreamRef.current === stream) mediaStreamRef.current = null;
+        if (mediaRecorderRef.current === recorder) mediaRecorderRef.current = null;
+        voiceChunksRef.current = [];
+        if (!mountedRef.current || gen !== recordGenRef.current) return;
+        recordingPhaseRef.current = "idle";
+        setRecordingPhase("idle");
+        setVoiceState("idle");
+        setVoiceError("Voice recording stopped unexpectedly.");
+      };
+
+      recorder.onstop = () => {
+        clearVoiceTimer();
+        stream.getTracks().forEach((t) => {
+          try { t.stop(); } catch { /* ignore */ }
+        });
+        if (mediaStreamRef.current === stream) mediaStreamRef.current = null;
+        if (mediaRecorderRef.current === recorder) mediaRecorderRef.current = null;
+        const chunks = voiceChunksRef.current;
+        voiceChunksRef.current = [];
+        if (!mountedRef.current) return;
+        recordingPhaseRef.current = "idle";
+        setRecordingPhase("idle");
+        if (voiceCancelledRef.current) {
+          setVoiceState("idle");
+          setVoiceElapsedSec(0);
+          return;
+        }
+        const rawMime = (chunks[0]?.type || recorder.mimeType || picked.mimeType || "audio/webm").trim();
+        const baseMime = rawMime.split(";")[0] || "audio/webm";
+        const blob = new Blob(chunks, { type: rawMime || baseMime });
+        if (blob.size === 0) {
+          setVoiceState("idle");
+          setVoiceError("No audio was captured.");
+          return;
+        }
+        const ext = baseMime.includes("ogg")
+          ? "ogg"
+          : (baseMime.includes("mp4") || baseMime.includes("m4a"))
+            ? "m4a"
+            : picked.ext || "webm";
+        const file = new File([blob], `voice-note-${Date.now()}.${ext}`, { type: baseMime });
+        const url = URL.createObjectURL(blob);
+        revokeVoicePreviewUrl();
+        voicePreviewUrlRef.current = url;
+        setVoicePreview({ url, file, durationSec: voiceElapsedRef.current });
+        setVoiceState("preview");
+      };
+
+      recorder.start();
+      recordingPhaseRef.current = "recording";
+      setRecordingPhase("recording");
+      setVoiceState("recording");
+      voiceTimerRef.current = window.setInterval(() => {
+        if (!mountedRef.current) {
+          clearVoiceTimer();
+          return;
+        }
+        voiceElapsedRef.current += 1;
+        setVoiceElapsedSec(voiceElapsedRef.current);
+      }, 1000);
+    } catch (err: any) {
+      if (!mountedRef.current || gen !== recordGenRef.current) return;
+      stopVoiceStreamTracks();
+      clearVoiceTimer();
+      recordingPhaseRef.current = "idle";
+      setRecordingPhase("idle");
+      setVoiceState("idle");
+      const name = err?.name || "";
+      if (name === "NotAllowedError" || name === "PermissionDeniedError") {
+        setVoiceError("Microphone permission was denied in your browser.");
+      } else if (name === "NotFoundError") {
+        setVoiceError("No microphone was found on this device.");
+      } else {
+        setVoiceError(err?.message || "Could not start microphone recording.");
+      }
+    }
+  };
+
+  const stopVoiceRecording = () => {
+    recordGenRef.current += 1;
+    voiceCancelledRef.current = false;
+    clearVoiceTimer();
+    recordingPhaseRef.current = "idle";
+    setRecordingPhase("idle");
+    const rec = mediaRecorderRef.current;
+    if (rec && rec.state !== "inactive") {
+      try { rec.stop(); } catch { stopVoiceStreamTracks(); setVoiceState("idle"); }
+    } else {
+      stopVoiceStreamTracks();
+      setVoiceState("idle");
+    }
+  };
+
+  const cancelVoiceRecording = () => {
+    recordGenRef.current += 1;
+    voiceCancelledRef.current = true;
+    clearVoiceTimer();
+    recordingPhaseRef.current = "idle";
+    setRecordingPhase("idle");
+    const rec = mediaRecorderRef.current;
+    mediaRecorderRef.current = null;
+    if (rec && rec.state !== "inactive") {
+      try { rec.stop(); } catch { /* ignore */ }
+    }
+    stopVoiceStreamTracks();
+    voiceChunksRef.current = [];
+    setVoiceState("idle");
+    setVoiceElapsedSec(0);
+  };
+
+  const discardVoicePreview = () => {
+    revokeVoicePreviewUrl();
+    setVoicePreview(null);
+    setVoiceState("idle");
+    setVoiceElapsedSec(0);
+  };
+
+  const attachVoicePreview = async () => {
+    if (!voicePreview || uploading) return;
+    const file = voicePreview.file;
+    await onUploadAndAttach(file);
+    discardVoicePreview();
+  };
 
   const handleLoadEarlier = () => {
     const el = streamRef.current;
@@ -552,7 +803,7 @@ export function DeskView({
           <div style={{ minWidth: 0 }}>
             <h1 className="desk-greeting">{greetingForNow(profile.name)}</h1>
             <div className="desk-meta">
-              {activeLinks.length > 0 ? <span>{activeLinks.length} verified channel{activeLinks.length > 1 ? "s" : ""}</span> : <button type="button" className="btn ghost sm" style={{ padding: "1px 6px", fontSize: 12 }} onClick={onGoConnections}>Optional: Link a messaging channel</button>}
+              {activeLinks.length > 0 ? <span>{activeLinks.length} verified channel{activeLinks.length > 1 ? "s" : ""}</span> : <button type="button" className="btn ghost sm" style={{ padding: "1px 6px", fontSize: 12 }} onClick={() => onGoConnections("messaging")}>Optional: Link a messaging channel</button>}
               {activeModel && <><span>·</span><span className="mono" style={{ fontSize: 11.5 }}>{activeModel}</span></>}
             </div>
             <div className="desk-counts" role="group" aria-label="Workspace summary">
@@ -737,6 +988,7 @@ export function DeskView({
                     && escalateEffort,
                   );
                   const canRemember = Boolean(kagehaReachable && m.body?.trim());
+                  const showOpenConnections = Boolean(!isOwner && m.body && needsIntegrationReconnect(m.body));
                   return (
                     <React.Fragment key={m.id}>
                       {showDate && <div className="date-divider">{bucket}</div>}
@@ -821,6 +1073,16 @@ export function DeskView({
                                 onClick={() => void handleThinkHarderClick(m)}
                               >
                                 <Sparkles size={11} /> {thinkingMsgId === m.id ? "Thinking…" : "Think harder"}
+                              </button>
+                            )}
+                            {showOpenConnections && (
+                              <button
+                                type="button"
+                                className="msg-action-btn"
+                                title="Open Connections to connect or reconnect this integration"
+                                onClick={() => onGoConnections("apps")}
+                              >
+                                <Plug size={11} /> Open Connections
                               </button>
                             )}
                           </div>
@@ -911,6 +1173,36 @@ export function DeskView({
                 {attachedFiles.map((f) => <span className="attach-chip" key={f.token}><Paperclip size={12} /><span>{f.filename}</span><button type="button" aria-label={`Remove ${f.filename}`} onClick={() => onRemoveAttachment(f.token)}><X size={12} /></button></span>)}
               </div>
             )}
+            {voiceState === "recording" && (
+              <div className="voice-strip recording" role="status" aria-live="polite">
+                <div className="row" style={{ gap: 8 }}>
+                  <span className="voice-rec-dot" aria-hidden="true" />
+                  <strong style={{ fontSize: 12.5 }}>Recording voice note</strong>
+                  <span className="pill tabular">{formatElapsed(voiceElapsedSec)}</span>
+                </div>
+                <div className="row" style={{ gap: 6 }}>
+                  <button type="button" className="btn ghost sm" onClick={cancelVoiceRecording}>Cancel</button>
+                  <button type="button" className="btn primary sm" onClick={stopVoiceRecording}><Square size={11} /> Stop</button>
+                </div>
+              </div>
+            )}
+            {voiceState === "preview" && voicePreview && (
+              <div className="voice-strip" role="region" aria-label="Voice note preview">
+                <audio controls src={voicePreview.url} className="voice-preview-audio" preload="metadata" />
+                <div className="row" style={{ gap: 6 }}>
+                  <button type="button" className="btn ghost sm" disabled={uploading} onClick={discardVoicePreview}>Discard</button>
+                  <button type="button" className="btn primary sm" disabled={uploading} onClick={() => void attachVoicePreview()}>
+                    <Paperclip size={12} /> {uploading ? "Attaching…" : "Attach Voice Note"}
+                  </button>
+                </div>
+              </div>
+            )}
+            {voiceError && (
+              <div className="voice-strip" role="alert" style={{ borderColor: "var(--warn)" }}>
+                <span className="subtle" style={{ color: "var(--warn)" }}>{voiceError}</span>
+                <button type="button" className="btn ghost sm" onClick={() => setVoiceError(null)} aria-label="Dismiss voice note error"><X size={12} /></button>
+              </div>
+            )}
             <textarea
               ref={textareaRef} className="composer-textarea" rows={1} aria-label={isSteering ? "Steer running task" : "Message Yori"} value={draft}
               onChange={(e) => setDraft(e.target.value)}
@@ -924,11 +1216,23 @@ export function DeskView({
               onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); if (canSubmit) void onSend(); } }}
             />
             <div className="composer-bar">
-              <div className="row" style={{ gap: 10 }}>
+              <div className="row" style={{ gap: 6 }}>
                 <label className="btn ghost sm" style={{ cursor: uploading ? "wait" : "pointer" }}>
                   <Paperclip size={14} /> {uploading ? "Uploading…" : "Attach"}
                   <input type="file" disabled={uploading} style={{ display: "none" }} onChange={(e) => { const f = e.target.files?.[0]; if (f) void onUploadAndAttach(f); e.target.value = ""; }} />
                 </label>
+                {canRecordVoice && voiceState === "idle" && (
+                  <button
+                    type="button"
+                    className="btn ghost sm"
+                    disabled={uploading || recordingPhase !== "idle"}
+                    title={recordingPhase === "acquiring" ? "Starting microphone…" : "Record a voice note"}
+                    aria-label="Record voice note"
+                    onClick={() => void startVoiceRecording()}
+                  >
+                    <Mic size={14} /> {recordingPhase === "acquiring" ? "Starting…" : "Mic"}
+                  </button>
+                )}
                 <span className="composer-hint">{isSteering ? "Steers active task" : "Shift + Enter for newline"}</span>
               </div>
               <button type="submit" className="btn primary sm" style={{ borderRadius: "var(--radius-pill)", padding: "7px 14px" }} disabled={sending || !canSubmit}>

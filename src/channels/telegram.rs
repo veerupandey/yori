@@ -237,6 +237,24 @@ pub async fn send(
     send_to_base(http, &format!("{}/bot{token}", tg_api_base()), chat_id, body, media, markup).await
 }
 
+fn should_fallback_send_voice_to_audio(err_msg: &str) -> bool {
+    let lower = err_msg.to_ascii_lowercase();
+    if !(err_msg.contains("HTTP 400") || lower.contains("voice_messages_forbidden")) {
+        return false;
+    }
+    [
+        "voice_messages_forbidden",
+        "voice messages",
+        "ogg",
+        "opus",
+        "wrong file identifier",
+        "wrong type of the web page content",
+        "codec",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
 async fn send_to_base(
     http: &reqwest::Client,
     base: &str,
@@ -245,36 +263,71 @@ async fn send_to_base(
     media: &[Value],
     markup: Option<Value>,
 ) -> Result<Option<String>, ChannelSendError> {
-    let (mut receipt, mut any_sent) = (None, false);
+    let has_markup = markup.is_some();
+    let (mut receipts, mut any_sent) = (Vec::<String>::new(), false);
     if !body.trim().is_empty() {
         let mut payload = json!({"chat_id":chat_id, "text":body, "disable_web_page_preview":true});
-        let needs_receipt = markup.is_some();
+        let needs_receipt = has_markup;
         if let Some(keyboard) = markup { payload["reply_markup"] = keyboard; }
         let req = http.post(format!("{base}/sendMessage")).json(&payload);
-        receipt = post_tg_req(req, "sendMessage").await?;
-        if needs_receipt && receipt.is_none() {
+        let msg_receipt = post_tg_req(req, "sendMessage").await?;
+        if needs_receipt && msg_receipt.is_none() {
             return Err(ChannelSendError::Uncertain("Missing Telegram approval message ID".into()));
+        }
+        if let Some(mid) = msg_receipt {
+            receipts.push(mid);
         }
         any_sent = true;
     }
     for item in media {
-        let mime = media_mime(item, "");
-        let (method, field) = if mime.starts_with("image/") {
+        let raw_mime = media_mime(item, "");
+        let base_mime = raw_mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+        let lower_name = media_name(item, "").to_ascii_lowercase();
+        let is_voice_ogg_opus = base_mime == "audio/ogg"
+            || base_mime == "audio/opus"
+            || (base_mime.starts_with("audio/") && (lower_name.ends_with(".ogg") || lower_name.ends_with(".opus")));
+        let (method, field) = if base_mime.starts_with("image/") {
             ("sendPhoto", "photo")
-        } else if mime.starts_with("video/") {
+        } else if base_mime.starts_with("video/") {
             ("sendVideo", "video")
+        } else if is_voice_ogg_opus {
+            ("sendVoice", "voice")
+        } else if base_mime.starts_with("audio/") {
+            ("sendAudio", "audio")
         } else {
             ("sendDocument", "document")
         };
-        let res = if media_str(item, "local_path").is_some() {
-            post_telegram_file(http, base, chat_id, (method, field), item).await
-        } else if let Some(url) = media_url(item, false) {
-            post_tg_req(http.post(format!("{base}/{method}")).json(&json!({ "chat_id": chat_id, field: url })), method).await
-        } else {
+        let send_media_method = |m: &'static str, f: &'static str| async move {
+            if media_str(item, "local_path").is_some() {
+                Some(post_telegram_file(http, base, chat_id, (m, f), item).await)
+            } else if let Some(url) = media_url(item, false) {
+                Some(post_tg_req(http.post(format!("{base}/{m}")).json(&json!({ "chat_id": chat_id, f: url })), m).await)
+            } else {
+                None
+            }
+        };
+        let Some(mut res) = send_media_method(method, field).await else {
             continue;
         };
+        if method == "sendVoice" {
+            if let Err(ChannelSendError::Permanent(ref msg)) = res {
+                if should_fallback_send_voice_to_audio(msg) {
+                    if let Some(fallback_res) = send_media_method("sendAudio", "audio").await {
+                        res = fallback_res;
+                    }
+                }
+            }
+        }
         match res {
-            Ok(mid) => { any_sent = true; receipt = receipt.or(mid); }
+            Ok(Some(id)) => {
+                any_sent = true;
+                receipts.push(id);
+            }
+            Ok(None) => {
+                return Err(ChannelSendError::Uncertain(
+                    "Telegram accepted media upload without returning a message ID receipt".into(),
+                ));
+            }
             Err(err) if any_sent => {
                 return Err(ChannelSendError::Uncertain(format!(
                     "Telegram partial delivery (prior part already sent; trailing media failed: {})",
@@ -284,7 +337,12 @@ async fn send_to_base(
             Err(err) => return Err(err),
         }
     }
-    Ok(receipt)
+    let combined = match receipts.len() {
+        0 => None,
+        1 => Some(receipts.remove(0)),
+        _ => Some(receipts.join(",")),
+    };
+    Ok(combined)
 }
 
 pub fn spawn_poller(db: Db, cfg: Arc<Config>, queues: Arc<ChannelQueues>) {
@@ -569,5 +627,204 @@ mod tests {
             }
             other => panic!("expected Uncertain partial-delivery error, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn outbound_audio_uses_send_voice_with_400_fallback_and_send_audio_for_other_audio() {
+        use axum::extract::Multipart;
+        use axum::http::StatusCode;
+        use axum::routing::post;
+        use std::sync::{Arc, Mutex};
+
+        type RecordedCalls = Arc<Mutex<Vec<(String, Vec<String>)>>>;
+        let calls: RecordedCalls = Arc::new(Mutex::new(Vec::new()));
+        let calls_v = calls.clone();
+        let calls_a = calls.clone();
+        let fail_voice = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fail_v = fail_voice.clone();
+
+        let extract_fields = |mut mp: Multipart| async move {
+            let mut names = Vec::new();
+            while let Ok(Some(f)) = mp.next_field().await {
+                if let Some(n) = f.name() {
+                    names.push(n.to_string());
+                }
+                let _ = f.bytes().await;
+            }
+            names
+        };
+
+        let app = axum::Router::new()
+            .route(
+                "/sendVoice",
+                post(move |mp: Multipart| {
+                    let calls = calls_v.clone();
+                    let fail = fail_v.clone();
+                    async move {
+                        let fields = extract_fields(mp).await;
+                        calls.lock().unwrap().push(("sendVoice".into(), fields));
+                        if fail.load(std::sync::atomic::Ordering::SeqCst) {
+                            return (
+                                StatusCode::BAD_REQUEST,
+                                axum::Json(json!({ "ok": false, "description": "Bad Request: VOICE_MESSAGES_FORBIDDEN" })),
+                            );
+                        }
+                        (StatusCode::OK, axum::Json(json!({ "ok": true, "result": { "message_id": 501 } })))
+                    }
+                }),
+            )
+            .route(
+                "/sendAudio",
+                post(move |mp: Multipart| {
+                    let calls = calls_a.clone();
+                    async move {
+                        let fields = extract_fields(mp).await;
+                        calls.lock().unwrap().push(("sendAudio".into(), fields));
+                        (StatusCode::OK, axum::Json(json!({ "ok": true, "result": { "message_id": 502 } })))
+                    }
+                }),
+            );
+        let addr = crate::integration_tests::spawn_router(app).await;
+        let base = format!("http://{addr}");
+        let http = reqwest::Client::new();
+        let tmp = tempfile::tempdir().unwrap();
+
+        let ogg_path = tmp.path().join("note.ogg");
+        std::fs::write(&ogg_path, b"OggS-fake-opus").unwrap();
+        let mp3_path = tmp.path().join("track.mp3");
+        std::fs::write(&mp3_path, b"ID3-fake-mp3").unwrap();
+
+        // 1. audio/ogg -> sendVoice with `voice` field
+        let ogg_media = vec![json!({
+            "local_path": ogg_path.to_string_lossy().to_string(),
+            "name": "note.ogg",
+            "mime_type": "audio/ogg; codecs=opus",
+        })];
+        let r1 = send_to_base(&http, &base, "42", "", &ogg_media, None).await.unwrap();
+        assert_eq!(r1.as_deref(), Some("501"));
+
+        // 2. sendVoice 400 (VOICE_MESSAGES_FORBIDDEN) -> clean fallback to sendAudio (`audio` field) with receipt
+        fail_voice.store(true, std::sync::atomic::Ordering::SeqCst);
+        let r2 = send_to_base(&http, &base, "42", "", &ogg_media, None).await.unwrap();
+        assert_eq!(r2.as_deref(), Some("502"));
+
+        // 3. audio/mpeg -> sendAudio directly (`audio` field), never sendDocument
+        let mp3_media = vec![json!({
+            "local_path": mp3_path.to_string_lossy().to_string(),
+            "name": "track.mp3",
+            "mime_type": "audio/mpeg",
+        })];
+        let r3 = send_to_base(&http, &base, "42", "", &mp3_media, None).await.unwrap();
+        assert_eq!(r3.as_deref(), Some("502"));
+
+        let recorded = calls.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 4);
+        assert_eq!(recorded[0].0, "sendVoice");
+        assert!(recorded[0].1.contains(&"voice".to_string()));
+        assert_eq!(recorded[1].0, "sendVoice");
+        assert_eq!(recorded[2].0, "sendAudio");
+        assert!(recorded[2].1.contains(&"audio".to_string()));
+        assert_eq!(recorded[3].0, "sendAudio");
+        assert!(recorded[3].1.contains(&"audio".to_string()));
+    }
+
+    #[tokio::test]
+    async fn send_voice_does_not_fallback_on_unrelated_400_and_combines_multipart_receipts() {
+        use axum::http::StatusCode;
+        use axum::routing::post;
+        use std::sync::{Arc, Mutex};
+
+        // Unit check for fallback classifier
+        assert!(should_fallback_send_voice_to_audio(
+            "Telegram sendVoice HTTP 400: Bad Request: VOICE_MESSAGES_FORBIDDEN"
+        ));
+        assert!(should_fallback_send_voice_to_audio(
+            "Telegram sendVoice HTTP 400: Bad Request: wrong file identifier/HTTP URL specified"
+        ));
+        assert!(should_fallback_send_voice_to_audio(
+            "Telegram sendVoice HTTP 400: Bad Request: wrong type of the web page content"
+        ));
+        assert!(should_fallback_send_voice_to_audio(
+            "Telegram sendVoice HTTP 400: unsupported opus codec"
+        ));
+        assert!(!should_fallback_send_voice_to_audio(
+            "Telegram sendVoice HTTP 400: Bad Request: failed to get HTTP URL content"
+        ));
+        assert!(!should_fallback_send_voice_to_audio(
+            "Telegram sendVoice HTTP 400: Bad Request: unsupported parse_mode"
+        ));
+        assert!(!should_fallback_send_voice_to_audio(
+            "Telegram sendVoice HTTP 400: Bad Request: chat not found"
+        ));
+        assert!(!should_fallback_send_voice_to_audio(
+            "Telegram read voice.ogg '/tmp/voice.ogg': No such file or directory"
+        ));
+
+        let calls: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let c1 = calls.clone();
+        let c2 = calls.clone();
+        let c3 = calls.clone();
+        let app = axum::Router::new()
+            .route(
+                "/sendMessage",
+                post(move || {
+                    let c = c1.clone();
+                    async move {
+                        c.lock().unwrap().push("sendMessage".into());
+                        (StatusCode::OK, axum::Json(json!({ "ok": true, "result": { "message_id": 701 } })))
+                    }
+                }),
+            )
+            .route(
+                "/sendVoice",
+                post(move || {
+                    let c = c2.clone();
+                    async move {
+                        c.lock().unwrap().push("sendVoice".into());
+                        (
+                            StatusCode::BAD_REQUEST,
+                            axum::Json(json!({ "ok": false, "description": "Bad Request: chat not found" })),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/sendAudio",
+                post(move || {
+                    let c = c3.clone();
+                    async move {
+                        c.lock().unwrap().push("sendAudio".into());
+                        (StatusCode::OK, axum::Json(json!({ "ok": true, "result": { "message_id": 702 } })))
+                    }
+                }),
+            );
+        let addr = crate::integration_tests::spawn_router(app).await;
+        let base = format!("http://{addr}");
+        let http = reqwest::Client::new();
+        let tmp = tempfile::tempdir().unwrap();
+        let ogg_path = tmp.path().join("voice.ogg");
+        std::fs::write(&ogg_path, b"OggS-fake").unwrap();
+        let mp3_path = tmp.path().join("clip.mp3");
+        std::fs::write(&mp3_path, b"ID3-fake").unwrap();
+
+        // 1. HTTP 400 "chat not found" on sendVoice must NOT fall back to sendAudio
+        let ogg_media = vec![json!({
+            "local_path": ogg_path.to_string_lossy().to_string(),
+            "name": "voice.ogg",
+            "mime_type": "audio/ogg",
+        })];
+        let err = send_to_base(&http, &base, "42", "", &ogg_media, None).await;
+        assert!(matches!(err, Err(ChannelSendError::Permanent(ref m)) if m.contains("chat not found")));
+        assert_eq!(*calls.lock().unwrap(), vec!["sendVoice".to_string()]);
+
+        // 2. Text + audio media retains and combines both receipts cleanly
+        calls.lock().unwrap().clear();
+        let mp3_media = vec![json!({
+            "local_path": mp3_path.to_string_lossy().to_string(),
+            "name": "clip.mp3",
+            "mime_type": "audio/mpeg",
+        })];
+        let combined = send_to_base(&http, &base, "42", "Listen to this", &mp3_media, None).await.unwrap();
+        assert_eq!(combined.as_deref(), Some("701,702"));
     }
 }

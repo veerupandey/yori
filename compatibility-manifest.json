@@ -27,7 +27,10 @@
       "schedule_run_existing": "Upgrade Kageha to support revision-safe, idempotent run_existing on existing schedules.",
       "web_diff_monitoring": "Upgrade Kageha to enable zero-token conditional HTTP web_diff watchers.",
       "scoped_approvals": "Upgrade Kageha to enforce engine-declared eligible_scopes on approval decisions.",
-      "reasoning_effort": "Upgrade Kageha to support per-turn reasoning_effort overrides on capable models."
+      "reasoning_effort": "Upgrade Kageha to support per-turn reasoning_effort overrides on capable models.",
+      "mcp_oauth_paste_back": "Upgrade Kageha to enable remote-safe MCP OAuth redirect relay and paste-back completion.",
+      "calendar_write_opt_in": "Upgrade Kageha to enable opt-in gated Google Calendar event writes with external-attendee approval protection.",
+      "activity_ledger": "Upgrade Kageha to enable the redacted Activity & Receipt Ledger with approval-friction guardrails."
     },
     "expected_schedule_time_unit": "seconds"
   },
@@ -58,7 +61,8 @@
     "continuity",
     "allowance",
     "voice",
-    "media-providers"
+    "media-providers",
+    "activity"
   ],
   "supported_targets": [
     "aarch64-apple-darwin",

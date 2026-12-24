@@ -151,35 +151,82 @@ const server = http.createServer(async (req, res) => {
   if (req.method === "POST" && req.url === "/send") {
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
-    const body = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
-    if (!sock || !state.connected) return sendJson(503, { error: "WhatsApp not connected" });
-
-    const jid = body.to.includes("@") ? body.to : `${String(body.to).replace(/\D/g, "")}@s.whatsapp.net`;
-    let firstId = null;
-    const text = String(body.text || "").trim();
-    if (text) {
-      const sent = await sock.sendMessage(jid, { text });
-      firstId = sent?.key?.id || null;
-      rememberSent(firstId);
+    let body;
+    try {
+      body = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
+    } catch {
+      return sendJson(400, { error: "Invalid JSON body" });
     }
+    if (!sock || !state.connected) return sendJson(503, { error: "WhatsApp not connected" });
+    const rawTo = typeof body?.to === "string" ? body.to.trim() : "";
+    if (!rawTo) return sendJson(400, { error: "Missing recipient `to`" });
+
+    const text = String(body.text || "").trim();
     const media = Array.isArray(body.media) ? body.media : [];
     for (const item of media) {
-      const localPath = item?.local_path;
-      if (!localPath || !fs.existsSync(localPath)) continue;
-      const buf = fs.readFileSync(localPath);
-      const mime = String(item.mime_type || "application/octet-stream");
-      const name = String(item.name || path.basename(localPath));
-      const payload = mime.startsWith("image/")
-        ? { image: buf, mimetype: mime }
-        : mime.startsWith("video/")
-          ? { video: buf, mimetype: mime }
-          : { document: buf, mimetype: mime, fileName: name };
-      const sent = await sock.sendMessage(jid, payload);
-      const mid = sent?.key?.id || null;
-      rememberSent(mid);
-      if (!firstId) firstId = mid;
+      const localPath = typeof item?.local_path === "string" ? item.local_path.trim() : "";
+      if (!localPath || !fs.existsSync(localPath)) {
+        const label = localPath || item?.name || "unspecified";
+        return sendJson(400, { error: `Missing media file: ${label}` });
+      }
     }
-    return sendJson(200, { ok: true, id: firstId });
+
+    const jid = rawTo.includes("@") ? rawTo : `${rawTo.replace(/\D/g, "")}@s.whatsapp.net`;
+    const receipts = [];
+    try {
+      if (text) {
+        const sent = await sock.sendMessage(jid, { text });
+        const mid = typeof sent?.key?.id === "string" && sent.key.id.trim() ? sent.key.id.trim() : null;
+        if (!mid) {
+          return sendJson(502, {
+            error: "WhatsApp text send did not return a message receipt",
+            partial: true,
+            receipts,
+          });
+        }
+        rememberSent(mid);
+        receipts.push(mid);
+      }
+      for (const item of media) {
+        const localPath = item.local_path.trim();
+        const buf = fs.readFileSync(localPath);
+        const mime = String(item.mime_type || "application/octet-stream");
+        const baseMime = mime.split(";")[0].trim().toLowerCase();
+        const name = String(item.name || path.basename(localPath));
+        const isAudio = baseMime.startsWith("audio/");
+        const isPtt =
+          item.voice_note === true ||
+          baseMime === "audio/ogg" ||
+          baseMime === "audio/opus" ||
+          (isAudio && /\.(ogg|opus)$/i.test(name));
+        const payload = baseMime.startsWith("image/")
+          ? { image: buf, mimetype: mime }
+          : baseMime.startsWith("video/")
+            ? { video: buf, mimetype: mime }
+            : isAudio
+              ? { audio: buf, mimetype: mime, ptt: isPtt }
+              : { document: buf, mimetype: mime, fileName: name };
+        const sent = await sock.sendMessage(jid, payload);
+        const mid = typeof sent?.key?.id === "string" && sent.key.id.trim() ? sent.key.id.trim() : null;
+        if (!mid) {
+          return sendJson(502, {
+            error: `WhatsApp media send (${name}) did not return a message receipt`,
+            partial: true,
+            receipts,
+          });
+        }
+        rememberSent(mid);
+        receipts.push(mid);
+      }
+    } catch (err) {
+      const msg = err?.message ? String(err.message) : String(err);
+      return sendJson(502, {
+        error: msg,
+        partial: receipts.length > 0,
+        receipts,
+      });
+    }
+    return sendJson(200, { ok: true, id: receipts[0] || null, receipts });
   }
   res.writeHead(404).end();
 });

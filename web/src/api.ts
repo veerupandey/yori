@@ -195,6 +195,56 @@ export interface OwnerProfile {
   preferences?: unknown; contacts?: unknown; notes?: string; revision?: number;
 }
 
+export type ActivityKind = "all" | "approval" | "grant" | "schedule";
+
+export interface ActivityItem {
+  id: string;
+  kind: "approval" | "grant" | "schedule" | string;
+  title: string;
+  detail?: string | null;
+  status?: string | null;
+  scope?: string | null;
+  provenance?: string | null;
+  ts: number;
+  revocable_grant_id?: string | null;
+}
+
+export interface ActivityMetrics {
+  approvals_24h: number;
+  denied_24h: number;
+  active_grants: number;
+  high_friction: boolean;
+}
+
+export interface ActivityCursor {
+  ts: number;
+  kind: string;
+  id: string;
+}
+
+export interface ActivityResponse {
+  items: ActivityItem[];
+  has_more: boolean;
+  next_before_ts: number | null;
+  next_cursor?: ActivityCursor | null;
+  metrics?: ActivityMetrics | null;
+}
+
+export interface ShareDraftFile {
+  token: string;
+  filename?: string;
+  name?: string;
+  mime_type?: string;
+  size_bytes?: number;
+  url?: string;
+  desk_url?: string;
+}
+
+export interface ShareDraftResponse {
+  text?: string | null;
+  files?: ShareDraftFile[];
+}
+
 export class ApiError extends Error {
   status: number;
   data: any;
@@ -247,7 +297,7 @@ export function copyText(text: string, label: string, onNotice: (msg: string) =>
 const CHANNEL_LABELS: Record<string, string> = {
   linq: "iMessage", mac_imessage: "Mac Messages", desk: "Desk", web: "Desk",
   telegram: "Telegram", twilio_sms: "SMS", twilio_voice: "Voice", whatsapp_qr: "WhatsApp",
-  email: "Email", gmail: "Gmail",
+  email: "Email", gmail: "Gmail", web_push: "Browser Push",
 };
 export const channelLabel = (channelId: string) => CHANNEL_LABELS[channelId] || channelId || "Desk";
 

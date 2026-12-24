@@ -53,6 +53,9 @@ pub struct KagehaCapabilities {
     pub web_diff_monitoring: bool,
     pub scoped_approvals: bool,
     pub reasoning_effort: bool,
+    pub mcp_oauth_paste_back: bool,
+    pub calendar_write_opt_in: bool,
+    pub activity_ledger: bool,
     pub schedule_time_unit: Option<String>,
 }
 
@@ -106,6 +109,9 @@ impl KagehaCapabilities {
         "web_diff_monitoring",
         "scoped_approvals",
         "reasoning_effort",
+        "mcp_oauth_paste_back",
+        "calendar_write_opt_in",
+        "activity_ledger",
     ];
 
     pub fn evaluate_compatibility(&self) -> CompatibilityReport {
@@ -135,6 +141,9 @@ impl KagehaCapabilities {
             (false, self.web_diff_monitoring, "web_diff_monitoring", "Upgrade Kageha to enable zero-token conditional HTTP web_diff watchers."),
             (false, self.scoped_approvals, "scoped_approvals", "Upgrade Kageha to enforce engine-declared eligible_scopes on approval decisions."),
             (false, self.reasoning_effort, "reasoning_effort", "Upgrade Kageha to support per-turn reasoning_effort overrides on capable models."),
+            (false, self.mcp_oauth_paste_back, "mcp_oauth_paste_back", "Upgrade Kageha to enable remote-safe MCP OAuth redirect relay and paste-back completion."),
+            (false, self.calendar_write_opt_in, "calendar_write_opt_in", "Upgrade Kageha to enable opt-in gated Google Calendar event writes with external-attendee approval protection."),
+            (false, self.activity_ledger, "activity_ledger", "Upgrade Kageha to enable the redacted Activity & Receipt Ledger with approval-friction guardrails."),
         ] {
             if !ok {
                 let tag = if required {
