@@ -12,6 +12,9 @@ Yori is built around strict isolation between messaging surfaces and agent execu
   - Telegram: `X-Telegram-Bot-Api-Secret-Token` + optional `TELEGRAM_ALLOWED_CHAT_IDS` allowlist
   - WhatsApp QR sidecar: `X-Yori-Sidecar-Secret` + reverse-proxy block on `/hooks/whatsapp-qr*`
 - **Secret rejection in Owner Profile & Memory:** Kageha rejects credential-like material before storing owner profiles or durable notes and never echoes rejected values back in error messages.
+- **VAPID Web Push & SSRF hardening:** Push endpoints are validated against private, loopback, link-local, metadata, and special IPv4/IPv6 ranges with DNS-pinned, proxy-disabled (`no_proxy`) delivery, and every proactive push passes through `src/outbound_gate.rs`.
+- **Safe file previews & MIME sanitization:** Uploaded and shared files enforce raw multipart `Content-Type` validation (blocking comma/semicolon MIME smuggling), `X-Content-Type-Options: nosniff`, sandboxed CSP headers, and forced `attachment` disposition for active content (`text/html`, `image/svg+xml`).
+- **Email forwarding provenance:** Inbound webhooks classify direct vs. forwarded email provenance and fence untrusted forwarded content before handing turns to Kageha.
 
 ## Hardening Recommendations
 

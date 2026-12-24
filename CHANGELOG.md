@@ -2,6 +2,17 @@
 
 All notable changes to **Yori** are documented in this file.
 
+## [0.4.0] - 2026-12-24
+
+Major daily-assistant release: zero-ceremony onboarding & Linux/Docker hardening, installable Owner Desk PWA with VAPID Web Push and voice notes, revision-safe Routines & Watchers, Morning Brief, scoped approvals, live task plans, Activity & Receipt Ledger, and a comprehensive compaction pass.
+
+### Highlights
+- **Zero-Ceremony Onboarding & Linux/Docker Hardening:** Listener-first startup with live `/health` collision detection, 5-tier Kageha discovery with ephemeral `KAGEHA_URL` override, unified `/api/desk/readiness`, `0600` non-destructive `.env` merging (`yori init`), child-process env allowlists, owner-only `0600` SQLite WAL + atomic `VACUUM INTO` backups/restores, Debian 12 Bookworm glibc release builds, and atomic `install.sh` binary swaps.
+- **Installable Owner Desk PWA & VAPID Web Push:** Ships `manifest.webmanifest`, icons, and a vanilla service worker (`sw.js`, bypassing `/api/*`, `/hooks/*`, `/health`, and `/share`) with authenticated mobile `share_target` single-use drafts. Implements RFC 8292 ES256 VAPID + RFC 8291 `aes128gcm` Web Push over the existing `ring` crate (zero new runtime dependencies), with DNS-pinned `no_proxy` SSRF protection across IPv4/IPv6 and strict routing through `outbound_gate.rs`.
+- **Voice Notes & Native Audio Delivery:** Adds in-Desk `MediaRecorder` voice-note recording (with acquisition/unmount/cancel stream cleanup) alongside native Telegram `sendVoice` (with safe fallback and full multipart receipts) and WhatsApp QR PTT delivery.
+- **Routines, `web_diff` Watchers & Morning Brief:** Full revision-safe schedule CRUD (`GET`/`PATCH`/`pause`/`resume`/`run`/`delete`) with idempotent `run_existing`, zero-token conditional HTTP `web_diff` watchers, and a pinned Morning Brief card with silent-run suppression and grace-window honesty.
+- **Live Plans, Scoped Approvals & Activity Ledger:** Streams ephemeral live task-plan snapshots over SSE, supports truthful steering and server-authoritative `"Think harder"` reasoning escalation, enforces optimistic revision CAS (`409` conflict handling) and engine-declared scopes on approvals, adds a 3-tab Memory & Activity workspace with `"Remember"` CAS micro-actions, bounded inline PDF/CSV/text previews with strict MIME sanitization, email forwarding provenance fencing, opt-in gated Google Calendar writes, and remote-safe MCP OAuth relay + paste-back.
+
 ## [0.3.3] - 2026-12-16
 
 Lean autonomous harness release: Wave 1 & Wave 2 Kageha pairing, live interactive browser handoff, blind secret handoff, factual supersession, native Telegram 1-tap approvals, and −606 net LOC cleanup.

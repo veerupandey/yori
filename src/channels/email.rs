@@ -375,7 +375,7 @@ mod tests {
     #[test]
     fn parses_inbound_email_verify_and_task_payloads() {
         let verify = json!({
-            "from": "Rakesh Pandey <rakesh@example.com>",
+            "from": "Alex Rivera <alex@example.com>",
             "to": "yori@example.com",
             "subject": "verify ABCD-1234",
             "text": "linking email",
@@ -383,12 +383,12 @@ mod tests {
         });
         let msg = parse_webhook(&verify, "default", "yori@example.com").unwrap();
         assert_eq!(msg.channel_id, "email");
-        assert_eq!(msg.peer_id, "rakesh@example.com");
+        assert_eq!(msg.peer_id, "alex@example.com");
         assert_eq!(msg.provider_account, "yori@example.com");
         assert_eq!(msg.text, "verify ABCD-1234");
 
         let task = json!({
-            "from": "rakesh@example.com",
+            "from": "alex@example.com",
             "to": ["yori@example.com"],
             "subject": "Weekly digest",
             "text": "Schedule a weekly summary every Monday at 9am."

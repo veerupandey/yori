@@ -15,18 +15,18 @@ Yori is intentionally small: a single Rust binary (`yori`) with an embedded mobi
 | :--- | :--- |
 | `src/cli.rs` | Interactive `yori init` wizard, `yori models` CLI, `yori service` (LaunchAgent/systemd), and `yori upgrade` |
 | `src/config.rs` | Environment configuration (auto-loads `.env` / `~/.yori/.env`, persists `0600` `auth.secret`, auto-discovers `kageha-loop`) |
-| `src/db.rs` | 12-table WAL SQLite schema (`tenants`, `auth_sessions`, `invites`, `threads`, `messages`, `outbox`, `outbound_policy_log`, `reminders`, `event_follows`, `schedule_deliveries`, `media_blobs`, `channel_configs`) |
+| `src/db.rs` | 19-table WAL SQLite schema (`src/schema.sql`), keyset pagination, optimistic revision CAS, atomic share drafts, and `VACUUM INTO` backup/restore |
 | `src/tunnel.rs` | Optional local HTTPS tunnel supervisor (`cloudflared` Quick/Named tunnels and `tailscale funnel`) with automatic `public_url` sync and rollback |
 | `src/auth.rs` | Sliding `HttpOnly` cookies, HMAC-SHA256 magic links, single-use invites, bridge bearer tokens, and constant-time Linq/Twilio/Telegram webhook verification |
 | `src/kageha.rs` | Pure HTTP client for Kageha + allowlisted raw proxy + optional `KagehaSupervisor` child process manager |
 | `src/router.rs` | Per-peer FIFO queues, deterministic controls, natural-language reminders, quoted-reply & waiting-prompt binding, `/api/decide` topic routing fallback |
 | `src/turn_runner.rs` | Drives Kageha `POST /api/chat/stream` (`event_stream: "session"`), polls `/api/sessions/:id/events?include_live=decisions`, surfaces approvals, questions, and browser handoffs |
 | `src/outbound_gate.rs` | Quiet hours (`jiff` IANA timezones), rolling 3/hr proactive cap, 24h expiry, deduplication, retry backoff |
-| `src/proactive.rs` | One-time reminders (>2h honest missed notices), RFC 5545 ICS parser (`TZID`, `EXDATE`, `STATUS:CANCELLED`), Kageha `/api/schedules` bridge, daily digest |
+| `src/proactive.rs` | One-time reminders (>2h honest missed notices), RFC 5545 ICS parser (`TZID`, `EXDATE`, `STATUS:CANCELLED`), Kageha `/api/schedules` bridge, Morning Brief snapshot & silent-run handling |
 | `src/renderer.rs` | Phone-friendly markdown cleanup, Unicode-safe chunking, and `"reply \"more\" for the rest."` remainder queuing |
-| `src/channels/` | Outbox dispatcher + Mac Messages.app, Linq, Telegram, Twilio, and WhatsApp QR adapters |
-| `src/api/` | Axum HTTP router (`/health`, `/api/auth/*`, `/api/desk/*` including SSE stream, Files shelf, Tunnel & Linq live config, and allowlisted `/api/desk/kageha/*` proxy, public `/api/integrations/*` & `/t/{tenant}/api/integrations/*` callback/webhook passthrough, `/api/hub/*`, `/hooks/*`, embedded `/desk/*`) |
-| `web/src/` | Embedded mobile-first React + Vite Owner Desk PWA (`App.tsx`, `ModelsPanel.tsx`, `ChannelsPanel.tsx`, `IntegrationsPanel.tsx`) |
+| `src/channels/` | Outbox dispatcher + Mac Messages.app, Linq, Telegram (native voice), Twilio, WhatsApp QR, Inbound Email (provenance fencing), and VAPID Web Push adapters |
+| `src/api/` | Axum HTTP router (`/health`, `/api/auth/*`, `/api/desk/*` including SSE stream, Files shelf with bounded previews, Share Target, VAPID Push, Schedules, Tunnel & Linq live config, and allowlisted `/api/desk/kageha/*` proxy, public OAuth/webhook passthrough, `/api/hub/*`, `/hooks/*`, embedded `/desk/*`) |
+| `web/src/` | Embedded installable React + Vite Owner Desk PWA (`App.tsx`, `views/`, `components/`, and `web/public/sw.js`) |
 
 ## How Yori Learns Over Time
 

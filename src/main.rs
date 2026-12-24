@@ -2679,7 +2679,7 @@ mod integration_tests {
         assert_eq!(ov["preferred_link_id"], link_id);
 
         // 2. Optimistic revision check on Owner Profile prevents stale screens from overwriting edits!
-        let save1: Value = profile("Rakesh", 0).json_response().await;
+        let save1: Value = profile("Alex", 0).json_response().await;
         assert_eq!(save1["profile"]["revision"], 1);
 
         let stale = profile("Stale Edit", 0).response().await;
@@ -2688,7 +2688,7 @@ mod integration_tests {
         assert_eq!(stale_body["conflict"], true);
         assert_eq!(stale_body["current_revision"], 1);
 
-        let save2 = profile("Rakesh P.", 1).response().await;
+        let save2 = profile("Alex R.", 1).response().await;
         assert_eq!(save2.status(), StatusCode::OK);
 
         // 3. Verified link test ping reports HONEST receipt status (without TELEGRAM_BOT_TOKEN -> failed, NOT ok!).

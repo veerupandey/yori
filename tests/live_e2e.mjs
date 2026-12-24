@@ -95,7 +95,7 @@ async function spawnStandaloneKageha(baseDir) {
     KAGEHA_HOME: path.join(baseDir, "kageha-home"),
   };
   for (const k of Object.keys(env)) {
-    if (/^(OPENAI|ANTHROPIC|GOOGLE|GEMINI|OPENROUTER|POE|XAI|DEEPSEEK|MISTRAL|GROQ|COHERE|TOGETHER|FIREWORKS|PERPLEXITY)_/i.test(k)) {
+    if (/^(OPENAI|ANTHROPIC|GOOGLE|GEMINI|OPENROUTER|POE|XAI|DEEPSEEK|MISTRAL|GROQ|COHERE|TOGETHER|FIREWORKS)_/i.test(k)) {
       delete env[k];
     }
   }

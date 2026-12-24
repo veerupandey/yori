@@ -24,12 +24,16 @@ Configure live in **Personal Desk → Connections** (zero restart required) or v
 3. Configure your Linq webhook URL to `https://<YORI_PUBLIC_URL>/hooks/linq` and subscribe to `message.received`.
 4. Yori rejects unsigned webhooks (`401`), verifies `X-Webhook-Signature` (`HMAC-SHA256(timestamp + "." + body)`), ignores outbound/echo events, and holds messages from unapproved senders until you click **Approve Sender** in Owner Desk (or add them to `LINQ_ALLOWED_SENDERS`).
 
-## Connected Accounts (Gmail, Instagram, Shopify, Calendar, Drive, GitHub, LinkedIn, X, MCP)
+## Connected Accounts (Gmail, Google Calendar, Google Drive, GitHub, MCP)
 
-All OAuth accounts and MCP servers are managed through **Personal Desk → Connections** and stored strictly in Kageha's encrypted vault. Yori exposes a strictly allowlisted root passthrough (`/api/integrations/{provider}/callback` and signed provider webhooks) so callbacks work directly on Yori's fixed port or public HTTPS URL:
+All OAuth accounts and MCP servers are managed through **Personal Desk → Connections** and stored strictly in Kageha's encrypted vault. Yori exposes a strictly allowlisted root passthrough (`/api/integrations/{provider}/callback` and `/api/mcp/oauth/callback`) so OAuth callbacks work directly on Yori's fixed port or public HTTPS URL, with a paste-back fallback for remote/headless environments:
 
-- **Dual Gmail (Yori Mailbox + Personal Gmail):** Connect two Gmail accounts (e.g. labeled `Yori` with Send enabled and `Personal`), then pair them in the **Email Yori Directly** card (backed by Kageha's `/api/email-commands`).
-- **Instagram / Meta & Shopify:** Requires a public `https://` URL (use the 1-click HTTPS tunnel or your reverse proxy), then paste your app credentials once and click **Connect**.
+- **Dual Gmail (Yori Mailbox + Personal Gmail):** Connect two Gmail accounts (e.g. labeled `Yori` with Send enabled and `Personal`), then pair them in the **Email Yori Directly** card (backed by Kageha's `/api/email-commands`). Forwarded messages from untrusted third parties are automatically classified and fenced.
+- **Google Calendar Write Opt-In:** Calendar access defaults to read-only. Enabling Calendar writes in **Connections** triggers reconnect with write scopes while keeping external-attendee mutations gated behind explicit approval.
+
+## Browser Push Notifications (VAPID Web Push)
+
+Install Owner Desk as a PWA on desktop or mobile (HTTPS or `localhost`) and enable **Browser Push Notifications** under **Personal Desk → Connections**. Subscriptions use RFC 8292 VAPID + RFC 8291 `aes128gcm` encryption, DNS-pinned SSRF checks, and pass through Yori's Outbound Policy Gate (quiet hours and hourly caps). Set `YORI_VAPID_SUBJECT` (optional `mailto:` or `https:` contact URI) if deploying publicly.
 
 ## 3. Telegram Bot (Pure Rust)
 

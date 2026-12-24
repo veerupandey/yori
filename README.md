@@ -8,9 +8,9 @@
 </h3>
 
 <p align="center">
-  <a href="#15-second-install"><img src="https://img.shields.io/badge/Binary-8%20MB%20Rust-1c1917?style=flat-square&logo=rust&logoColor=f5f2eb" alt="8 MB Rust Binary" /></a>
-  <a href="#channels"><img src="https://img.shields.io/badge/Channels-iMessage%20%C2%B7%20WhatsApp%20%C2%B7%20Telegram%20%C2%B7%20SMS-2f5d50?style=flat-square" alt="5 Channels" /></a>
-  <a href="#architecture"><img src="https://img.shields.io/badge/Storage-12%20SQLite%20Tables-4d9a84?style=flat-square" alt="12 SQLite Tables" /></a>
+  <a href="#15-second-install"><img src="https://img.shields.io/badge/Binary-Single%20Rust%20Binary-1c1917?style=flat-square&logo=rust&logoColor=f5f2eb" alt="Single Rust Binary" /></a>
+  <a href="#channels"><img src="https://img.shields.io/badge/Channels-iMessage%20%C2%B7%20WhatsApp%20%C2%B7%20Telegram%20%C2%B7%20SMS%20%C2%B7%20Push-2f5d50?style=flat-square" alt="Channels" /></a>
+  <a href="#architecture"><img src="https://img.shields.io/badge/Storage-WAL%20SQLite-4d9a84?style=flat-square" alt="WAL SQLite" /></a>
   <a href="#safety--4-layer-learning"><img src="https://img.shields.io/badge/Privacy-Vault%20Redacted-24211d?style=flat-square" alt="Vault Redacted" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-d6c5a3?style=flat-square" alt="MIT License" /></a>
 </p>
@@ -27,7 +27,7 @@
 
 ---
 
-**Yori** (*寄り — close by, someone you lean on*) turns [Kageha](https://github.com/veerupandey/kageha) into a daily personal assistant you can text from **iMessage, WhatsApp, Telegram, SMS, or its embedded Owner Desk PWA**. Everything — Axum server, 12-table WAL SQLite store, proactive scheduler, channel adapters, live SSE stream, and compiled React PWA — ships inside one **8 MB** binary.
+**Yori** (*寄り — close by, someone you lean on*) turns [Kageha](https://github.com/veerupandey/kageha) into a daily personal assistant you can text from **iMessage, WhatsApp, Telegram, SMS, Email, or its installable Owner Desk PWA**. Everything — Axum server, WAL SQLite store, proactive scheduler, VAPID Web Push, channel adapters, live SSE stream, and compiled React PWA — ships inside one lean Rust binary.
 
 ---
 
@@ -72,7 +72,7 @@ yori serve --open
     </td>
     <td width="33%" valign="top">
       <strong>Approve with one word</strong><br /><br />
-      Before sending external emails, spending money, or mutating sensitive forms, Yori pauses and pings you — reply <code>approve</code> / <code>deny</code> in chat or tap one button live in Owner Desk.
+      Before sending external emails, creating external calendar invites, or mutating sensitive forms, Yori pauses with scoped approval options — reply <code>approve</code> / <code>deny</code> in chat, tap inline in Telegram, or decide live in Owner Desk.
     </td>
     <td width="33%" valign="top">
       <strong>Never woken at 2:00 AM</strong><br /><br />
@@ -87,9 +87,10 @@ yori serve --open
 
 | Capability | **Yori** | Generic Chatbots | DIY Webhook Scripts |
 | :--- | :--- | :--- | :--- |
-| **Packaging** | **1 self-contained 8 MB Rust binary** + embedded PWA | Cloud-only web app | Fragile multi-service glue |
-| **Real execution** | Workspace files, shell, browser + live CAPTCHA handoffs, Gmail/Calendar/Drive, MCP | Text-only or sandboxed toys | Hand-coded per tool |
-| **Proactive discipline** | **One Outbound Policy Gate**: TZ quiet hours, 3/hr cap, dedupe, missed-reminder honesty | None or noisy push alerts | Cron jobs that fire at 3 AM |
+| **Packaging** | **1 self-contained Rust binary** + embedded PWA | Cloud-only web app | Fragile multi-service glue |
+| **Real execution** | Workspace files, shell, browser + live CAPTCHA handoffs, Gmail/Calendar/Drive, MCP, routines &amp; `web_diff` watchers | Text-only or sandboxed toys | Hand-coded per tool |
+| **Installable Desk PWA** | Live task plans, voice notes, Share Target, VAPID Web Push, Morning Brief, bounded PDF/CSV previews, Activity Ledger | Tab-only chat UI | None |
+| **Proactive discipline** | **One Outbound Policy Gate**: TZ quiet hours, 3/hr cap, dedupe, silent-run suppression, missed-reminder honesty | None or noisy push alerts | Cron jobs that fire at 3 AM |
 | **Instant controls** | `stop`, `pause`, `resume`, `status`, `/new`, `more`, `approve`, `deny` in milliseconds | Waits on LLM round-trip | Rarely handled cleanly |
 | **Multi-channel routing** | Per-peer FIFO queue, quoted-reply binding, model-assisted `/api/decide` fallback | Single browser tab | Brittle regex trees |
 | **Deployment model** | **Hybrid**: zero-config local Mac/Linux default + `YORI_MODE=hub` multi-tenant invites | Vendor-locked SaaS | Hard to share safely |
@@ -127,7 +128,8 @@ Yori separates **who you are** from **how to get things done** — without ever 
 
 Yori delegates model execution and encrypted API-key storage directly to Kageha — zero secrets are duplicated in Yori. Configure models in whichever way you prefer:
 
-- **Personal Desk → Settings → AI Models (recommended):** Connect **OpenAI**, **Anthropic**, or **Google Gemini** API keys straight into Kageha's encrypted vault (with live verification), connect **Ollama / OpenRouter / LM Studio / vLLM** with live model discovery, sign in with **ChatGPT Codex**, choose `default` / `planner` / `worker` models, and run a 1-click live test.
+- **Personal Desk → Settings → AI Models (recommended):** Connect **OpenAI**, **Anthropic**, or **Google Gemini** API keys straight into Kageha's encrypted vault (with live verification), connect **Ollama / OpenRouter / LM Studio / vLLM** with live model discovery, sign in with **ChatGPT**, choose `default` / `planner` / `worker` models, and run a 1-click live test.
+- **Per-turn reasoning:** Trigger **"Think harder"** directly on completed Desk replies to escalate reasoning effort on models that support it.
 - **Terminal CLI (headless):**
   ```bash
   yori models                             # List ready models & exact model IDs
@@ -145,10 +147,11 @@ Yori delegates model execution and encrypted API-key storage directly to Kageha 
 | :--- | :--- | :---: | :---: | :--- |
 | **Mac Messages.app** | Built-in `YORI_MAC_MESSAGES=1` or `yori mac-bridge` | Native | Quoted replies | macOS only |
 | **Linq iMessage** | Signed HTTPS webhook (`HMAC-SHA256`) + REST | 3x retry | Auto tapback + quotes | None |
-| **Telegram Bot** | Secret-verified webhook or long-poll + allowlist | Native | Quoted replies | None |
+| **Telegram Bot** | Secret-verified webhook or long-poll + allowlist | Native + voice (`sendVoice`) | Inline approval buttons + quotes | None |
 | **Twilio SMS / WA / Voice** | `HMAC-SHA1` webhook + REST + TwiML | Native | — | None |
-| **Linked WhatsApp QR** | Local bridge to `sidecars/whatsapp-qr` | Native | Quoted replies | Optional Node sidecar |
-| **Owner Desk PWA** | Embedded `/desk/` React + Vite + Live SSE | Upload / Download | Inline Approve &amp; Handoff | Bundled in binary |
+| **Linked WhatsApp QR** | Local bridge to `sidecars/whatsapp-qr` | Native + voice PTT | Quoted replies | Optional Node sidecar |
+| **Inbound Email** | Signed webhook + DKIM/SPF provenance guard | Bounded attachments | Forwarded-mail fencing | None |
+| **Owner Desk PWA** | Installable `/desk/` PWA + Live SSE + VAPID Push | Voice notes, Share Target, inline previews | Scoped Approve, Live Plans &amp; Handoff | Bundled in binary |
 
 Full webhook & pairing instructions: [docs/CHANNELS.md](docs/CHANNELS.md)
 
@@ -201,7 +204,7 @@ Multi-stage `Dockerfile` (Node 22 PWA builder → Rust 1.88 release builder → 
 <details>
 <summary><strong>Homebrew &amp; Build from Source</strong></summary>
 
-Formula included at [packaging/homebrew/yori.rb](packaging/homebrew/yori.rb). Or build directly (Rust 1.87+ and Node.js 20+):
+Formula included at [packaging/homebrew/yori.rb](packaging/homebrew/yori.rb). Or build directly (Rust 1.89+ and Node.js 20+):
 
 ```bash
 git clone https://github.com/veerupandey/yori.git && cd yori
@@ -257,8 +260,8 @@ KAGEHA_BIN=/path/to/kageha-loop KAGEHA_RESOURCE_DIR=/path/to/resources node test
 
 ## Documentation & Community
 
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Module map, 12-table SQLite schema, and Kageha HTTP boundary
-- [docs/CHANNELS.md](docs/CHANNELS.md) — Webhook signatures and setup for all 5 channels
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Module map, WAL SQLite schema, and Kageha HTTP boundary
+- [docs/CHANNELS.md](docs/CHANNELS.md) — Webhook signatures, Web Push, and setup for all channels
 - [CHANGELOG.md](CHANGELOG.md) — Release history
 - [SECURITY.md](SECURITY.md) — Threat model, webhook verification, and secret boundaries
 - [CONTRIBUTING.md](CONTRIBUTING.md) — Development standards and pull request checklist
