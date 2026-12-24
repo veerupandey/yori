@@ -881,7 +881,17 @@ impl KagehaClient {
     }
 
     pub async fn create_schedule_checked(&self, spec: &Value) -> Result<(u16, Value), String> {
-        let payload = if spec.get("op").is_some() { spec.clone() } else { json!({ "op": "create", "job": spec }) };
+        let payload = if spec.get("op").is_some() {
+            spec.clone()
+        } else {
+            let mut job = spec.clone();
+            let crid = job.as_object_mut().and_then(|m| m.remove("client_request_id"));
+            let mut req = json!({ "op": "create", "job": job });
+            if let Some(id) = crid.filter(|v| v.as_str().is_some_and(|s| !s.trim().is_empty())) {
+                req["client_request_id"] = id;
+            }
+            req
+        };
         self.schedule_op(&payload).await
     }
 

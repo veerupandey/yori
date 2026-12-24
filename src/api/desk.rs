@@ -1466,15 +1466,38 @@ pub async fn list_files(State(st): State<AppState>, headers: HeaderMap) -> Respo
     })
 }
 
+/// Extracts a safe canonical MIME type from a multipart field.
+/// Reads the raw `Content-Type` header first and delegates directly to
+/// `turn_runner::infer_mime_for_filename` so malformed/smuggled headers such as
+/// `image/png,text/html` or `application/octet-stream;x=1,text/html` are strictly
+/// forced to `application/octet-stream` and NEVER promoted by filename extension.
+fn multipart_field_mime(field: &axum::extract::multipart::Field<'_>, filename: &str) -> String {
+    match field.headers().get(axum::http::header::CONTENT_TYPE) {
+        Some(hdr) => match hdr.to_str() {
+            Ok(raw) => turn_runner::sanitize_mime_type(&turn_runner::infer_mime_for_filename(filename, raw)),
+            Err(_) => "application/octet-stream".to_string(),
+        },
+        None => turn_runner::sanitize_mime_type(&turn_runner::infer_mime_for_filename(
+            filename,
+            "application/octet-stream",
+        )),
+    }
+}
+
 pub async fn upload_file(State(st): State<AppState>, headers: HeaderMap, mut multipart: Multipart) -> Response {
     let tenant = require_tenant!(st, headers);
     let mut uploaded = Vec::new();
     let media_dir = st.cfg.media_dir();
     let _ = std::fs::create_dir_all(&media_dir);
-    while let Ok(Some(field)) = multipart.next_field().await {
+    loop {
+        let field = match multipart.next_field().await {
+            Ok(Some(f)) => f,
+            Ok(None) => break,
+            Err(e) => return bad_req(format!("Upload failed: {e}")),
+        };
         let filtered: String = field.file_name().unwrap_or("upload.bin").chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ' ')).take(120).collect();
         let filename = match filtered.trim() { "" => "upload.bin".to_string(), s => s.to_string() };
-        let mime_type = turn_runner::infer_mime_for_filename(&filename, field.content_type().unwrap_or("application/octet-stream"));
+        let mime_type = multipart_field_mime(&field, &filename);
         let bytes = match field.bytes().await {
             Ok(b) if b.len() <= MAX_UPLOAD_BYTES => b,
             Ok(_) => return err_json(StatusCode::PAYLOAD_TOO_LARGE, "File exceeds 16 MB limit"),
@@ -1531,34 +1554,27 @@ pub async fn list_integrations(State(st): State<AppState>, headers: HeaderMap) -
     let tenant = require_tenant!(st, headers);
     let public_url = db::effective_public_url(&tenant, &st.cfg.public_url);
     let kageha = kageha_for(&tenant);
-    let oauth_defaults_available: serde_json::Map<String, Value> = ["gmail", "google-calendar", "google-drive", "instagram", "meta", "shopify", "github", "linkedin", "twitter"]
+    let oauth_defaults_available: serde_json::Map<String, Value> = ["gmail", "google-calendar", "google-drive", "github"]
         .into_iter().map(|k| (k.to_string(), json!(st.cfg.oauth_defaults.contains_key(k)))).collect();
     if tenant.kageha_url.trim().is_empty() || kageha.health_check_timeout(3).await.is_err() {
         let off = json!({ "connected": false, "available": false });
-        let unconf = json!({ "configured": false });
         return json_res!({
             "kageha_reachable": false,
             "public_url": public_url,
             "integration_callback_base": tenant_integration_base(st.cfg.mode, &public_url, &tenant.id),
             "oauth_defaults_available": oauth_defaults_available,
-            "providers": { "gmail": off, "google-calendar": off, "google-drive": off, "github": off, "linkedin": off, "twitter": off },
-            "shopify": { "configured": false, "stores": [] }, "shopify_setup": unconf,
-            "social": { "accounts": [] }, "instagram": unconf, "instagram_setup": unconf, "meta": unconf, "meta_setup": unconf,
+            "providers": { "gmail": off, "google-calendar": off, "google-drive": off, "github": off },
             "email_commands": { "state": "unconfigured", "accounts": [] }, "mcp": { "servers": [] },
             "media_providers": {},
             "models": { "default": Value::Null, "credentials_locked": false, "ready": Value::Null, "channel_models": st.cfg.channel_models }
         });
     }
-    let (gmail, cal, drive, github, linkedin, twitter, shopify, shopify_setup, social, instagram, instagram_setup, meta, meta_setup, email_commands, mcp, models, media_providers) = tokio::join!(
+    let (gmail, cal, drive, github, email_commands, mcp, models, media_providers) = tokio::join!(
         kageha.integration_status("gmail"), kageha.integration_status("google-calendar"), kageha.integration_status("google-drive"),
-        kageha.integration_status("github"), kageha.integration_status("linkedin"), kageha.integration_status("twitter"),
-        kageha.integration_status("shopify"), kageha.get_json("/api/integrations/shopify/setup", 8), kageha.integration_status("social"),
-        kageha.integration_status("instagram"), kageha.get_json("/api/integrations/instagram/setup", 8), kageha.integration_status("meta"),
-        kageha.get_json("/api/integrations/meta/setup", 8), kageha.get_json("/api/email-commands", 8), kageha.list_mcp(),
+        kageha.integration_status("github"), kageha.get_json("/api/email-commands", 8), kageha.list_mcp(),
         kageha.list_models(), kageha.media_providers(),
     );
     let summarize = |res: Result<Value, String>| res.unwrap_or_else(|_| json!({ "connected": false, "available": false }));
-    let or_unconf = |res: Result<Value, String>| res.unwrap_or_else(|_| json!({ "configured": false }));
     let models_json = models.unwrap_or_else(|_| json!({ "all": [] }));
     let ready_models: Vec<Value> = models_json["all"].as_array().map(|arr| {
         arr.iter().filter(|m| m["ready"] == true).map(|m| json!({ "id": m["id"], "display_name": m["display_name"], "provider": m["provider"], "capabilities": m["capabilities"] })).collect()
@@ -1570,13 +1586,8 @@ pub async fn list_integrations(State(st): State<AppState>, headers: HeaderMap) -
         "oauth_defaults_available": oauth_defaults_available,
         "providers": {
             "gmail": summarize(gmail), "google-calendar": summarize(cal), "google-drive": summarize(drive),
-            "github": summarize(github), "linkedin": summarize(linkedin), "twitter": summarize(twitter),
+            "github": summarize(github),
         },
-        "shopify": shopify.unwrap_or_else(|_| json!({ "configured": false, "stores": [] })),
-        "shopify_setup": or_unconf(shopify_setup),
-        "social": social.unwrap_or_else(|_| json!({ "accounts": [] })),
-        "instagram": or_unconf(instagram), "instagram_setup": or_unconf(instagram_setup),
-        "meta": or_unconf(meta), "meta_setup": or_unconf(meta_setup),
         "email_commands": email_commands.unwrap_or_else(|_| json!({ "state": "unconfigured", "accounts": [] })),
         "mcp": mcp.unwrap_or_else(|_| json!({ "servers": [] })),
         "media_providers": media_providers.unwrap_or_else(|_| json!({})),
@@ -2300,9 +2311,7 @@ pub async fn share_target(
                 "" => "shared.bin".to_string(),
                 s => s.to_string(),
             };
-            let raw_ct = field.content_type().unwrap_or("application/octet-stream").to_string();
-            let inferred = turn_runner::infer_mime_for_filename(&filename, &raw_ct);
-            let mime_type = turn_runner::sanitize_mime_type(&inferred);
+            let mime_type = multipart_field_mime(&field, &filename);
             let bytes = match field.bytes().await {
                 Ok(b) if b.len() <= MAX_UPLOAD_BYTES => b,
                 Ok(_) => {

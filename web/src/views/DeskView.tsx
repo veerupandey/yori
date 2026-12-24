@@ -251,9 +251,14 @@ export function DeskView({
     return out;
   }, [workInbox?.upcoming, responsibilities]);
 
+  const activeResponsibilities = useMemo(
+    () => responsibilities.filter((r) => !["paused", "done", "cancelled", "completed"].includes(String(r?.state || "").toLowerCase())),
+    [responsibilities],
+  );
+
   const needsYouCount = pendingDecisions.length + extraInboxNeeds.length;
   const workingThreads = threads.filter((t) => t.state === "working" || t.state === "waiting");
-  const inFlightCount = workingThreads.length + responsibilities.length + extraInboxActive.length;
+  const inFlightCount = workingThreads.length + activeResponsibilities.length + extraInboxActive.length;
   const upcomingCount = upcomingItems.length;
 
   // Show "Nothing needs you" ONLY when Kageha is reachable AND Work Inbox validated cleanly with zero pending items.
@@ -585,7 +590,7 @@ export function DeskView({
       <div className="inspector-tabs" role="tablist" aria-label="Work Inbox">
         {([
           ["needs", "Needs You", needsYouCount],
-          ["active", "Active", threads.length + responsibilities.length + extraInboxActive.length],
+          ["active", "Active", threads.length + activeResponsibilities.length + extraInboxActive.length],
           ["upcoming", "Upcoming", upcomingCount],
           ["done", "Done", doneInboxItems.length + Math.min(deliveries.length, 6)],
         ] as Array<[InspectorTab, string, number]>).map(([id, label, count]) => (
@@ -638,7 +643,7 @@ export function DeskView({
       {inspectorTab === "active" && (
         <div className="stack" style={{ gap: 10 }}>
           <div className="inspector-card">
-            {!threads.length && !responsibilities.length && !extraInboxActive.length ? (
+            {!threads.length && !activeResponsibilities.length && !extraInboxActive.length ? (
               <div className="muted" style={{ fontSize: 12.5 }}>Quiet right now. Start a conversation to give Yori a task.</div>
             ) : (
               <div className="stack" style={{ gap: 0 }}>
@@ -667,7 +672,7 @@ export function DeskView({
                     </div>
                   );
                 })}
-                {responsibilities.map((r: any) => (
+                {activeResponsibilities.map((r: any) => (
                   <div className="list-item" key={r.id}>
                     <div className="between"><strong style={{ fontSize: 13 }}>{r.title}</strong><span className="pill accent">{r.state}</span></div>
                     <div className="subtle" style={{ marginTop: 3 }}><Clock size={11} style={{ verticalAlign: "-1px", marginRight: 4 }} />{r.wakeup_at ? `Next check ${new Date(r.wakeup_at * 1000).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })}` : "Watching for events"}</div>

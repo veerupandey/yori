@@ -5196,4 +5196,95 @@ httpd.serve_forever()
         assert!(chats[0]["message"].as_str().unwrap_or("").contains("Compare the two lease options carefully"));
         assert!(!chats[0]["message"].as_str().unwrap_or("").contains("SPOOFED TEXT"));
     }
+
+    #[tokio::test]
+    async fn paired_uat_regressions_schedule_crid_multipart_comma_mime_and_clean_integrations() {
+        use axum::routing::{get, post};
+        use std::sync::Mutex;
+
+        let captured_sched: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let sched_c = captured_sched.clone();
+        let mock = axum::Router::new()
+            .route("/api/meta", get(|| async { axum::Json(json!({"ok": true, "version": "0.4.0"})) }))
+            .route("/api/schedules", post(move |axum::Json(body): axum::Json<Value>| {
+                let log = sched_c.clone();
+                async move {
+                    log.lock().unwrap().push(body.clone());
+                    // Mirror Kageha's #[serde(deny_unknown_fields)] on `job`.
+                    if body["job"].get("client_request_id").is_some() {
+                        return (StatusCode::BAD_REQUEST, axum::Json(json!({"error": "unknown field client_request_id"})));
+                    }
+                    (StatusCode::OK, axum::Json(json!({"id": "sched_ok", "revision": 1})))
+                }
+            }))
+            .route("/api/integrations/{id}", get(|| async { axum::Json(json!({"connected": false, "supported": true, "supported_operations": ["read"]})) }))
+            .route("/api/email-commands", get(|| async { axum::Json(json!({"state": "unconfigured", "accounts": []})) }))
+            .route("/api/mcp", get(|| async { axum::Json(json!({"servers": []})) }))
+            .route("/api/models", get(|| async { axum::Json(json!({"default": null, "all": []})) }))
+            .route("/api/media-providers", get(|| async { axum::Json(json!({})) }));
+
+        let mock_addr = spawn_router(mock).await;
+        let dir = tempfile::tempdir().unwrap();
+        let db = db::open(&dir.path().join("yori.sqlite")).unwrap();
+        let mut cfg = Config::from_env();
+        cfg.data_dir = dir.path().to_path_buf();
+        {
+            let conn = db.lock().unwrap();
+            db::ensure_default_tenant(&conn, &format!("http://{mock_addr}"), "", "UTC", 22, 8).unwrap();
+        }
+        let addr = spawn_yori(db, Arc::new(cfg), Arc::new(ChannelQueues::default()), "boot-uat").await;
+        let client = reqwest::Client::new();
+        let desk = |method, path: &str| client.request(method, format!("http://{addr}/api/desk/{path}")).bearer_auth("boot-uat");
+
+        // 1. POST /api/desk/schedules lifts client_request_id out of `job` to top-level.
+        let s_res = desk(reqwest::Method::POST, "schedules")
+            .json(&json!({
+                "name": "Morning Brief",
+                "instruction": "Summarize today",
+                "timing": {"cadence": "daily", "time": "08:00", "timezone": "UTC"},
+                "client_request_id": "cr_ui_1"
+            }))
+            .response()
+            .await;
+        assert_eq!(s_res.status(), StatusCode::OK);
+        {
+            let seen = captured_sched.lock().unwrap();
+            assert_eq!(seen.len(), 1);
+            assert_eq!(seen[0]["op"], "create");
+            assert_eq!(seen[0]["client_request_id"], "cr_ui_1");
+            assert!(seen[0]["job"].get("client_request_id").is_none());
+        }
+
+        // 2. GET /api/desk/integrations omits all 5 dead stubs.
+        let integ: Value = desk(reqwest::Method::GET, "integrations").json_response().await;
+        for dead in ["instagram", "instagram_setup", "meta", "meta_setup", "shopify", "shopify_setup", "social"] {
+            assert!(integ.get(dead).is_none(), "dead top-level stub {dead} must not be exposed");
+        }
+        for dead in ["linkedin", "twitter"] {
+            assert!(integ["providers"].get(dead).is_none(), "dead provider stub {dead} must not be exposed");
+        }
+        for dead in ["instagram", "meta", "shopify", "linkedin", "twitter"] {
+            assert!(integ["oauth_defaults_available"].get(dead).is_none(), "dead oauth default {dead} must not be exposed");
+        }
+
+        // 3. Raw multipart upload with `.png` extension + smuggled `Content-Type: image/png,text/html`
+        // MUST NOT promote to `image/png`; MUST store application/octet-stream and force attachment + sandbox CSP.
+        let boundary = "----YoriUatBoundary999";
+        let raw_body = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"smuggled.png\"\r\nContent-Type: image/png,text/html\r\n\r\n<script>alert(1)</script>\r\n--{boundary}--\r\n"
+        );
+        let up = desk(reqwest::Method::POST, "files")
+            .header("content-type", format!("multipart/form-data; boundary={boundary}"))
+            .body(raw_body)
+            .json_response()
+            .await;
+        assert_eq!(up["files"][0]["mime_type"], "application/octet-stream");
+        let tok = up["files"][0]["token"].as_str().unwrap();
+        let dl = desk(reqwest::Method::GET, &format!("files/{tok}?inline=1&preview=1")).response().await;
+        assert_eq!(dl.status(), StatusCode::OK);
+        assert_eq!(dl.headers().get("content-type").unwrap(), "application/octet-stream");
+        assert!(dl.headers().get("content-disposition").unwrap().to_str().unwrap().starts_with("attachment;"));
+        assert_eq!(dl.headers().get("x-content-type-options").unwrap(), "nosniff");
+        assert_eq!(dl.headers().get("content-security-policy").unwrap(), "default-src 'none'; sandbox");
+    }
 }

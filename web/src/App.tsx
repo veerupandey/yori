@@ -874,47 +874,57 @@ function AuthenticatedDesk({ tenantId, mode, onSessionExpired, onTenantChanged }
           />
         )}
         {space === "schedule" && (
-          <ScheduleView
-            timezone={overview?.tenant.timezone}
-            schedules={schedules}
-            monitors={monitors}
-            kagehaReachable={kagehaReachable}
-            onUpdated={refreshAll}
-            onNotice={onNotice}
-            onError={onError}
-          />
+          <main style={{ display: "contents" }} aria-label="Schedule and Routines">
+            <ScheduleView
+              timezone={overview?.tenant.timezone}
+              schedules={schedules}
+              monitors={monitors}
+              kagehaReachable={kagehaReachable}
+              onUpdated={refreshAll}
+              onNotice={onNotice}
+              onError={onError}
+            />
+          </main>
         )}
         {space === "files" && (
-          <FilesView
-            files={files} uploading={uploading} onUpload={uploadFile}
-            onDelete={(tok) => runAction(() => apiSend(`/api/desk/files/${tok}`, "DELETE"), "File removed.")}
-            onAttachToDesk={(f) => { setAttachedFiles((p) => (p.some((x) => x.token === f.token) ? p : [...p, f])); setSpace("desk"); onNotice(`Attached ${f.filename} to Desk.`); }}
-          />
+          <main style={{ display: "contents" }} aria-label="Files and Deliverables">
+            <FilesView
+              files={files} uploading={uploading} onUpload={uploadFile}
+              onDelete={(tok) => runAction(() => apiSend(`/api/desk/files/${tok}`, "DELETE"), "File removed.")}
+              onAttachToDesk={(f) => { setAttachedFiles((p) => (p.some((x) => x.token === f.token) ? p : [...p, f])); setSpace("desk"); onNotice(`Attached ${f.filename} to Desk.`); }}
+            />
+          </main>
         )}
         {space === "connections" && (
-          <ConnectionsView
-            mode={mode} subTab={connSubTab} onSubTabChange={setConnSubTab} externalDrawer={connDrawer}
-            onClearExternalDrawer={() => setConnDrawer(null)} links={overview?.links || []}
-            preferredLinkId={overview?.preferred_link_id || null} monitors={monitors} channels={channels}
-            integrations={integrations} publicUrl={publicUrl} kagehaReachable={kagehaReachable}
-            onUpdated={refreshAll} onNotice={onNotice} onError={onError}
-          />
+          <main style={{ display: "contents" }} aria-label="Connections">
+            <ConnectionsView
+              mode={mode} subTab={connSubTab} onSubTabChange={setConnSubTab} externalDrawer={connDrawer}
+              onClearExternalDrawer={() => setConnDrawer(null)} links={overview?.links || []}
+              preferredLinkId={overview?.preferred_link_id || null} monitors={monitors} channels={channels}
+              integrations={integrations} publicUrl={publicUrl} kagehaReachable={kagehaReachable}
+              onUpdated={refreshAll} onNotice={onNotice} onError={onError}
+            />
+          </main>
         )}
         {space === "memory" && (
-          <MemoryView
-            profile={profile} setProfile={setProfile} dirtyProfile={dirtyProfile} grants={grants}
-            suggestions={suggestions} skills={skills} kagehaReachable={kagehaReachable}
-            activeSessionId={activeSessionId}
-            onUpdated={refreshAll} onNotice={onNotice} onError={onError}
-          />
+          <main style={{ display: "contents" }} aria-label="Memory and Boundaries">
+            <MemoryView
+              profile={profile} setProfile={setProfile} dirtyProfile={dirtyProfile} grants={grants}
+              suggestions={suggestions} skills={skills} kagehaReachable={kagehaReachable}
+              activeSessionId={activeSessionId}
+              onUpdated={refreshAll} onNotice={onNotice} onError={onError}
+            />
+          </main>
         )}
         {space === "settings" && (
-          <SettingsView
-            subTab={settingsSubTab} onSubTabChange={setSettingsSubTab} overview={overview} setOverview={setOverview}
-            readiness={readiness} dirtySettings={dirtySettings} mode={mode} kagehaReachable={kagehaReachable}
-            kagehaMeta={kagehaMeta} integrations={integrations} onUpdated={refreshAll} onGoDesk={() => setSpace("desk")}
-            onNotice={onNotice} onError={onError}
-          />
+          <main style={{ display: "contents" }} aria-label="Settings">
+            <SettingsView
+              subTab={settingsSubTab} onSubTabChange={setSettingsSubTab} overview={overview} setOverview={setOverview}
+              readiness={readiness} dirtySettings={dirtySettings} mode={mode} kagehaReachable={kagehaReachable}
+              kagehaMeta={kagehaMeta} integrations={integrations} onUpdated={refreshAll} onGoDesk={() => setSpace("desk")}
+              onNotice={onNotice} onError={onError}
+            />
+          </main>
         )}
       </AppShell>
       <CommandPalette open={paletteOpen} actions={commandActions} onClose={() => setPaletteOpen(false)} />

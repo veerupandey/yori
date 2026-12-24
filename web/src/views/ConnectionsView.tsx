@@ -136,10 +136,15 @@ function capabilityPillsFor(provider: any): Array<{ label: string; accent: boole
   for (const raw of ops) {
     const op = String(raw || "").toLowerCase().trim();
     if (!op) continue;
-    if (op === "read" || op.startsWith("read_")) add("Read", false);
+    if (op === "read") add("Read", false);
+    else if (op === "read_metadata") add("Metadata", false);
+    else if (op === "read_content") add("Read Content", false);
+    else if (op.startsWith("read_")) add("Read", false);
     else if (op === "search" || op.startsWith("search_")) add("Search", false);
     else if (op === "send" || op.startsWith("send_")) add("Send", true);
-    else if (op === "list_events" || op === "list") add("List Events", false);
+    else if (op === "list_events") add("List Events", false);
+    else if (op === "list") add("List Files", false);
+    else if (op === "repositories") add("Repositories", false);
     else if (["create_event", "update_event", "delete_event", "write_event", "write_events"].includes(op)) add("Write Events", true);
     else if (/write|create|update|delete|modify|post|edit|draft/.test(op)) add("Write", true);
     else add(op.replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase()), false);
