@@ -2,6 +2,14 @@
 
 All notable changes to **Yori** are documented in this file.
 
+## [0.5.1] - 2026-12-25
+
+Patch release adding 1-tap Personal Desk sign-in links from verified private chats and Rust 1.101 Clippy compatibility.
+
+### Highlights
+- **1-Tap Personal Desk Sign-In from Chat (`desk` / `/desk`):** Verified workspace owners on private messaging channels (Telegram, Linq iMessage, Mac Messages, WhatsApp QR, Twilio SMS/WhatsApp) can text `desk`, `/desk`, `open desk`, or `desk link` to receive a single-use, 15-minute `/desk/#magic=...` sign-in link with zero LLM calls and redacted `inbound_requests` summaries. Explicitly rejects email, non-owner links, loopback URLs, and non-HTTPS Hub URLs.
+- **Rust 1.101 Clippy Compatibility:** Updated `bool::then` float divisions in `src/db.rs` usage summaries to `bool::then_some`.
+
 ## [0.5.0] - 2026-12-24
 
 Chief of Staff with scoped Specialist Staff, lean v0.5.0 UX & proactive safety controls, and a public-repo-safe multi-user Hub deployment kit with full cross-tenant hardening.
