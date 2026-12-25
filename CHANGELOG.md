@@ -2,6 +2,16 @@
 
 All notable changes to **Yori** are documented in this file.
 
+## [0.5.0] - 2026-12-24
+
+Chief of Staff with scoped Specialist Staff, lean v0.5.0 UX & proactive safety controls, and a public-repo-safe multi-user Hub deployment kit with full cross-tenant hardening.
+
+### Highlights
+- **Chief of Staff & Scoped Specialist Staff:** Adds read-only specialist staff presets (`Researcher`, `Skeptic & Reviewer`, `Librarian`) managed via `GET/PUT/DELETE /api/desk/staff` and `POST /api/desk/staff/draft` with revision-safe CAS edits (`409` handling), live `staff_workers` SSE streaming, thread-family scoping, explicit `stop` controls, delegated-approval safety guards (blocking reactions and bare `approve`), and fail-closed shared-runtime detection in Hub mode.
+- **Lean UX, Search, Capture Kit & Proactive Safety:** Adds SQLite FTS5 message search with OTP redaction, Capture Kit (`yori capture` & scoped bearer tokens), held-message undo grace window (`POST /api/desk/outbox/{id}/cancel`), decision-aware quiet hours & coalesced delivery bundles, ephemeral audio burn-on-accept, safe `👍`/`👎`/`🧠` reaction micro-actions with risk allowlisting, and pure-HTTP `yori import` for OpenClaw/Goose profiles.
+- **Public Multi-User Hub Deployment Kit (`deploy/hub/`):** Ships a lean single-VPS kit (`compose.yaml`, `Caddyfile`, `tenant.base.yaml`, self-contained `Dockerfile.kageha`, `hub.sh`, `yori-firewall.service`, `.env.example`, and `docs/HUB_DEPLOYMENT.md`) running 1 Caddy + 1 Yori Hub + 1 uncaged isolated Kageha container per user (`bubblewrap`, Chromium/`kageha-browser`, Python, Node, full public internet) over dedicated `yt-<slug>` bridges with atomic `iptables`/`ip6tables` tenant & metadata isolation.
+- **Multi-Tenant Hub Security Hardening:** Enforces strict `YORI_MODE` parsing, required per-tenant `kageha_token`, unique canonical Kageha endpoints per tenant, strict `suspend`/`resume`/`teardown` lifecycle transitions, no-redirect Kageha HTTP client, DNS-pinned chunk-streamed 16 MiB Hub remote media downloads, unconditional Hub `Content-Security-Policy: sandbox` and stripped public integration redirects, disabled shared OAuth client secrets & SSRF base-URL overrides in Hub mode, and tenant-namespaced (`own:<tenant_id>` / `bridge:<tenant_id>`) channel link & dispatch isolation across Telegram, Linq, WhatsApp, Email, and Mac Bridge.
+
 ## [0.4.0] - 2026-12-24
 
 Major daily-assistant release: zero-ceremony onboarding & Linux/Docker hardening, installable Owner Desk PWA with VAPID Web Push and voice notes, revision-safe Routines & Watchers, Morning Brief, scoped approvals, live task plans, Activity & Receipt Ledger, and a comprehensive compaction pass.
