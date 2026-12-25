@@ -9,6 +9,7 @@ services:
     image: caddy:2.9-alpine
     restart: unless-stopped
     logging: *default-logging
+    dns: [1.1.1.1, 9.9.9.9]
     ports:
       - "80:80"
       - "443:443"
@@ -27,6 +28,7 @@ services:
       dockerfile: Dockerfile
     restart: unless-stopped
     logging: *default-logging
+    dns: [1.1.1.1, 9.9.9.9]
     environment:
       YORI_MODE: hub
       YORI_BIND: 0.0.0.0:4141

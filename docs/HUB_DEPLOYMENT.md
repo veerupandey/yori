@@ -44,7 +44,7 @@ Yori Hub (YORI_MODE=hub, zero published host ports)
 ## Prerequisites
 
 - **VPS:** 16–32 GB RAM, 4–8 vCPU, 60+ GB SSD (supports ~8–10 active users with default `1500m` RAM / `1.5` CPU per tenant).
-- **Docker:** Docker Engine + Compose v2 using the **`iptables` firewall backend** (not native `nftables`; `hub.sh firewall` fails closed if `nftables` is detected).
+- **Docker:** Docker Engine + Compose v2 using the **`iptables` firewall backend** (not native `nftables`; `hub.sh firewall` fails closed if `nftables` is detected). On cloud VMs whose host `/etc/resolv.conf` uses link-local metadata DNS (`169.254.169.254`, e.g. Google Cloud GCE), set `{"dns": ["1.1.1.1", "9.9.9.9"]}` in `/etc/docker/daemon.json` and restart Docker so `docker build` resolves DNS cleanly while `169.254.0.0/16` stays globally blocked.
 - **DNS:** An `A` / `AAAA` record pointing your domain (e.g. `yori.example.com`) to the VPS IP with ports `80` and `443` open.
 - **Ubuntu 23.10+ note:** If `bubblewrap` inside a tenant container reports user-namespace restrictions, set `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0` (and persist in `/etc/sysctl.d/`).
 
