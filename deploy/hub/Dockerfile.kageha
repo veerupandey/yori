@@ -1,0 +1,51 @@
+# syntax=docker/dockerfile:1
+# Per-tenant Kageha runtime image (Debian Trixie for glibc >= 2.39 + real apt Chromium).
+# Build directly from a kageha_rust checkout:
+#   docker build -f /path/to/yori/deploy/hub/Dockerfile.kageha -t yori-kageha:local /path/to/kageha_rust
+FROM rust:1.90-trixie AS builder
+WORKDIR /src
+RUN apt-get update && apt-get install -y --no-install-recommends pkg-config libssl-dev \
+ && rm -rf /var/lib/apt/lists/*
+COPY . .
+RUN cargo build --release --locked -p kageha-loop --bin kageha-loop -p kageha-browser --bin kageha-browser
+
+FROM debian:trixie-slim
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    bubblewrap ca-certificates chromium curl git nodejs npm python3 python3-pip python3-venv ripgrep \
+ && rm -rf /var/lib/apt/lists/* \
+ && useradd -m -u 10001 -s /bin/bash kageha \
+ && mkdir -p /opt/kageha/bin /opt/kageha/resources /data \
+ && chown -R 10001:10001 /opt/kageha /data
+
+COPY --from=builder /src/target/release/kageha-loop /opt/kageha/bin/kageha-loop
+COPY --from=builder /src/target/release/kageha-browser /opt/kageha/bin/kageha-browser
+COPY --from=builder /src/resources /opt/kageha/resources
+RUN cat <<'EOF' > /opt/kageha/bin/entrypoint.sh
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+mkdir -p /data/workspace /data/state /data/home /data/tmp /data/browser
+if [ ! -f /data/vault.key ]; then
+  tmp="$(mktemp /data/vault.key.XXXXXX)"
+  head -c 32 /dev/urandom > "$tmp"
+  [ "$(wc -c < "$tmp")" -eq 32 ] || { rm -f "$tmp"; echo "ERROR: short vault.key" >&2; exit 1; }
+  chmod 0600 "$tmp"
+  mv -n "$tmp" /data/vault.key
+  rm -f "$tmp"
+fi
+[ "$(wc -c < /data/vault.key)" -eq 32 ] || { echo "ERROR: /data/vault.key must be 32 bytes" >&2; exit 1; }
+if [ -x /opt/kageha/bin/kageha-browser ] && [ -x /usr/bin/chromium ]; then
+  export KAGEHA_BROWSER_STATE_DIR=/data/browser
+  rm -f /data/browser/daemon.json
+  /opt/kageha/bin/kageha-browser --state-dir /data/browser --instance-id yori --application-id yori \
+    --standalone on --chromium /usr/bin/chromium --curl /usr/bin/curl >/data/browser/startup.log 2>&1 &
+fi
+exec /opt/kageha/bin/kageha-loop serve /data/workspace /data/state 0.0.0.0:8787
+EOF
+RUN chmod 0755 /opt/kageha/bin/kageha-loop /opt/kageha/bin/kageha-browser /opt/kageha/bin/entrypoint.sh
+
+USER 10001:10001
+WORKDIR /data/workspace
+VOLUME ["/data"]
+EXPOSE 8787
+ENTRYPOINT ["/opt/kageha/bin/entrypoint.sh"]

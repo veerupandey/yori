@@ -410,9 +410,13 @@ pub fn admit_inbound_email(
     let can_stage = !raw_media.is_empty() && !matches!(msg.conversation_kind.as_str(), "spoof" | "group");
     let (intake, staging_lease) = {
         let conn = db.lock().map_err(|_| axum::http::StatusCode::SERVICE_UNAVAILABLE)?;
-        if resolve_link {
-            if let Ok(Some(link)) = crate::db::find_active_verified_link(&conn, &msg.channel_id, &msg.provider_account, &msg.peer_id, crate::db::now_ms()) {
+        if let Some(link) = crate::db::find_active_verified_link(&conn, &msg.channel_id, &msg.provider_account, &msg.peer_id, crate::db::now_ms())
+            .map_err(|_| axum::http::StatusCode::SERVICE_UNAVAILABLE)?
+        {
+            if resolve_link {
                 msg.tenant_id = link.tenant_id;
+            } else if link.tenant_id != msg.tenant_id {
+                return Err(axum::http::StatusCode::FORBIDDEN);
             }
         }
         if crate::db::get_tenant(&conn, &msg.tenant_id).ok().flatten().is_none_or(|t| t.status != "active") {

@@ -468,6 +468,9 @@ fn admit_verified_inbound(
     )
     .map_err(|e| e.to_string())?
     {
+        if req.tenant_id != db::DEFAULT_TENANT && link.tenant_id != req.tenant_id {
+            return reject("Verified channel binding does not belong to this workspace.");
+        }
         if !link.sender_id.is_empty()
             && effective_sender(req, msg).is_some_and(|s| !s.eq_ignore_ascii_case(&link.sender_id))
         {
@@ -1163,13 +1166,13 @@ pub(crate) fn is_reaction_auto_approve_safe(meta: &Value, expected_revision: Opt
     let Some(risk) = obj.get("risk_class").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
         return false;
     };
-    if ["high", "critical", "elevated", "specialist"].iter().any(|bad| risk.eq_ignore_ascii_case(bad)) {
+    if !["low", "normal", "read", "standard", "medium"].iter().any(|ok| risk.eq_ignore_ascii_case(ok)) {
         return false;
     }
     if obj.get("restricted").is_some_and(|v| v != &Value::Bool(false)) { return false; }
     if obj.get("delegated").is_some_and(|v| v != &Value::Bool(false)) { return false; }
     if let Some(amt) = obj.get("amount_cents").filter(|v| !v.is_null()) {
-        if amt.as_i64().is_none_or(|n| n > 0) { return false; }
+        if amt.as_i64().is_none_or(|n| n != 0) { return false; }
     }
     if let Some(prov) = obj.get("provenance").filter(|v| !v.is_null()) {
         let Some(p) = prov.as_str().map(str::trim) else { return false; };
@@ -1209,6 +1212,9 @@ pub(crate) async fn handle_inbound_reaction(
         else {
             return Ok(None);
         };
+        if rx.tenant_id != db::DEFAULT_TENANT && link.tenant_id != rx.tenant_id {
+            return Ok(None);
+        }
         if !link.sender_id.is_empty()
             && !rx.sender_id.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(&link.sender_id))
         {

@@ -192,6 +192,7 @@ pub fn build_router(state: AppState) -> Router {
         // Hub & Mac Bridge API
         .route("/api/hub/tenants", get(hub::list_tenants).post(hub::create_tenant))
         .route("/api/hub/tenants/{id}/suspend", post(hub::suspend_tenant))
+        .route("/api/hub/tenants/{id}/resume", post(hub::resume_tenant))
         .route("/api/hub/tenants/{id}/teardown", post(hub::teardown_tenant))
         .route("/api/hub/tenants/{id}/gateway-token", post(hub::issue_tenant_gateway_token))
         .route("/api/hub/tenants/{id}/allowance", post(hub::configure_tenant_allowance))
@@ -589,11 +590,16 @@ fn persist_webhook_event(
     }
     let intake = {
         let conn = st.db.lock().map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        // Resolve authoritative tenant BEFORE durable intake.
+        // Resolve authoritative tenant BEFORE durable intake — fail closed on cross-tenant impersonation.
         if msg.channel_id != "desk" {
-            if let Ok(Some(link)) = db::find_active_verified_link(
+            if let Some(link) = db::find_active_verified_link(
                 &conn, &msg.channel_id, &msg.provider_account, &msg.peer_id, db::now_ms(),
-            ) {
+            )
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+            {
+                if msg.tenant_id != db::DEFAULT_TENANT && link.tenant_id != msg.tenant_id {
+                    return Err(StatusCode::FORBIDDEN);
+                }
                 msg.tenant_id = link.tenant_id;
             }
         }
@@ -680,11 +686,11 @@ async fn hook_linq(
     body: Bytes,
 ) -> StatusCode {
     let tenant_id = query_tenant(&q);
-    let linq_cfg = st
+    let (linq_cfg, tenant_own_token) = st
         .db
         .lock()
-        .map(|c| db::resolve_linq_config(&c, tenant_id, &st.cfg.linq).0)
-        .unwrap_or_else(|_| st.cfg.linq.clone());
+        .map(|c| (db::resolve_linq_config(&c, tenant_id, &st.cfg.linq).0, db::tenant_has_own_linq_token(&c, tenant_id)))
+        .unwrap_or_else(|_| (st.cfg.linq.clone(), false));
     let Some(secret) = linq_cfg.webhook_secret.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
         return StatusCode::UNAUTHORIZED;
     };
@@ -696,6 +702,11 @@ async fn hook_linq(
     let Ok(payload) = serde_json::from_slice::<Value>(&body) else {
         return StatusCode::BAD_REQUEST;
     };
+    let bound_account = if tenant_own_token {
+        Some(format!("own:{tenant_id}"))
+    } else {
+        linq_cfg.from_number.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
+    };
     match linq::parse_webhook(&payload, tenant_id, &linq_cfg.allowed_senders) {
         linq::LinqWebhookOutcome::Ignored => {}
         linq::LinqWebhookOutcome::PendingSender { sender, chat_id, preview } => {
@@ -705,14 +716,21 @@ async fn hook_linq(
             st.notify(tenant_id, "update");
         }
         linq::LinqWebhookOutcome::Reaction(mut rx) => {
-            if rx.provider_account.is_empty() {
-                rx.provider_account = linq_cfg.from_number.as_deref().unwrap_or("").to_string();
+            if let Some(acc) = bound_account.as_deref() {
+                rx.provider_account = acc.to_string();
+            } else if tenant_id != db::DEFAULT_TENANT {
+                return StatusCode::FORBIDDEN;
             }
             spawn_inbound_reaction(&st, "Linq", rx);
         }
-        linq::LinqWebhookOutcome::Accepted(msg) => {
+        linq::LinqWebhookOutcome::Accepted(mut msg) => {
             let ext_for_tapback = msg.external_msg_id.clone();
-            if let Err(code) = persist_webhook_inbound(&st, msg, linq_cfg.from_number.as_deref().unwrap_or("")) {
+            if let Some(acc) = bound_account.as_deref() {
+                msg.provider_account = acc.to_string();
+            } else if tenant_id != db::DEFAULT_TENANT {
+                return StatusCode::FORBIDDEN;
+            }
+            if let Err(code) = persist_webhook_inbound(&st, msg, bound_account.as_deref().unwrap_or("")) {
                 return code;
             }
             if linq_cfg.api_token.is_some() {
@@ -1108,7 +1126,20 @@ async fn hook_email(
         if msg.provider_account.is_empty() {
             msg.provider_account = email_cfg.agent_email.clone();
         }
-        match email::admit_inbound_email(&st.db, &st.cfg, &mut msg, None, true) {
+        if tenant_id != db::DEFAULT_TENANT {
+            let Ok(conn) = st.db.lock() else { return StatusCode::SERVICE_UNAVAILABLE; };
+            if !msg.provider_account.is_empty()
+                && db::get_tenant_by_email(&conn, &msg.provider_account).ok().flatten().is_some_and(|t| t.id != tenant_id)
+            {
+                return StatusCode::FORBIDDEN;
+            }
+            let assigned = db::get_tenant(&conn, tenant_id).ok().flatten()
+                .and_then(|t| t.assigned_email).map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty());
+            if assigned.as_deref() != Some(msg.provider_account.trim().to_ascii_lowercase().as_str()) {
+                msg.provider_account = format!("own:{tenant_id}");
+            }
+        }
+        match email::admit_inbound_email(&st.db, &st.cfg, &mut msg, None, tenant_id == db::DEFAULT_TENANT) {
             Ok(db::IntakeOutcome::Created(req_row)) => spawn_durable_inbound(&st, req_row, msg, true),
             Ok(db::IntakeOutcome::Duplicate(_)) => {}
             Err(code) => return code,
@@ -1367,7 +1398,8 @@ mod tests {
 
     #[tokio::test]
     async fn webhooks_and_tokens_reject_missing_or_inactive_tenant() {
-        let state = test_state(Mode::Hub);
+        let mut state = test_state(Mode::Hub);
+        Arc::make_mut(&mut state.cfg).whatsapp_qr.shared_secret = Some("wa-sec".into());
         {
             let conn = state.db.lock().unwrap();
             conn.execute(
@@ -1377,8 +1409,7 @@ mod tests {
             )
             .unwrap();
             for (channel, settings) in [
-                ("telegram", json!({"webhook_secret": "tg-sec"})),
-                ("whatsapp_qr", json!({"shared_secret": "wa-sec"})),
+                ("telegram", json!({"bot_token": "123:susp-bot", "webhook_secret": "tg-sec"})),
                 ("email", json!({"webhook_secret": "em-sec", "agent_email": "yori@susp.test"})),
             ] {
                 db::upsert_channel_config(&conn, "ten_susp", channel, &settings).unwrap();

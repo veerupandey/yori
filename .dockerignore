@@ -2,6 +2,7 @@ target
 data
 .git
 .env
+deploy
 web/node_modules
 web/dist
 sidecars/whatsapp-qr/node_modules

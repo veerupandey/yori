@@ -1,0 +1,52 @@
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  caddy:
+    image: caddy:2.9-alpine
+    restart: unless-stopped
+    logging: *default-logging
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      YORI_DOMAIN: ${YORI_DOMAIN:?Set YORI_DOMAIN in .env}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    networks: [frontend]
+    depends_on: [yori]
+
+  yori:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    logging: *default-logging
+    environment:
+      YORI_MODE: hub
+      YORI_BIND: 0.0.0.0:4141
+      YORI_DATA_DIR: /data
+      YORI_PUBLIC_URL: ${YORI_PUBLIC_URL:?Set YORI_PUBLIC_URL in .env}
+      YORI_ADMIN_TOKEN: ${YORI_ADMIN_TOKEN:?Set YORI_ADMIN_TOKEN in .env}
+      YORI_AUTH_SECRET: ${YORI_AUTH_SECRET:?Set YORI_AUTH_SECRET in .env}
+      YORI_TIMEZONE: ${YORI_TIMEZONE:-UTC}
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      TELEGRAM_WEBHOOK_SECRET: ${TELEGRAM_WEBHOOK_SECRET:-}
+      TELEGRAM_POLL: ${TELEGRAM_POLL:-false}
+    volumes:
+      - yori_hub_data:/data
+    networks: [frontend]
+
+networks:
+  frontend:
+    driver: bridge
+
+volumes:
+  caddy_data:
+  caddy_config:
+  yori_hub_data:

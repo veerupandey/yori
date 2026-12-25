@@ -405,11 +405,32 @@ async fn dispatch_one(http: &reqwest::Client, db: &Db, cfg: &Config, row: &Outbo
     match row.channel_id.as_str() {
         "telegram" => {
             let c = db_or(db, |c| crate::db::resolve_telegram_config(c, &row.tenant_id, &cfg.telegram).0, || cfg.telegram.clone());
+            if row.tenant_id != crate::db::DEFAULT_TENANT && !row.provider_account.is_empty() {
+                let resolved_acc = c.bot_token.as_deref().and_then(|t| t.split(':').next()).unwrap_or("bot");
+                if row.provider_account != resolved_acc {
+                    return DispatchOutcome::Held("telegram_bot_account_mismatch");
+                }
+            }
             let markup = telegram::approval_markup(&cfg.auth_secret, row);
             telegram::send(http, &c, &row.peer_id, &row.body, &media, markup).await.into()
         }
         "linq" => {
-            let c = db_or(db, |c| crate::db::resolve_linq_config(c, &row.tenant_id, &cfg.linq).0, || cfg.linq.clone());
+            let (c, tenant_own_token) = db_or(
+                db,
+                |c| (crate::db::resolve_linq_config(c, &row.tenant_id, &cfg.linq).0, crate::db::tenant_has_own_linq_token(c, &row.tenant_id)),
+                || (cfg.linq.clone(), false),
+            );
+            if row.tenant_id != crate::db::DEFAULT_TENANT && !row.provider_account.is_empty() {
+                let own_tag = format!("own:{}", row.tenant_id);
+                let ok = if tenant_own_token {
+                    row.provider_account == own_tag
+                } else {
+                    c.from_number.as_deref().map(str::trim).is_some_and(|n| !n.is_empty() && row.provider_account == n)
+                };
+                if !ok {
+                    return DispatchOutcome::Held("linq_account_mismatch");
+                }
+            }
             linq::send(http, &c, &row.peer_id, &row.body, &media).await.into()
         }
         "twilio_sms" => twilio::send(http, &cfg.twilio, false, &row.peer_id, &row.body, &media).await.into(),

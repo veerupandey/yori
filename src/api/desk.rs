@@ -197,8 +197,14 @@ fn email_json(cfg: &email::EmailConfig) -> Value {
     })
 }
 
-fn raw_proxy_response(status: u16, content_type: Option<String>, location: Option<String>, bytes: Vec<u8>) -> Response {
-    let mut b = Response::builder().status(StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY));
+fn raw_proxy_response(mode: crate::config::Mode, status: u16, content_type: Option<String>, location: Option<String>, bytes: Vec<u8>) -> Response {
+    let mut b = Response::builder()
+        .status(StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY))
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff");
+    if mode == crate::config::Mode::Hub {
+        // Sandbox all worker-supplied proxy payloads on the shared Hub origin.
+        b = b.header(header::CONTENT_SECURITY_POLICY, "sandbox");
+    }
     if let Some(c) = content_type { b = b.header(header::CONTENT_TYPE, c); }
     if let Some(loc) = location { b = b.header(header::LOCATION, loc); }
     b.body(axum::body::Body::from(bytes)).unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
@@ -212,7 +218,7 @@ fn forward_kageha_res(st: &AppState, tenant_id: Option<&str>, notify_max: u16, r
             if (200..notify_max).contains(&status) {
                 if let Some(tid) = tenant_id { st.notify(tid, "update"); }
             }
-            raw_proxy_response(status, ct, loc, bytes)
+            raw_proxy_response(st.cfg.mode, status, ct, loc, bytes)
         }
         Err(e) => bad_gw(e),
     }
@@ -790,7 +796,7 @@ pub async fn put_profile(State(st): State<AppState>, headers: HeaderMap, Json(mu
         if let Ok((st_code, ct, loc, bytes)) = kageha.proxy_raw(reqwest::Method::PUT, "owner-profile", None, raw, Some("application/json")).await {
             if st_code != 400 || !String::from_utf8_lossy(&bytes).contains("expected_revision") {
                 if (200..300).contains(&st_code) { st.notify(&tenant.id, "update"); }
-                return raw_proxy_response(st_code, ct, loc, bytes);
+                return raw_proxy_response(st.cfg.mode, st_code, ct, loc, bytes);
             }
         }
     }
@@ -957,11 +963,18 @@ where
 }
 
 pub async fn update_whatsapp_channel(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    let is_hub = st.cfg.mode == crate::config::Mode::Hub;
     update_channel_cfg(
         &st,
         &headers,
         "whatsapp_qr",
         |saved| {
+            if is_hub && trimmed_str(&body, "sidecar_url").is_some() {
+                return Err(err_json(StatusCode::FORBIDDEN, "Custom WhatsApp sidecar URLs are disabled in Hub mode."));
+            }
+            if is_hub && trimmed_str(&body, "shared_secret").is_some() {
+                return Err(err_json(StatusCode::FORBIDDEN, "Custom WhatsApp sidecar shared secrets are disabled in Hub mode."));
+            }
             copy_bool_fields(saved, &body, &["enabled", "allow_self"]);
             set_url_field(saved, &body, "sidecar_url")?;
             if let Some(sec) = trimmed_str(&body, "shared_secret") { saved["shared_secret"] = json!(sec); }
@@ -1041,11 +1054,15 @@ pub async fn stop_whatsapp_sidecar(State(st): State<AppState>, headers: HeaderMa
 }
 
 pub async fn update_email_channel(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    let is_hub = st.cfg.mode == crate::config::Mode::Hub;
     update_channel_cfg(
         &st,
         &headers,
         "email",
         |saved| {
+            if is_hub && trimmed_str(&body, "api_base").is_some() {
+                return Err(err_json(StatusCode::FORBIDDEN, "Custom email API base URLs are disabled in Hub mode."));
+            }
             copy_bool_fields(saved, &body, &["enabled", "poll"]);
             if saved.get("enabled").is_none() { saved["enabled"] = json!(true); }
             if let Some(provider) = trimmed_str(&body, "provider") {
@@ -1063,7 +1080,7 @@ pub async fn update_email_channel(State(st): State<AppState>, headers: HeaderMap
         },
         |conn, tenant| {
             let resolved = db::resolve_email_config(conn, &tenant.id);
-            if !resolved.agent_email.is_empty() {
+            if !is_hub && !resolved.agent_email.is_empty() {
                 let _ = conn.execute("UPDATE tenants SET assigned_email=?1 WHERE id=?2", params![resolved.agent_email, tenant.id]);
             }
             email_json(&resolved)
@@ -1072,22 +1089,34 @@ pub async fn update_email_channel(State(st): State<AppState>, headers: HeaderMap
 }
 
 pub async fn update_telegram_channel(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    let is_hub = st.cfg.mode == crate::config::Mode::Hub;
     let (tenant, mut saved) = try_res!(with_authed_tenant_result(&st, &headers, |conn, tenant| {
         let mut saved = load_channel_cfg(conn, &tenant.id, "telegram");
+        let prev_tok = trimmed_str(&saved, "bot_token").map(str::to_string);
         apply_secret_fields(&mut saved, &body, &[("bot_token", "clear_bot_token"), ("webhook_secret", "clear_webhook_secret")]);
-        if body["clear_bot_token"].as_bool() == Some(true) { if let Some(m) = saved.as_object_mut() { m.remove("bot_username"); } }
+        let next_tok = trimmed_str(&saved, "bot_token").map(str::to_string);
+        if next_tok != prev_tok {
+            if let Some(m) = saved.as_object_mut() { m.remove("bot_id"); m.remove("bot_username"); }
+        }
+        if is_hub && next_tok.is_none() && trimmed_str(&saved, "webhook_secret").is_some() {
+            return Err(bad_req("Configure your own Telegram bot_token before setting a webhook_secret in Hub mode."));
+        }
         copy_bool_fields(&mut saved, &body, &["poll"]);
-        if saved.get("poll").is_none() { saved["poll"] = json!(true); }
+        if is_hub { saved["poll"] = json!(false); }
+        else if saved.get("poll").is_none() { saved["poll"] = json!(true); }
         if let Some(chats_val) = body.get("allowed_chat_ids") { saved["allowed_chat_ids"] = json!(parse_string_list(chats_val)); }
         Ok((tenant, saved))
     }));
-    let effective_tok = trimmed_str(&saved, "bot_token").map(str::to_string).or_else(|| st.cfg.telegram.bot_token.clone());
+    // In Hub mode, never fall back to the shared operator bot token or delete webhooks.
+    let effective_tok = trimmed_str(&saved, "bot_token").map(str::to_string).or_else(|| {
+        (!is_hub).then(|| st.cfg.telegram.bot_token.clone()).flatten()
+    });
     if let Some(tok) = effective_tok.as_deref() {
         match telegram::get_me(&st.http, tok).await {
             Ok((bot_id, bot_username)) => {
                 saved["bot_id"] = json!(bot_id);
                 if let Some(u) = bot_username { saved["bot_username"] = json!(u); }
-                if saved["poll"].as_bool().unwrap_or(true) { telegram::delete_webhook(&st.http, tok).await; }
+                if !is_hub && saved["poll"].as_bool().unwrap_or(true) { telegram::delete_webhook(&st.http, tok).await; }
             }
             Err(e) => return bad_req(e),
         }
@@ -1100,13 +1129,26 @@ pub async fn update_telegram_channel(State(st): State<AppState>, headers: Header
 }
 
 pub async fn update_linq_channel(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    let is_hub = st.cfg.mode == crate::config::Mode::Hub;
     update_channel_cfg(
         &st,
         &headers,
         "linq",
         |saved| {
+            if is_hub && trimmed_str(&body, "api_base").is_some() {
+                return Err(err_json(StatusCode::FORBIDDEN, "Custom Linq API base URLs are disabled in Hub mode."));
+            }
             apply_secret_fields(saved, &body, &[("api_token", "clear_api_token"), ("webhook_secret", "clear_webhook_secret")]);
-            if let Some(from) = body["from_number"].as_str() { saved["from_number"] = json!(from.trim()); }
+            if is_hub && trimmed_str(saved, "api_token").is_none() && trimmed_str(saved, "webhook_secret").is_some() {
+                return Err(bad_req("Configure your own Linq api_token before setting a webhook_secret in Hub mode."));
+            }
+            if let Some(from) = body["from_number"].as_str() {
+                let clean = from.trim();
+                if is_hub && !clean.is_empty() && st.cfg.linq.from_number.as_deref().is_some_and(|op| op.trim().eq_ignore_ascii_case(clean)) {
+                    return Err(bad_req("Tenant Linq from_number cannot match the shared Hub operator number."));
+                }
+                saved["from_number"] = json!(clean);
+            }
             set_url_field(saved, &body, "api_base")?;
             if let Some(senders_val) = body.get("allowed_senders") { saved["allowed_senders"] = json!(parse_string_list(senders_val)); }
             Ok(())
@@ -1133,6 +1175,9 @@ pub async fn resolve_linq_pending(State(st): State<AppState>, headers: HeaderMap
 
 pub async fn tunnel_status(State(st): State<AppState>, headers: HeaderMap) -> Response {
     let _ = require_tenant!(st, headers);
+    if st.cfg.mode != crate::config::Mode::Local {
+        return err_json(StatusCode::FORBIDDEN, "Built-in local tunnels are only available in local mode.");
+    }
     ok_json(st.tunnel.status().await)
 }
 
@@ -1162,6 +1207,9 @@ pub async fn tunnel_start(State(st): State<AppState>, headers: HeaderMap, Json(b
 
 pub async fn tunnel_stop(State(st): State<AppState>, headers: HeaderMap) -> Response {
     let tenant = require_tenant!(st, headers);
+    if st.cfg.mode != crate::config::Mode::Local {
+        return err_json(StatusCode::FORBIDDEN, "Built-in local tunnels are only available in local mode.");
+    }
     st.tunnel.stop().await;
     if let Ok(conn) = st.db.lock() { let _ = db::set_tenant_public_url(&conn, &tenant.id, None); }
     st.notify(&tenant.id, "update");
@@ -1265,6 +1313,9 @@ pub async fn update_kageha_connection(State(st): State<AppState>, headers: Heade
         _ if clear_token || url_changed => String::new(),
         _ => prev_tok.clone(),
     };
+    if st.cfg.mode == crate::config::Mode::Hub && token.is_empty() {
+        return bad_req("kageha_token is required for configured Hub tenant runtimes");
+    }
     let next_source = if prev_src == "managed" && !url_changed && token == prev_tok { "managed" } else { "configured" };
     let probe = KagehaClient::new(&url, &token).health_check().await;
     let (reachable, probe_error) = match probe {
@@ -1272,6 +1323,11 @@ pub async fn update_kageha_connection(State(st): State<AppState>, headers: Heade
         Err(e) => (false, Some(e)),
     };
     let conn = lock_db!(st);
+    if st.cfg.mode == crate::config::Mode::Hub {
+        if let Err(resp) = check_unique_hub_kageha_endpoint(&conn, &st.cfg, &url, Some(&tenant.id)) {
+            return resp;
+        }
+    }
     if let Err(e) = conn.execute(
         "UPDATE tenants SET kageha_url=?1, kageha_token=?2, kageha_source=?3 WHERE id=?4",
         params![url, token, next_source, tenant.id],
@@ -1495,6 +1551,9 @@ pub async fn list_integrations(State(st): State<AppState>, headers: HeaderMap) -
 
 pub async fn apply_oauth_defaults(State(st): State<AppState>, headers: HeaderMap, Path(provider): Path<String>) -> Response {
     let tenant = require_tenant!(st, headers);
+    if st.cfg.mode == crate::config::Mode::Hub {
+        return err_json(StatusCode::FORBIDDEN, "Shared workspace OAuth client secrets are disabled in Hub mode; configure tenant-owned OAuth credentials instead.");
+    }
     let Some(def) = st.cfg.oauth_defaults.get(&provider) else {
         return err_json(StatusCode::NOT_FOUND, format!("No workspace OAuth defaults configured for {provider}"));
     };
@@ -1574,7 +1633,10 @@ async fn forward_public_integration(st: AppState, headers: HeaderMap, method: Me
     let ct = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok());
     let forwarded_headers: Vec<(String, String)> = ["x-hub-signature-256", "x-shopify-hmac-sha256", "x-shopify-topic", "x-shopify-shop-domain", "x-shopify-api-version", "x-shopify-webhook-id"]
         .into_iter().filter_map(|name| headers.get(name).and_then(|v| v.to_str().ok()).map(|v| (name.into(), v.into()))).collect();
-    let res = KagehaClient::for_tenant(&st.cfg, &tenant).proxy_raw_with_headers(method, &format!("integrations/{}", subpath.trim_start_matches('/')), uri.query(), body.to_vec(), ct, &forwarded_headers).await;
+    let mut res = KagehaClient::for_tenant(&st.cfg, &tenant).proxy_raw_with_headers(method, &format!("integrations/{}", subpath.trim_start_matches('/')), uri.query(), body.to_vec(), ct, &forwarded_headers).await;
+    if st.cfg.mode == crate::config::Mode::Hub {
+        if let Ok((_, _, ref mut loc, _)) = res { *loc = None; }
+    }
     forward_kageha_res(&st, Some(&tenant.id), 400, res)
 }
 
@@ -1620,6 +1682,9 @@ pub async fn proxy_kageha(State(st): State<AppState>, headers: HeaderMap, method
 
 pub async fn test_channel(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
     let tenant = require_tenant!(st, headers);
+    if st.cfg.mode == crate::config::Mode::Hub {
+        return err_json(StatusCode::FORBIDDEN, "Direct channel test pings are disabled in Hub mode; test a verified link instead.");
+    }
     let (channel, target) = (body["channel"].as_str().unwrap_or(""), body["to"].as_str().unwrap_or("").trim());
     let ping = "Yori test ping — your channel is connected and working.";
     let mut delivery_status = "accepted";
@@ -1693,7 +1758,24 @@ pub async fn issue_channel_link_challenge(State(st): State<AppState>, headers: H
     let conversation_kind = body["conversation_kind"].as_str().unwrap_or("private").trim();
     let ttl_ms = body["ttl_ms"].as_i64().unwrap_or(auth::LINK_CHALLENGE_TTL_MS);
     let (issued, tg_cfg, mut tg_username) = try_res!(with_authed_tenant_result(&st, &headers, |conn, tenant| {
-        let res = auth::issue_channel_link_challenge(conn, &st.cfg.auth_secret, &tenant.id, channel_id, provider_account, peer_id, conversation_kind, "owner", ttl_ms);
+        let effective_account = if tenant.id == db::DEFAULT_TENANT {
+            provider_account.to_string()
+        } else {
+            match channel_id {
+                "mac_imessage" if provider_account.is_empty() || provider_account == "bridge" => format!("bridge:{}", tenant.id),
+                "email" => {
+                    let assigned = tenant.assigned_email.as_deref().map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty());
+                    if assigned.as_deref() == Some(provider_account.to_ascii_lowercase().as_str()) {
+                        provider_account.to_string()
+                    } else {
+                        format!("own:{}", tenant.id)
+                    }
+                }
+                "linq" if db::tenant_has_own_linq_token(conn, &tenant.id) => format!("own:{}", tenant.id),
+                _ => provider_account.to_string(),
+            }
+        };
+        let res = auth::issue_channel_link_challenge(conn, &st.cfg.auth_secret, &tenant.id, channel_id, &effective_account, peer_id, conversation_kind, "owner", ttl_ms);
         let (tc, tu) = if channel_id == "telegram" { db::resolve_telegram_config(conn, &tenant.id, &st.cfg.telegram) } else { (st.cfg.telegram.clone(), None) };
         Ok((res, tc, tu))
     }));
@@ -1817,7 +1899,7 @@ pub async fn start_delegated_voice_call(State(st): State<AppState>, headers: Hea
         Err(e) => return bad_gw(e),
     };
     if !(200..300).contains(&status) || !should_dial {
-        return raw_proxy_response(status, ct, None, bytes);
+        return raw_proxy_response(st.cfg.mode, status, ct, None, bytes);
     }
     let mut created: Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({}));
     let (call_id, destination) = (created["call"]["id"].as_str().unwrap_or("").to_string(), created["call"]["destination"].as_str().unwrap_or("").to_string());
@@ -1884,7 +1966,7 @@ pub async fn takeover_voice_call(State(st): State<AppState>, headers: HeaderMap,
             };
             match kageha_proxy_json(&kageha, reqwest::Method::POST, &format!("voice/calls/{call_id}/transfer-pending"), &json!({"owner_phone": canonical_owner_phone})).await {
                 Ok((200..=299, _, _)) => {}
-                Ok((code, ct, bytes)) => return raw_proxy_response(code, ct, None, bytes),
+                Ok((code, ct, bytes)) => return raw_proxy_response(st.cfg.mode, code, ct, None, bytes),
                 Err(e) => return bad_gw(e),
             }
             crate::api::voice_ws::clear_active_stream(&tenant.id, &call_id);
@@ -2004,14 +2086,17 @@ fn filter_mcp_oauth_query(q: &HashMap<String, String>) -> Option<String> {
     added.then(|| url.query().unwrap_or("").to_string())
 }
 
-fn safe_oauth_callback_response(status: StatusCode, content_type: &str, body: Vec<u8>) -> Response {
-    Response::builder().status(status).header(header::CONTENT_TYPE, content_type)
-        .header(header::CACHE_CONTROL, "no-store").header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
-        .body(axum::body::Body::from(body)).unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+fn safe_oauth_callback_response(mode: crate::config::Mode, status: StatusCode, content_type: &str, body: Vec<u8>) -> Response {
+    let mut b = Response::builder().status(status).header(header::CONTENT_TYPE, content_type)
+        .header(header::CACHE_CONTROL, "no-store").header(header::X_CONTENT_TYPE_OPTIONS, "nosniff");
+    if mode == crate::config::Mode::Hub && content_type.to_ascii_lowercase().contains("html") {
+        b = b.header(header::CONTENT_SECURITY_POLICY, "sandbox");
+    }
+    b.body(axum::body::Body::from(body)).unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 async fn forward_mcp_oauth_callback(st: AppState, tenant_key: String, q: HashMap<String, String>) -> Response {
-    let plain = |s, msg: &str| safe_oauth_callback_response(s, "text/plain; charset=utf-8", msg.as_bytes().to_vec());
+    let plain = |s, msg: &str| safe_oauth_callback_response(st.cfg.mode, s, "text/plain; charset=utf-8", msg.as_bytes().to_vec());
     let tenant = {
         let conn = lock_db!(st);
         let id: Option<String> = conn.query_row("SELECT id FROM tenants WHERE id=?1 OR slug=?1 LIMIT 1", [&tenant_key], |r| r.get(0)).ok();
@@ -2029,7 +2114,7 @@ async fn forward_mcp_oauth_callback(st: AppState, tenant_key: String, q: HashMap
             if (200..300).contains(&status) { st.notify(&tenant.id, "update"); }
             let is_html = ct.as_deref().and_then(|s| s.split(';').next()).is_some_and(|s| s.trim().eq_ignore_ascii_case("text/html"));
             let safe_ct = if is_html { "text/html; charset=utf-8" } else { "text/plain; charset=utf-8" };
-            safe_oauth_callback_response(StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY), safe_ct, bytes)
+            safe_oauth_callback_response(st.cfg.mode, StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY), safe_ct, bytes)
         }
         Err(_) => plain(StatusCode::BAD_GATEWAY, "Could not reach assistant runtime to complete OAuth callback."),
     }
@@ -2539,6 +2624,22 @@ pub(crate) fn canonical_kageha_endpoint(raw: &str) -> Option<String> {
         unbracketed.to_owned()
     };
     Some(format!("{scheme}://{host}:{port}"))
+}
+
+pub(crate) fn check_unique_hub_kageha_endpoint(
+    conn: &Connection, cfg: &crate::config::Config, url: &str, exclude_tenant: Option<&str>,
+) -> Result<(), Response> {
+    let Some(target) = canonical_kageha_endpoint(url) else {
+        return Err(bad_req("kageha_url must be a valid http:// or https:// URL"));
+    };
+    let existing = db::list_tenants(conn).map_err(db_err)?;
+    if existing.iter().any(|t| {
+        exclude_tenant != Some(t.id.as_str())
+            && canonical_kageha_endpoint(db::effective_kageha(cfg, t).0).as_deref() == Some(target.as_str())
+    }) {
+        return Err(err_json(StatusCode::CONFLICT, "kageha_url is already assigned to another tenant runtime"));
+    }
+    Ok(())
 }
 
 /// Fail-closed Hub shared-runtime detector: counts ALL tenants (active or disabled) sharing the

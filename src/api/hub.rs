@@ -92,21 +92,32 @@ pub async fn create_tenant(State(st): State<AppState>, headers: HeaderMap, Json(
     if !kageha_url.is_empty() && !crate::config::is_valid_http_url(kageha_url) {
         return json_err(StatusCode::BAD_REQUEST, "kageha_url must be a valid http:// or https:// URL");
     }
+    if !kageha_url.is_empty() && crate::config::url_has_credentials(kageha_url) {
+        return json_err(StatusCode::BAD_REQUEST, "Do not embed credentials in kageha_url; use kageha_token instead");
+    }
     let status = if kageha_url.is_empty() { "provisioning" } else { "active" };
     let kageha_source = if kageha_url.is_empty() { "managed" } else { "configured" };
     let id = format!("ten_{}", uuid::Uuid::new_v4().simple());
-    let kageha_token = body["kageha_token"].as_str().unwrap_or("");
+    let kageha_token = body["kageha_token"].as_str().unwrap_or("").trim();
+    if st.cfg.mode == crate::config::Mode::Hub && !kageha_url.is_empty() && kageha_token.is_empty() {
+        return json_err(StatusCode::BAD_REQUEST, "kageha_token is required for configured Hub tenant runtimes");
+    }
     let timezone = body["timezone"].as_str().unwrap_or(&st.cfg.timezone);
-    let conn = try_res!(lock_db(&st));
-    if let Err(e) = conn.execute(
+    let mut conn = try_res!(lock_db(&st));
+    if st.cfg.mode == crate::config::Mode::Hub && !kageha_url.is_empty() {
+        try_res!(crate::api::desk::check_unique_hub_kageha_endpoint(&conn, &st.cfg, kageha_url, None));
+    }
+    let tx = try_res!(conn.transaction().map_err(err_500));
+    if let Err(e) = tx.execute(
         "INSERT INTO tenants(id, slug, kageha_url, kageha_token, kageha_source, timezone, quiet_start, quiet_end, status, created_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, 22, 8, ?7, ?8)",
         params![id, slug, kageha_url, kageha_token, kageha_source, timezone, status, db::now_ms()],
     ) {
         return json_err(StatusCode::CONFLICT, e.to_string());
     }
-    let invite = auth::create_invite(&conn, &id, 7 * 24 * 60 * 60 * 1000).ok();
-    let invite_url = invite.as_deref().map(|code| format!("{}/desk/#invite={code}", st.cfg.public_url));
+    let invite = try_res!(auth::create_invite(&tx, &id, 7 * 24 * 60 * 60 * 1000).map_err(err_500));
+    try_res!(tx.commit().map_err(err_500));
+    let invite_url = format!("{}/desk/#invite={invite}", st.cfg.public_url);
     Json(json!({ "tenant_id": id, "slug": slug, "status": status, "invite_code": invite, "invite_url": invite_url })).into_response()
 }
 
@@ -138,10 +149,11 @@ pub async fn bridge_inbound(State(st): State<AppState>, headers: HeaderMap, Json
         return json_err(StatusCode::BAD_REQUEST, "peer_id and text required");
     }
     let is_group = body["is_group"].as_bool().unwrap_or(false) || peer_id.contains(";+;");
+    let bridge_account = if tenant_id == db::DEFAULT_TENANT { "bridge".to_string() } else { format!("bridge:{tenant_id}") };
     let msg = InboundMessage::new(&tenant_id, "mac_imessage", peer_id.clone(), text)
         .with_ids(body["external_msg_id"].as_str().map(str::to_string),
             body["reply_to_external_id"].as_str().map(str::to_string), Some(peer_id))
-        .with_context("bridge", body["media"].as_array().cloned().unwrap_or_default(), is_group);
+        .with_context(bridge_account, body["media"].as_array().cloned().unwrap_or_default(), is_group);
     let intake = {
         let Ok(conn) = st.db.lock() else {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -409,18 +421,39 @@ pub async fn suspend_tenant(State(st): State<AppState>, headers: HeaderMap, Path
     try_res!(require_admin(&st, &headers));
     let lifecycle = st.workers.lifecycle_lock(&tenant_id).await;
     let _lifecycle_guard = lifecycle.lock().await;
-    let updated = {
+    {
         let conn = try_res!(lock_db(&st));
-        try_res!(db::set_tenant_status(&conn, &tenant_id, "suspended").map_err(err_500))
-    };
-    if !updated {
-        return StatusCode::NOT_FOUND.into_response();
+        let Some(t) = try_res!(db::get_tenant(&conn, &tenant_id).map_err(err_500)) else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        match t.status.as_str() {
+            "active" | "suspended" => {}
+            other => return json_err(StatusCode::CONFLICT, format!("Tenant in '{other}' state cannot be suspended")),
+        }
+        try_res!(db::set_tenant_status(&conn, &tenant_id, "suspended").map_err(err_500));
     }
     crate::api::handoff::revoke_tenant_relays(&tenant_id);
     crate::api::voice_ws::close_tenant_streams(&tenant_id);
     st.queues.clear_live_plans_for_tenant(&tenant_id);
     let worker_stopped = st.workers.stop_worker(&tenant_id).await;
     Json(json!({ "ok": true, "tenant_id": tenant_id, "status": "suspended", "worker_stopped": worker_stopped })).into_response()
+}
+
+pub async fn resume_tenant(State(st): State<AppState>, headers: HeaderMap, Path(tenant_id): Path<String>) -> Response {
+    try_res!(require_admin(&st, &headers));
+    let lifecycle = st.workers.lifecycle_lock(&tenant_id).await;
+    let _lifecycle_guard = lifecycle.lock().await;
+    let conn = try_res!(lock_db(&st));
+    let Some(t) = try_res!(db::get_tenant(&conn, &tenant_id).map_err(err_500)) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    match t.status.as_str() {
+        "active" => return Json(json!({ "ok": true, "tenant_id": tenant_id, "status": "active" })).into_response(),
+        "suspended" => {}
+        other => return json_err(StatusCode::CONFLICT, format!("Tenant in '{other}' state cannot be resumed")),
+    }
+    try_res!(db::set_tenant_status(&conn, &tenant_id, "active").map_err(err_500));
+    Json(json!({ "ok": true, "tenant_id": tenant_id, "status": "active" })).into_response()
 }
 
 pub async fn teardown_tenant(State(st): State<AppState>, headers: HeaderMap, Path(tenant_id): Path<String>) -> Response {
@@ -570,7 +603,7 @@ pub async fn shared_email_inbound(State(st): State<AppState>, headers: HeaderMap
     if msg.peer_id == to_addr {
         return Json(json!({ "ok": true, "ignored": true })).into_response();
     }
-    match crate::channels::email::admit_inbound_email(&st.db, &st.cfg, &mut msg, None, true) {
+    match crate::channels::email::admit_inbound_email(&st.db, &st.cfg, &mut msg, None, false) {
         Ok(db::IntakeOutcome::Created(req_row)) => {
             match router::handle_durable_inbound(st.db.clone(), st.cfg.clone(), st.queues.clone(), req_row, msg).await {
                 Ok(reply) => Json(json!({ "ok": true, "reply": reply })).into_response(),

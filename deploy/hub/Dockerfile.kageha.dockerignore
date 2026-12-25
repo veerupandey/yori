@@ -1,0 +1,9 @@
+.git
+.env
+.env.*
+.kageha
+target
+frontend/node_modules
+workspace
+*.sqlite
+*.sqlite-*

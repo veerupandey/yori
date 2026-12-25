@@ -838,6 +838,14 @@ fn load_channel_config_obj(conn: &Connection, tenant_id: &str, channel_id: &str)
         .unwrap_or_else(|| json!({})))
 }
 
+pub(crate) fn tenant_has_own_linq_token(conn: &Connection, tenant_id: &str) -> bool {
+    tenant_id != DEFAULT_TENANT
+        && get_channel_config(conn, tenant_id, "linq")
+            .ok().flatten()
+            .and_then(|v| opt_trimmed_str(&v, "api_token"))
+            .is_some()
+}
+
 pub fn resolve_linq_config(
     conn: &Connection,
     tenant_id: &str,
@@ -846,10 +854,20 @@ pub fn resolve_linq_config(
     let mut cfg = fallback.clone();
     let mut pending = Vec::new();
     if let Ok(Some(saved)) = get_channel_config(conn, tenant_id, "linq") {
-        if let Some(v) = opt_trimmed_url(&saved, "api_base") { cfg.api_base = v; }
+        let tenant_own_token = opt_trimmed_str(&saved, "api_token").is_some();
+        if tenant_id == DEFAULT_TENANT {
+            if let Some(v) = opt_trimmed_url(&saved, "api_base") { cfg.api_base = v; }
+        }
         set_opt_str(&mut cfg.api_token, &saved, "api_token");
-        set_opt_str(&mut cfg.webhook_secret, &saved, "webhook_secret");
-        if saved["from_number"].is_string() { cfg.from_number = opt_trimmed_str(&saved, "from_number"); }
+        // Non-default tenants cannot mix operator secrets/numbers with tenant-owned tokens or vice versa.
+        if tenant_id != DEFAULT_TENANT && tenant_own_token {
+            cfg.webhook_secret = None;
+            cfg.from_number = None;
+        }
+        if tenant_id == DEFAULT_TENANT || tenant_own_token {
+            set_opt_str(&mut cfg.webhook_secret, &saved, "webhook_secret");
+            if saved["from_number"].is_string() { cfg.from_number = opt_trimmed_str(&saved, "from_number"); }
+        }
         if let Some(v) = opt_str_array(&saved, "allowed_senders") { cfg.allowed_senders = v; }
         pending = parse_pending_senders(&saved);
     }
@@ -864,8 +882,12 @@ pub fn resolve_telegram_config(
     let mut cfg = fallback.clone();
     let mut bot_username = None;
     if let Ok(Some(saved)) = get_channel_config(conn, tenant_id, "telegram") {
+        let tenant_own_bot = opt_trimmed_str(&saved, "bot_token").is_some();
         set_opt_str(&mut cfg.bot_token, &saved, "bot_token");
-        set_opt_str(&mut cfg.webhook_secret, &saved, "webhook_secret");
+        // Non-default tenants cannot override webhook_secret while inheriting the shared operator bot.
+        if tenant_id == DEFAULT_TENANT || tenant_own_bot {
+            set_opt_str(&mut cfg.webhook_secret, &saved, "webhook_secret");
+        }
         if let Some(v) = opt_str_array(&saved, "allowed_chat_ids") { cfg.allowed_chat_ids = v; }
         cfg.poll = saved["poll"].as_bool().unwrap_or(cfg.poll || cfg.bot_token.is_some());
         bot_username = opt_trimmed_str(&saved, "bot_username");
@@ -882,8 +904,10 @@ pub fn resolve_whatsapp_qr_config(
     let mut allow_self = true;
     if let Ok(Some(saved)) = get_channel_config(conn, tenant_id, "whatsapp_qr") {
         if let Some(v) = saved["enabled"].as_bool() { cfg.enabled = v; }
-        if let Some(v) = opt_trimmed_url(&saved, "sidecar_url") { cfg.sidecar_url = v; }
-        set_opt_str(&mut cfg.shared_secret, &saved, "shared_secret");
+        if tenant_id == DEFAULT_TENANT {
+            if let Some(v) = opt_trimmed_url(&saved, "sidecar_url") { cfg.sidecar_url = v; }
+            set_opt_str(&mut cfg.shared_secret, &saved, "shared_secret");
+        }
         if let Some(v) = saved["allow_self"].as_bool() { allow_self = v; }
     }
     (cfg, allow_self)

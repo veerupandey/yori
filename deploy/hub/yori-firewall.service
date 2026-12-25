@@ -1,0 +1,13 @@
+[Unit]
+Description=Yori Hub tenant bridge isolation firewall (yt-+)
+Before=docker.service
+After=network-pre.target
+
+[Service]
+Type=oneshot
+ExecStart=/opt/yori/deploy/hub/hub.sh firewall
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+RequiredBy=docker.service

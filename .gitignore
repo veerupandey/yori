@@ -9,3 +9,7 @@
 /sidecars/whatsapp-qr/auth_info
 .env
 .DS_Store
+/deploy/hub/.env
+/deploy/hub/.env.*
+!/deploy/hub/.env.example
+/deploy/hub/tenants/

@@ -25,6 +25,8 @@ mod v050_tests_r4_cli_ephemeral;
 mod v050_tests_r5_perf;
 #[cfg(test)]
 mod v050_tests_staff;
+#[cfg(test)]
+mod v050_tests_hub;
 
 use api::AppState;
 use config::{Config, Mode};
@@ -994,7 +996,7 @@ mod integration_tests {
         let db = db::open_memory().unwrap();
         {
             let conn = db.lock().unwrap();
-            db::ensure_default_tenant(&conn, &kageha_url, "", "UTC", 22, 8).unwrap();
+            db::ensure_default_tenant(&conn, "", "", "UTC", 22, 8).unwrap();
         }
         let mut cfg = Config::from_env();
         cfg.mode = Mode::Hub;
@@ -1008,7 +1010,7 @@ mod integration_tests {
         let created: Value = client
             .post(format!("http://{addr}/api/hub/tenants"))
             .bearer_auth("hub-admin-secret")
-            .json(&json!({ "slug": "alice", "kageha_url": kageha_url, "timezone": "America/New_York" }))
+            .json(&json!({ "slug": "alice", "kageha_url": kageha_url, "kageha_token": "tok-alice", "timezone": "America/New_York" }))
             .json_response().await;
         let invite_code = created["invite_code"].as_str().unwrap();
         let tenant_id = created["tenant_id"].as_str().unwrap();
@@ -1032,11 +1034,12 @@ mod integration_tests {
         // 4. Verify the iMessage peer for this tenant, then push inbound iMessage through Mac bridge -> pull outbox -> ACK
         {
             let mut conn = db.lock().unwrap();
+            let bridge_acc = format!("bridge:{tenant_id}");
             let (code, _) = auth::issue_channel_link_challenge(
-                &conn, &cfg.auth_secret, tenant_id, "mac_imessage", "bridge", "+15551234567", "private", "owner", 600_000,
+                &conn, &cfg.auth_secret, tenant_id, "mac_imessage", &bridge_acc, "+15551234567", "private", "owner", 600_000,
             ).unwrap();
             auth::verify_channel_link_from_channel(
-                &mut conn, &cfg.auth_secret, "mac_imessage", "bridge", "+15551234567", "private", &code, "imsg:owner",
+                &mut conn, &cfg.auth_secret, "mac_imessage", &bridge_acc, "+15551234567", "private", &code, "imsg:owner",
             ).unwrap();
         }
         let push = client
@@ -2723,7 +2726,8 @@ mod integration_tests {
 
     #[tokio::test]
     async fn m4_managed_provisioning_concurrency_isolation_and_teardown() {
-        let kageha_url = spawn_mock_kageha().await;
+        let kageha_url_a = spawn_mock_kageha().await;
+        let kageha_url_b = spawn_mock_kageha().await;
         let tmp = tempfile::tempdir().unwrap();
         let db = db::open_memory().unwrap();
         let mut cfg_raw = Config::from_env();
@@ -2737,9 +2741,9 @@ mod integration_tests {
         // 1. Create two isolated tenants with single-use invites.
         let hub = |path: &str| client.post(format!("http://{addr}/api/hub/{path}"));
         let admin = |path: &str| hub(path).bearer_auth("adm-secret-m4");
-        let create = |slug: &str| admin("tenants").json(&json!({"slug": slug, "kageha_url": kageha_url}));
-        let t_a = create("alice").json_response().await;
-        let t_b = create("bob").json_response().await;
+        let create = |slug: &str, url: &str| admin("tenants").json(&json!({"slug": slug, "kageha_url": url, "kageha_token": format!("tok-{slug}")}));
+        let t_a = create("alice", &kageha_url_a).json_response().await;
+        let t_b = create("bob", &kageha_url_b).json_response().await;
         let invite_a = t_a["invite_code"].as_str().unwrap().to_string();
         let invite_b = t_b["invite_code"].as_str().unwrap().to_string();
         let tid_a = t_a["tenant_id"].as_str().unwrap().to_string();

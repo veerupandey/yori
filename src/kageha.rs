@@ -176,7 +176,13 @@ impl DecideResponse { pub fn is_ok(&self) -> bool { self.ok || self.status == "o
 
 fn shared_http() -> &'static reqwest::Client {
     static POOL: OnceLock<reqwest::Client> = OnceLock::new();
-    POOL.get_or_init(|| reqwest::Client::builder().timeout(Duration::from_secs(45)).build().expect("reqwest client"))
+    POOL.get_or_init(|| {
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(45))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("reqwest client")
+    })
 }
 
 fn shared_no_redirect_http() -> &'static reqwest::Client {

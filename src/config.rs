@@ -100,9 +100,14 @@ impl Config {
     pub fn from_env() -> Self {
         load_dotenv_defaults();
 
-        let mode = match env::var("YORI_MODE").as_deref() {
-            Ok("hub" | "HUB") => Mode::Hub,
-            _ => Mode::Local,
+        let mode = match env::var("YORI_MODE") {
+            Err(env::VarError::NotPresent) => Mode::Local,
+            Ok(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                "hub" => Mode::Hub,
+                "local" => Mode::Local,
+                other => panic!("Unrecognized YORI_MODE={other:?}; expected 'local' or 'hub'"),
+            },
+            Err(env::VarError::NotUnicode(_)) => panic!("YORI_MODE must be valid UTF-8 ('local' or 'hub')"),
         };
         let bind = non_empty_env("YORI_BIND").unwrap_or_else(|| "127.0.0.1:4141".into());
         let data_dir = data_dir_from_env();

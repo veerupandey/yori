@@ -1,0 +1,14 @@
+{$YORI_DOMAIN} {
+    # Keep admin, local-only, and internal routes off the public internet (allow Mac Bridge).
+    @private {
+        path /api/hub/* /api/auth/local /api/desk/tunnel* /hooks/whatsapp-qr* /health
+        not path /api/hub/bridge/*
+    }
+    respond @private 404
+
+    # Do not buffer SSE with response compression.
+    @zip not path /api/desk/stream
+    encode @zip gzip zstd
+
+    reverse_proxy yori:4141
+}

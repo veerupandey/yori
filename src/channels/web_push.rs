@@ -38,7 +38,7 @@ pub fn vapid_kv_key(tenant_id: &str) -> String { format!("web_push:vapid:{tenant
 pub fn sub_kv_key(tenant_id: &str, sub_id: &str) -> String { format!("web_push:sub:{tenant_id}:{sub_id}") }
 pub fn subscription_id(endpoint: &str) -> String { auth::sha256_hex(endpoint.trim())[..16].to_string() }
 
-fn build_pinned_push_client(url: &reqwest::Url, addrs: &[SocketAddr]) -> Result<reqwest::Client, String> {
+pub(crate) fn build_pinned_push_client(url: &reqwest::Url, addrs: &[SocketAddr]) -> Result<reqwest::Client, String> {
     let mut b = reqwest::Client::builder()
         .timeout(Duration::from_secs(20)).no_proxy().redirect(reqwest::redirect::Policy::none());
     if let Some(host) = url.host_str().map(unbracket) {

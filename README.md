@@ -219,13 +219,22 @@ Upgrade an existing install anytime with `yori upgrade`.
 </details>
 
 <details>
-<summary><strong>Hosted Multi-Tenant Hub Mode (<code>YORI_MODE=hub</code>)</strong></summary>
+<summary><strong>Multi-User Hub Mode (<code>YORI_MODE=hub</code>) — Invite 8–10 Users on One VPS</strong></summary>
 
-Run multiple isolated workspaces with single-use invite links, per-tenant Kageha endpoints, and SHA-pinned zero-guesswork deploys:
+Host one **Caddy** reverse proxy + one **Yori Hub** + one **isolated, uncaged Kageha container per user** (dedicated `yt-<slug>` Docker bridge, atomic host firewall, persistent volume, `bubblewrap`, Chromium, Python/Node, and full public internet inside each user's container):
 
-- [deploy/Caddyfile.example](deploy/Caddyfile.example) — HTTPS reverse proxy blocking internal sidecar hooks
-- [deploy/yori.service.example](deploy/yori.service.example) — Hardened `systemd` unit
-- [deploy/deploy.sh](deploy/deploy.sh) — Builds PWA + `--release --locked`, restarts service, and verifies `/health` matches the exact built `git_sha`
+```bash
+docker build -f /opt/yori/deploy/hub/Dockerfile.kageha -t yori-kageha:local /opt/kageha_rust
+cd deploy/hub && ./hub.sh init yori.example.com
+sed "s|/opt/yori/deploy/hub|$PWD|" "$PWD/yori-firewall.service" | sudo tee /etc/systemd/system/yori-firewall.service >/dev/null
+sudo systemctl daemon-reload && sudo systemctl enable --now yori-firewall.service
+docker compose up -d
+./hub.sh add alice   # Provisions kageha-alice and prints a one-time invite link
+```
+
+- **Full deployment guide:** [docs/HUB_DEPLOYMENT.md](docs/HUB_DEPLOYMENT.md)
+- **Containerized Hub kit:** [deploy/hub/compose.yaml](deploy/hub/compose.yaml) · [deploy/hub/Caddyfile](deploy/hub/Caddyfile) · [deploy/hub/tenant.base.yaml](deploy/hub/tenant.base.yaml) · [deploy/hub/Dockerfile.kageha](deploy/hub/Dockerfile.kageha) · [deploy/hub/hub.sh](deploy/hub/hub.sh) · [deploy/hub/yori-firewall.service](deploy/hub/yori-firewall.service)
+- **Bare-metal systemd templates:** [deploy/Caddyfile.example](deploy/Caddyfile.example) · [deploy/yori.service.example](deploy/yori.service.example) · [deploy/deploy.sh](deploy/deploy.sh)
 
 </details>
 
@@ -262,6 +271,7 @@ KAGEHA_BIN=/path/to/kageha-loop KAGEHA_RESOURCE_DIR=/path/to/resources node test
 
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Module map, WAL SQLite schema, and Kageha HTTP boundary
 - [docs/CHANNELS.md](docs/CHANNELS.md) — Webhook signatures, Web Push, and setup for all channels
+- [docs/HUB_DEPLOYMENT.md](docs/HUB_DEPLOYMENT.md) — Multi-user VPS Hub deployment kit (1 Caddy + 1 Yori Hub + isolated uncaged Kageha container per user)
 - [CHANGELOG.md](CHANGELOG.md) — Release history
 - [SECURITY.md](SECURITY.md) — Threat model, webhook verification, and secret boundaries
 - [CONTRIBUTING.md](CONTRIBUTING.md) — Development standards and pull request checklist

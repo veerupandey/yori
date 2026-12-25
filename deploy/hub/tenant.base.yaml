@@ -1,0 +1,35 @@
+# Shared base for per-tenant isolated Kageha containers.
+# Uncaged inside the tenant container (bwrap, Python, Node, Chromium, full public internet);
+# tenant-to-tenant, tenant-to-host, and metadata isolation are enforced by per-tenant bridges + host firewall.
+# Note: on Ubuntu 23.10+, if bwrap fails inside containers, set sysctl kernel.apparmor_restrict_unprivileged_userns=0.
+services:
+  kageha:
+    image: ${KAGEHA_IMAGE:-yori-kageha:local}
+    restart: unless-stopped
+    init: true
+    user: "10001:10001"
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+      - seccomp=unconfined
+      - apparmor=unconfined
+      - systempaths=unconfined
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    dns: [1.1.1.1, 9.9.9.9]
+    mem_limit: ${TENANT_MEM_LIMIT:-1500m}
+    cpus: ${TENANT_CPUS:-1.5}
+    pids_limit: 512
+    shm_size: 512m
+    environment:
+      HOME: /data/home
+      TMPDIR: /data/tmp
+      KAGEHA_HOME: /data/state
+      KAGEHA_WORKSPACE: /data/workspace
+      KAGEHA_CREDENTIAL_KEY_FILE: /data/vault.key
+      KAGEHA_RESOURCE_DIR: /opt/kageha/resources
+      KAGEHA_RESOURCE_ROOT: /opt/kageha/resources
+      KAGEHA_CHROMIUM_BIN: /usr/bin/chromium

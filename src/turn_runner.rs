@@ -287,7 +287,26 @@ async fn ingest_media_item(
         }
     } else if let Some(url) = item["url"].as_str().filter(|u| is_http_url(u)) {
         let Some(client) = http else { return };
-        match download_inbound_media(client, url, item, linq_token).await {
+        let pinned = if ctx.cfg.mode == crate::config::Mode::Hub {
+            let (validated, addrs) = match crate::channels::web_push::validate_endpoint(url).await {
+                Ok(v) => v,
+                Err(e) => {
+                    warnings.push(format!("Blocked unsafe media URL: {e}"));
+                    return;
+                }
+            };
+            match crate::channels::web_push::build_pinned_push_client(&validated, &addrs) {
+                Ok(c) => Some(c),
+                Err(e) => {
+                    warnings.push(e);
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        let dl_client = pinned.as_ref().unwrap_or(client);
+        match download_inbound_media(dl_client, url, item, linq_token).await {
             Ok(v) => v,
             Err(e) => {
                 warnings.push(e);
@@ -742,10 +761,17 @@ async fn download_inbound_media(
     let label = item_name.or(url_leaf).unwrap_or("attachment");
 
     let mut req = http.get(url);
-    if let Some(tok) = bearer_token.filter(|_| url.contains("linqapp.com")) {
+    let is_linq_host = reqwest::Url::parse(url).ok().is_some_and(|u| {
+        u.scheme() == "https"
+            && u.host_str().is_some_and(|h| {
+                let lo = h.trim_end_matches('.').to_ascii_lowercase();
+                lo == "linqapp.com" || lo.ends_with(".linqapp.com")
+            })
+    });
+    if let Some(tok) = bearer_token.filter(|_| is_linq_host) {
         req = req.bearer_auth(tok);
     }
-    let res = req.send().await.map_err(|e| format!("{label}: download failed ({e})"))?;
+    let mut res = req.send().await.map_err(|e| format!("{label}: download failed ({e})"))?;
     if !res.status().is_success() {
         return Err(format!("{label}: download HTTP {}", res.status()));
     }
@@ -755,12 +781,15 @@ async fn download_inbound_media(
     let header_mime = res.headers().get(reqwest::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .map(|s| s.split(';').next().unwrap_or(s).trim().to_string());
-    let bytes = res.bytes().await.map_err(|e| format!("{label}: failed reading body ({e})"))?;
+    let mut bytes = Vec::new();
+    while let Some(chunk) = res.chunk().await.map_err(|e| format!("{label}: failed reading body ({e})"))? {
+        if bytes.len().saturating_add(chunk.len()) > MAX_INBOUND_REMOTE_BYTES {
+            return Err(format!("{label} exceeds the 16 MB upload limit"));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
     if bytes.is_empty() {
         return Err(format!("{label}: file is empty"));
-    }
-    if bytes.len() > MAX_INBOUND_REMOTE_BYTES {
-        return Err(format!("{label} exceeds the 16 MB upload limit"));
     }
     let raw_mime = item["mime_type"].as_str()
         .filter(|s| !s.is_empty() && *s != "application/octet-stream")
