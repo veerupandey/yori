@@ -40,8 +40,11 @@ services:
       TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
       TELEGRAM_WEBHOOK_SECRET: ${TELEGRAM_WEBHOOK_SECRET:-}
       TELEGRAM_POLL: ${TELEGRAM_POLL:-false}
+      YORI_HUB_PROVISIONER_SOCK: /run/yori-provisioner/provisioner.sock
+      YORI_HUB_DEFAULT_INVITE_QUOTA: ${YORI_HUB_DEFAULT_INVITE_QUOTA:-0}
     volumes:
       - yori_hub_data:/data
+      - /run/yori-provisioner:/run/yori-provisioner
     networks: [frontend]
 
 networks:

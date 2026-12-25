@@ -187,6 +187,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/desk/files", get(desk::list_files))
         .route("/api/desk/files", post(desk::upload_file).layer(axum::extract::DefaultBodyLimit::max(18 * 1024 * 1024)))
         .route("/api/desk/files/{token}", get(desk::download_file).delete(desk::delete_file))
+        // Hub self-serve per-user invite quotas (enabled only in Hub mode when user has quota)
+        .route("/api/desk/invites", get(hub::desk_list_invites).post(hub::desk_create_invite))
+        .route("/api/desk/invites/{id}/reissue", post(hub::desk_reissue_invite))
         // Signed public media URLs for channel attachments (Linq iMessage, Twilio, Telegram)
         .route("/api/media/{token}/{sig}/{filename}", get(serve_signed_media))
         // Hub & Mac Bridge API
@@ -196,6 +199,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/hub/tenants/{id}/teardown", post(hub::teardown_tenant))
         .route("/api/hub/tenants/{id}/gateway-token", post(hub::issue_tenant_gateway_token))
         .route("/api/hub/tenants/{id}/allowance", post(hub::configure_tenant_allowance))
+        .route("/api/hub/tenants/{id}/invite-quota", put(hub::set_tenant_invite_quota))
         .route("/api/hub/workers", get(hub::list_workers))
         .route("/api/hub/invites", post(hub::create_invite))
         .route("/api/hub/provision/redeem", post(hub::provision_redeem))

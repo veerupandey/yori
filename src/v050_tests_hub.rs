@@ -640,3 +640,128 @@ async fn desk_magic_link_control_end_to_end_and_security_guards() {
     let (_, http_reply) = run_inbound("telegram", "operator-global-tg-bot", "555001", "desk", "tg_desk_http").await;
     assert!(!http_reply.contains("#magic=") && http_reply.contains("HTTPS"), "http_reply: {http_reply}");
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn hub_per_user_invite_quota_enforces_limits_rollbacks_and_reissue_isolation() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixListener;
+
+    let dir = tempfile::tempdir().unwrap();
+    let sock_path = dir.path().join("provisioner.sock");
+    let db = db::open(&dir.path().join("yori.sqlite")).unwrap();
+    let (tok_rakesh, tok_stranger) = {
+        let conn = db.lock().unwrap();
+        for (id, slug, url) in [
+            ("ten_rakesh", "rakesh", "http://127.0.0.1:19801"),
+            ("ten_other", "other", "http://127.0.0.1:19802"),
+        ] {
+            conn.execute(
+                "INSERT INTO tenants(id, slug, kageha_url, kageha_token, kageha_source, timezone, quiet_start, quiet_end, status, created_at)
+                 VALUES (?1, ?2, ?3, 'tok', 'configured', 'UTC', 22, 8, 'active', ?4)",
+                rusqlite::params![id, slug, url, db::now_ms()],
+            ).unwrap();
+        }
+        (
+            auth::create_session(&conn, "ten_rakesh", "owner").unwrap(),
+            auth::create_session(&conn, "ten_other", "owner").unwrap(),
+        )
+    };
+
+    let mut cfg = hub_cfg(dir.path());
+    cfg.hub_provisioner_sock = Some(sock_path.clone());
+    let addr = spawn_yori(db.clone(), Arc::new(cfg), Arc::new(ChannelQueues::default()), "boot").await;
+
+    // Start a mock Unix-socket host provisioner that registers new tenants over /api/hub/tenants
+    // (or simulates failure when slug == "failme").
+    let listener = UnixListener::bind(&sock_path).unwrap();
+    let prov_task = tokio::spawn(async move {
+        let http = reqwest::Client::new();
+        while let Ok((stream, _)) = listener.accept().await {
+            let http = http.clone();
+            tokio::spawn(async move {
+                let (r, mut w) = stream.into_split();
+                let mut line = String::new();
+                let _ = BufReader::new(r).read_line(&mut line).await;
+                let req: Value = serde_json::from_str(line.trim()).unwrap_or_default();
+                let slug = req["slug"].as_str().unwrap_or("");
+                let invited_by = req["invited_by"].as_str().unwrap_or("");
+                let resp = if slug == "failme" {
+                    json!({"ok": false, "status": 502, "error": "simulated container error"})
+                } else {
+                    let create = http
+                        .post(format!("http://{addr}/api/hub/tenants"))
+                        .bearer_auth("hub-admin-secret")
+                        .json(&json!({
+                            "slug": slug,
+                            "kageha_url": format!("http://127.0.0.1:{}", 19850 + slug.len()),
+                            "kageha_token": "child-tok",
+                            "invited_by": invited_by,
+                        }))
+                        .send().await.unwrap();
+                    let body: Value = create.json().await.unwrap();
+                    json!({"ok": true, "tenant_id": body["tenant_id"], "slug": slug, "invite_url": body["invite_url"]})
+                };
+                let _ = w.write_all(format!("{resp}\n").as_bytes()).await;
+            });
+        }
+    });
+
+    let client = reqwest::Client::new();
+    // 1. Default quota is 0 -> disabled and POST returns 403.
+    let list0: Value = client.get(format!("http://{addr}/api/desk/invites"))
+        .header("cookie", format!("yori_session={tok_rakesh}")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(list0["enabled"], false);
+    assert_eq!(list0["invites_remaining"], 0);
+    let denied = client.post(format!("http://{addr}/api/desk/invites"))
+        .header("cookie", format!("yori_session={tok_rakesh}"))
+        .json(&json!({"slug": "priya"})).send().await.unwrap();
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+
+    // 2. Operator grants 35 invites via PUT /api/hub/tenants/{id}/invite-quota -> succeeds.
+    let grant: Value = client.put(format!("http://{addr}/api/hub/tenants/ten_rakesh/invite-quota"))
+        .bearer_auth("hub-admin-secret")
+        .json(&json!({"invite_quota": 35}))
+        .send().await.unwrap().json().await.unwrap();
+    assert_eq!(grant["invite_quota"], 35);
+    assert_eq!(grant["invites_remaining"], 35);
+
+    // 3. Reserved/invalid slugs fail 400 without consuming quota.
+    for bad in ["", "admin", "yori", "-leading", "bad_char", "../x", "toolongslug123"] {
+        let r = client.post(format!("http://{addr}/api/desk/invites"))
+            .header("cookie", format!("yori_session={tok_rakesh}"))
+            .json(&json!({"slug": bad})).send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST, "slug {bad}");
+    }
+
+    // 4. Provisioner failure rolls back reserved invite slot cleanly.
+    let fail = client.post(format!("http://{addr}/api/desk/invites"))
+        .header("cookie", format!("yori_session={tok_rakesh}"))
+        .json(&json!({"slug": "failme"})).send().await.unwrap();
+    assert_eq!(fail.status(), StatusCode::BAD_GATEWAY);
+    let after_fail: Value = client.get(format!("http://{addr}/api/desk/invites"))
+        .header("cookie", format!("yori_session={tok_rakesh}")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(after_fail["invites_used"], 0);
+    assert_eq!(after_fail["invites_remaining"], 35);
+
+    // 5. Valid invite (including mixed-case input normalized to lowercase) provisions priya, decrements remaining to 34, and shows up in invited list.
+    let ok: Value = client.post(format!("http://{addr}/api/desk/invites"))
+        .header("cookie", format!("yori_session={tok_rakesh}"))
+        .json(&json!({"slug": "Priya"})).send().await.unwrap().json().await.unwrap();
+    assert_eq!(ok["ok"], true);
+    assert_eq!(ok["slug"], "priya");
+    assert_eq!(ok["invites_used"], 1);
+    assert_eq!(ok["invites_remaining"], 34);
+    assert!(ok["invite_url"].as_str().unwrap().contains("/desk/#invite="));
+    let priya_id = ok["tenant_id"].as_str().unwrap().to_string();
+
+    // 6. Inviter can reissue link for priya; unrelated tenant CANNOT reissue priya's link (403).
+    let reissue_ok = client.post(format!("http://{addr}/api/desk/invites/{priya_id}/reissue"))
+        .header("cookie", format!("yori_session={tok_rakesh}")).send().await.unwrap();
+    assert_eq!(reissue_ok.status(), StatusCode::OK);
+    let reissue_bad = client.post(format!("http://{addr}/api/desk/invites/{priya_id}/reissue"))
+        .header("cookie", format!("yori_session={tok_stranger}")).send().await.unwrap();
+    assert_eq!(reissue_bad.status(), StatusCode::FORBIDDEN);
+
+    prov_task.abort();
+}

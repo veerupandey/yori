@@ -149,7 +149,20 @@ EOF
 }
 
 cmd_add() {
-  local slug="${1:-}"; valid_slug "$slug"; load_env; acquire_lock
+  local slug="${1:-}"; shift || true
+  valid_slug "$slug"
+  local quota="" invited_by=""
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --quota) quota="${2:-}"; shift 2 || die "--quota requires a number" ;;
+      --invited-by) invited_by="${2:-}"; shift 2 || die "--invited-by requires a tenant id" ;;
+      *) die "Unknown add option: $1" ;;
+    esac
+  done
+  if [ -n "$quota" ]; then
+    [[ "$quota" =~ ^[0-9]+$ ]] && [ "$quota" -le 1000 ] || die "quota must be an integer 0..1000"
+  fi
+  load_env; acquire_lock
   local yml="$TENANTS_DIR/$slug.yaml" env="$TENANTS_DIR/$slug.env" idf="$TENANTS_DIR/$slug.id"
   [ ! -f "$idf" ] || die "Tenant '$slug' is already registered (never reuse torn-down slugs)"
   [ ! -f "$TENANTS_DIR/$slug.torn_down" ] || die "Tenant '$slug' was torn down (never reuse torn-down slugs)"
@@ -191,7 +204,7 @@ EOF
   wait_tenant_ready "$slug" "$tok" \
     || die "kageha-${slug} failed authenticated /api/meta readiness check from yori"
   local payload res tid url
-  payload="$(YORI_SLUG="$slug" YORI_TOK="$tok" python3 -c 'import json,os; s=os.environ["YORI_SLUG"]; print(json.dumps({"slug":s,"kageha_url":f"http://kageha-{s}:8787","kageha_token":os.environ["YORI_TOK"]}))')"
+  payload="$(YORI_SLUG="$slug" YORI_TOK="$tok" YORI_QUOTA="$quota" YORI_INVITED_BY="$invited_by" python3 -c 'import json,os; s=os.environ["YORI_SLUG"]; d={"slug":s,"kageha_url":f"http://kageha-{s}:8787","kageha_token":os.environ["YORI_TOK"]}; q=os.environ.get("YORI_QUOTA",""); ib=os.environ.get("YORI_INVITED_BY",""); q and d.__setitem__("invite_quota", int(q)); ib and d.__setitem__("invited_by", ib); print(json.dumps(d))')"
   res="$(hub_api POST /api/hub/tenants "$payload")"
   tid="$(printf '%s' "$res" | json_field tenant_id)"
   url="$(printf '%s' "$res" | json_field invite_url)"
@@ -206,6 +219,20 @@ cmd_invite() {
   local tid; tid="$(tenant_id "$slug")"
   local res; res="$(hub_api POST /api/hub/invites "{\"tenant_id\":\"$tid\"}")"
   echo "Invite ($slug): $(printf '%s' "$res" | json_field invite_url)"
+}
+
+cmd_quota() {
+  local slug="${1:-}" count="${2:-}"
+  valid_slug "$slug"
+  [[ "$count" =~ ^[0-9]+$ ]] && [ "$count" -le 1000 ] || die "quota count must be an integer 0..1000"
+  load_env
+  local tid; tid="$(tenant_id "$slug")"
+  local res; res="$(hub_api PUT "/api/hub/tenants/${tid}/invite-quota" "{\"invite_quota\":${count}}")"
+  local q u rem
+  q="$(printf '%s' "$res" | json_field invite_quota)"
+  u="$(printf '%s' "$res" | json_field invites_used)"
+  rem="$(printf '%s' "$res" | json_field invites_remaining)"
+  echo "Quota ($slug): ${q} total (${u} used, ${rem} remaining)"
 }
 
 cmd_suspend() {
@@ -338,11 +365,12 @@ cmd_firewall() {
 
 case "${1:-}" in
   init)     cmd_init "${2:-}" ;;
-  add)      cmd_add "${2:-}" ;;
+  add)      shift; cmd_add "$@" ;;
   invite)   cmd_invite "${2:-}" ;;
+  quota)    cmd_quota "${2:-}" "${3:-}" ;;
   suspend)  cmd_suspend "${2:-}" ;;
   resume)   cmd_resume "${2:-}" ;;
   teardown) cmd_teardown "${2:-}" "${3:-}" ;;
   firewall) cmd_firewall ;;
-  *) echo "Usage: $0 {init <domain>|add <slug>|invite <slug>|suspend <slug>|resume <slug>|teardown <slug> [--purge]|firewall}" >&2; exit 2 ;;
+  *) echo "Usage: $0 {init <domain>|add <slug> [--quota <n>]|invite <slug>|quota <slug> <n>|suspend <slug>|resume <slug>|teardown <slug> [--purge]|firewall}" >&2; exit 2 ;;
 esac

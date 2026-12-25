@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useState } from "react";
 import {
   AlertTriangle, Bell, BellOff, Calendar, Check, CheckCircle2, ContactRound, Eye, Globe, HardDrive, KeyRound,
-  Link2, Mail, MessageCircle, MessageSquare, Phone, Plus, Send, Server, ShieldCheck, Smartphone, Star, Trash2, Unlink,
+  Link2, Mail, MessageCircle, MessageSquare, Phone, Plus, Send, Server, ShieldCheck, Smartphone, Star, Trash2, Unlink, UserPlus,
 } from "lucide-react";
 import { api, apiSend, channelLabel, friendlyDeliveryStatus, useFields, useRun, VerifiedChannelLink } from "../api";
 import { downloadYoriContactCard } from "../components/contactCard";
@@ -12,6 +12,12 @@ export type ConnectionsSubTab = "messaging" | "apps" | "monitoring";
 interface TunnelInfo { available?: { cloudflared?: boolean; tailscale?: boolean }; active?: boolean; url?: string | null; stable?: boolean; }
 interface PushSub { id: string; label?: string; created_at?: number; }
 interface PushTest { ok?: boolean; delivery_state?: string; suppression_reason?: string | null; provider_receipt?: string | null; }
+interface InvitedMember { id: string; slug: string; status: string; created_at: number; }
+interface DeskInvitesState {
+  enabled: boolean; can_invite: boolean; provisioner_ready: boolean;
+  invite_quota: number; invites_used: number; invites_remaining: number;
+  invited: InvitedMember[];
+}
 interface Props {
   mode: "local" | "hub"; subTab: ConnectionsSubTab; onSubTabChange: (t: ConnectionsSubTab) => void;
   externalDrawer?: string | null; onClearExternalDrawer?: () => void; links: VerifiedChannelLink[];
@@ -335,6 +341,122 @@ function BrowserPushCard({ active, busy, run, onNotice, onError }: {
   );
 }
 
+function HubInviteCard({
+  active, busy, run, onNotice,
+}: {
+  active: boolean; busy: string | null;
+  run: (tag: string, fn: () => Promise<any>, okMsg?: string) => Promise<void>;
+  onNotice: (m: string) => void;
+}) {
+  const [state, setState] = useState<DeskInvitesState | null>(null);
+  const [slug, setSlug] = useState("");
+  const [freshLink, setFreshLink] = useState<{ slug: string; url: string } | null>(null);
+
+  const loadInvites = useCallback(async () => {
+    try {
+      const data = await api<DeskInvitesState>("/api/desk/invites");
+      setState(data);
+    } catch { /* ignore when disabled */ }
+  }, []);
+
+  useEffect(() => { if (active) void loadInvites(); }, [active, loadInvites]);
+
+  if (!state || !state.enabled) return null;
+
+  const cleanSlug = slug.trim().toLowerCase();
+  const slugValid = /^[a-z0-9][a-z0-9-]{0,11}$/.test(cleanSlug);
+
+  return (
+    <Card
+      title="Invite Someone to This Hub"
+      icon={<UserPlus size={17} />}
+      right={<span className={`pill tabular ${state.invites_remaining > 0 ? "ok" : "warn"}`}>{state.invites_remaining} of {state.invite_quota} left</span>}
+      desc="Each invited person gets their own isolated workspace, vault, and private Personal Desk—zero shared memory or cross-talk."
+    >
+      <div className="stack" style={{ gap: 12 }}>
+        <form
+          className="row"
+          style={{ gap: 8, alignItems: "flex-end", flexWrap: "wrap" }}
+          onSubmit={submit(() => {
+            if (!slugValid || !state.can_invite) return;
+            void run("hub_invite_add", async () => {
+              const res = await apiSend<{ slug: string; invite_url: string }>("/api/desk/invites", "POST", { slug: cleanSlug });
+              setFreshLink({ slug: res.slug || cleanSlug, url: res.invite_url });
+              setSlug("");
+              await loadInvites();
+            }, `Provisioned private workspace for "${cleanSlug}".`);
+          })}
+        >
+          <div className="field" style={{ flex: 1, minWidth: 180 }}>
+            <label htmlFor="hub-invite-slug">Friend’s short handle</label>
+            <input
+              id="hub-invite-slug"
+              value={slug}
+              maxLength={12}
+              placeholder="e.g. priya (a–z, 0–9, -)"
+              disabled={busy !== null || !state.can_invite}
+              onChange={(e) => setSlug(e.target.value.toLowerCase().replace(/[^a-z0-9-]/g, "").slice(0, 12))}
+            />
+          </div>
+          <button
+            type="submit"
+            className="btn primary sm"
+            disabled={busy !== null || !state.can_invite || !slugValid}
+            style={{ height: 38 }}
+          >
+            <UserPlus size={14} /> {busy === "hub_invite_add" ? "Provisioning…" : "Create Invite Link"}
+          </button>
+        </form>
+
+        {!state.provisioner_ready && state.invites_remaining > 0 && (
+          <SubNotice warn body="The Hub host provisioner service is currently offline. Ask the Hub operator to start yori-provisioner.service." />
+        )}
+
+        {freshLink && (
+          <SubNotice
+            title={`Private Invite Ready for ${freshLink.slug}`}
+            body="Share this single-use link (valid 7 days). Opening it signs them straight into their own isolated Personal Desk."
+            copy={freshLink.url}
+            copyLabel={`invite link for ${freshLink.slug}`}
+            onNotice={onNotice}
+          />
+        )}
+
+        {state.invited.length > 0 && (
+          <div className="stack" style={{ gap: 0 }}>
+            {state.invited.map((m) => (
+              <div className="list-item between" key={m.id}>
+                <div>
+                  <div className="row" style={{ gap: 7 }}>
+                    <strong>{m.slug}</strong>
+                    <span className={`pill ${m.status === "active" ? "ok" : "warn"}`}>{m.status}</span>
+                  </div>
+                  <div className="subtle tabular" style={{ marginTop: 2 }}>
+                    Invited {new Date(m.created_at > 1e11 ? m.created_at : m.created_at * 1000).toLocaleDateString()}
+                  </div>
+                </div>
+                {m.status === "active" && (
+                  <button
+                    type="button"
+                    className="btn sm"
+                    disabled={busy !== null}
+                    onClick={() => void run(`hub_reissue:${m.id}`, async () => {
+                      const res = await apiSend<{ slug: string; invite_url: string }>(`/api/desk/invites/${encodeURIComponent(m.id)}/reissue`, "POST");
+                      setFreshLink({ slug: res.slug || m.slug, url: res.invite_url });
+                    }, `Minted a fresh one-time link for "${m.slug}".`)}
+                  >
+                    {busy === `hub_reissue:${m.id}` ? "Minting…" : "New Link"}
+                  </button>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    </Card>
+  );
+}
+
 export function ConnectionsView({ mode, subTab, onSubTabChange, externalDrawer, onClearExternalDrawer, links, preferredLinkId, monitors, channels, integrations, publicUrl, kagehaReachable, onUpdated, onNotice, onError }: Props) {
   const [drawer, setDrawer] = useState<string | null>(null);
   const { busy, run } = useRun(onNotice, onError, onUpdated);
@@ -448,6 +570,7 @@ export function ConnectionsView({ mode, subTab, onSubTabChange, externalDrawer, 
 
         {subTab === "messaging" && (
           <div className="stack" style={{ gap: 18 }}>
+            {mode === "hub" && <HubInviteCard active={subTab === "messaging"} busy={busy} run={run} onNotice={onNotice} />}
             <Card title="Verified Private Channels" icon={<ShieldCheck size={17} />} desc="Proactive alerts only deliver to your verified preferred channel—never guessed from recent activity." right={<button type="button" className="btn primary sm" onClick={() => setDrawer("verify_link")}><Plus size={14} /> Verify New</button>}>
               {!activeLinks.length ? <div className="subcard between"><span className="muted">No verified messaging channel yet.</span><button type="button" className="btn sm primary" onClick={() => setDrawer("verify_link")}>Start Verification</button></div> : activeLinks.map((l) => {
                 const [isPref, ping] = [preferredLinkId === l.id, pingResult[l.id]];

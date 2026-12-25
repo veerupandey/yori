@@ -83,11 +83,24 @@ docker compose up -d
 
 ```bash
 ./hub.sh add alice              # Creates bridge yt-alice, starts kageha-alice, prints one-time invite URL
+./hub.sh add alice --quota 35   # Provision alice with 35 self-serve invite slots
+./hub.sh quota alice 35         # Grant or update an existing user's self-serve invite quota
 ./hub.sh invite alice           # Mint a fresh one-time invite link
 ./hub.sh suspend alice          # Pause tenant in Hub, stop container, detach bridge
 ./hub.sh resume alice           # Re-enable suspended tenant & verify authenticated /api/meta
 ./hub.sh teardown alice         # Permanently tear down tenant (preserves volume)
 ./hub.sh teardown alice --purge # Permanently tear down tenant and delete volume & token
+```
+
+### Optional: Enable Self-Serve User Invites (`yori-provisioner.service`)
+
+To let users with a non-zero `invite_quota` invite friends directly from **Personal Desk → Connections** (without exposing the Docker socket to `yori`), install the host-side Unix-socket provisioner:
+
+```bash
+sed "s|/opt/yori/deploy/hub|$PWD|" "$PWD/yori-provisioner.service" \
+  | sudo tee /etc/systemd/system/yori-provisioner.service >/dev/null
+sudo systemctl daemon-reload && sudo systemctl enable --now yori-provisioner.service
+sudo ./hub.sh quota alice 35
 ```
 
 > **Never reuse torn-down slugs.** Each tenant slug is permanently retired after teardown so runtime URLs and audit history are never mixed across users.

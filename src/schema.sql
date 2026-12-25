@@ -11,6 +11,9 @@ CREATE TABLE IF NOT EXISTS tenants (
     bridge_token_hash TEXT,
     public_url TEXT,
     autonomy TEXT NOT NULL DEFAULT 'auto_review',
+    invite_quota INTEGER NOT NULL DEFAULT 0,
+    invites_used INTEGER NOT NULL DEFAULT 0,
+    invited_by_tenant_id TEXT,
     created_at INTEGER NOT NULL
 );
 

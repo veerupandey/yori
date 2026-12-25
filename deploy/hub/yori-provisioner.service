@@ -1,0 +1,15 @@
+[Unit]
+Description=Yori Hub Host-Side Self-Serve Invite Provisioner
+After=network.target docker.service yori-firewall.service
+Requires=docker.service
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/yori/deploy/hub
+Environment=YORI_HUB_MAX_TENANTS=50
+ExecStart=/usr/bin/python3 /opt/yori/deploy/hub/provisioner.py
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

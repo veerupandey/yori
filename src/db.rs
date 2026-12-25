@@ -188,12 +188,17 @@ pub fn open_memory() -> rusqlite::Result<Db> {
 fn init(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;")?;
     let user_version = conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?;
-    if user_version >= 2 {
+    if user_version >= 3 {
         return Ok(());
+    }
+    if user_version == 2 {
+        ensure_invite_quota_columns(conn)?;
+        return conn.execute_batch("PRAGMA user_version = 3;");
     }
     if user_version == 1 {
         ensure_delivery_columns(conn)?;
-        return conn.execute_batch("PRAGMA user_version = 2;");
+        ensure_invite_quota_columns(conn)?;
+        return conn.execute_batch("PRAGMA user_version = 3;");
     }
     invalidate_channel_config_cache_for_conn(conn);
     conn.execute_batch(include_str!("schema.sql"))?;
@@ -229,10 +234,26 @@ fn init(conn: &Connection) -> rusqlite::Result<()> {
         )?;
     }
     ensure_delivery_columns(conn)?;
+    ensure_invite_quota_columns(conn)?;
     conn.execute_batch(
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_tenants_assigned_email ON tenants(assigned_email) WHERE assigned_email IS NOT NULL;
          CREATE INDEX IF NOT EXISTS idx_threads_owner_focus ON threads(tenant_id, last_owner_at DESC, id DESC);
-         PRAGMA user_version = 2;",
+         PRAGMA user_version = 3;",
+    )
+}
+
+fn ensure_invite_quota_columns(conn: &Connection) -> rusqlite::Result<()> {
+    ensure_columns(
+        conn,
+        "tenants",
+        &[
+            ("invite_quota", "INTEGER NOT NULL DEFAULT 0"),
+            ("invites_used", "INTEGER NOT NULL DEFAULT 0"),
+            ("invited_by_tenant_id", "TEXT"),
+        ],
+    )?;
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_tenants_invited_by ON tenants(invited_by_tenant_id) WHERE invited_by_tenant_id IS NOT NULL;",
     )
 }
 
@@ -355,6 +376,11 @@ pub struct Tenant {
     #[serde(default = "default_active_status")]
     pub status: String,
     pub assigned_email: Option<String>,
+    #[serde(default)]
+    pub invite_quota: u32,
+    #[serde(default)]
+    pub invites_used: u32,
+    pub invited_by_tenant_id: Option<String>,
 }
 
 fn default_active_status() -> String {
@@ -596,7 +622,47 @@ sql_row!(map_tenant, TENANT_COLS, Tenant, |r, i|
     public_url, autonomy => r.get(i).unwrap_or_else(|_| "ask".into()),
     created_at, status => r.get(i).unwrap_or_else(|_| "active".into()),
     assigned_email => r.get(i).ok().flatten(),
+    invite_quota => r.get::<_, i64>(i).ok().and_then(|v| u32::try_from(v).ok()).unwrap_or(0),
+    invites_used => r.get::<_, i64>(i).ok().and_then(|v| u32::try_from(v).ok()).unwrap_or(0),
+    invited_by_tenant_id => r.get(i).ok().flatten(),
 );
+
+pub fn set_tenant_invite_quota(conn: &Connection, tenant_id: &str, quota: u32) -> rusqlite::Result<Option<Tenant>> {
+    let changed = conn.execute(
+        "UPDATE tenants SET invite_quota=?1 WHERE id=?2",
+        params![quota as i64, tenant_id],
+    )?;
+    if changed == 0 {
+        return Ok(None);
+    }
+    get_tenant(conn, tenant_id)
+}
+
+pub fn reserve_invite_slot(conn: &Connection, inviter_tenant_id: &str) -> rusqlite::Result<bool> {
+    let changed = conn.execute(
+        "UPDATE tenants SET invites_used = invites_used + 1
+         WHERE id=?1 AND status='active' AND invites_used < invite_quota",
+        [inviter_tenant_id],
+    )?;
+    Ok(changed == 1)
+}
+
+pub fn release_invite_slot(conn: &Connection, inviter_tenant_id: &str) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE tenants SET invites_used = MAX(0, invites_used - 1) WHERE id=?1",
+        [inviter_tenant_id],
+    )?;
+    Ok(())
+}
+
+pub fn list_invited_tenants(conn: &Connection, inviter_tenant_id: &str) -> rusqlite::Result<Vec<(String, String, String, i64)>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT id, slug, status, created_at FROM tenants
+         WHERE invited_by_tenant_id=?1 ORDER BY created_at DESC LIMIT 200",
+    )?;
+    let rows = stmt.query_map([inviter_tenant_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+    rows.collect()
+}
 
 pub fn get_tenant(conn: &Connection, id: &str) -> rusqlite::Result<Option<Tenant>> {
     cached_sql!(conn, "SELECT {TENANT_COLS} FROM tenants WHERE id=?1")?.query_row([id], map_tenant).optional()
@@ -2278,7 +2344,7 @@ mod tests {
         {
             let conn = db.lock().unwrap();
             let ver: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-            assert_eq!(ver, 2);
+            assert_eq!(ver, 3);
             ensure_default_tenant(&conn, "http://127.0.0.1:8787", "tok", "UTC", 22, 8).unwrap();
 
             // Handoff burn lifecycle in kv_state

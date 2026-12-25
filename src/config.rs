@@ -32,6 +32,8 @@ pub struct Config {
     pub autonomy: String,
     pub auth_secret: String,
     pub admin_token: Option<String>,
+    pub hub_provisioner_sock: Option<PathBuf>,
+    pub hub_default_invite_quota: u32,
     pub linq: LinqConfig,
     pub telegram: TelegramConfig,
     pub twilio: TwilioConfig,
@@ -146,6 +148,12 @@ impl Config {
             autonomy,
             auth_secret,
             admin_token: non_empty_env("YORI_ADMIN_TOKEN"),
+            hub_provisioner_sock: env_path("YORI_HUB_PROVISIONER_SOCK"),
+            hub_default_invite_quota: env::var("YORI_HUB_DEFAULT_INVITE_QUOTA")
+                .ok()
+                .and_then(|v| v.trim().parse::<u32>().ok())
+                .unwrap_or(0)
+                .min(1000),
             linq: LinqConfig {
                 api_base: env_url("LINQ_API_BASE", "https://api.linqapp.com/api/partner/v3"),
                 api_token: non_empty_env("LINQ_API_TOKEN"),

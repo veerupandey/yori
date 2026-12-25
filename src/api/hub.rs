@@ -103,22 +103,67 @@ pub async fn create_tenant(State(st): State<AppState>, headers: HeaderMap, Json(
         return json_err(StatusCode::BAD_REQUEST, "kageha_token is required for configured Hub tenant runtimes");
     }
     let timezone = body["timezone"].as_str().unwrap_or(&st.cfg.timezone);
+    let invite_quota = body["invite_quota"]
+        .as_u64()
+        .map(|v| v.min(1000) as u32)
+        .unwrap_or(st.cfg.hub_default_invite_quota);
+    let invited_by = opt_str(&body, "invited_by").map(str::to_string);
     let mut conn = try_res!(lock_db(&st));
+    if let Some(ref inviter) = invited_by {
+        if db::get_tenant(&conn, inviter).ok().flatten().is_none() {
+            return json_err(StatusCode::BAD_REQUEST, "invited_by tenant not found");
+        }
+    }
     if st.cfg.mode == crate::config::Mode::Hub && !kageha_url.is_empty() {
         try_res!(crate::api::desk::check_unique_hub_kageha_endpoint(&conn, &st.cfg, kageha_url, None));
     }
     let tx = try_res!(conn.transaction().map_err(err_500));
     if let Err(e) = tx.execute(
-        "INSERT INTO tenants(id, slug, kageha_url, kageha_token, kageha_source, timezone, quiet_start, quiet_end, status, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 22, 8, ?7, ?8)",
-        params![id, slug, kageha_url, kageha_token, kageha_source, timezone, status, db::now_ms()],
+        "INSERT INTO tenants(id, slug, kageha_url, kageha_token, kageha_source, timezone, quiet_start, quiet_end, status, invite_quota, invited_by_tenant_id, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 22, 8, ?7, ?8, ?9, ?10)",
+        params![id, slug, kageha_url, kageha_token, kageha_source, timezone, status, invite_quota as i64, invited_by, db::now_ms()],
     ) {
         return json_err(StatusCode::CONFLICT, e.to_string());
     }
     let invite = try_res!(auth::create_invite(&tx, &id, 7 * 24 * 60 * 60 * 1000).map_err(err_500));
     try_res!(tx.commit().map_err(err_500));
     let invite_url = format!("{}/desk/#invite={invite}", st.cfg.public_url);
-    Json(json!({ "tenant_id": id, "slug": slug, "status": status, "invite_code": invite, "invite_url": invite_url })).into_response()
+    Json(json!({
+        "tenant_id": id, "slug": slug, "status": status,
+        "invite_quota": invite_quota, "invited_by": invited_by,
+        "invite_code": invite, "invite_url": invite_url
+    })).into_response()
+}
+
+pub async fn set_tenant_invite_quota(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(tenant_id): Path<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    try_res!(require_admin(&st, &headers));
+    let Some(raw) = body["invite_quota"].as_u64() else {
+        return json_err(StatusCode::BAD_REQUEST, "invite_quota must be a non-negative integer");
+    };
+    if raw > 1000 {
+        return json_err(StatusCode::BAD_REQUEST, "invite_quota cannot exceed 1000");
+    }
+    let conn = try_res!(lock_db(&st));
+    match db::set_tenant_invite_quota(&conn, &tenant_id, raw as u32) {
+        Ok(Some(t)) => {
+            st.notify(&t.id, "update");
+            Json(json!({
+                "ok": true,
+                "tenant_id": t.id,
+                "slug": t.slug,
+                "invite_quota": t.invite_quota,
+                "invites_used": t.invites_used,
+                "invites_remaining": t.invite_quota.saturating_sub(t.invites_used),
+            })).into_response()
+        }
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Err(e) => err_500(e),
+    }
 }
 
 pub async fn create_invite(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
@@ -615,5 +660,216 @@ pub async fn shared_email_inbound(State(st): State<AppState>, headers: HeaderMap
         }
         Err(StatusCode::FORBIDDEN) => json_err(StatusCode::FORBIDDEN, "Destination assistant is suspended or torn down"),
         Err(code) => code.into_response(),
+    }
+}
+
+pub(crate) fn is_valid_hub_slug(slug: &str) -> bool {
+    let bytes = slug.as_bytes();
+    if bytes.is_empty() || bytes.len() > 12 {
+        return false;
+    }
+    if !(bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit()) {
+        return false;
+    }
+    if !bytes.iter().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-') {
+        return false;
+    }
+    !matches!(
+        slug,
+        "default" | "admin" | "root" | "yori" | "caddy" | "hub" | "system" | "api" | "desk" | "hooks" | "health"
+    )
+}
+
+#[cfg(unix)]
+async fn call_provisioner_add(
+    sock_path: &std::path::Path,
+    slug: &str,
+    invited_by: &str,
+) -> Result<Value, (StatusCode, String)> {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixStream;
+
+    let stream = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        UnixStream::connect(sock_path),
+    )
+    .await
+    .map_err(|_| (StatusCode::BAD_GATEWAY, "Hub provisioner timed out connecting".into()))?
+    .map_err(|e| (StatusCode::BAD_GATEWAY, format!("Hub provisioner unavailable: {e}")))?;
+
+    let (read_half, mut write_half) = stream.into_split();
+    let req_line = format!(
+        "{}\n",
+        json!({ "action": "add", "slug": slug, "invited_by": invited_by })
+    );
+    write_half
+        .write_all(req_line.as_bytes())
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, format!("Failed sending invite request: {e}")))?;
+    let _ = write_half.shutdown().await;
+
+    let mut reader = BufReader::new(read_half);
+    let mut resp_line = String::new();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        reader.read_line(&mut resp_line),
+    )
+    .await
+    .map_err(|_| (StatusCode::GATEWAY_TIMEOUT, "Timed out waiting for workspace provisioning".into()))?
+    .map_err(|e| (StatusCode::BAD_GATEWAY, format!("Provisioner read error: {e}")))?;
+
+    let parsed: Value = serde_json::from_str(resp_line.trim())
+        .map_err(|e| (StatusCode::BAD_GATEWAY, format!("Invalid provisioner response: {e}")))?;
+    if parsed["ok"] == true {
+        return Ok(parsed);
+    }
+    let code = parsed["status"]
+        .as_u64()
+        .and_then(|c| StatusCode::from_u16(c as u16).ok())
+        .unwrap_or(StatusCode::BAD_GATEWAY);
+    let msg = parsed["error"]
+        .as_str()
+        .unwrap_or("Provisioner rejected the invite request")
+        .to_string();
+    Err((code, msg))
+}
+
+#[cfg(not(unix))]
+async fn call_provisioner_add(
+    _sock_path: &std::path::Path,
+    _slug: &str,
+    _invited_by: &str,
+) -> Result<Value, (StatusCode, String)> {
+    Err((StatusCode::NOT_IMPLEMENTED, "Unix socket hub provisioner requires Unix".into()))
+}
+
+pub async fn desk_list_invites(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    let sess = match extract_session(&st, &headers) {
+        Ok(s) => s,
+        Err(code) => return code.into_response(),
+    };
+    let conn = try_res!(lock_db(&st));
+    let Some(tenant) = db::get_tenant(&conn, &sess.tenant_id).ok().flatten() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let invited_rows = db::list_invited_tenants(&conn, &tenant.id).unwrap_or_default();
+    let provisioner_ready = st.cfg.mode == crate::config::Mode::Hub
+        && st.cfg.hub_provisioner_sock.as_deref().is_some_and(std::path::Path::exists);
+    let remaining = tenant.invite_quota.saturating_sub(tenant.invites_used);
+    let enabled = st.cfg.mode == crate::config::Mode::Hub
+        && (tenant.invite_quota > 0 || tenant.invites_used > 0 || !invited_rows.is_empty());
+    let invited: Vec<Value> = invited_rows
+        .into_iter()
+        .map(|(id, slug, status, created_at)| json!({ "id": id, "slug": slug, "status": status, "created_at": created_at }))
+        .collect();
+    Json(json!({
+        "enabled": enabled,
+        "can_invite": enabled && provisioner_ready && remaining > 0,
+        "provisioner_ready": provisioner_ready,
+        "invite_quota": tenant.invite_quota,
+        "invites_used": tenant.invites_used,
+        "invites_remaining": remaining,
+        "invited": invited,
+    }))
+    .into_response()
+}
+
+pub async fn desk_create_invite(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if st.cfg.mode != crate::config::Mode::Hub {
+        return json_err(StatusCode::FORBIDDEN, "User invites are only available in Hub mode.");
+    }
+    let Some(sock_path) = st.cfg.hub_provisioner_sock.clone() else {
+        return json_err(StatusCode::SERVICE_UNAVAILABLE, "Hub self-serve invite provisioner is not configured on this server.");
+    };
+    let sess = match extract_session(&st, &headers) {
+        Ok(s) => s,
+        Err(code) => return code.into_response(),
+    };
+    let slug = req_str(&body, "slug").to_ascii_lowercase();
+    if !is_valid_hub_slug(&slug) {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "Handle must be 1–12 lowercase letters, digits, or hyphens (starting with a letter or digit, non-reserved).",
+        );
+    }
+    {
+        let conn = try_res!(lock_db(&st));
+        let exists: bool = conn
+            .query_row("SELECT EXISTS(SELECT 1 FROM tenants WHERE slug=?1)", [&slug], |r| r.get(0))
+            .unwrap_or(false);
+        if exists {
+            return json_err(StatusCode::CONFLICT, format!("Handle '{slug}' is already taken."));
+        }
+        match db::reserve_invite_slot(&conn, &sess.tenant_id) {
+            Ok(true) => {}
+            Ok(false) => return json_err(StatusCode::FORBIDDEN, "You have no invites remaining."),
+            Err(e) => return err_500(e),
+        }
+    }
+    match call_provisioner_add(&sock_path, &slug, &sess.tenant_id).await {
+        Ok(res) => {
+            let (quota, used) = st
+                .db
+                .lock()
+                .ok()
+                .and_then(|c| db::get_tenant(&c, &sess.tenant_id).ok().flatten())
+                .map(|t| (t.invite_quota, t.invites_used))
+                .unwrap_or((0, 0));
+            st.notify(&sess.tenant_id, "update");
+            Json(json!({
+                "ok": true,
+                "tenant_id": res["tenant_id"],
+                "slug": res["slug"].as_str().unwrap_or(&slug),
+                "invite_url": res["invite_url"],
+                "invite_quota": quota,
+                "invites_used": used,
+                "invites_remaining": quota.saturating_sub(used),
+            }))
+            .into_response()
+        }
+        Err((code, msg)) => {
+            if let Ok(conn) = st.db.lock() {
+                let _ = db::release_invite_slot(&conn, &sess.tenant_id);
+            }
+            json_err(code, msg)
+        }
+    }
+}
+
+pub async fn desk_reissue_invite(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(target_id): Path<String>,
+) -> Response {
+    if st.cfg.mode != crate::config::Mode::Hub {
+        return json_err(StatusCode::FORBIDDEN, "User invites are only available in Hub mode.");
+    }
+    let sess = match extract_session(&st, &headers) {
+        Ok(s) => s,
+        Err(code) => return code.into_response(),
+    };
+    let conn = try_res!(lock_db(&st));
+    let Some(target) = db::get_tenant(&conn, &target_id).ok().flatten() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if target.invited_by_tenant_id.as_deref() != Some(sess.tenant_id.as_str()) {
+        return json_err(StatusCode::FORBIDDEN, "You can only reissue links for people you invited.");
+    }
+    if target.status != "active" {
+        return json_err(StatusCode::CONFLICT, "That invited workspace is not active.");
+    }
+    match auth::create_invite(&conn, &target.id, 7 * 24 * 60 * 60 * 1000) {
+        Ok(code) => Json(json!({
+            "ok": true,
+            "tenant_id": target.id,
+            "slug": target.slug,
+            "invite_url": format!("{}/desk/#invite={code}", st.cfg.public_url),
+        }))
+        .into_response(),
+        Err(e) => err_500(e),
     }
 }
