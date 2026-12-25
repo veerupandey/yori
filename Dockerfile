@@ -1,4 +1,4 @@
-# Stage 1: Build embedded Owner Desk PWA
+# Stage 1: Build embedded Personal Desk PWA
 FROM node:22-slim AS web-builder
 WORKDIR /src/web
 COPY web/package.json web/package-lock.json ./
@@ -10,7 +10,7 @@ RUN npm run build
 FROM rust:1.90-slim-bookworm AS rust-builder
 WORKDIR /src
 RUN apt-get update && apt-get install -y --no-install-recommends pkg-config && rm -rf /var/lib/apt/lists/*
-COPY Cargo.toml Cargo.lock build.rs ./
+COPY Cargo.toml Cargo.lock build.rs compatibility-manifest.json ./
 COPY src/ ./src/
 COPY --from=web-builder /src/web/dist ./web/dist
 RUN cargo build --release --locked
