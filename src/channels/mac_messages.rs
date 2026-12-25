@@ -135,19 +135,60 @@ pub async fn send_local_applescript(peer_id: &str, body: &str, media: &[Value]) 
     Ok(())
 }
 
+fn bridge_cursor_path(hub_url: &str, allowed_handle: Option<&str>) -> Option<PathBuf> {
+    let home = std::env::var("HOME").ok()?;
+    let key = format!("{}|{}", hub_url.trim().trim_end_matches('/'), allowed_handle.unwrap_or("").trim());
+    let hash = &crate::auth::sha256_hex(&key)[..12];
+    Some(PathBuf::from(home).join(".yori").join(format!("mac-bridge-cursor-{hash}.txt")))
+}
+
+fn load_bridge_cursor(path: &std::path::Path) -> Option<i64> {
+    std::fs::read_to_string(path).ok()?.trim().parse::<i64>().ok().filter(|&id| id > 0)
+}
+
+fn save_bridge_cursor(path: &std::path::Path, rowid: i64) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = path.with_extension("txt.tmp");
+    if std::fs::write(&tmp, format!("{rowid}\n")).is_ok() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        }
+        let _ = std::fs::rename(&tmp, path);
+    }
+}
+
+fn resolve_initial_bridge_cursor(cursor_path: Option<&std::path::Path>, max_rowid: i64) -> i64 {
+    let persisted = cursor_path.and_then(load_bridge_cursor);
+    let chosen = match persisted {
+        Some(saved) if saved <= max_rowid => saved,
+        _ => max_rowid,
+    };
+    if let Some(p) = cursor_path {
+        save_bridge_cursor(p, chosen);
+    }
+    chosen
+}
+
 /// Runs the local Mac Messages.app relay daemon (`yori mac-bridge`).
 pub async fn run_mac_bridge(hub_url: String, bridge_token: String, allowed_handle: Option<String>) -> Result<(), String> {
     if !cfg!(target_os = "macos") { return Err("yori mac-bridge can only run on macOS".into()); }
     let chat_db_path = PathBuf::from(std::env::var("HOME").map_err(|_| "HOME not set".to_string())?).join("Library/Messages/chat.db");
     let http = reqwest::Client::builder().timeout(Duration::from_secs(45)).build().map_err(|e| e.to_string())?;
     let hub = hub_url.trim_end_matches('/').to_string();
-    let mut last_rowid = read_max_rowid(&chat_db_path).map_err(|e| format!("Could not read Messages chat.db (grant Full Disk Access): {e}"))?;
+    let cursor_path = bridge_cursor_path(&hub, allowed_handle.as_deref());
+    let max_rowid = read_max_rowid(&chat_db_path).map_err(|e| format!("Could not read Messages chat.db (grant Full Disk Access): {e}"))?;
+    let mut last_rowid = resolve_initial_bridge_cursor(cursor_path.as_deref(), max_rowid);
     eprintln!("yori mac-bridge connected to {hub} (starting at Messages ROWID {last_rowid})");
 
     loop {
         for row in read_new_messages(&chat_db_path, last_rowid).unwrap_or_default() {
             if allowed_handle.as_deref().is_some_and(|a| row.handle != a) || row.text.trim().is_empty() {
                 last_rowid = last_rowid.max(row.rowid);
+                if let Some(ref p) = cursor_path { save_bridge_cursor(p, last_rowid); }
                 continue;
             }
             let payload = json!({
@@ -155,7 +196,10 @@ pub async fn run_mac_bridge(hub_url: String, bridge_token: String, allowed_handl
                 "reply_to_external_id": row.reply_guid, "is_group": row.is_group, "media": [],
             });
             match http.post(format!("{hub}/api/hub/bridge/inbound")).bearer_auth(&bridge_token).json(&payload).send().await {
-                Ok(r) if r.status().is_success() => last_rowid = last_rowid.max(row.rowid),
+                Ok(r) if r.status().is_success() => {
+                    last_rowid = last_rowid.max(row.rowid);
+                    if let Some(ref p) = cursor_path { save_bridge_cursor(p, last_rowid); }
+                }
                 Ok(r) => { eprintln!("yori mac-bridge inbound rejected (HTTP {}); holding ROWID cursor at {last_rowid}", r.status()); break; }
                 Err(e) => { eprintln!("yori mac-bridge inbound failed ({e}); holding ROWID cursor at {last_rowid}"); break; }
             }
@@ -192,6 +236,52 @@ fn read_max_rowid(path: &std::path::Path) -> rusqlite::Result<i64> {
     open_chat_db_readonly(path)?.query_row("SELECT COALESCE(MAX(ROWID), 0) FROM message", [], |r| r.get(0))
 }
 
+/// Decodes the UTF-8 message text stored in Apple's `NSAttributedString` `streamtyped`
+/// (`attributedBody`) column used by macOS Ventura+ Messages.app when `message.text` is NULL.
+pub(crate) fn decode_attributed_body(blob: &[u8]) -> Option<String> {
+    const MARKER: &[u8] = b"NSString";
+    let mut search_from = 0usize;
+    while let Some(rel) = blob[search_from..].windows(MARKER.len()).position(|w| w == MARKER) {
+        let after_marker = search_from + rel + MARKER.len();
+        let scan_end = (after_marker + 16).min(blob.len());
+        if let Some(plus_rel) = blob[after_marker..scan_end].iter().position(|&b| b == b'+') {
+            let len_pos = after_marker + plus_rel + 1;
+            if let Some(decoded) = decode_typedstream_utf8(blob, len_pos) {
+                let cleaned = decoded.replace('\u{FFFC}', "");
+                let trimmed = cleaned.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
+            }
+        }
+        search_from = after_marker;
+    }
+    None
+}
+
+fn decode_typedstream_utf8(blob: &[u8], pos: usize) -> Option<&str> {
+    let first = *blob.get(pos)?;
+    let (len, start): (usize, usize) = match first {
+        0x00..=0x7f => (first as usize, pos + 1),
+        0x81 => {
+            let bytes: [u8; 2] = blob.get(pos + 1..pos + 3)?.try_into().ok()?;
+            (u16::from_le_bytes(bytes) as usize, pos + 3)
+        }
+        0x82 => {
+            let bytes: [u8; 4] = blob.get(pos + 1..pos + 5)?.try_into().ok()?;
+            (u32::from_le_bytes(bytes) as usize, pos + 5)
+        }
+        0x83 => {
+            let bytes: [u8; 8] = blob.get(pos + 1..pos + 9)?.try_into().ok()?;
+            (usize::try_from(u64::from_le_bytes(bytes)).ok()?, pos + 9)
+        }
+        _ => return None,
+    };
+    let end = start.checked_add(len)?;
+    let slice = blob.get(start..end)?;
+    std::str::from_utf8(slice).ok()
+}
+
 struct MacChatRow {
     rowid: i64,
     guid: String,
@@ -204,17 +294,102 @@ struct MacChatRow {
 fn read_new_messages(path: &std::path::Path, after_rowid: i64) -> rusqlite::Result<Vec<MacChatRow>> {
     let conn = open_chat_db_readonly(path)?;
     let mut stmt = conn.prepare(
-        "SELECT m.ROWID, m.guid, h.id, COALESCE(m.text, ''), m.thread_originator_guid, COALESCE(c.style, 45), COALESCE(c.guid, '')
+        "SELECT m.ROWID, m.guid, h.id, COALESCE(m.text, ''), m.attributedBody, m.thread_originator_guid, COALESCE(c.style, 45), COALESCE(c.guid, '')
          FROM message m JOIN handle h ON m.handle_id = h.ROWID
          LEFT JOIN chat_message_join cmj ON cmj.message_id = m.ROWID LEFT JOIN chat c ON c.ROWID = cmj.chat_id
          WHERE m.ROWID > ?1 AND m.is_from_me = 0 ORDER BY m.ROWID ASC LIMIT 50",
     )?;
     let rows = stmt.query_map([after_rowid], |r| {
-        let (style, chat_guid): (i64, String) = (r.get(5).unwrap_or(45), r.get(6).unwrap_or_default());
+        let raw_text: String = r.get(3)?;
+        let attr_blob: Option<Vec<u8>> = r.get(4).ok().flatten();
+        let text = if !raw_text.trim().is_empty() {
+            raw_text
+        } else {
+            attr_blob.as_deref().and_then(decode_attributed_body).unwrap_or_default()
+        };
+        let (style, chat_guid): (i64, String) = (r.get(6).unwrap_or(45), r.get(7).unwrap_or_default());
         Ok(MacChatRow {
-            rowid: r.get(0)?, guid: r.get(1)?, handle: r.get(2)?, text: r.get(3)?,
-            reply_guid: r.get(4)?, is_group: style == 43 || chat_guid.contains(";+;"),
+            rowid: r.get(0)?, guid: r.get(1)?, handle: r.get(2)?, text,
+            reply_guid: r.get(5)?, is_group: style == 43 || chat_guid.contains(";+;"),
         })
     })?;
     rows.collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fake_streamtyped(text: &str) -> Vec<u8> {
+        let bytes = text.as_bytes();
+        let mut out = b"\x04\x0bstreamtyped\x81\xe8\x03\x84\x01@\x84\x84\x84\x12NSAttributedString\x00\x84\x84\x08NSObject\x00\x85\x92\x84\x84\x84\x08NSString\x01\x94\x84\x01+".to_vec();
+        if bytes.len() < 0x80 {
+            out.push(bytes.len() as u8);
+        } else if bytes.len() <= u16::MAX as usize {
+            out.push(0x81);
+            out.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
+        } else {
+            out.push(0x82);
+            out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        }
+        out.extend_from_slice(bytes);
+        out.extend_from_slice(b"\x86\x84\x02iI\x01");
+        out
+    }
+
+    #[test]
+    fn decode_attributed_body_handles_short_medium_utf8_and_malformed() {
+        assert_eq!(decode_attributed_body(&fake_streamtyped("Call Alex at 3pm")).as_deref(), Some("Call Alex at 3pm"));
+        let medium = format!("✈️ Flight update — {}", "check itinerary ".repeat(12));
+        assert!(medium.len() >= 128);
+        assert_eq!(decode_attributed_body(&fake_streamtyped(&medium)).as_deref(), Some(medium.trim()));
+        assert_eq!(decode_attributed_body(&fake_streamtyped("\u{FFFC}See photo")).as_deref(), Some("See photo"));
+        assert!(decode_attributed_body(b"not a typedstream").is_none());
+        // Truncated length header must fail safely without panic.
+        assert!(decode_attributed_body(b"NSString\x01\x94\x84\x01+\x81\xff\x00short").is_none());
+    }
+
+    #[test]
+    fn read_new_messages_decodes_attributed_body_when_text_is_null() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("chat.db");
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE handle (ROWID INTEGER PRIMARY KEY, id TEXT);
+             CREATE TABLE chat (ROWID INTEGER PRIMARY KEY, style INTEGER, guid TEXT);
+             CREATE TABLE message (ROWID INTEGER PRIMARY KEY, guid TEXT, handle_id INTEGER, text TEXT, attributedBody BLOB, thread_originator_guid TEXT, is_from_me INTEGER);
+             CREATE TABLE chat_message_join (chat_id INTEGER, message_id INTEGER);
+             INSERT INTO handle VALUES (1, '+15551234567');
+             INSERT INTO chat VALUES (1, 45, 'iMessage;-;+15551234567');",
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO message VALUES (10, 'g1', 1, NULL, ?1, NULL, 0)",
+            rusqlite::params![fake_streamtyped("Decoded from attributedBody")],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO message VALUES (11, 'g2', 1, 'Plain text wins', ?1, NULL, 0)",
+            rusqlite::params![fake_streamtyped("Ignored fallback")],
+        ).unwrap();
+        conn.execute("INSERT INTO chat_message_join VALUES (1, 10), (1, 11)", []).unwrap();
+        drop(conn);
+
+        let rows = read_new_messages(&db_path, 0).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].text, "Decoded from attributedBody");
+        assert_eq!(rows[1].text, "Plain text wins");
+    }
+
+    #[test]
+    fn bridge_cursor_persists_resumes_offline_and_resets_on_db_recreation() {
+        let dir = tempfile::tempdir().unwrap();
+        let cursor = dir.path().join("mac-bridge-cursor.txt");
+        assert_eq!(resolve_initial_bridge_cursor(Some(&cursor), 500), 500);
+        assert_eq!(load_bridge_cursor(&cursor), Some(500));
+        // Offline messages arrived (max_rowid advanced to 512): resume from persisted 500!
+        assert_eq!(resolve_initial_bridge_cursor(Some(&cursor), 512), 500);
+        save_bridge_cursor(&cursor, 512);
+        assert_eq!(load_bridge_cursor(&cursor), Some(512));
+        // If chat.db was recreated with lower ROWIDs (max_rowid = 10), reset cleanly to 10.
+        assert_eq!(resolve_initial_bridge_cursor(Some(&cursor), 10), 10);
+    }
 }

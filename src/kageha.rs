@@ -50,77 +50,66 @@ pub struct CompatibilityReport {
 
 impl KagehaCapabilities {
     #[cfg(test)]
-    pub const REQUIRED_CAPABILITIES: &'static [&'static str] = &[
-        "request_lookup",
-        "replay_protection",
-        "saved_turns",
-        "structured_conflicts",
-        "approval_cas",
-    ];
+    pub const REQUIRED_CAPABILITIES: &'static [&'static str] = crate::manifest::MANIFEST_REQUIRED_CAPABILITIES;
     #[cfg(test)]
-    pub const OPTIONAL_CAPABILITIES: &'static [&'static str] = &[
-        "responsibilities",
-        "monitoring",
-        "standing_grants",
-        "disclosure_scoping",
-        "skill_learning",
-        "managed_allowance",
-        "provider_boundary_allowance",
-        "allowance_resume",
-        "voice_delegation",
-        "voice_media_streams",
-        "carrier_verified_takeover",
-        "task_plan_live",
-        "continuity_etag",
-        "monitoring_honest_status",
-        "schedule_run_existing",
-        "web_diff_monitoring",
-        "scoped_approvals",
-        "reasoning_effort",
-        "mcp_oauth_paste_back",
-        "calendar_write_opt_in",
-        "activity_ledger",
-    ];
+    pub const OPTIONAL_CAPABILITIES: &'static [&'static str] = crate::manifest::MANIFEST_OPTIONAL_CAPABILITY_NAMES;
+
+    fn has_capability(&self, name: &str) -> bool {
+        match name {
+            "request_lookup" => self.request_lookup,
+            "replay_protection" => self.replay_protection,
+            "saved_turns" => self.saved_turns,
+            "chat_resume" => self.chat_resume,
+            "structured_conflicts" => self.structured_conflicts,
+            "approval_cas" => self.approval_cas,
+            "responsibilities" => self.responsibilities,
+            "monitoring" => self.monitoring,
+            "standing_grants" => self.standing_grants,
+            "disclosure_scoping" => self.disclosure_scoping,
+            "skill_learning" => self.skill_learning,
+            "managed_allowance" => self.managed_allowance,
+            "provider_boundary_allowance" => self.provider_boundary_allowance,
+            "allowance_resume" => self.allowance_resume,
+            "voice_delegation" => self.voice_delegation,
+            "voice_media_streams" => self.voice_media_streams,
+            "carrier_verified_takeover" => self.carrier_verified_takeover,
+            "task_plan_live" => self.task_plan_live,
+            "continuity_etag" => self.continuity_etag,
+            "monitoring_honest_status" => self.monitoring_honest_status,
+            "schedule_run_existing" => self.schedule_run_existing,
+            "web_diff_monitoring" => self.web_diff_monitoring,
+            "scoped_approvals" => self.scoped_approvals,
+            "reasoning_effort" => self.reasoning_effort,
+            "mcp_oauth_paste_back" => self.mcp_oauth_paste_back,
+            "calendar_write_opt_in" => self.calendar_write_opt_in,
+            "activity_ledger" => self.activity_ledger,
+            _ => false,
+        }
+    }
+
+    fn required_guidance(name: &str) -> &'static str {
+        match name {
+            "request_lookup" => "Upgrade Kageha for crash-safe request lookup before replay.",
+            "replay_protection" => "Upgrade Kageha for salted idempotent chat replay protection.",
+            "saved_turns" => "Upgrade Kageha for saved-turn recovery after disconnects.",
+            "structured_conflicts" => "Upgrade Kageha for structured conflict codes on concurrent turns.",
+            "approval_cas" => "Upgrade Kageha for revision-safe approval compare-and-swap (expected_revision).",
+            _ => "Upgrade Kageha to satisfy required recovery capabilities.",
+        }
+    }
 
     pub fn evaluate_compatibility(&self) -> CompatibilityReport {
         let mut missing_required = Vec::new();
         let mut upgrade_guidance = Vec::new();
-        for (required, ok, name, hint) in [
-            (true, self.request_lookup, "request_lookup", "Upgrade Kageha for crash-safe request lookup before replay."),
-            (true, self.replay_protection, "replay_protection", "Upgrade Kageha for salted idempotent chat replay protection."),
-            (true, self.saved_turns, "saved_turns", "Upgrade Kageha for saved-turn recovery after disconnects."),
-            (true, self.structured_conflicts, "structured_conflicts", "Upgrade Kageha for structured conflict codes on concurrent turns."),
-            (true, self.approval_cas, "approval_cas", "Upgrade Kageha for revision-safe approval compare-and-swap (expected_revision)."),
-            (false, self.responsibilities, "responsibilities", "Upgrade Kageha to enable event-driven follow-up wakeups and silent checks."),
-            (false, self.monitoring, "monitoring", "Upgrade Kageha to enable separate email and calendar monitoring opt-in."),
-            (false, self.standing_grants, "standing_grants", "Upgrade Kageha to enable scoped standing permissions and spending limits."),
-            (false, self.disclosure_scoping, "disclosure_scoping", "Upgrade Kageha to enable private-fact disclosure scoping on external sends."),
-            (false, self.skill_learning, "skill_learning", "Upgrade Kageha to enable private versioned learned skills with fixtures."),
-            (false, self.managed_allowance, "managed_allowance", "Upgrade Kageha to enable managed allowance reserve/settle metering."),
-            (false, self.provider_boundary_allowance, "provider_boundary_allowance", "Upgrade Kageha to enable per-attempt provider-boundary metering and observed-cost settlement."),
-            (false, self.allowance_resume, "allowance_resume", "Upgrade Kageha to enable durable auto-resume after allowance top-up or fallback consent."),
-            (false, self.voice_delegation, "voice_delegation", "Upgrade Kageha to enable delegated voice calls and verified owner takeover."),
-            (false, self.voice_media_streams, "voice_media_streams", "Upgrade Kageha to enable live bidirectional Twilio Media Streams and barge-in."),
-            (false, self.carrier_verified_takeover, "carrier_verified_takeover", "Upgrade Kageha to enable transfer-pending silencing and carrier-verified owner leg takeover."),
-            (false, self.task_plan_live, "task_plan_live", "Upgrade Kageha to stream live task plan progress snapshots in Owner Desk."),
-            (false, self.continuity_etag, "continuity_etag", "Upgrade Kageha to enable revision-safe memory.md editing with conflict detection."),
-            (false, self.monitoring_honest_status, "monitoring_honest_status", "Upgrade Kageha to surface honest monitor support status instead of silent empty lists."),
-            (false, self.schedule_run_existing, "schedule_run_existing", "Upgrade Kageha to support revision-safe, idempotent run_existing on existing schedules."),
-            (false, self.web_diff_monitoring, "web_diff_monitoring", "Upgrade Kageha to enable zero-token conditional HTTP web_diff watchers."),
-            (false, self.scoped_approvals, "scoped_approvals", "Upgrade Kageha to enforce engine-declared eligible_scopes on approval decisions."),
-            (false, self.reasoning_effort, "reasoning_effort", "Upgrade Kageha to support per-turn reasoning_effort overrides on capable models."),
-            (false, self.mcp_oauth_paste_back, "mcp_oauth_paste_back", "Upgrade Kageha to enable remote-safe MCP OAuth redirect relay and paste-back completion."),
-            (false, self.calendar_write_opt_in, "calendar_write_opt_in", "Upgrade Kageha to enable opt-in gated Google Calendar event writes with external-attendee approval protection."),
-            (false, self.activity_ledger, "activity_ledger", "Upgrade Kageha to enable the redacted Activity & Receipt Ledger with approval-friction guardrails."),
-        ] {
-            if !ok {
-                let tag = if required {
-                    missing_required.push(name.to_string());
-                    "required"
-                } else {
-                    "optional"
-                };
-                upgrade_guidance.push(format!("[{tag}:{name}] {hint}"));
+        for &name in crate::manifest::MANIFEST_REQUIRED_CAPABILITIES {
+            if !self.has_capability(name) {
+                missing_required.push(name.to_string());
+                upgrade_guidance.push(format!("[required:{name}] {}", Self::required_guidance(name)));
+            }
+        }
+        for &(name, hint) in crate::manifest::MANIFEST_OPTIONAL_CAPABILITIES {
+            if !self.has_capability(name) {
+                upgrade_guidance.push(format!("[optional:{name}] {hint}"));
             }
         }
         CompatibilityReport {
@@ -1009,13 +998,9 @@ fn ensure_dir(dir: &Path, restrict_0700: bool) -> Result<(), String> {
     Ok(())
 }
 
-fn non_empty_env(key: &str) -> Option<String> {
-    std::env::var(key).ok().filter(|v| !v.trim().is_empty())
-}
-
 fn copy_env_pairs(cmd: &mut Command, pairs: &[(&str, &str)]) {
     for &(src, dst) in pairs {
-        if let Some(v) = non_empty_env(src) {
+        if let Some(v) = crate::config::non_empty_env(src) {
             cmd.env(dst, v);
         }
     }
@@ -1034,7 +1019,7 @@ fn apply_managed_base_env(cmd: &mut Command, home: &Path, tmp: &Path) {
 /// tunnel tokens, and unrelated host credentials from leaking into agent shell tools.
 fn apply_local_child_env(cmd: &mut Command) {
     cmd.env_clear();
-    let extra_allow: Vec<String> = non_empty_env("YORI_KAGEHA_ENV_ALLOW")
+    let extra_allow: Vec<String> = crate::config::non_empty_env("YORI_KAGEHA_ENV_ALLOW")
         .map(|s| s.split(',').map(str::trim).filter(|k| !k.is_empty()).map(str::to_string).collect())
         .unwrap_or_default();
     const EXACT: &[&str] = &[
@@ -1057,9 +1042,9 @@ fn apply_local_child_env(cmd: &mut Command) {
             cmd.env(&k, &v);
         }
     }
-    if non_empty_env("GEMINI_API_KEY").is_none() {
-        if let Some(gk) = non_empty_env("GOOGLE_API_KEY") {
-            cmd.env("GEMINI_API_KEY", gk.trim());
+    if crate::config::non_empty_env("GEMINI_API_KEY").is_none() {
+        if let Some(gk) = crate::config::non_empty_env("GOOGLE_API_KEY") {
+            cmd.env("GEMINI_API_KEY", gk);
         }
     }
 }

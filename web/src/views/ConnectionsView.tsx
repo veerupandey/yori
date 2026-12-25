@@ -1,9 +1,10 @@
 import React, { useCallback, useEffect, useState } from "react";
 import {
-  AlertTriangle, Bell, BellOff, Calendar, Check, CheckCircle2, Eye, Globe, HardDrive, KeyRound,
+  AlertTriangle, Bell, BellOff, Calendar, Check, CheckCircle2, ContactRound, Eye, Globe, HardDrive, KeyRound,
   Link2, Mail, MessageCircle, MessageSquare, Phone, Plus, Send, Server, ShieldCheck, Smartphone, Star, Trash2, Unlink,
 } from "lucide-react";
 import { api, apiSend, channelLabel, friendlyDeliveryStatus, useFields, useRun, VerifiedChannelLink } from "../api";
+import { downloadYoriContactCard } from "../components/contactCard";
 import { Drawer } from "../components/Drawer";
 import { Card, CopyRow, FieldList, FieldSpec, StatusBox, Switch, TabBar } from "../components/UiKit";
 
@@ -419,6 +420,21 @@ export function ConnectionsView({ mode, subTab, onSubTabChange, externalDrawer, 
         <div className="view-header">
           <div><h1 className="view-title">Connections</h1><p className="view-subtitle">Private messaging channels, connected accounts, MCP tool servers, and background monitoring.</p></div>
           <div className="row">
+            <button
+              type="button"
+              className="btn sm"
+              title="Download Yori's branded vCard (.vcf) for iPhone & Mac Contacts"
+              onClick={() => {
+                downloadYoriContactCard({
+                  phone: linq.from_number || channels.twilio_sms?.from || channels.twilio_whatsapp?.from || null,
+                  email: emailCh.agent_email || null,
+                  url: isHttps ? publicUrl : null,
+                });
+                onNotice("Saved Yori.vcf — open it on iPhone or Mac to add Yori's contact card and avatar.");
+              }}
+            >
+              <ContactRound size={14} /> Contact Card (.vcf)
+            </button>
             <button type="button" className="btn sm" onClick={() => setDrawer("tunnel")}><Globe size={14} /> {isHttps ? "HTTPS Ready" : "Localhost Only"}</button>
             <button type="button" className="btn primary sm" onClick={() => setDrawer("verify_link")}><Plus size={14} /> Link Channel</button>
           </div>

@@ -59,6 +59,27 @@ sync_compose_file() {
 }
 
 dc() { (cd "$DIR" && docker compose "$@"); }
+yori_cid() { dc ps -q yori 2>/dev/null || true; }
+
+connect_yori_net() {
+  local slug="$1" proj="${COMPOSE_PROJECT_NAME:-yori-hub}" cid net
+  net="${proj}_t-${slug}"
+  cid="$(yori_cid)"
+  [ -n "$cid" ] || return 0
+  if ! docker inspect -f '{{range $k,$v := .NetworkSettings.Networks}}{{$k}} {{end}}' "$cid" 2>/dev/null | grep -qw "$net"; then
+    docker network connect "$net" "$cid" >/dev/null
+  fi
+}
+
+disconnect_yori_net() {
+  local slug="$1" proj="${COMPOSE_PROJECT_NAME:-yori-hub}" cid net
+  net="${proj}_t-${slug}"
+  cid="$(yori_cid)"
+  [ -n "$cid" ] || return 0
+  if docker inspect -f '{{range $k,$v := .NetworkSettings.Networks}}{{$k}} {{end}}' "$cid" 2>/dev/null | grep -qw "$net"; then
+    docker network disconnect "$net" "$cid" >/dev/null 2>&1 || true
+  fi
+}
 
 # Execute curl privately inside yori, passing secrets via env->stdin (-K -) so no secret ever appears in argv/ps.
 yori_curl() {
@@ -153,13 +174,20 @@ services:
 networks:
   t-${slug}:
     driver: bridge
+    enable_ipv6: false
     driver_opts:
       com.docker.network.bridge.name: yt-${slug}
 volumes:
   kageha_${slug}: {}
 EOF
   sync_compose_file
-  dc up -d "kageha-${slug}" yori
+  if [ -n "$(yori_cid)" ]; then
+    # Start the tenant container and hot-attach yori to yt-<slug> without restarting yori.
+    dc up -d --no-deps "kageha-${slug}"
+    connect_yori_net "$slug"
+  else
+    dc up -d "kageha-${slug}" yori
+  fi
   wait_tenant_ready "$slug" "$tok" \
     || die "kageha-${slug} failed authenticated /api/meta readiness check from yori"
   local payload res tid url
@@ -185,11 +213,11 @@ cmd_suspend() {
   local tid; tid="$(tenant_id "$slug")"
   [ ! -f "$TENANTS_DIR/$slug.torn_down" ] || die "Tenant '$slug' is already torn down"
   hub_api POST "/api/hub/tenants/${tid}/suspend" >/dev/null
+  disconnect_yori_net "$slug"
   dc stop "kageha-${slug}"
   touch "$TENANTS_DIR/$slug.suspended"
   sync_compose_file
-  dc up -d --remove-orphans yori
-  echo "Suspended $slug ($tid); container stopped and excluded from active compose."
+  echo "Suspended $slug ($tid); container stopped and bridge detached with zero Yori downtime."
 }
 
 cmd_resume() {
@@ -202,13 +230,25 @@ cmd_resume() {
   # Validate with Hub first so torn-down/provisioning states fail before touching containers.
   hub_api POST "/api/hub/tenants/${tid}/resume" >/dev/null
   rm -f "$TENANTS_DIR/$slug.suspended"
-  if ! sync_compose_file || ! dc up -d "kageha-${slug}" yori || ! wait_tenant_ready "$slug" "$tok"; then
+  local started=1
+  if ! sync_compose_file; then
+    started=0
+  elif [ -n "$(yori_cid)" ]; then
+    if ! dc up -d --no-deps "kageha-${slug}" || ! connect_yori_net "$slug" || ! wait_tenant_ready "$slug" "$tok"; then
+      started=0
+    fi
+  else
+    if ! dc up -d "kageha-${slug}" yori || ! wait_tenant_ready "$slug" "$tok"; then
+      started=0
+    fi
+  fi
+  if [ "$started" -ne 1 ]; then
     local rb_ok=1
+    disconnect_yori_net "$slug"
     dc stop "kageha-${slug}" >/dev/null 2>&1 || true
     touch "$TENANTS_DIR/$slug.suspended"
     sync_compose_file || rb_ok=0
     hub_api POST "/api/hub/tenants/${tid}/suspend" >/dev/null || rb_ok=0
-    dc up -d --remove-orphans yori >/dev/null 2>&1 || true
     [ "$rb_ok" -eq 1 ] || die "Failed to bring kageha-${slug} online AND rollback re-suspend failed; inspect tenant state manually"
     die "Failed to bring kageha-${slug} online; tenant re-suspended"
   fi
@@ -219,6 +259,7 @@ cmd_teardown() {
   local slug="${1:-}" purge="${2:-}"; valid_slug "$slug"; load_env; acquire_lock
   local tid; tid="$(tenant_id "$slug")"
   hub_api POST "/api/hub/tenants/${tid}/teardown" >/dev/null
+  disconnect_yori_net "$slug"
   if [ -n "$(dc ps -q "kageha-${slug}" 2>/dev/null || true)" ]; then
     dc stop "kageha-${slug}"
     dc rm -f "kageha-${slug}"
@@ -226,7 +267,6 @@ cmd_teardown() {
   rm -f "$TENANTS_DIR/$slug.suspended"
   touch "$TENANTS_DIR/$slug.torn_down"
   sync_compose_file
-  dc up -d --remove-orphans yori
   local proj="${COMPOSE_PROJECT_NAME:-yori-hub}"
   if docker network inspect "${proj}_t-${slug}" >/dev/null 2>&1; then
     docker network rm "${proj}_t-${slug}" >/dev/null
@@ -250,6 +290,10 @@ install_chain_atomic() {
   "$tool" -A "$tmp" -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
   # Always permit same-bridge Yori -> Kageha:8787 (no-op unless br_netfilter is loaded now or later by Docker).
   "$tool" -A "$tmp" -m physdev --physdev-is-bridged -p tcp --dport 8787 -j RETURN
+  # Unconditionally drop cross-bridge traffic to sibling tenant/Docker bridges (covers public IPv6 prefixes too).
+  "$tool" -A "$tmp" -o yt-+ -j DROP
+  "$tool" -A "$tmp" -o br-+ -j DROP
+  "$tool" -A "$tmp" -o docker+ -j DROP
   local cidr
   for cidr in "$@"; do
     "$tool" -A "$tmp" -d "$cidr" -j DROP
@@ -283,7 +327,7 @@ cmd_firewall() {
   iptables -C DOCKER-USER -d 169.254.0.0/16 -j DROP 2>/dev/null \
     || iptables -I DOCKER-USER 1 -d 169.254.0.0/16 -j DROP
   if command -v ip6tables >/dev/null 2>&1; then
-    install_chain_atomic ip6tables YORI_TENANT6 fe80::/10 fc00::/7 ::1/128
+    install_chain_atomic ip6tables YORI_TENANT6 fe80::/10 fc00::/7 ::1/128 ::ffff:0:0/96
     ip6tables -C DOCKER-USER -d fe80::/10 -j DROP 2>/dev/null \
       || ip6tables -I DOCKER-USER 1 -d fe80::/10 -j DROP
     ip6tables -C DOCKER-USER -d fd00:ec2::254/128 -j DROP 2>/dev/null \

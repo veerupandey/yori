@@ -92,6 +92,7 @@ function AuthenticatedDesk({ tenantId, mode, onSessionExpired, onTenantChanged }
   const [activeThreadId, setActiveThreadId] = useState<string | null>(null);
   const [connSubTab, setConnSubTab] = useState<ConnectionsSubTab>("messaging");
   const [connDrawer, setConnDrawer] = useState<string | null>(null);
+  const [incomingRecipeHash, setIncomingRecipeHash] = useState<string | null>(null);
   const [settingsSubTab, setSettingsSubTab] = useState<SettingsSubTab>("preferences");
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [theme, setTheme] = useState<ThemeMode>(() => (localStorage.getItem("yori_theme") as ThemeMode) || "system");
@@ -719,6 +720,44 @@ function AuthenticatedDesk({ tenantId, mode, onSessionExpired, onTenantChanged }
 
   const unlockVault = () => void runAction(() => apiSend("/api/desk/kageha/provider-setup/unlock", "POST"), "Kageha credential vault unlocked.");
 
+  useEffect(() => {
+    const checkRecipeHash = () => {
+      const raw = window.location.hash.replace(/^#/, "");
+      const m = raw.match(/(?:^|[&?])recipe=([^&]+)/);
+      if (!m?.[1]) return;
+      setIncomingRecipeHash(decodeURIComponent(m[1]));
+      setSpace("schedule");
+      window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}#schedule`);
+    };
+    checkRecipeHash();
+    window.addEventListener("hashchange", checkRecipeHash);
+    return () => window.removeEventListener("hashchange", checkRecipeHash);
+  }, []);
+
+  const quietHoursUntil = useMemo(() => {
+    const t = overview?.tenant;
+    if (!t || t.quiet_start === t.quiet_end) return null;
+    try {
+      const hourStr = new Intl.DateTimeFormat("en-US", { timeZone: t.timezone || "UTC", hour: "numeric", hour12: false }).format(new Date());
+      const h = Number(hourStr) % 24;
+      const inQuiet = t.quiet_start < t.quiet_end ? h >= t.quiet_start && h < t.quiet_end : h >= t.quiet_start || h < t.quiet_end;
+      if (!inQuiet) return null;
+      const end = t.quiet_end % 24;
+      const suffix = end >= 12 ? "PM" : "AM";
+      const h12 = end % 12 === 0 ? 12 : end % 12;
+      return `${h12}:00 ${suffix}`;
+    } catch { return null; }
+  }, [overview?.tenant]);
+
+  const yoriStatus = useMemo<"calm" | "working" | "waiting">(() => {
+    if ((overview?.pending_decisions?.length || 0) > 0) return "waiting";
+    const anyWorking = Boolean(
+      overview?.threads?.some((t) => t.state === "working")
+      || Object.values(staffWorkers).some((list) => list.some((w) => w.state === "running" || w.state === "working")),
+    );
+    return anyWorking ? "working" : "calm";
+  }, [overview?.pending_decisions?.length, overview?.threads, staffWorkers]);
+
   return (
     <>
       <AppShell
@@ -726,7 +765,8 @@ function AuthenticatedDesk({ tenantId, mode, onSessionExpired, onTenantChanged }
         onSync={() => void refreshAll()} theme={theme} onThemeChange={setTheme} onOpenPalette={() => setPaletteOpen(true)}
         onOpenModels={() => openSettings("models")} onOpenDiagnostics={() => openSettings("runtime")}
         activeModel={activeModel} readyModelCount={readyModelCount} pendingCount={overview?.pending_decisions?.length || 0}
-        scheduleCount={schedules.length} fileCount={files.length} streamOffline={streamOffline} kagehaReachable={kagehaReachable}
+        scheduleCount={schedules.length} fileCount={files.length} yoriStatus={yoriStatus} quietHoursUntil={quietHoursUntil}
+        streamOffline={streamOffline} kagehaReachable={kagehaReachable}
         vaultLocked={vaultLocked} onUnlockVault={unlockVault}
       >
         {space === "desk" && (
@@ -764,7 +804,7 @@ function AuthenticatedDesk({ tenantId, mode, onSessionExpired, onTenantChanged }
         )}
         {space !== "desk" && (
           <Suspense fallback={viewFallback}>
-            {space === "schedule" && <MainView label="Schedule and Routines"><ScheduleView timezone={overview?.tenant.timezone} schedules={schedules} monitors={monitors} kagehaReachable={kagehaReachable} readiness={readiness} integrations={integrations} onUpdated={refreshAll} onNotice={onNotice} onError={onError} /></MainView>}
+            {space === "schedule" && <MainView label="Schedule and Routines"><ScheduleView timezone={overview?.tenant.timezone} schedules={schedules} monitors={monitors} kagehaReachable={kagehaReachable} readiness={readiness} integrations={integrations} incomingRecipeHash={incomingRecipeHash} onConsumeIncomingRecipe={() => setIncomingRecipeHash(null)} onUpdated={refreshAll} onNotice={onNotice} onError={onError} /></MainView>}
             {space === "files" && <MainView label="Files and Deliverables"><FilesView files={files} uploading={uploading} onUpload={uploadFile} onDelete={(tok) => runAction(() => apiSend(`/api/desk/files/${tok}`, "DELETE"), "File removed.")} onAttachToDesk={(f) => { setAttachedFiles((p) => (p.some((x) => x.token === f.token) ? p : [...p, f])); setSpace("desk"); onNotice(`Attached ${f.filename} to Desk.`); }} /></MainView>}
             {space === "connections" && <MainView label="Connections"><ConnectionsView mode={mode} subTab={connSubTab} onSubTabChange={setConnSubTab} externalDrawer={connDrawer} onClearExternalDrawer={() => setConnDrawer(null)} links={overview?.links || []} preferredLinkId={overview?.preferred_link_id || null} monitors={monitors} channels={channels} integrations={integrations} publicUrl={publicUrl} kagehaReachable={kagehaReachable} onUpdated={refreshAll} onNotice={onNotice} onError={onError} /></MainView>}
             {space === "memory" && <MainView label="Memory and Boundaries"><MemoryView profile={profile} setProfile={setProfile} dirtyProfile={dirtyProfile} grants={grants} suggestions={suggestions} skills={skills} kagehaReachable={kagehaReachable} activeSessionId={activeSessionId} onUpdated={refreshAll} onNotice={onNotice} onError={onError} /></MainView>}

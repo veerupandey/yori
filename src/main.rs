@@ -5,6 +5,9 @@ mod cli;
 mod config;
 mod db;
 mod kageha;
+pub mod manifest {
+    include!(concat!(env!("OUT_DIR"), "/manifest_constants.rs"));
+}
 mod outbound_gate;
 mod proactive;
 mod renderer;
@@ -340,8 +343,20 @@ async fn run_serve(open_browser: bool) -> Result<(), String> {
         .expect("app http client");
     if cfg.mode == Mode::Local {
         if let Ok(conn) = db.lock() {
-            let (wa_cfg, allow_self) = db::resolve_whatsapp_qr_config(&conn, db::DEFAULT_TENANT, &cfg.whatsapp_qr);
+            let (mut wa_cfg, allow_self) = db::resolve_whatsapp_qr_config(&conn, db::DEFAULT_TENANT, &cfg.whatsapp_qr);
             if wa_cfg.enabled {
+                if wa_cfg.shared_secret.as_deref().is_none_or(|s| s.trim().is_empty()) {
+                    let minted = format!("wa_{}", auth::random_token(16));
+                    let mut saved = db::get_channel_config(&conn, db::DEFAULT_TENANT, "whatsapp_qr")
+                        .ok()
+                        .flatten()
+                        .filter(serde_json::Value::is_object)
+                        .unwrap_or_else(|| serde_json::json!({}));
+                    saved["enabled"] = serde_json::json!(true);
+                    saved["shared_secret"] = serde_json::json!(&minted);
+                    let _ = db::upsert_channel_config(&conn, db::DEFAULT_TENANT, "whatsapp_qr", &saved);
+                    wa_cfg.shared_secret = Some(minted);
+                }
                 let wa_mgr = whatsapp.clone();
                 let data_dir = cfg.data_dir.clone();
                 let bind = cfg.bind.clone();
@@ -1691,7 +1706,9 @@ mod integration_tests {
         let db = db::open(&tmp.path().join("yori.sqlite")).unwrap();
         {
             let conn = db.lock().unwrap();
-            db::ensure_default_tenant(&conn, &kageha_url, "kageha-tok", "UTC", 22, 8).unwrap();
+            let tenant = db::ensure_default_tenant(&conn, &kageha_url, "kageha-tok", "UTC", 22, 8).unwrap();
+            assert_eq!(tenant.autonomy, "auto_review");
+            conn.execute("UPDATE tenants SET autonomy='full' WHERE id=?1", [&tenant.id]).unwrap();
         }
         let mut cfg = Config::from_env();
         cfg.data_dir = tmp.path().to_path_buf();
@@ -4623,6 +4640,7 @@ httpd.serve_forever()
                 // Deliberately try to hijack to Thread B if router ever fell back to automatic routing!
                 axum::Json(json!({"ok": true, "value": {"action": "new", "title": "Should never be called"}}))
             }))
+            .route("/api/permissions", post(|| async { axum::Json(json!({"ok": true})) }))
             .route("/api/chat/stream", post(move |axum::Json(body): axum::Json<Value>| {
                 let log = seen_c.clone();
                 async move {
@@ -4803,7 +4821,7 @@ httpd.serve_forever()
             let mut conn = db.lock().unwrap();
             let tenant = db::ensure_default_tenant(&conn, &format!("http://{mock_addr}"), "", "UTC", 22, 8).unwrap();
             db::upsert_channel_config(&conn, "default", "email", &json!({
-                "enabled": true, "provider": "agentmail", "agent_email": "yori@local.test"
+                "enabled": true, "provider": "agentmail", "agent_email": "yori@local.test", "webhook_secret": "w2a-em-sec"
             })).unwrap();
             let (code, _) = auth::issue_channel_link_challenge(
                 &conn, &cfg.auth_secret, "default", "email", "yori@local.test", "owner@local.test", "private", "owner", 600_000,
@@ -4828,7 +4846,9 @@ httpd.serve_forever()
         let desk = |method, path: &str| client.request(method, format!("http://{addr}/api/desk/{path}")).bearer_auth("boot-w2a");
 
         // 1. Forwarded email tags staged media, exposes provenance on Desk messages, and sends provenance+untrusted_content to Kageha
-        let hook_res = client.post(format!("http://{addr}/hooks/email")).json(&json!({
+        let hook_res = client.post(format!("http://{addr}/hooks/email"))
+            .header("x-yori-email-secret", "w2a-em-sec")
+            .json(&json!({
             "message_id": "<w2a-fwd-1@local.test>",
             "from": "owner@local.test",
             "to": "yori@local.test",
@@ -5006,7 +5026,8 @@ httpd.serve_forever()
                     log.lock().unwrap().push(body);
                     axum::Json(json!({"turn_id": "turn_re", "answer": "Deep analysis complete."}))
                 }
-            }));
+            }))
+            .route("/api/permissions", post(|| async { axum::Json(json!({"ok": true})) }));
 
         let mock_addr = spawn_router(mock).await;
         let dir = tempfile::tempdir().unwrap();

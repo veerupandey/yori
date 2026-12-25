@@ -32,7 +32,7 @@ use tokio::sync::broadcast;
 
 include!(concat!(env!("OUT_DIR"), "/web_assets.rs"));
 
-pub const SSE_EVENT_ALLOWLIST: &[&str] = &["ready", "inbound", "update", "task_plan", "steering", "staff_workers"];
+pub const SSE_EVENT_ALLOWLIST: &[&str] = crate::manifest::MANIFEST_SSE_EVENT_ALLOWLIST;
 const EMAIL_WEBHOOK_BODY_LIMIT: usize = 24 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
@@ -627,18 +627,12 @@ fn query_tenant(q: &HashMap<String, String>) -> &str {
 }
 
 fn check_webhook_secret(
-    st: &AppState,
-    tenant_id: &str,
     configured: Option<&str>,
     provided: Option<&str>,
 ) -> Result<(), StatusCode> {
     match configured.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(secret) if !auth::verify_telegram_secret(secret, provided) => Err(StatusCode::UNAUTHORIZED),
-        Some(_) => Ok(()),
-        None if st.cfg.mode == crate::config::Mode::Hub || tenant_id != db::DEFAULT_TENANT => {
-            Err(StatusCode::UNAUTHORIZED)
-        }
-        None => Ok(()),
+        Some(secret) if auth::verify_telegram_secret(secret, provided) => Ok(()),
+        _ => Err(StatusCode::UNAUTHORIZED),
     }
 }
 
@@ -655,7 +649,8 @@ async fn hook_telegram(
         .map(|c| db::resolve_telegram_config(&c, tenant_id, &st.cfg.telegram).0)
         .unwrap_or_else(|_| st.cfg.telegram.clone());
     if let Err(code) = check_webhook_secret(
-        &st, tenant_id, tg_cfg.webhook_secret.as_deref(), hdr(&headers, "x-telegram-bot-api-secret-token"),
+        tg_cfg.webhook_secret.as_deref(),
+        hdr(&headers, "x-telegram-bot-api-secret-token"),
     ) {
         return code;
     }
@@ -1096,7 +1091,7 @@ async fn hook_whatsapp_qr(
         .lock()
         .map(|c| db::resolve_whatsapp_qr_config(&c, tenant_id, &st.cfg.whatsapp_qr).0)
         .unwrap_or_else(|_| st.cfg.whatsapp_qr.clone());
-    if let Err(code) = check_webhook_secret(&st, tenant_id, wa_cfg.shared_secret.as_deref(), hdr(&headers, "x-yori-sidecar-secret")) {
+    if let Err(code) = check_webhook_secret(wa_cfg.shared_secret.as_deref(), hdr(&headers, "x-yori-sidecar-secret")) {
         return code;
     }
     if let Some(msg) = whatsapp_qr::parse_webhook(&payload, tenant_id) {
@@ -1116,7 +1111,7 @@ async fn hook_email(
     let tenant_id = query_tenant(&q);
     let email_cfg = st.db.lock().map(|c| db::resolve_email_config(&c, tenant_id)).unwrap_or_default();
     let provided = hdr(&headers, "x-yori-email-secret").or_else(|| bearer_token(&headers));
-    if let Err(code) = check_webhook_secret(&st, tenant_id, email_cfg.webhook_secret.as_deref(), provided) {
+    if let Err(code) = check_webhook_secret(email_cfg.webhook_secret.as_deref(), provided) {
         return code;
     }
     if let Some(mut msg) = email::parse_webhook(&payload, tenant_id, &email_cfg.agent_email) {
@@ -1380,7 +1375,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn hub_webhooks_reject_missing_secret_while_local_default_allows() {
+    async fn webhooks_reject_missing_secret_in_both_hub_and_local_modes() {
         let client = reqwest::Client::new();
         let post_empty = |addr, path: &str| client.post(format!("http://{addr}{path}")).json(&json!({})).response();
         let paths = ["/hooks/telegram", "/hooks/whatsapp-qr", "/hooks/email"];
@@ -1392,8 +1387,36 @@ mod tests {
         let local_addr = spawn_test_server(test_state(Mode::Local)).await;
         for path in paths {
             let res = post_empty(local_addr, path).await;
-            assert_eq!(res.status(), StatusCode::OK, "{path} in local mode");
+            assert_eq!(res.status(), StatusCode::UNAUTHORIZED, "{path} in local mode without secret");
         }
+
+        // Configured secrets succeed in Mode::Local when valid headers are supplied.
+        let mut authed = test_state(Mode::Local);
+        Arc::make_mut(&mut authed.cfg).telegram.webhook_secret = Some("local-tg-sec".into());
+        Arc::make_mut(&mut authed.cfg).whatsapp_qr.shared_secret = Some("local-wa-sec".into());
+        {
+            let conn = authed.db.lock().unwrap();
+            db::upsert_channel_config(&conn, "default", "email", &json!({"webhook_secret": "local-em-sec"})).unwrap();
+        }
+        let authed_addr = spawn_test_server(authed).await;
+        assert_eq!(
+            client.post(format!("http://{authed_addr}/hooks/telegram"))
+                .header("x-telegram-bot-api-secret-token", "local-tg-sec")
+                .json(&json!({})).response().await.status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            client.post(format!("http://{authed_addr}/hooks/whatsapp-qr"))
+                .header("x-yori-sidecar-secret", "local-wa-sec")
+                .json(&json!({})).response().await.status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            client.post(format!("http://{authed_addr}/hooks/email"))
+                .header("x-yori-email-secret", "local-em-sec")
+                .json(&json!({})).response().await.status(),
+            StatusCode::OK
+        );
     }
 
     #[tokio::test]

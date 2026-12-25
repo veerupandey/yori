@@ -34,7 +34,7 @@ if [ ! -f /data/vault.key ]; then
   rm -f "$tmp"
 fi
 [ "$(wc -c < /data/vault.key)" -eq 32 ] || { echo "ERROR: /data/vault.key must be 32 bytes" >&2; exit 1; }
-if [ -x /opt/kageha/bin/kageha-browser ] && [ -x /usr/bin/chromium ]; then
+if [ "${KAGEHA_BROWSER_EAGER:-1}" != "0" ] && [ -x /opt/kageha/bin/kageha-browser ] && [ -x /usr/bin/chromium ]; then
   export KAGEHA_BROWSER_STATE_DIR=/data/browser
   rm -f /data/browser/daemon.json
   /opt/kageha/bin/kageha-browser --state-dir /data/browser --instance-id yori --application-id yori \

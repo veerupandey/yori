@@ -116,7 +116,7 @@ fn query_json_rows<F>(conn: &Connection, sql: &str, tenant_id: &str, f: F) -> Ve
 where
     F: FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<Value>,
 {
-    conn.prepare(sql)
+    conn.prepare_cached(sql)
         .ok()
         .and_then(|mut s| s.query_map([tenant_id], f).ok().map(|rows| rows.flatten().collect()))
         .unwrap_or_default()
@@ -387,7 +387,9 @@ pub async fn overview(State(st): State<AppState>, headers: HeaderMap, Query(q): 
                 _ => trimmed_str(&meta, "title"),
             };
             let sid = d.kageha_session_id.trim();
-            let handoff_url = (!sid.is_empty()).then(|| match d.kind.as_str() {
+            let secret_tainted = d.kind == "secret_handoff"
+                && crate::turn_runner::thread_taint(conn, &tenant.id, &d.thread_id, None).is_some();
+            let handoff_url = (!sid.is_empty() && !secret_tainted).then(|| match d.kind.as_str() {
                 "browser_handoff" => Some(auth::handoff_url(&public_url, &st.cfg.auth_secret, &tenant.id, sid, &d.thread_id)),
                 "secret_handoff" => Some(auth::secret_handoff_url(&public_url, &st.cfg.auth_secret, &tenant.id, sid, &d.thread_id, &d.decision_id)),
                 _ => None,
@@ -395,6 +397,7 @@ pub async fn overview(State(st): State<AppState>, headers: HeaderMap, Query(q): 
             let mut v = json!(d);
             v["title"] = json!(title); v["purpose"] = json!(trimmed_str(&meta, "purpose"));
             v["handoff_url"] = json!(handoff_url); v["meta"] = meta;
+            if secret_tainted { v["blocked_tainted"] = json!(true); }
             v
         }).collect();
         let deliveries = query_json_rows(
@@ -410,7 +413,7 @@ pub async fn overview(State(st): State<AppState>, headers: HeaderMap, Query(q): 
             })),
         );
         let usage_today = db::query_usage_report(conn, &tenant.id, "today", Some(db::now_ms() - 86_400_000), 0).map(|r| r["summary"].clone()).unwrap_or(Value::Null);
-        let pending_requests: Vec<Value> = conn.prepare(
+        let pending_requests: Vec<Value> = conn.prepare_cached(
             "SELECT id, client_request_id, provider_event_id, local_message_id, raw_text, admission_state, result_status, error_detail, created_at, updated_at
              FROM inbound_requests WHERE tenant_id=?1
                AND ((channel_id='desk' AND (admission_state IN ('received','routing','submitting','uncertain','accepted','waiting','steered_queued')
@@ -1560,16 +1563,7 @@ pub async fn apply_oauth_defaults(State(st): State<AppState>, headers: HeaderMap
     let public_url = db::effective_public_url(&tenant, &st.cfg.public_url);
     let redirect_uri = format!("{}/{provider}/callback", tenant_integration_base(st.cfg.mode, &public_url, &tenant.id));
     let kageha = kageha_for(&tenant);
-    let mut payload = json!({ "client_id": def.client_id, "client_secret": def.client_secret, "redirect_uri": redirect_uri });
-    match provider.as_str() {
-        "shopify" => { payload["api_version"] = json!("2026-07"); payload["mode"] = json!("oauth"); payload["scopes"] = json!(["read_products", "read_inventory", "read_orders"]); }
-        "instagram" => { payload["api_version"] = json!("v25.0"); payload["features"] = json!(["read", "publish", "comments", "messages", "insights"]); payload["webhook_verify_token"] = json!(def.webhook_verify_token.clone().unwrap_or_default()); }
-        "meta" => { payload["config_id"] = json!(def.config_id.clone().unwrap_or_default()); payload["api_version"] = json!("v25.0"); payload["webhook_verify_token"] = json!(def.webhook_verify_token.clone().unwrap_or_default()); }
-        "twitter" => if let Ok(existing) = kageha.get_json("/api/integrations/twitter/setup", 8).await {
-            if let Some(rev) = existing["revision"].as_u64() { payload["expected_revision"] = json!(rev); }
-        },
-        _ => {}
-    }
+    let payload = json!({ "client_id": def.client_id, "client_secret": def.client_secret, "redirect_uri": redirect_uri });
     let res = kageha.proxy_raw(reqwest::Method::PUT, &format!("integrations/{provider}/setup"), None, serde_json::to_vec(&payload).unwrap_or_default(), Some("application/json")).await;
     forward_kageha_res(&st, Some(&tenant.id), 300, res)
 }
@@ -1578,15 +1572,8 @@ fn has_unsafe_path_chars(clean: &str) -> bool {
     clean.is_empty() || clean.contains(['\\', '%', '?', '#']) || clean.chars().any(char::is_control) || clean.split('/').any(|seg| seg == "." || seg == "..")
 }
 
-pub const KAGEHA_PROXY_EXACT: &[&str] = &[
-    "meta", "email-commands", "permissions", "extensions/skills",
-    "work-inbox", "eval/summary", "eval/insights",
-];
-pub const KAGEHA_PROXY_PREFIXES: &[&str] = &[
-    "mcp", "models", "provider-setup", "integrations", "grants",
-    "responsibilities", "monitoring", "continuity", "allowance", "voice", "media-providers",
-    "activity",
-];
+pub const KAGEHA_PROXY_EXACT: &[&str] = crate::manifest::MANIFEST_KAGEHA_PROXY_EXACT;
+pub const KAGEHA_PROXY_PREFIXES: &[&str] = crate::manifest::MANIFEST_KAGEHA_PROXY_PREFIXES;
 
 pub fn allowed_kageha_proxy_path(subpath: &str) -> bool {
     let clean = subpath.trim_start_matches('/');

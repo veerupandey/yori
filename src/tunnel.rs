@@ -236,27 +236,11 @@ fn find_tailscale() -> Option<PathBuf> {
 
 fn find_binary(name: &str, extras: &[&str]) -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("PATH")
-        .and_then(|v| std::env::split_paths(&v).map(|d| d.join(name)).find(|p| is_exec(p)))
+        .and_then(|v| std::env::split_paths(&v).map(|d| d.join(name)).find(|p| crate::config::is_executable_file(p)))
     {
         return Some(p);
     }
-    extras.iter().map(PathBuf::from).find(|p| is_exec(p))
-}
-
-fn is_exec(p: &std::path::Path) -> bool {
-    let Ok(meta) = std::fs::metadata(p) else { return false };
-    if !meta.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
+    extras.iter().map(PathBuf::from).find(|p| crate::config::is_executable_file(p))
 }
 
 #[cfg(test)]

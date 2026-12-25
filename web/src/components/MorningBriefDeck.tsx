@@ -301,8 +301,8 @@ export function MorningBriefDeck({
 
           <div className="brief-card-actions">
             <div className="row" style={{ gap: 6 }}>
-              {cardBtn("up", "More like this", <ThumbsUp size={13} />, "var(--accent)", "var(--accent-soft)")}
-              {cardBtn("down", "Less of this", <ThumbsDown size={13} />, "var(--warn)", "var(--warn-soft)")}
+              {cardBtn("up", "Keep watching", <ThumbsUp size={13} />, "var(--accent)", "var(--accent-soft)")}
+              {cardBtn("down", "Mute topic", <ThumbsDown size={13} />, "var(--warn)", "var(--warn-soft)")}
               {activeVote && <span className="subtle" role="status">Preference saved</span>}
             </div>
             <button type="button" className="btn sm" onClick={() => onFollowUp(followUpPrompt)} style={{ borderColor: "var(--accent)", color: "var(--accent)" }}>

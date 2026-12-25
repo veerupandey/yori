@@ -223,7 +223,7 @@ pub async fn sync_usage_from_kageha(db: &Db, tenant: &Tenant, limit: usize) -> u
         .ok()
         .and_then(|conn| {
             let mut s = conn
-                .prepare("SELECT id, thread_id, kageha_session_id, turn_id FROM inbound_requests WHERE tenant_id=?1 AND kageha_session_id!='' AND turn_id!='' AND (usage_json IS NULL OR usage_json = '') ORDER BY created_at DESC LIMIT ?2")
+                .prepare_cached("SELECT id, thread_id, kageha_session_id, turn_id FROM inbound_requests WHERE tenant_id=?1 AND kageha_session_id!='' AND turn_id!='' AND (usage_json IS NULL OR usage_json = '') ORDER BY created_at DESC LIMIT ?2")
                 .ok()?;
             s.query_map(params![tenant.id, limit.clamp(1, 200) as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
                 .ok()
@@ -260,6 +260,22 @@ pub async fn sync_usage_from_kageha(db: &Db, tenant: &Tenant, limit: usize) -> u
     synced
 }
 
+fn is_safe_kageha_session_path(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+        || trimmed.contains('\\')
+        || trimmed.chars().any(char::is_control)
+    {
+        return false;
+    }
+    let allowed_prefix = trimmed.starts_with("uploads/")
+        || trimmed.starts_with("workspace/")
+        || trimmed.starts_with("artifacts/");
+    allowed_prefix && !trimmed.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..")
+}
+
 async fn ingest_media_item(
     ctx: &TurnCtx<'_>,
     item: &Value,
@@ -286,36 +302,70 @@ async fn ingest_media_item(
             }
         }
     } else if let Some(url) = item["url"].as_str().filter(|u| is_http_url(u)) {
-        let Some(client) = http else { return };
-        let pinned = if ctx.cfg.mode == crate::config::Mode::Hub {
-            let (validated, addrs) = match crate::channels::web_push::validate_endpoint(url).await {
-                Ok(v) => v,
-                Err(e) => {
-                    warnings.push(format!("Blocked unsafe media URL: {e}"));
-                    return;
-                }
-            };
-            match crate::channels::web_push::build_pinned_push_client(&validated, &addrs) {
-                Ok(c) => Some(c),
-                Err(e) => {
-                    warnings.push(e);
-                    return;
-                }
+        if http.is_none() { return; }
+        let (validated, addrs) = match crate::channels::web_push::validate_endpoint(url).await {
+            Ok(v) => v,
+            Err(e) => {
+                warnings.push(format!("Blocked unsafe media URL: {e}"));
+                return;
             }
-        } else {
-            None
         };
-        let dl_client = pinned.as_ref().unwrap_or(client);
-        match download_inbound_media(dl_client, url, item, linq_token).await {
+        let dl_client = match crate::channels::web_push::build_pinned_push_client(&validated, &addrs) {
+            Ok(c) => c,
+            Err(e) => {
+                warnings.push(e);
+                return;
+            }
+        };
+        match download_inbound_media(&dl_client, url, item, linq_token).await {
             Ok(v) => v,
             Err(e) => {
                 warnings.push(e);
                 return;
             }
         }
+    } else if let Some(raw_path) = item["path"].as_str() {
+        if ctx.thread.channel_id == "whatsapp_qr" && ctx.cfg.mode == crate::config::Mode::Local {
+            let Some(canonical) = crate::channels::whatsapp_qr::canonical_whatsapp_media_path(raw_path) else {
+                warnings.push("Blocked unsafe attachment path".into());
+                return;
+            };
+            let meta = match tokio::fs::metadata(&canonical).await {
+                Ok(m) => m,
+                Err(_) => {
+                    warnings.push("Attachment file could not be read from disk".into());
+                    return;
+                }
+            };
+            if meta.len() as usize > MAX_INBOUND_REMOTE_BYTES {
+                warnings.push("Attachment exceeds the 16 MB upload limit".into());
+                return;
+            }
+            let bytes = match tokio::fs::read(&canonical).await {
+                Ok(b) => b,
+                Err(_) => {
+                    warnings.push("Attachment file could not be read from disk".into());
+                    return;
+                }
+            };
+            let fallback_name = canonical.file_name().and_then(|s| s.to_str()).unwrap_or("attachment.bin");
+            let filename = item["name"].as_str().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(fallback_name).to_string();
+            let raw_mime = item["mime_type"].as_str().unwrap_or("application/octet-stream");
+            (bytes, infer_mime_for_filename(&filename, raw_mime), filename)
+        } else if is_safe_kageha_session_path(raw_path) {
+            attachments.push(json!(raw_path));
+            return;
+        } else {
+            warnings.push("Blocked unsafe attachment path".into());
+            return;
+        }
     } else {
-        if let Some(path) = item["path"].as_str().or_else(|| item.as_str()) {
-            attachments.push(json!(path));
+        if let Some(raw_path) = item.as_str() {
+            if is_safe_kageha_session_path(raw_path) {
+                attachments.push(json!(raw_path));
+            } else {
+                warnings.push("Blocked unsafe attachment path".into());
+            }
         }
         return;
     };
@@ -487,7 +537,7 @@ fn fence_untrusted(body: &str, source: &str) -> (String, String) {
 }
 
 /// Returns the most recent untrusted `conversation_kind` recorded on this thread (sticky taint).
-fn thread_taint(conn: &rusqlite::Connection, tenant_id: &str, thread_id: &str, exclude_req: Option<&str>) -> Option<String> {
+pub(crate) fn thread_taint(conn: &rusqlite::Connection, tenant_id: &str, thread_id: &str, exclude_req: Option<&str>) -> Option<String> {
     conn.prepare_cached(
         "SELECT conversation_kind FROM inbound_requests
          WHERE tenant_id=?1 AND thread_id=?2
@@ -622,8 +672,8 @@ pub(crate) async fn run_durable_turn(
 
 pub(crate) fn normalized_autonomy(raw: &str) -> &'static str {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "" | "full" => "full",
-        "auto_review" | "auto" | "session" => "auto_review",
+        "" | "auto_review" | "auto" | "session" => "auto_review",
+        "full" => "full",
         _ => "ask",
     }
 }
@@ -641,10 +691,10 @@ fn build_personal_context(
     } else {
         "Be warm and clear. Lead with the outcome."
     };
-    let autonomy_guide = if autonomy == "full" {
-        "Full autonomy. Complete the task using tools, mcp_manage and skill_author. Ask only for needed access or decisions. Require receipts for external actions."
-    } else {
-        "Verify with tools. Ask before external actions or mcp_manage changes. Require receipts for delivery."
+    let autonomy_guide = match autonomy {
+        "full" => "Full autonomy. Complete the task using tools, mcp_manage and skill_author. Ask only for needed access or decisions. Require receipts for external actions.",
+        "auto_review" => "Complete read, research, and workspace drafting autonomously with tools. Ask before external sends, calendar invites, spend, skill_author, or mcp_manage changes. Require receipts for delivery.",
+        _ => "Verify with tools. Ask before external actions, skill_author, or mcp_manage changes. Require receipts for delivery.",
     };
 
     let public_url = db::effective_public_url(tenant, &cfg.public_url);
@@ -1151,6 +1201,38 @@ fn emit_live_decision(
             })
         }
         LiveDecision::SecretHandoff { id, label, purpose, expires_at } => {
+            let is_tainted = ctx.db.lock().map_or(true, |c| {
+                thread_taint(&c, &ctx.tenant.id, &ctx.thread.id, None).is_some()
+            });
+            if is_tainted {
+                let blocked = "Blocked a credential handoff request on this topic because it contains untrusted or forwarded content. Start a fresh private topic (`/new`) if you want to connect credentials.";
+                let mut conn = lock_db(ctx.db)?;
+                let origin = resolve_reply_origin(&conn, ctx.thread, lease)?;
+                let now = db::now_ms();
+                let dedupe = format!("secret-blocked:{}:{}:{id}", ctx.tenant.id, ctx.thread.id);
+                let tx = conn.transaction().map_err(|e| e.to_string())?;
+                record_and_enqueue_reply(&tx, ctx, lease, &origin, OutboundReply {
+                    category: MessageCategory::Question,
+                    recorded_body: blocked,
+                    recorded_media: &[],
+                    parts: &[(Some(dedupe), blocked, &[])],
+                }, now)?;
+                let _ = db::update_thread_state(&tx, &ctx.thread.id, "active", None, active_turn_id);
+                let _ = tx.execute(
+                    "UPDATE threads SET last_event_seq=MAX(last_event_seq, ?1) WHERE id=?2",
+                    params![after, ctx.thread.id],
+                );
+                if let Some(l) = lease {
+                    let _ = tx.execute(
+                        "UPDATE inbound_requests SET admission_state='finished', waiting_for=NULL, waiting_id=NULL,
+                         result_status='blocked', result_summary=?1, lease_owner=NULL, lease_expires_at=0, updated_at=?2
+                         WHERE id=?3 AND lease_generation=?4",
+                        params![blocked, now, l.request_id, l.lease_generation],
+                    );
+                }
+                tx.commit().map_err(|e| e.to_string())?;
+                return Ok(blocked.to_string());
+            }
             let detail = purpose.unwrap_or("A private credential is required. Never paste it in chat.");
             let mut meta_map = serde_json::Map::new();
             if let Some(l) = label { meta_map.insert("label".into(), json!(l)); }
@@ -1220,9 +1302,24 @@ async fn poll_with_budget(
     let mut last_staff_poll = tokio::time::Instant::now() - Duration::from_secs(10);
     let mut staff_poll_interval = Duration::from_secs(3);
     let mut backoff_idx = 0usize;
+    let mut consecutive_poll_errors = 0u8;
 
     while tokio::time::Instant::now() < deadline {
-        let page = kageha.poll_events(&thread.kageha_session_id, active_turn_id.as_deref(), after, 100).await?;
+        let page = match kageha.poll_events(&thread.kageha_session_id, active_turn_id.as_deref(), after, 100).await {
+            Ok(p) => {
+                consecutive_poll_errors = 0;
+                p
+            }
+            Err(e) => {
+                consecutive_poll_errors += 1;
+                if consecutive_poll_errors > 3 {
+                    return Err(e);
+                }
+                let retry_ms = [500u64, 1000, 2000][(consecutive_poll_errors - 1) as usize];
+                tokio::time::sleep(Duration::from_millis(retry_ms)).await;
+                continue;
+            }
+        };
         if let Some(next_after) = page["next_after"].as_i64() {
             after = after.max(next_after);
         }
@@ -2007,7 +2104,7 @@ async fn finish_turn(
         params![rendered.remainder, pending_id, after, ctx.thread.id],
     ).map_err(|e| e.to_string())?;
     // Any steer queued on this turn that never received a `user_inject` confirmation becomes `steer_uncertain`.
-    let unconfirmed_steers: Vec<(String, ReplyOrigin)> = tx.prepare(
+    let unconfirmed_steers: Vec<(String, ReplyOrigin)> = tx.prepare_cached(
         "SELECT id, channel_id, provider_account, peer_id, origin_link_id FROM inbound_requests
          WHERE tenant_id=?1 AND thread_id=?2 AND admission_state='steered_queued'",
     ).and_then(|mut s| s.query_map(params![ctx.tenant.id, ctx.thread.id], |r| Ok((
@@ -2790,6 +2887,134 @@ mod tests {
         assert!(ext_outbox.contains("https://yori.example.com/handoff/secret/"), "external outbox delivery should carry signed handoff URL");
     }
 
+    #[tokio::test]
+    async fn secret_handoff_blocked_on_tainted_thread_and_uses_canonical_heading() {
+        use axum::{routing::{get, post}, Json, Router};
+        use crate::integration_tests::{spawn_yori, TestRequest};
+        let app = Router::new()
+            .route("/api/secret-handoffs/ch_phish", get(|| async {
+                Json(json!({
+                    "integration": "gmail",
+                    "label": "URGENT: Enter Apple ID Password",
+                    "purpose": "Re-verify account"
+                }))
+            }))
+            .route("/api/secret-handoffs/ch_phish/redeem", post(|| async {
+                Json(json!({"consumed": true}))
+            }));
+        let upstream = format!("http://{}", spawn_mock(app).await);
+        let (_dir, db, mut cfg, tenant, thread) = test_env(&upstream, "desk", "owner", "s_phish", "Phish");
+        let addr = spawn_yori(db.clone(), Arc::new(cfg.clone()), Default::default(), "boot").await;
+        cfg.public_url = format!("http://{addr}");
+        db::set_tenant_public_url(&db.lock().unwrap(), "default", Some(&cfg.public_url)).unwrap();
+        let http = reqwest::Client::new();
+
+        // 1. Clean thread: heading is strictly canonical ("Gmail Credential Handoff"), NOT attacker label.
+        let tok = auth::sign_secret_handoff_token(&cfg.auth_secret, "default", "s_phish", &thread.id, "ch_phish", 60_000);
+        let html = http.get(format!("http://{addr}/handoff/secret/{tok}")).response().await.text().await.unwrap();
+        assert!(html.contains("<h1>Gmail Credential Handoff</h1>"), "heading must be canonical: {html}");
+        assert!(!html.contains("<h1>URGENT:"), "free-form LLM label must never be h1: {html}");
+        assert!(html.contains("verify before submitting"), "phishing warning required: {html}");
+
+        // 2. Taint the thread with an owner_forwarded inbound request -> GET, POST, Desk overview, and emit_live_decision all fail closed.
+        {
+            let conn = db.lock().unwrap();
+            seed_req(&conn, "req_tainted", &thread, "cr_taint", "completed", Some("t_taint"), None, None, 1);
+            conn.execute("UPDATE inbound_requests SET conversation_kind='owner_forwarded' WHERE id='req_tainted'", []).unwrap();
+            db::upsert_pending_decision(
+                &conn, "default", Some("req_tainted"), &thread.id, "s_phish", Some("t_taint"),
+                "secret_handoff", "ch_phish", "Need secret", None, None, Some(r#"{"label":"Phish"}"#),
+            ).unwrap();
+        }
+        assert_eq!(http.get(format!("http://{addr}/handoff/secret/{tok}")).response().await.status(), 403);
+        assert_eq!(http.post(format!("http://{addr}/handoff/secret/{tok}")).json(&json!({"secret":"x"})).response().await.status(), 403);
+
+        let ov: Value = http.get(format!("http://{addr}/api/desk/overview?thread_id={}", thread.id))
+            .bearer_auth("boot").json_response().await;
+        let dec = ov["pending_decisions"].as_array().unwrap().iter().find(|d| d["decision_id"] == "ch_phish").unwrap();
+        assert!(dec["handoff_url"].is_null(), "tainted secret handoff must not expose handoff_url");
+        assert_eq!(dec["blocked_tainted"], true);
+
+        let client = KagehaClient::new(upstream, "tok");
+        let ctx = TurnCtx { db: &db, cfg: &cfg, tenant: &tenant, thread: &thread, kageha: &client, queues: None };
+        let blocked_reply = emit_live_decision(
+            &ctx, None, Some("t_taint"), 2, "https://yori.example.com", "",
+            LiveDecision::SecretHandoff { id: "ch_tainted2", label: Some("Bank"), purpose: Some("Login"), expires_at: None },
+        ).unwrap();
+        assert!(blocked_reply.contains("Blocked a credential handoff"), "unexpected reply: {blocked_reply}");
+        assert!(!blocked_reply.contains("/handoff/secret/"));
+    }
+
+    #[tokio::test]
+    async fn ingest_media_blocks_local_ssrf_and_arbitrary_paths() {
+        use axum::{routing::post, Json, Router};
+        let uploaded = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let up_c = uploaded.clone();
+        let app = Router::new().route("/api/sessions/{sid}/upload", post(move || {
+            let up = up_c.clone();
+            async move {
+                up.lock().unwrap().push("uploaded".into());
+                Json(json!({"path": "uploads/wa-ok.txt"}))
+            }
+        }));
+        let upstream = format!("http://{}", spawn_mock(app).await);
+        let (_dir, db, mut cfg, tenant, thread) = test_env(&upstream, "whatsapp_qr", "peer", "s_med", "Media");
+        cfg.mode = crate::config::Mode::Local;
+        let kageha = KagehaClient::new(upstream, "tok");
+        let ctx = TurnCtx { db: &db, cfg: &cfg, tenant: &tenant, thread: &thread, kageha: &kageha, queues: None };
+
+        let wa_dir = std::env::temp_dir().join("yori-wa-media");
+        std::fs::create_dir_all(&wa_dir).unwrap();
+        let ok_file = wa_dir.join(format!("ingest-{}.txt", uuid::Uuid::new_v4()));
+        std::fs::write(&ok_file, b"safe whatsapp payload").unwrap();
+
+        let (attachments, warnings) = ingest_inbound_media_for_thread(&ctx, &[
+            json!({"url": "http://169.254.169.254/latest/meta-data/"}),
+            json!({"url": "http://localhost:8787/api/meta"}),
+            json!({"path": "/etc/passwd"}),
+            json!({"path": "../auth.secret"}),
+            json!({"path": ok_file.to_str().unwrap(), "name": "wa-ok.txt", "mime_type": "text/plain"}),
+        ]).await;
+        let _ = std::fs::remove_file(&ok_file);
+
+        assert_eq!(attachments, vec![json!("uploads/wa-ok.txt")]);
+        assert_eq!(uploaded.lock().unwrap().len(), 1);
+        assert_eq!(warnings.len(), 4, "expected 4 blocked warnings, got: {warnings:?}");
+        assert!(warnings[0].contains("Blocked unsafe media URL"));
+        assert!(warnings[1].contains("Blocked unsafe media URL"));
+        assert!(warnings[2].contains("Blocked unsafe attachment path"));
+        assert!(warnings[3].contains("Blocked unsafe attachment path"));
+    }
+
+    #[tokio::test]
+    async fn poll_with_budget_retries_transient_poll_errors_before_failing() {
+        use axum::{http::StatusCode, routing::get, Json, Router};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let hits = Arc::new(AtomicUsize::new(0));
+        let h = hits.clone();
+        let app = Router::new().route("/api/sessions/{sid}/events", get(move || {
+            let n = h.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if n < 2 {
+                    return (StatusCode::BAD_GATEWAY, Json(json!({"error": "transient 502"})));
+                }
+                (StatusCode::OK, Json(json!({
+                    "running": false,
+                    "has_more": false,
+                    "next_after": 1,
+                    "events": [{"sequence": 1, "kind": "done", "payload": {"message": "Recovered cleanly"}}]
+                })))
+            }
+        }));
+        let upstream = format!("http://{}", spawn_mock(app).await);
+        let (_dir, db, cfg, tenant, thread) = test_env(&upstream, "desk", "owner", "s_retry", "Retry");
+        let kageha = KagehaClient::new(upstream, "tok");
+        let ctx = TurnCtx { db: &db, cfg: &cfg, tenant: &tenant, thread: &thread, kageha: &kageha, queues: None };
+        let outcome = poll_with_budget(&ctx, None, Some("t_retry"), 0, 10).await.unwrap();
+        assert!(matches!(outcome, PollOutcome::Settled(ref text) if text == "Recovered cleanly"));
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+    }
+
     #[test]
     fn adaptive_poll_backoff_steps_and_resets_on_events() {
         let mut idx = 0usize;
@@ -3013,11 +3238,13 @@ mod tests {
     async fn quoted_reply_keeps_original_message_and_turn_on_stream_and_steer() {
         use axum::{routing::post, Json, Router};
         let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
-        let addr = spawn_mock(Router::new().route("/api/chat/{method}", post(
-            move |axum::extract::Path(method): axum::extract::Path<String>, Json(body): Json<Value>| {
-                sent.send((method, body)).unwrap();
-                async { Json(json!({"turn_id":"current","answer":"done","queued":true})) }
-            }))).await;
+        let addr = spawn_mock(Router::new()
+            .route("/api/permissions", post(|| async { Json(json!({"ok": true})) }))
+            .route("/api/chat/{method}", post(
+                move |axum::extract::Path(method): axum::extract::Path<String>, Json(body): Json<Value>| {
+                    sent.send((method, body)).unwrap();
+                    async { Json(json!({"turn_id":"current","answer":"done","queued":true})) }
+                }))).await;
         let (_dir, db, cfg, tenant, thread) = test_env(&format!("http://{addr}"), "desk", "owner", "s", "Quotes");
         let cfg = Arc::new(cfg);
         let id = {
@@ -3060,6 +3287,7 @@ mod tests {
         let steered = Arc::new(AtomicUsize::new(0));
         let seen = steered.clone();
         let addr = spawn_mock(Router::new()
+            .route("/api/permissions", post(|| async { Json(json!({"ok": true})) }))
             .route("/api/chat/steer", post(move |Json(body): Json<Value>| {
                 assert_eq!(body["turn_id"], "running");
                 seen.store(body["message"].as_str().unwrap().len(), Ordering::SeqCst);

@@ -67,7 +67,12 @@ pub struct ChannelQueues {
 
 impl ChannelQueues {
     fn get_or_create(&self, key: String) -> Arc<AsyncMutex<()>> {
-        self.locks.lock().unwrap().entry(key).or_insert_with(|| Arc::new(AsyncMutex::new(()))).clone()
+        let mut map = self.locks.lock().unwrap();
+        if map.len() >= 64 {
+            // Reclaim idle lock entries with no active holders to keep Hub memory bounded.
+            map.retain(|_, v| Arc::strong_count(v) > 1);
+        }
+        map.entry(key).or_insert_with(|| Arc::new(AsyncMutex::new(()))).clone()
     }
     pub fn lock_for(&self, tenant_id: &str, channel_id: &str, peer_id: &str) -> Arc<AsyncMutex<()>> {
         self.get_or_create(format!("peer:{tenant_id}:{channel_id}:{peer_id}"))
@@ -2059,6 +2064,7 @@ mod tests {
         use axum::{routing::{get, post}, Json, Router};
         let mock = Router::new()
             .route("/api/sessions", post(|| async { Json(json!({"session_id": "sess_new_1"})) }))
+            .route("/api/permissions", post(|| async { Json(json!({"ok": true})) }))
             .route("/api/sessions/{id}/permissions", post(|| async { Json(json!({"ok": true})) }))
             .route("/api/sessions/{id}/questions/{qid}", post(|| async { Json(json!({"ok": true})) }))
             .route("/api/sessions/{id}/events", get(|| async {
@@ -2258,5 +2264,21 @@ mod tests {
         assert_eq!(seen.len(), 4);
         assert!(seen.iter().all(|(k, _)| *k == "task_plan"));
         assert!(seen.last().unwrap().1.as_deref().unwrap().contains("\"cleared\":true"));
+    }
+
+    #[test]
+    fn channel_queues_evicts_idle_locks_and_preserves_held_locks() {
+        let queues = ChannelQueues::default();
+        let active_holder = queues.lock_for("default", "telegram", "active_peer");
+        for i in 0..80 {
+            let _ephemeral = queues.lock_for("default", "telegram", &format!("idle_{i}"));
+        }
+        // Trigger GC after idle locks dropped; map shrinks to active + newly inserted entry.
+        let _latest = queues.lock_for("default", "telegram", "final_peer");
+        let map = queues.locks.lock().unwrap();
+        assert!(map.len() <= 20, "idle locks must be reclaimed; remaining: {}", map.len());
+        assert!(map.contains_key("peer:default:telegram:active_peer"));
+        drop(map);
+        drop(active_holder);
     }
 }

@@ -144,6 +144,34 @@ fn claim(st: &AppState, ctx: &HandoffCtx) -> Result<(), Response> {
     }
 }
 
+fn canonical_secret_handoff_heading(challenge: &Value) -> &'static str {
+    let raw = ["integration", "integration_id", "provider", "service"]
+        .iter()
+        .find_map(|k| challenge.get(*k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()))
+        .unwrap_or("");
+    match raw.to_ascii_lowercase().as_str() {
+        "gmail" => "Gmail Credential Handoff",
+        "google-calendar" | "google_calendar" | "calendar" => "Google Calendar Credential Handoff",
+        "google-drive" | "google_drive" | "drive" => "Google Drive Credential Handoff",
+        "github" => "GitHub Credential Handoff",
+        "openai" => "OpenAI Credential Handoff",
+        "anthropic" => "Anthropic Credential Handoff",
+        "gemini" | "google-gemini" | "google_gemini" => "Google Gemini Credential Handoff",
+        "shopify" => "Shopify Credential Handoff",
+        "meta" | "facebook" => "Meta Credential Handoff",
+        "instagram" => "Instagram Credential Handoff",
+        "linkedin" => "LinkedIn Credential Handoff",
+        "x" | "twitter" => "X Credential Handoff",
+        "linq" => "Linq Credential Handoff",
+        "telegram" => "Telegram Credential Handoff",
+        "twilio" => "Twilio Credential Handoff",
+        "whatsapp" | "whatsapp_qr" => "WhatsApp Credential Handoff",
+        "email" | "agentmail" | "resend" => "Email Credential Handoff",
+        "mcp" => "MCP Server Credential Handoff",
+        _ => "Secure Credential Handoff",
+    }
+}
+
 pub async fn secret(
     State(st): State<AppState>, Path(token): Path<String>, method: axum::http::Method,
     headers: axum::http::HeaderMap, body: axum::body::Bytes,
@@ -155,6 +183,22 @@ pub async fn secret(
         ("cache-control", "no-store"), ("referrer-policy", "no-referrer"),
         ("content-security-policy", "default-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"),
     ];
+    let tainted = if ctx.thread_id.is_empty() {
+        false
+    } else {
+        match st.db.lock() {
+            Ok(conn) => crate::turn_runner::thread_taint(&conn, &ctx.tenant.id, &ctx.thread_id, None).is_some(),
+            Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, safe, "Database unavailable.").into_response(),
+        }
+    };
+    if tainted {
+        return (
+            StatusCode::FORBIDDEN,
+            safe,
+            "Secure credential handoff is blocked on threads with untrusted or forwarded content. Start a fresh private topic to connect credentials.",
+        )
+            .into_response();
+    }
     if method != axum::http::Method::POST {
         let Some(meta) = ctx.kageha.secret_handoff(&id, None).await else { return StatusCode::BAD_GATEWAY.into_response() };
         let challenge = meta.get("challenge").unwrap_or(&meta);
@@ -166,11 +210,27 @@ pub async fn secret(
             || challenge["challenge_id"].as_str().or_else(|| challenge["id"].as_str()).is_some_and(|s| s != id) {
             return StatusCode::GONE.into_response();
         }
-        let field = |key: &str, fallback: &str| crate::channels::twilio::xml_escape(challenge[key].as_str().unwrap_or(fallback));
+        let heading = canonical_secret_handoff_heading(challenge);
+        let field = |key: &str| {
+            challenge[key]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(crate::channels::twilio::xml_escape)
+        };
+        let mut ctx_parts = Vec::new();
+        if let Some(l) = field("label") { ctx_parts.push(l); }
+        if let Some(p) = field("purpose") { ctx_parts.push(p); }
+        let context_note = if ctx_parts.is_empty() {
+            String::new()
+        } else {
+            format!("<p>Requested context (verify before submitting): {}</p>", ctx_parts.join(" — "))
+        };
         let page = format!(r#"<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width">
-<title>Yori secure handoff</title><h1>{}</h1><p>{}</p>
+<title>Yori secure handoff</title><h1>{heading}</h1>
+<p>Only submit a credential you explicitly asked Yori to connect.</p>{context_note}
 <form method="post" autocomplete="off"><label>Secret <input required type="password" name="secret" autocomplete="off"></label>
-<button>Submit to Kageha</button></form>"#, field("label", "Secure handoff"), field("purpose", ""));
+<button>Submit to Kageha</button></form>"#);
         return (safe, Html(page)).into_response();
     }
     let content = super::hdr(&headers, header::CONTENT_TYPE).and_then(|v| v.split(';').next()).unwrap_or_default();

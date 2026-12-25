@@ -110,15 +110,6 @@ fn discover_sidecar_script(data_dir: &Path) -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.is_file())
 }
 
-fn is_exec(path: &Path) -> bool {
-    let Ok(meta) = std::fs::metadata(path) else { return false };
-    if !meta.is_file() { return false; }
-    #[cfg(unix)]
-    { use std::os::unix::fs::PermissionsExt; meta.permissions().mode() & 0o111 != 0 }
-    #[cfg(not(unix))]
-    { true }
-}
-
 fn find_node_bin() -> Option<PathBuf> {
     let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
         .into_iter()
@@ -134,13 +125,63 @@ fn find_node_bin() -> Option<PathBuf> {
             dirs.extend(vers.into_iter().map(|d| d.join("bin")));
         }
     }
-    dirs.into_iter().map(|d| d.join("node")).find(|p| is_exec(p))
+    dirs.into_iter().map(|d| d.join("node")).find(|p| crate::config::is_executable_file(p))
+}
+
+/// Validates that a local WhatsApp sidecar media path resolves strictly inside the
+/// dedicated `yori-wa-media` temp directory, blocking traversal (`..`) and symlink escapes.
+pub(crate) fn canonical_whatsapp_media_path(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let candidate = std::fs::canonicalize(trimmed).ok()?;
+    if !candidate.is_file() {
+        return None;
+    }
+    let mut allowed_dirs = vec![std::env::temp_dir().join("yori-wa-media")];
+    let tmp_fallback = PathBuf::from("/tmp/yori-wa-media");
+    if !allowed_dirs.contains(&tmp_fallback) {
+        allowed_dirs.push(tmp_fallback);
+    }
+    allowed_dirs
+        .into_iter()
+        .filter_map(|d| std::fs::canonicalize(d).ok())
+        .any(|root| candidate.starts_with(&root))
+        .then_some(candidate)
+}
+
+fn sanitize_inbound_media(raw_media: Vec<Value>) -> Vec<Value> {
+    raw_media
+        .into_iter()
+        .filter_map(|mut item| {
+            let obj = item.as_object_mut()?;
+            for forbidden in ["token", "local_path"] {
+                obj.remove(forbidden);
+            }
+            if let Some(raw_path) = obj.get("path").and_then(|v| v.as_str()).map(str::to_string) {
+                match canonical_whatsapp_media_path(&raw_path).and_then(|p| p.to_str().map(str::to_string)) {
+                    Some(canonical) => {
+                        obj.insert("path".into(), json!(canonical));
+                    }
+                    None => {
+                        obj.remove("path");
+                        obj.insert(
+                            "download_error".into(),
+                            json!("Blocked unsafe WhatsApp attachment path"),
+                        );
+                    }
+                }
+            }
+            Some(item)
+        })
+        .collect()
 }
 
 pub fn parse_webhook(payload: &Value, tenant_id: &str) -> Option<InboundMessage> {
     let peer_id = pick_str(&[&payload["peer_id"], &payload["from"]])?.to_string();
     let text = payload["text"].as_str().unwrap_or("").trim().to_string();
-    let media = payload["media"].as_array().cloned().unwrap_or_default();
+    let media = sanitize_inbound_media(payload["media"].as_array().cloned().unwrap_or_default());
     if text.is_empty() && media.is_empty() { return None; }
     let is_group = payload["is_group"].as_bool() == Some(true) || peer_id.ends_with("@g.us");
     let is_forwarded = payload["is_forwarded"].as_bool() == Some(true)
@@ -264,6 +305,35 @@ pub async fn status(http: &reqwest::Client, cfg: &WhatsappQrConfig) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_webhook_strips_forbidden_media_fields_and_blocks_paths_outside_temp_dir() {
+        let wa_dir = std::env::temp_dir().join("yori-wa-media");
+        std::fs::create_dir_all(&wa_dir).unwrap();
+        let allowed_file = wa_dir.join(format!("test-{}.txt", uuid::Uuid::new_v4()));
+        std::fs::write(&allowed_file, b"hello").unwrap();
+
+        let outside = tempfile::NamedTempFile::new().unwrap();
+        let payload = json!({
+            "id": "wa-1",
+            "from": "15551234567@s.whatsapp.net",
+            "text": "check media",
+            "media": [
+                { "path": outside.path().to_str().unwrap(), "token": "stolen_tok", "local_path": "/etc/passwd" },
+                { "path": allowed_file.to_str().unwrap(), "token": "stolen_tok2", "name": "ok.txt" },
+                "/etc/passwd"
+            ]
+        });
+        let msg = parse_webhook(&payload, "default").expect("parsed whatsapp webhook");
+        let _ = std::fs::remove_file(&allowed_file);
+        assert_eq!(msg.media.len(), 2, "raw string media item must be dropped");
+        assert!(msg.media[0].get("path").is_none());
+        assert!(msg.media[0].get("token").is_none());
+        assert!(msg.media[0].get("local_path").is_none());
+        assert!(msg.media[0]["download_error"].as_str().is_some_and(|e| e.contains("Blocked")));
+        assert!(msg.media[1].get("token").is_none());
+        assert!(msg.media[1]["path"].as_str().is_some_and(|p| p.contains("yori-wa-media")));
+    }
 
     #[test]
     fn prepare_outbound_media_tags_ogg_and_opus_as_voice_note() {

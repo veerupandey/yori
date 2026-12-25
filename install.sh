@@ -125,8 +125,13 @@ if { [ "${YORI_UPGRADE_KAGEHA:-0}" != "1" ] || [ -z "$KAGEHA_ARCHIVE" ]; } \
    && { command -v kageha-loop >/dev/null 2>&1 || [ -x "$INSTALL_DIR/kageha-loop" ] || [ -x "$KAGEHA_HOME/bin/kageha-loop" ]; }; then
   say "==> Found existing kageha-loop binary."
 elif [ -n "$KAGEHA_ARCHIVE" ]; then
-  KAGEHA_URL="https://github.com/$KAGEHA_REPO/releases/latest/download/$KAGEHA_ARCHIVE"
-  say "==> Checking for prebuilt Kageha bundle ($KAGEHA_REPO / $KAGEHA_ARCHIVE)..."
+  KAGEHA_VERSION="${KAGEHA_VERSION:-latest}"
+  if [ "$KAGEHA_VERSION" = "latest" ]; then
+    KAGEHA_URL="https://github.com/$KAGEHA_REPO/releases/latest/download/$KAGEHA_ARCHIVE"
+  else
+    KAGEHA_URL="https://github.com/$KAGEHA_REPO/releases/download/$KAGEHA_VERSION/$KAGEHA_ARCHIVE"
+  fi
+  say "==> Checking for prebuilt Kageha bundle ($KAGEHA_REPO @ $KAGEHA_VERSION / $KAGEHA_ARCHIVE)..."
   if curl -fsSL "$KAGEHA_URL" -o "$TMPDIR/$KAGEHA_ARCHIVE" 2>/dev/null; then
     K_OK=1
     if [ "${YORI_SKIP_CHECKSUM:-0}" != "1" ]; then

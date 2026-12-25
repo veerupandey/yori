@@ -873,9 +873,16 @@ fn claim(
                 Superseded => GateDecision::Suppress { reason: "superseded" },
                 Expired => GateDecision::Suppress { reason: "expired" },
                 Unknown if policy == GateDecision::Allow => {
+                    const MAX_VALIDATION_PENDING_MS: i64 = 30 * 60 * 1000;
                     let reason = "validation_pending";
-                    let delay = if row.suppression_reason.as_deref() == Some(reason) { 60_000 } else { 15_000 };
-                    GateDecision::Defer { next_attempt_at: now + delay, reason }
+                    if row.suppression_reason.as_deref() == Some(reason)
+                        && now - due > MAX_VALIDATION_PENDING_MS
+                    {
+                        GateDecision::Suppress { reason: "validation_unavailable" }
+                    } else {
+                        let delay = if row.suppression_reason.as_deref() == Some(reason) { 60_000 } else { 15_000 };
+                        GateDecision::Defer { next_attempt_at: now + delay, reason }
+                    }
                 }
                 _ => policy,
             };
@@ -1419,5 +1426,29 @@ mod tests {
         }
         let second_batch = claim_due_outbox_with_cap(&conn, Some("telegram"), Some("default"), 5, 2).unwrap();
         assert_eq!(second_batch.len(), 1, "in-flight sending row must count toward hourly cap");
+    }
+
+    #[test]
+    fn validation_pending_suppresses_after_max_deferral_window() {
+        let db = db::open_memory().unwrap();
+        let conn = db.lock().unwrap();
+        let tenant = db::ensure_default_tenant(&conn, "http://127.0.0.1:8787", "", "UTC", 2, 2).unwrap();
+        let now = now_ms();
+        let stale_due = now - 35 * 60 * 1000;
+        let req = test_request(&tenant, ("telegram", "99"), MessageCategory::Event, "val-cap-1", "Check alert", Some(stale_due));
+        let meta = DeliveryMeta { responsibility_id: Some("resp_1"), ..Default::default() };
+        let row = enqueue_gated_with_meta(&conn, &req, &meta, now).unwrap().unwrap();
+        // Simulate prior validation_pending deferral past the 30-minute cap.
+        conn.execute(
+            "UPDATE outbox SET suppression_reason='validation_pending', next_attempt_at=?1 WHERE id=?2",
+            params![now - 1000, row.id],
+        ).unwrap();
+        let claimed = claim(&conn, (Some("telegram"), Some("default"), 5, None), 3, |_, _, _| Unknown).unwrap();
+        assert!(claimed.is_empty());
+        let (state, reason): (String, Option<String>) = conn
+            .query_row("SELECT delivery_state, suppression_reason FROM outbox WHERE id=?1", [&row.id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        assert_eq!(state, "suppressed");
+        assert_eq!(reason.as_deref(), Some("validation_unavailable"));
     }
 }

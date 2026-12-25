@@ -205,7 +205,7 @@ pub fn load_subscription(conn: &Connection, tenant_id: &str, sub_id: &str) -> Re
 }
 
 pub fn list_subscriptions(conn: &Connection, tenant_id: &str) -> Result<Vec<Value>, String> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT peer_id, display_label, verified_at FROM verified_channel_links
          WHERE tenant_id=?1 AND channel_id='web_push' AND status='active' AND (expires_at IS NULL OR expires_at > ?2)
          ORDER BY updated_at DESC",
@@ -238,7 +238,7 @@ pub fn revoke_subscription(conn: &Connection, tenant_id: &str, target: Option<&s
     let (now, clean) = (db::now_ms(), target.map(str::trim).filter(|s| !s.is_empty()));
     let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
     let links: Vec<(String, String)> = {
-        let mut stmt = tx.prepare(
+        let mut stmt = tx.prepare_cached(
             "SELECT id, peer_id FROM verified_channel_links WHERE tenant_id=?1 AND channel_id='web_push'
              AND ((?2 IS NOT NULL AND (peer_id=?2 OR id=?2)) OR (?2 IS NULL AND status='active'))",
         ).map_err(|e| e.to_string())?;

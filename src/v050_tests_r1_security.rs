@@ -944,7 +944,8 @@ async fn sticky_thread_taint_keeps_auto_review_on_subsequent_private_message() {
     {
         let mut conn = db.lock().unwrap();
         let tenant = db::ensure_default_tenant(&conn, &format!("http://{mock_addr}"), "", "UTC", 0, 0).unwrap();
-        assert_eq!(tenant.autonomy, "full");
+        assert_eq!(tenant.autonomy, "auto_review");
+        conn.execute("UPDATE tenants SET autonomy='full' WHERE id=?1", [&tenant.id]).unwrap();
         link_verified_channel(&mut conn, &cfg.auth_secret, DEFAULT_TENANT, "telegram", "", "42", "42");
     }
 
@@ -1084,7 +1085,8 @@ async fn rule_of_two_permissions_500_rejects_forward_and_durable_recovery_fail_c
     {
         let mut conn = db.lock().unwrap();
         let tenant = db::ensure_default_tenant(&conn, &format!("http://{mock_addr}"), "", "UTC", 0, 0).unwrap();
-        assert_eq!(tenant.autonomy, "full");
+        assert_eq!(tenant.autonomy, "auto_review");
+        conn.execute("UPDATE tenants SET autonomy='full' WHERE id=?1", [&tenant.id]).unwrap();
         link_verified_channel(&mut conn, &cfg.auth_secret, DEFAULT_TENANT, "telegram", "", "42", "42");
     }
 

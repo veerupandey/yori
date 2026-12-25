@@ -10,7 +10,7 @@ CREATE TABLE IF NOT EXISTS tenants (
     digest_hour INTEGER,
     bridge_token_hash TEXT,
     public_url TEXT,
-    autonomy TEXT NOT NULL DEFAULT 'full',
+    autonomy TEXT NOT NULL DEFAULT 'auto_review',
     created_at INTEGER NOT NULL
 );
 

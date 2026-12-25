@@ -127,8 +127,6 @@ async fn hub_blocks_ssrf_channel_overrides_oauth_defaults_test_channel_and_tunne
         config::OAuthAppDefault {
             client_id: "op-id".into(),
             client_secret: "op-secret".into(),
-            config_id: None,
-            webhook_verify_token: None,
         },
     );
     let addr = spawn_yori(db.clone(), Arc::new(cfg), Arc::new(ChannelQueues::default()), "boot").await;

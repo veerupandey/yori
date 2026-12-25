@@ -51,7 +51,7 @@ fn legacy_user_version_1_migration_recreates_fts5_triggers_and_backfills_history
         let db = db::open(&db_path).unwrap();
         let conn = db.lock().unwrap();
         let ver: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(ver, 1);
+        assert_eq!(ver, 2);
         db::ensure_default_tenant(&conn, "http://127.0.0.1:1", "", "UTC", 0, 0).unwrap();
         let t = db::create_thread(&conn, DEFAULT_TENANT, "desk", "owner", "s_leg", "History").unwrap();
         tid = t.id.clone();
@@ -75,7 +75,8 @@ fn legacy_user_version_1_migration_recreates_fts5_triggers_and_backfills_history
             "DROP TRIGGER messages_ai;
              DROP TRIGGER messages_ad;
              DROP TRIGGER messages_au;
-             DROP TABLE messages_fts;",
+             DROP TABLE messages_fts;
+             PRAGMA user_version = 1;",
         )
         .unwrap();
 

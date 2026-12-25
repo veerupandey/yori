@@ -16,7 +16,7 @@ interface Props {
   onSettled?: (outcome: DecisionOutcome) => void;
 }
 
-const SCOPE_LABELS: Record<ApprovalScope, string> = { once: "Once", session: "This session", full: "Always" };
+const SCOPE_LABELS: Record<ApprovalScope, string> = { once: "Just this once", session: "For this topic", full: "Standing rule" };
 const safeHref = (url?: string | null) => {
   const t = url?.trim();
   return t && /^(https?:\/\/|\/(?![/\\]))/i.test(t) ? t : null;
@@ -98,8 +98,8 @@ export function DecisionCard({ decision: d, kagehaUrl, variant = "inline", uiSta
   const amount = meta.amount_cents || (d as any).amount_cents;
   const chips = [
     action && { label: "Action", value: String(action) },
-    binding && { label: "Binding", value: String(binding) },
-    resource && { label: "Resource", value: String(resource) },
+    binding && { label: "Account", value: String(binding) },
+    resource && { label: "Target", value: String(resource) },
     amount != null && Number.isFinite(Number(amount)) && Number(amount) > 0 && { label: "Amount", value: formatAmount(Number(amount), meta.currency || (d as any).currency) },
     meta.risk_class && { label: "Risk", value: String(meta.risk_class), tone: riskTone(meta.risk_class) },
   ].filter(Boolean) as Array<{ label: string; value: string; tone?: string }>;

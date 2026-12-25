@@ -2,6 +2,10 @@
 
 Host **Yori Hub** on a single Linux VPS for an invited group (8–10 users) with **one Caddy reverse proxy**, **one Yori Hub process (`YORI_MODE=hub`)**, and **one isolated, uncaged Kageha container per user**.
 
+> [!WARNING]
+> **Trust Boundary — For Trusted Friends, Family & Private Groups Only (`seccomp=unconfined`)**  
+> Per-tenant Kageha containers currently run with `seccomp=unconfined` and `apparmor=unconfined` ([tenant.base.yaml](../deploy/hub/tenant.base.yaml)) so nested `bubblewrap` and Chromium work inside Docker. While dedicated `yt-<slug>` bridges and host `iptables`/`ip6tables` rules isolate tenant networks, volumes, and cloud metadata, all containers share the host Linux kernel. **Do not expose this single-VPS Docker kit to untrusted public sign-ups** — untrusted multi-tenant hosting requires hard VM/sandbox isolation (e.g. Firecracker microVMs or gVisor `runsc`) plus an egress proxy.
+
 Each tester gets their own workspace, encrypted credential vault, Chief of Staff & Specialist Staff, `bubblewrap` shell, Python/Node toolchain, Chromium (`kageha-browser`), and full public internet access — while being isolated from other tenants, the VPS host, LAN/RFC1918 networks, and cloud metadata endpoints.
 
 ## Architecture

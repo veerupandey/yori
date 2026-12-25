@@ -43,8 +43,6 @@ pub struct Config {
 pub struct OAuthAppDefault {
     pub client_id: String,
     pub client_secret: String,
-    pub config_id: Option<String>,
-    pub webhook_verify_token: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -427,25 +425,15 @@ fn load_oauth_defaults() -> HashMap<String, OAuthAppDefault> {
     let mut map = HashMap::new();
     let shared_google = non_empty_env("YORI_OAUTH_GOOGLE_CLIENT_ID")
         .zip(non_empty_env("YORI_OAUTH_GOOGLE_CLIENT_SECRET"))
-        .map(|(client_id, client_secret)| OAuthAppDefault { client_id, client_secret, ..Default::default() });
+        .map(|(client_id, client_secret)| OAuthAppDefault { client_id, client_secret });
     for (provider, prefix, is_google) in [
         ("gmail", "YORI_OAUTH_GMAIL", true),
         ("google-calendar", "YORI_OAUTH_GOOGLE_CALENDAR", true),
         ("google-drive", "YORI_OAUTH_GOOGLE_DRIVE", true),
-        ("instagram", "YORI_OAUTH_INSTAGRAM", false),
-        ("meta", "YORI_OAUTH_META", false),
-        ("shopify", "YORI_OAUTH_SHOPIFY", false),
         ("github", "YORI_OAUTH_GITHUB", false),
-        ("linkedin", "YORI_OAUTH_LINKEDIN", false),
-        ("twitter", "YORI_OAUTH_TWITTER", false),
     ] {
         if let Some((client_id, client_secret)) = non_empty_env(&format!("{prefix}_CLIENT_ID")).zip(non_empty_env(&format!("{prefix}_CLIENT_SECRET"))) {
-            map.insert(provider.into(), OAuthAppDefault {
-                client_id,
-                client_secret,
-                config_id: non_empty_env(&format!("{prefix}_CONFIG_ID")),
-                webhook_verify_token: non_empty_env(&format!("{prefix}_VERIFY_TOKEN")),
-            });
+            map.insert(provider.into(), OAuthAppDefault { client_id, client_secret });
         } else if is_google {
             if let Some(ref g) = shared_google {
                 map.insert(provider.into(), g.clone());
@@ -470,7 +458,7 @@ fn env_url(key: &str, default: &str) -> String {
     non_empty_env(key).unwrap_or_else(|| default.into()).trim_end_matches('/').to_string()
 }
 
-fn is_executable_file(path: &std::path::Path) -> bool {
+pub(crate) fn is_executable_file(path: &std::path::Path) -> bool {
     let Ok(meta) = std::fs::metadata(path) else { return false };
     if !meta.is_file() {
         return false;

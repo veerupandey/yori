@@ -24,9 +24,9 @@ interface Props {
 }
 
 const AUTONOMY = [
-  { id: "full" as const, title: "Full Autonomy", badge: "Recommended", desc: "Works freely across tools, files, and deliverables; only pauses at real external boundaries.", icon: <Zap size={16} /> },
-  { id: "auto_review" as const, title: "Routine Review", badge: null, desc: "Runs local workspace work automatically, and asks before sensitive external actions.", icon: <Shield size={16} /> },
+  { id: "auto_review" as const, title: "Routine Review", badge: "Recommended", desc: "Completes read, research, and workspace drafting automatically; asks before external sends, installs, or spend.", icon: <Shield size={16} /> },
   { id: "ask" as const, title: "Ask First", badge: null, desc: "Requests confirmation before executing mutations or external actions.", icon: <Lock size={16} /> },
+  { id: "full" as const, title: "Full Autonomy", badge: "Opt-in", desc: "Works freely across tools, skills, and deliverables; only pauses at real external boundaries.", icon: <Zap size={16} /> },
 ];
 const PROVIDERS = {
   openai: { label: "OpenAI", placeholder: "sk-...", consoleUrl: "https://platform.openai.com/api-keys", inlineVerify: true },
@@ -172,7 +172,7 @@ export function SettingsView({
   const readyList = Array.isArray(integrations?.models?.ready) ? integrations.models.ready : readyModels;
   const visionReady = Boolean(readyList.some((m: any) => Array.isArray(m.capabilities) && m.capabilities.includes("vision")) || isReady("gemini") || isReady("openai") || isReady("anthropic"));
 
-  const autonomy = overview?.tenant.autonomy || "full";
+  const autonomy = overview?.tenant.autonomy || "auto_review";
   const qStart = overview?.tenant.quiet_start ?? 22;
   const qEnd = overview?.tenant.quiet_end ?? 8;
   const dHour = overview?.tenant.digest_hour ?? null;

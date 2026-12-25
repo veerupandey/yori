@@ -10,6 +10,7 @@
       "approval_cas"
     ],
     "optional_with_guidance": {
+      "chat_resume": "Upgrade Kageha to enable durable chat resume after interrupted turns.",
       "responsibilities": "Upgrade Kageha to enable event-driven follow-up wakeups and silent checks.",
       "monitoring": "Upgrade Kageha to enable separate email and calendar monitoring opt-in.",
       "standing_grants": "Upgrade Kageha to enable scoped standing permissions and spending caps.",

@@ -235,3 +235,29 @@ export function interpolateRecipe(
     ...(recipe.watcher_url ? { watcher_url: replace(recipe.watcher_url) } : {}),
   };
 }
+
+export function encodeRecipeHash(recipe: YoriRecipe): string {
+  const bytes = new TextEncoder().encode(JSON.stringify(recipe));
+  let bin = "";
+  for (let i = 0; i < bytes.length; i += 1) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+export function decodeRecipeHash(
+  encoded: string,
+): { ok: true; recipe: YoriRecipe; rawJson: string } | { ok: false; error: string } {
+  const clean = encoded.trim();
+  if (!clean || clean.length > 24_000) return { ok: false, error: "Shared recipe link is empty or too large." };
+  let rawJson: string;
+  try {
+    const padded = clean.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - (clean.length % 4)) % 4);
+    const bin = atob(padded);
+    const bytes = Uint8Array.from(bin, (c) => c.charCodeAt(0));
+    rawJson = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    return { ok: false, error: "Shared recipe link could not be decoded." };
+  }
+  const parsed = parseRecipeJson(rawJson);
+  if (!parsed.ok) return parsed;
+  return { ok: true, recipe: parsed.recipe, rawJson: JSON.stringify(parsed.recipe, null, 2) };
+}

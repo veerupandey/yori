@@ -1,17 +1,18 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import {
   AlertTriangle, CalendarClock, ChevronDown, ChevronUp, Clock, Download, Eye, Globe,
-  History, Pause, Pencil, Play, Plus, RefreshCw, Repeat, Sparkles, Trash2, Upload, X,
+  History, Link2, Pause, Pencil, Play, Plus, RefreshCw, Repeat, Sparkles, Trash2, Upload, X,
 } from "lucide-react";
 import { api, ApiError, apiSend, makeClientRequestId, Readiness, ScheduleRun, toMs, useFields } from "../api";
 import { Card, FieldList, TabBar } from "../components/UiKit";
-import { BUILTIN_RECIPES, interpolateRecipe, isValidHttpsUrl, parseRecipeJson, YoriRecipe } from "../recipes";
+import { BUILTIN_RECIPES, decodeRecipeHash, encodeRecipeHash, interpolateRecipe, isValidHttpsUrl, parseRecipeJson, YoriRecipe } from "../recipes";
 
 type ScheduleTab = "routines" | "watchers";
 type ScheduleLifecycle = "active" | "paused" | "ended";
 interface Props {
   timezone?: string; schedules: any[]; monitors: any[]; kagehaReachable: boolean;
   readiness?: Readiness | null; integrations?: any;
+  incomingRecipeHash?: string | null; onConsumeIncomingRecipe?: () => void;
   onUpdated: () => Promise<void>; onNotice: (msg: string) => void; onError: (msg: string) => void;
 }
 
@@ -117,7 +118,7 @@ function RoutineForm({
   );
 }
 
-export function ScheduleView({ timezone, schedules, monitors, kagehaReachable, readiness, integrations, onUpdated, onNotice, onError }: Props) {
+export function ScheduleView({ timezone, schedules, monitors, kagehaReachable, readiness, integrations, incomingRecipeHash, onConsumeIncomingRecipe, onUpdated, onNotice, onError }: Props) {
   const [tab, setTab] = useState<ScheduleTab>("routines");
   const [showForm, setShowForm] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
@@ -153,6 +154,36 @@ export function ScheduleView({ timezone, schedules, monitors, kagehaReachable, r
   };
   const setRecipeParam = (recipeId: string, key: string, value: string) =>
     setRecipeParams((prev) => ({ ...prev, [recipeId]: { ...(prev[recipeId] || {}), [key]: value } }));
+
+  useEffect(() => {
+    if (!incomingRecipeHash) return;
+    onConsumeIncomingRecipe?.();
+    const decoded = decodeRecipeHash(incomingRecipeHash);
+    setTab("routines");
+    setShowImport(true);
+    if (!decoded.ok) {
+      setImportError(decoded.error);
+      onError(decoded.error);
+      return;
+    }
+    setImportRaw(decoded.rawJson);
+    setImportError(null);
+    onNotice(`Loaded shared recipe "${decoded.recipe.title}" — review and click Validate & Import.`);
+  }, [incomingRecipeHash, onConsumeIncomingRecipe, onError, onNotice]);
+
+  const handleShareRecipeLink = (recipe: YoriRecipe) => {
+    const resolved = interpolateRecipe(recipe, activeParamValues(recipe));
+    const encoded = encodeRecipeHash(resolved);
+    const url = `${window.location.origin}${window.location.pathname}#recipe=${encoded}`;
+    if (navigator.clipboard?.writeText) {
+      void navigator.clipboard.writeText(url).then(
+        () => onNotice(`Copied share link for "${resolved.title}".`),
+        () => onNotice(`Recipe link ready: ${url}`),
+      );
+    } else {
+      onNotice(`Recipe link ready: ${url}`);
+    }
+  };
 
   const handleUseRecipe = (recipe: YoriRecipe) => {
     const vals = activeParamValues(recipe);
@@ -394,6 +425,7 @@ export function ScheduleView({ timezone, schedules, monitors, kagehaReachable, r
 
                       <div className="row" style={{ gap: 6 }} onClick={(e) => e.stopPropagation()}>
                         <button type="button" className="btn primary sm" onClick={() => handleUseRecipe(recipe)}>Use Recipe</button>
+                        <button type="button" className="btn ghost sm" onClick={() => handleShareRecipeLink(recipe)}><Link2 size={12} /> Share Link</button>
                         <button type="button" className="btn ghost sm" onClick={() => handleExportRecipe(recipe)}><Download size={12} /> Export JSON</button>
                       </div>
                     </div>

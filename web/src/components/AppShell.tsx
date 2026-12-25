@@ -4,7 +4,7 @@ import {
   Monitor, Moon, Plug, RefreshCw, Search, Settings, Sun,
 } from "lucide-react";
 import { NavSpace, ThemeMode } from "../api";
-import { YoriMark } from "./YoriMark";
+import { YoriMark, YoriMarkStatus } from "./YoriMark";
 
 interface Props {
   space: NavSpace; onSelectSpace: (space: NavSpace) => void; mode: "local" | "hub";
@@ -13,6 +13,7 @@ interface Props {
   onOpenPalette: () => void; onOpenModels: () => void; onOpenDiagnostics: () => void;
   activeModel: string | null; readyModelCount: number | null;
   pendingCount: number; scheduleCount: number; fileCount: number;
+  yoriStatus?: YoriMarkStatus; quietHoursUntil?: string | null;
   streamOffline: boolean; kagehaReachable: boolean; vaultLocked: boolean;
   onUnlockVault: () => void; children: React.ReactNode;
 }
@@ -26,7 +27,7 @@ const THEMES = [
 export function AppShell({
   space, onSelectSpace, mode, settingsSubTab, liveConnected, syncing, onSync, theme, onThemeChange,
   onOpenPalette, onOpenModels, onOpenDiagnostics, activeModel, readyModelCount, pendingCount, scheduleCount,
-  fileCount, streamOffline, kagehaReachable, vaultLocked, onUnlockVault, children,
+  fileCount, yoriStatus = "calm", quietHoursUntil, streamOffline, kagehaReachable, vaultLocked, onUnlockVault, children,
 }: Props) {
   const navItems: Array<{ id: NavSpace; label: string; shortLabel: string; icon: React.ReactNode; badge?: number; alert?: boolean }> = [
     { id: "desk", label: "Desk", shortLabel: "Desk", icon: <MessageSquare size={17} />, badge: pendingCount || undefined, alert: pendingCount > 0 },
@@ -57,7 +58,7 @@ export function AppShell({
       <aside className="rail" aria-label="Primary navigation">
         <div className="rail-brand">
           <div className="rail-brand-left">
-            <YoriMark size={30} />
+            <YoriMark size={30} status={yoriStatus} />
             <div><div className="rail-wordmark">Yori</div><div className="rail-mode">{mode === "hub" ? "Hosted Desk" : "Personal Desk"}</div></div>
           </div>
           <span className={`live-pill ${liveConnected ? "" : "offline"}`} title={liveConnected ? "Connected to live updates" : "Reconnecting…"}>
@@ -80,6 +81,12 @@ export function AppShell({
         </nav>
 
         <div className="rail-footer">
+          {quietHoursUntil && (
+            <div className="night-lantern-pill" title="Outbound Policy Gate is active: non-urgent proactive updates hold until quiet hours end.">
+              <Moon size={12} style={{ color: "var(--warn)", flexShrink: 0 }} />
+              <span>Quiet hours · holding until {quietHoursUntil}</span>
+            </div>
+          )}
           <button type="button" className="rail-model-btn" onClick={!kagehaReachable ? onOpenDiagnostics : onOpenModels} title="Configure AI models and runtime">
             <Cpu size={14} style={{ color: !kagehaReachable || vaultLocked || readyModelCount === 0 ? "var(--warn)" : "var(--accent)", flexShrink: 0 }} />
             <span className="rail-model-name">{railModelLabel}</span>
@@ -98,7 +105,7 @@ export function AppShell({
       <div className="stage">
         <header className="mobile-header">
           <div className="row" style={{ gap: 9 }}>
-            <YoriMark size={26} />
+            <YoriMark size={26} status={yoriStatus} />
             <div><div style={{ fontWeight: 700, fontSize: 15, lineHeight: 1.1 }}>Yori</div><div className="subtle" style={{ fontSize: 11 }}>{navItems.find((n) => n.id === space)?.label}</div></div>
           </div>
           <div className="row" style={{ gap: 6 }}>

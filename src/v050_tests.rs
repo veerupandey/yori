@@ -17,7 +17,7 @@ use std::time::Duration;
 
 #[test]
 fn fail_closed_autonomy_and_rule_of_two() {
-    assert_eq!(turn_runner::normalized_autonomy(""), "full");
+    assert_eq!(turn_runner::normalized_autonomy(""), "auto_review");
     assert_eq!(turn_runner::normalized_autonomy(" FULL "), "full");
     assert_eq!(turn_runner::normalized_autonomy("auto"), "auto_review");
     assert_eq!(turn_runner::normalized_autonomy("session"), "auto_review");

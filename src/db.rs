@@ -187,14 +187,19 @@ pub fn open_memory() -> rusqlite::Result<Db> {
 
 fn init(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;")?;
-    if conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? >= 1 {
-        return ensure_delivery_columns(conn);
+    let user_version = conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?;
+    if user_version >= 2 {
+        return Ok(());
+    }
+    if user_version == 1 {
+        ensure_delivery_columns(conn)?;
+        return conn.execute_batch("PRAGMA user_version = 2;");
     }
     invalidate_channel_config_cache_for_conn(conn);
     conn.execute_batch(include_str!("schema.sql"))?;
     let migrations: &[(&str, &[(&str, &str)])] = &[
         ("tenant_provisioning_ops", &[("session_issued_at", "INTEGER")]),
-        ("tenants", &[("public_url", "TEXT"), ("autonomy", "TEXT NOT NULL DEFAULT 'full'"), ("status", "TEXT NOT NULL DEFAULT 'active'"), ("assigned_email", "TEXT")]),
+        ("tenants", &[("public_url", "TEXT"), ("autonomy", "TEXT NOT NULL DEFAULT 'auto_review'"), ("status", "TEXT NOT NULL DEFAULT 'active'"), ("assigned_email", "TEXT")]),
         ("inbound_requests", &[("sender_id", "TEXT NOT NULL DEFAULT ''"), ("conversation_kind", "TEXT NOT NULL DEFAULT 'private'"), ("origin_link_id", "TEXT"), ("usage_json", "TEXT"), ("reply_target_json", "TEXT")]),
         ("verified_channel_links", &[("sender_id", "TEXT NOT NULL DEFAULT ''")]),
         ("schedule_deliveries", &[("outbox_id", "TEXT"), ("delivery_state", "TEXT NOT NULL DEFAULT 'ingested'")]),
@@ -227,7 +232,7 @@ fn init(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_tenants_assigned_email ON tenants(assigned_email) WHERE assigned_email IS NOT NULL;
          CREATE INDEX IF NOT EXISTS idx_threads_owner_focus ON threads(tenant_id, last_owner_at DESC, id DESC);
-         PRAGMA user_version = 1;",
+         PRAGMA user_version = 2;",
     )
 }
 
@@ -1689,11 +1694,9 @@ pub fn query_desk_messages(
              ORDER BY created_at DESC, id DESC LIMIT ?5
          )
          SELECT p.id, p.thread_id, p.channel_id, p.direction, p.body, p.media_json, p.created_at,
-                (SELECT CASE ir.admission_state WHEN 'steered_queued' THEN 'queued' WHEN 'steered_applied' THEN 'applied' WHEN 'steer_uncertain' THEN 'unconfirmed' ELSE NULL END
-                 FROM inbound_requests ir WHERE ir.tenant_id = ?1 AND ir.local_message_id = p.id ORDER BY ir.created_at DESC LIMIT 1),
+                CASE ir_msg.admission_state WHEN 'steered_queued' THEN 'queued' WHEN 'steered_applied' THEN 'applied' WHEN 'steer_uncertain' THEN 'unconfirmed' ELSE NULL END,
                 o.delivery_state, o.provider_receipt, o.channel_id,
-                (SELECT CASE WHEN ir.conversation_kind IN ('owner_forwarded', 'unverified') THEN ir.conversation_kind ELSE NULL END
-                 FROM inbound_requests ir WHERE ir.tenant_id = ?1 AND ir.local_message_id = p.id ORDER BY ir.created_at DESC LIMIT 1),
+                CASE WHEN ir_msg.conversation_kind IN ('owner_forwarded', 'unverified') THEN ir_msg.conversation_kind ELSE NULL END,
                 (SELECT ir.result_status FROM inbound_requests ir
                  WHERE ir.tenant_id = ?1 AND p.direction = 'out' AND p.turn_id IS NOT NULL AND ir.thread_id = p.thread_id AND ir.turn_id = p.turn_id
                  ORDER BY ir.created_at DESC LIMIT 1),
@@ -1701,6 +1704,10 @@ pub fn query_desk_messages(
                  WHERE ir.tenant_id = ?1 AND p.direction = 'out' AND p.turn_id IS NOT NULL AND ir.thread_id = p.thread_id AND ir.turn_id = p.turn_id
                    AND ir.result_status = 'verified' AND ir.conversation_kind = 'private' AND trim(ir.raw_text) != '' LIMIT 1)
          FROM page p
+         LEFT JOIN inbound_requests ir_msg ON ir_msg.id = (
+             SELECT ir2.id FROM inbound_requests ir2 WHERE ir2.tenant_id = ?1 AND ir2.local_message_id = p.id
+             ORDER BY ir2.created_at DESC LIMIT 1
+         )
          LEFT JOIN outbox o ON o.id = (
              SELECT o2.id FROM outbox o2 WHERE o2.tenant_id = ?1 AND o2.message_id = p.id
              ORDER BY CASE o2.delivery_state WHEN 'failed' THEN 1 WHEN 'unconfirmed' THEN 2 WHEN 'held' THEN 3
@@ -1920,7 +1927,7 @@ pub fn query_usage_report(
     since_ms: Option<i64>,
     limit: usize,
 ) -> rusqlite::Result<Value> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT id, thread_id, channel_id, raw_text, COALESCE(result_status, admission_state), usage_json, created_at
          FROM inbound_requests
          WHERE tenant_id=?1 AND turn_id IS NOT NULL AND turn_id != '' AND (?2 IS NULL OR created_at >= ?2)
@@ -1962,7 +1969,8 @@ pub fn query_usage_report(
         if is_partial { partial += 1; }
         if let Some(v) = cost { priced += 1; cost_sum += v; } else { unpriced += 1; }
 
-        if tasks.len() < limit.clamp(1, 200) {
+        let max_tasks = if limit == 0 { 0 } else { limit.min(200) };
+        if tasks.len() < max_tasks {
             let preview: String = raw_text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(80).collect();
             tasks.push(json!({
                 "id": id, "thread_id": thread_id, "channel_id": channel_id, "prompt_preview": preview,
@@ -2270,7 +2278,7 @@ mod tests {
         {
             let conn = db.lock().unwrap();
             let ver: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-            assert_eq!(ver, 1);
+            assert_eq!(ver, 2);
             ensure_default_tenant(&conn, "http://127.0.0.1:8787", "tok", "UTC", 22, 8).unwrap();
 
             // Handoff burn lifecycle in kv_state
