@@ -171,6 +171,7 @@ Send from any connected channel or directly inside Owner Desk — every command 
 | `pause` · `resume` · `stop` | Controls the active run on the focused topic |
 | `/new` · `new topic: <text>` | Starts a fresh isolated Kageha session |
 | `more` | Delivers the next phone-sized chunk of a long reply |
+| `desk` · `/desk` | Sends a single-use, 15-minute Personal Desk sign-in link to a verified private chat |
 
 ---
 

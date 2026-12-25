@@ -507,3 +507,138 @@ async fn hub_custom_email_and_mac_bridge_namespace_prevent_unlinked_claim() {
         StatusCode::OK
     );
 }
+
+#[tokio::test]
+async fn desk_magic_link_control_end_to_end_and_security_guards() {
+    use router::{parse_control, ControlCommand};
+
+    // 1. Strict command parsing (no false positives on ordinary sentences).
+    for cmd in ["desk", "/desk", "DESK", "open desk", "desk link"] {
+        assert_eq!(parse_control(cmd), Some(ControlCommand::DeskLink), "expected DeskLink for {cmd}");
+    }
+    for non_cmd in ["clean my desk", "desk setup", "at my desk", "open desk settings"] {
+        assert_eq!(parse_control(non_cmd), None, "unexpected control match for {non_cmd}");
+    }
+
+    // 2. End-to-end Hub Telegram owner -> outbox #magic= link -> POST /api/auth/magic -> single-use burn.
+    let kageha_hits = Arc::new(AtomicUsize::new(0));
+    let kh = kageha_hits.clone();
+    let mock_kageha = Router::new().fallback(move || {
+        let kh = kh.clone();
+        async move {
+            kh.fetch_add(1, Ordering::SeqCst);
+            Json(json!({"ok": true}))
+        }
+    });
+    let mock_addr = spawn_router(mock_kageha).await;
+    let dir = tempfile::tempdir().unwrap();
+    let db = db::open(&dir.path().join("yori.sqlite")).unwrap();
+    let now = db::now_ms();
+    let mut cfg_raw = hub_cfg(dir.path());
+    cfg_raw.public_url = "https://yori.example.com".into();
+    let cfg = Arc::new(cfg_raw);
+    let queues = Arc::new(ChannelQueues::default());
+    {
+        let conn = db.lock().unwrap();
+        conn.execute(
+            "INSERT INTO tenants(id, slug, kageha_url, kageha_token, kageha_source, timezone, quiet_start, quiet_end, status, assigned_email, created_at)
+             VALUES ('ten_desk', 'alice', ?1, 'tok', 'configured', 'UTC', 22, 8, 'active', 'alice@hub.test', ?2)",
+            rusqlite::params![format!("http://{mock_addr}"), now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO verified_channel_links(id, tenant_id, owner_id, channel_id, provider_account, peer_id, display_label, status, verified_at, updated_at, sender_id)
+             VALUES ('lnk_tg_owner', 'ten_desk', 'owner', 'telegram', 'operator-global-tg-bot', '555001', 'Alice TG', 'active', ?1, ?1, '555001')",
+            [now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO verified_channel_links(id, tenant_id, owner_id, channel_id, provider_account, peer_id, display_label, status, verified_at, updated_at, sender_id)
+             VALUES ('lnk_tg_guest', 'ten_desk', 'guest', 'telegram', 'operator-global-tg-bot', '555002', 'Guest TG', 'active', ?1, ?1, '555002')",
+            [now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO verified_channel_links(id, tenant_id, owner_id, channel_id, provider_account, peer_id, display_label, status, verified_at, updated_at, sender_id)
+             VALUES ('lnk_em_owner', 'ten_desk', 'owner', 'email', 'alice@hub.test', 'alice@personal.test', 'Alice Mail', 'active', ?1, ?1, 'alice@personal.test')",
+            [now],
+        )
+        .unwrap();
+    }
+    let addr = spawn_yori(db.clone(), cfg.clone(), queues.clone(), "boot").await;
+
+    let run_inbound = |channel: &str, account: &str, peer: &str, text: &str, ext: &str| {
+        let db = db.clone();
+        let cfg = cfg.clone();
+        let queues = queues.clone();
+        let ext = ext.to_string();
+        let mut msg = channels::InboundMessage::new("ten_desk", channel, peer, text)
+            .with_ids(Some(ext.clone()), None, Some(peer.into()))
+            .with_context(account, vec![], false);
+        msg.received_at = db::now_ms();
+        async move {
+            let req_row = {
+                let conn = db.lock().unwrap();
+                match api::record_inbound_event(&conn, &msg, Some(&ext)).unwrap() {
+                    db::IntakeOutcome::Created(r) => r,
+                    db::IntakeOutcome::Duplicate(r) => r,
+                }
+            };
+            let reply = router::handle_durable_inbound(db, cfg, queues, req_row.clone(), msg).await.unwrap();
+            (req_row.id, reply)
+        }
+    };
+
+    // Verified Telegram owner gets a valid single-use #magic= link via outbox (zero Kageha calls).
+    let (req_id, reply) = run_inbound("telegram", "operator-global-tg-bot", "555001", "/desk", "tg_desk_1").await;
+    assert_eq!(kageha_hits.load(Ordering::SeqCst), 0, "desk control must not call Kageha");
+    assert!(reply.contains("https://yori.example.com/desk/#magic="), "reply: {reply}");
+
+    // Verify rendered outbox body carries intact URL and inbound_requests.result_summary is redacted.
+    let (outbox_body, summary): (String, String) = {
+        let conn = db.lock().unwrap();
+        let ob: String = conn
+            .query_row("SELECT body FROM outbox WHERE tenant_id='ten_desk' AND peer_id='555001' ORDER BY created_at DESC LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        let sum: String = conn
+            .query_row("SELECT result_summary FROM inbound_requests WHERE id=?1", [&req_id], |r| r.get(0))
+            .unwrap();
+        (ob, sum)
+    };
+    assert!(!summary.contains("#magic="), "inbound_requests.result_summary must not store raw magic token: {summary}");
+    let token = outbox_body.split("https://yori.example.com/desk/#magic=").nth(1).expect("magic token in outbox").trim();
+
+    // Redeem via POST /api/auth/magic -> 200 OK + session cookie; replay -> 401 Unauthorized.
+    let client = reqwest::Client::new();
+    let redeem = client.post(format!("http://{addr}/api/auth/magic")).json(&json!({"token": token})).send().await.unwrap();
+    assert_eq!(redeem.status(), StatusCode::OK);
+    let body: Value = redeem.json().await.unwrap();
+    assert_eq!(body["tenant_id"], "ten_desk");
+    let replay = client.post(format!("http://{addr}/api/auth/magic")).json(&json!({"token": token})).send().await.unwrap();
+    assert_eq!(replay.status(), StatusCode::UNAUTHORIZED);
+
+    // Email channel, Desk channel, and non-owner guest link must never receive a #magic= link.
+    let (_, em_reply) = run_inbound("email", "alice@hub.test", "alice@personal.test", "desk", "em_desk_1").await;
+    assert!(!em_reply.contains("#magic=") && em_reply.to_lowercase().contains("email"), "em_reply: {em_reply}");
+
+    let (_, guest_reply) = run_inbound("telegram", "operator-global-tg-bot", "555002", "desk", "tg_guest_1").await;
+    assert!(!guest_reply.contains("#magic="), "guest link must not get magic token: {guest_reply}");
+
+    let (_, desk_reply) = run_inbound("desk", "", "owner", "desk", "desk_self_1").await;
+    assert!(!desk_reply.contains("#magic=") && desk_reply.contains("already signed in"), "desk_reply: {desk_reply}");
+
+    // Loopback public_url or cleartext http:// in Hub mode must refuse to mint a link.
+    {
+        let conn = db.lock().unwrap();
+        conn.execute("UPDATE tenants SET public_url='http://127.0.0.1:4141' WHERE id='ten_desk'", []).unwrap();
+    }
+    let (_, loop_reply) = run_inbound("telegram", "operator-global-tg-bot", "555001", "desk", "tg_desk_loop").await;
+    assert!(!loop_reply.contains("#magic=") && loop_reply.contains("public URL"), "loop_reply: {loop_reply}");
+
+    {
+        let conn = db.lock().unwrap();
+        conn.execute("UPDATE tenants SET public_url='http://yori.example.com' WHERE id='ten_desk'", []).unwrap();
+    }
+    let (_, http_reply) = run_inbound("telegram", "operator-global-tg-bot", "555001", "desk", "tg_desk_http").await;
+    assert!(!http_reply.contains("#magic=") && http_reply.contains("HTTPS"), "http_reply: {http_reply}");
+}

@@ -202,6 +202,7 @@ pub enum ControlCommand {
     Handoff,
     Search(String),
     Undo,
+    DeskLink,
 }
 
 pub fn parse_control(text: &str) -> Option<ControlCommand> {
@@ -225,6 +226,7 @@ pub fn parse_control(text: &str) -> Option<ControlCommand> {
         "deny" | "reject" => return Some(ControlCommand::Deny(None)),
         "undo" | "/undo" => return Some(ControlCommand::Undo),
         "usage" | "/usage" | "cost" | "/cost" => return Some(ControlCommand::Usage),
+        "desk" | "/desk" | "open desk" | "desk link" => return Some(ControlCommand::DeskLink),
         "/handoff" | "/handoff browser" | "handoff browser" | "handoff browser to me"
         | "hand off browser" | "hand off browser to me" | "take over browser" => {
             return Some(ControlCommand::Handoff)
@@ -1027,7 +1029,39 @@ async fn execute_control(ctx: &ControlCtx<'_>, cmd: ControlCommand) -> Result<Op
                 outbound_gate::CancelOutboxOutcome::NotFound => "Nothing is waiting to be cancelled.".into(),
             }))
         }
+        ControlCommand::DeskLink => Ok(Some(handle_desk_link_control(ctx)?)),
     }
+}
+
+fn handle_desk_link_control(ctx: &ControlCtx<'_>) -> Result<String, String> {
+    let ControlCtx { db, cfg, tenant, msg, active_link_id, .. } = *ctx;
+    if msg.channel_id == "desk" {
+        return Ok("You're already signed in to Personal Desk.".into());
+    }
+    if msg.channel_id == "email" {
+        return Ok("For security, Personal Desk sign-in links can't be sent over email. Request 'desk' from a verified private chat (Telegram, iMessage, or WhatsApp) or use an invite link.".into());
+    }
+    let is_verified_owner = {
+        let conn = lock_db(db)?;
+        active_link_id
+            .and_then(|id| db::get_verified_link_by_id(&conn, &tenant.id, id).ok().flatten())
+            .is_some_and(|l| l.status == "active" && l.owner_id == "owner")
+    };
+    if !is_verified_owner {
+        return Ok("Only a verified private owner chat can request a Personal Desk sign-in link.".into());
+    }
+    let public_url = db::effective_public_url(tenant, &cfg.public_url);
+    if crate::api::handoff::is_loopback_url(&public_url) {
+        return Ok("Personal Desk doesn't have a public URL configured yet. Start a tunnel in Personal Desk -> Channels (or set YORI_PUBLIC_URL), then text 'desk' again.".into());
+    }
+    if cfg.mode == crate::config::Mode::Hub && !public_url.trim().starts_with("https://") {
+        return Ok("Personal Desk sign-in links require an HTTPS public URL in Hub mode.".into());
+    }
+    let token = crate::auth::sign_magic_token(&cfg.auth_secret, &tenant.id, db::now_ms());
+    Ok(format!(
+        "Open Personal Desk (single-use link, expires in 15 min):\n{}/desk/#magic={token}",
+        public_url.trim_end_matches('/')
+    ))
 }
 
 fn compact_text(s: &str, max_chars: usize) -> String {
@@ -1687,7 +1721,12 @@ fn deliver_direct_reply(
     let ControlCtx { db, cfg, tenant, msg, active_link_id, .. } = *ctx;
     let conn = lock_db(db)?;
     let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
-    finish_inbound(&tx, req, Some(&tenant.id), "finished", "verified", reply, db::now_ms())?;
+    let summary = if reply.contains("/desk/#magic=") {
+        "Sent a one-time Personal Desk sign-in link."
+    } else {
+        reply
+    };
+    finish_inbound(&tx, req, Some(&tenant.id), "finished", "verified", summary, db::now_ms())?;
     let (thread_id, message_id) = if msg.channel_id == "desk" {
         let tid = match req.thread_id.as_deref() {
             Some(bound) => bound.to_string(),
