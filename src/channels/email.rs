@@ -1,6 +1,7 @@
 use crate::channels::{
-    media_mime, media_name, media_str, pick_str, poller_http_client,
-    read_media_bytes, send_json_checked, spawn_poller_inbound, ChannelSendError, InboundMessage,
+    is_untrusted_kind, media_mime, media_name, media_str, pick_str, poller_http_client,
+    read_media_bytes, send_json_checked, spawn_poller_inbound, tag_media_provenance,
+    ChannelSendError, InboundMessage,
 };
 use crate::config::Config;
 use crate::db::{Db, DEFAULT_TENANT};
@@ -63,7 +64,7 @@ fn has_multiple_recipients(data: &Value) -> bool {
         || data["to"].as_str().is_some_and(|s| s.split(',').filter(|p| p.contains('@')).count() > 1);
     let has_cc = data["cc"].as_array().is_some_and(|a| !a.is_empty())
         || data["cc"].as_str().is_some_and(|s| s.contains('@'));
-    multi_to || has_cc || data["headers"]["list-id"].is_string()
+    multi_to || has_cc || email_header(data, "list-id").is_some_and(Value::is_string)
 }
 
 fn sanitize_inbound_attachments(raw: &[Value]) -> Vec<Value> {
@@ -85,12 +86,16 @@ pub const MAX_INBOUND_EMAIL_ATTACHMENT_BYTES: usize = 16 * 1024 * 1024;
 const EMAIL_MEDIA_TTL_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 
 fn decode_bounded_attachment(filename: &str, raw_b64: &str) -> Result<Vec<u8>, String> {
-    let compact: String = raw_b64.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    let compact: std::borrow::Cow<'_, str> = if raw_b64.bytes().any(|b| b.is_ascii_whitespace()) {
+        std::borrow::Cow::Owned(raw_b64.chars().filter(|c| !c.is_ascii_whitespace()).collect())
+    } else {
+        std::borrow::Cow::Borrowed(raw_b64)
+    };
     if compact.is_empty() { return Err(format!("{filename}: attachment content is empty")); }
     if compact.len() > (MAX_INBOUND_EMAIL_ATTACHMENT_BYTES * 4 / 3) + 64 {
         return Err(format!("{filename} exceeds the 16 MB upload limit"));
     }
-    let bytes = base64::engine::general_purpose::STANDARD.decode(&compact)
+    let bytes = base64::engine::general_purpose::STANDARD.decode(compact.as_bytes())
         .map_err(|_| format!("{filename}: invalid base64 attachment encoding"))?;
     if bytes.is_empty() { return Err(format!("{filename}: attachment content is empty")); }
     if bytes.len() > MAX_INBOUND_EMAIL_ATTACHMENT_BYTES { return Err(format!("{filename} exceeds the 16 MB upload limit")); }
@@ -143,6 +148,129 @@ pub fn stage_inbound_attachments(db: &Db, cfg: &Config, tenant_id: &str, media: 
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum EmailAuth {
+    Pass,
+    Fail,
+    Unknown,
+}
+
+fn auth_verdict(raw: &str) -> Option<bool> {
+    let first = raw.trim().split(|c: char| c.is_ascii_whitespace() || matches!(c, '(' | ';')).next().unwrap_or("");
+    if first.eq_ignore_ascii_case("pass") {
+        Some(true)
+    } else if ["fail", "softfail", "hardfail", "permerror", "temperror"].iter().any(|k| first.eq_ignore_ascii_case(k)) {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn record_verdict(verdict: Option<bool>, aligned: bool, pass: &mut bool, fail: &mut bool) {
+    match verdict {
+        Some(false) => *fail = true,
+        Some(true) if aligned => *pass = true,
+        _ => {}
+    }
+}
+
+fn domain_aligned(candidate: &str, from_domain: &str) -> bool {
+    let clean = |s: &str| s.trim().trim_matches(['@', '.', '"', '\'', '<', '>', ';']).to_ascii_lowercase();
+    let (d, f) = (clean(candidate), clean(from_domain));
+    let sub_of = |sub: &str, dom: &str| {
+        sub.len() > dom.len() && sub.ends_with(dom) && sub.as_bytes()[sub.len() - dom.len() - 1] == b'.'
+    };
+    !d.is_empty() && !f.is_empty() && d.contains('.') && f.contains('.') && (d == f || sub_of(&f, &d) || sub_of(&d, &f))
+}
+
+fn email_header<'a>(data: &'a Value, name: &str) -> Option<&'a Value> {
+    data.get("headers")
+        .and_then(Value::as_object)
+        .and_then(|map| map.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v))
+}
+
+fn parse_sendgrid_dkim(raw: &str, from_domain: &str, pass: &mut bool, fail: &mut bool) -> bool {
+    let trimmed = raw.trim();
+    if !(trimmed.starts_with('{') && trimmed.ends_with('}')) {
+        return false;
+    }
+    for entry in trimmed[1..trimmed.len() - 1].split(',') {
+        if let Some((dom, res)) = entry.split_once(':') {
+            record_verdict(auth_verdict(res), domain_aligned(dom, from_domain), pass, fail);
+        }
+    }
+    true
+}
+
+fn score_auth_results_header(raw: &str, from_domain: &str, pass: &mut bool, fail: &mut bool) {
+    for clause in raw.split(';') {
+        let mut tokens = clause.split_whitespace();
+        let Some((method_raw, res_raw)) = tokens.find_map(|t| t.split_once('=')) else { continue };
+        let method = method_raw.trim();
+        let Some(v) = auth_verdict(res_raw) else { continue };
+        if !v {
+            if ["dmarc", "dkim", "spf"].iter().any(|m| method.eq_ignore_ascii_case(m)) {
+                *fail = true;
+            }
+            continue;
+        }
+        let (mut header_from, mut header_d, mut header_i) = (None, None, None);
+        for (k, val) in tokens.filter_map(|t| t.split_once('=')) {
+            let vc = val.trim().trim_matches(['"', '\'', '(', ')', ';']);
+            let kt = k.trim();
+            if kt.eq_ignore_ascii_case("header.from") { header_from = Some(vc); }
+            else if kt.eq_ignore_ascii_case("header.d") { header_d = Some(vc); }
+            else if kt.eq_ignore_ascii_case("header.i") { header_i = Some(vc); }
+        }
+        if (method.eq_ignore_ascii_case("dmarc") && header_from.is_none_or(|d| domain_aligned(d, from_domain)))
+            || (method.eq_ignore_ascii_case("dkim")
+                && header_d.or_else(|| header_i.and_then(|i| i.rsplit_once('@').map(|(_, d)| d))).is_some_and(|d| domain_aligned(d, from_domain)))
+        {
+            *pass = true;
+        }
+    }
+}
+
+/// Fail-closed email authentication evaluation.
+/// Requires positive DMARC pass or domain-aligned DKIM pass to return `EmailAuth::Pass`.
+/// Any explicit fail verdict returns `EmailAuth::Fail`. Missing/unaligned verdicts return `Unknown`.
+pub(crate) fn email_auth(data: &Value, from_addr: &str) -> EmailAuth {
+    let from_domain = from_addr.rsplit_once('@').map(|(_, d)| d).unwrap_or("");
+    let (mut pass, mut fail) = (false, false);
+    fn verdict_str(v: &Value) -> Option<&str> {
+        v.as_str().or_else(|| v.get("result").and_then(Value::as_str))
+    }
+
+    for obj in [Some(data), data.get("auth"), data.get("headers")].into_iter().flatten().filter_map(Value::as_object) {
+        for (k, v) in obj {
+            if k.eq_ignore_ascii_case("dmarc") {
+                record_verdict(verdict_str(v).and_then(auth_verdict), true, &mut pass, &mut fail);
+            } else if k.eq_ignore_ascii_case("spf") {
+                record_verdict(verdict_str(v).and_then(auth_verdict), false, &mut pass, &mut fail);
+            } else if k.eq_ignore_ascii_case("dkim") {
+                if let Some(s) = v.as_str() {
+                    if !parse_sendgrid_dkim(s, from_domain, &mut pass, &mut fail) {
+                        record_verdict(auth_verdict(s), false, &mut pass, &mut fail);
+                    }
+                } else if let Some(res) = v.get("result").and_then(Value::as_str) {
+                    let dom = v.get("domain").or_else(|| v.get("d")).and_then(Value::as_str);
+                    record_verdict(auth_verdict(res), dom.is_some_and(|d| domain_aligned(d, from_domain)), &mut pass, &mut fail);
+                }
+            }
+        }
+    }
+
+    // Read only the first Authentication-Results header so attackers cannot append a forged one.
+    let first_ar = email_header(data, "authentication-results")
+        .or_else(|| data.get("authentication_results"))
+        .and_then(|v| v.as_str().or_else(|| v.as_array().and_then(|a| a.first()).and_then(Value::as_str)));
+    if let Some(ar) = first_ar {
+        score_auth_results_header(ar, from_domain, &mut pass, &mut fail);
+    }
+
+    if fail { EmailAuth::Fail } else if pass { EmailAuth::Pass } else { EmailAuth::Unknown }
+}
+
 pub fn parse_webhook(payload: &Value, tenant_id: &str, fallback_to: &str) -> Option<InboundMessage> {
     let data = payload.get("data").filter(|v| v.is_object()).unwrap_or(payload);
     let from_addr = extract_email_addr(pick_str(&[&data["from"], &data["sender"], &data["from"]["address"], &data["from"]["email"]])?);
@@ -152,23 +280,22 @@ pub fn parse_webhook(payload: &Value, tenant_id: &str, fallback_to: &str) -> Opt
     let subject = data["subject"].as_str().unwrap_or("").trim();
     let body = pick_str(&[&data["text"], &data["body"], &data["plain"]]).unwrap_or("");
 
-    // Reject failed SPF/DKIM/DMARC verdicts.
-    let auth_failed = ["spf", "dkim", "dmarc"].into_iter().any(|k| {
-        data[k].as_str().or_else(|| data["auth"][k].as_str()).or_else(|| data["headers"][k].as_str())
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "fail" | "softfail" | "permerror" | "temperror"))
-    }) || data["headers"]["authentication-results"].as_str().or_else(|| data["authentication_results"].as_str())
-        .is_some_and(|s| { let l = s.to_ascii_lowercase(); l.contains("dkim=fail") || l.contains("dmarc=fail") || l.contains("spf=fail") });
-    if auth_failed { return None; }
+    // Fail closed on SPF/DKIM/DMARC verdicts.
+    let auth = email_auth(data, &from_addr);
+    if auth == EmailAuth::Fail {
+        return None;
+    }
 
     let lower_subj = subject.to_ascii_lowercase();
-    let is_spoof = pick_str(&[&data["reply_to"], &data["headers"]["reply-to"]])
+    let reply_to_header = email_header(data, "reply-to");
+    let is_spoof = pick_str(&[&data["reply_to"], reply_to_header.unwrap_or(&Value::Null)])
         .map(extract_email_addr)
         .filter(|r| r.contains('@'))
         .is_some_and(|r| r != from_addr);
     let is_group = has_multiple_recipients(data);
     let is_forwarded = lower_subj.starts_with("fwd:") || lower_subj.starts_with("fw:")
-        || data["headers"]["x-forwarded-for"].is_string()
-        || data["headers"]["x-forwarded-to"].is_string()
+        || email_header(data, "x-forwarded-for").is_some_and(Value::is_string)
+        || email_header(data, "x-forwarded-to").is_some_and(Value::is_string)
         || body.contains("---------- Forwarded message ---------")
         || body.contains("Begin forwarded message:");
 
@@ -176,6 +303,8 @@ pub fn parse_webhook(payload: &Value, tenant_id: &str, fallback_to: &str) -> Opt
         "spoof"
     } else if is_group {
         "group"
+    } else if auth != EmailAuth::Pass {
+        "unverified"
     } else if is_forwarded {
         "owner_forwarded"
     } else {
@@ -183,12 +312,8 @@ pub fn parse_webhook(payload: &Value, tenant_id: &str, fallback_to: &str) -> Opt
     };
 
     let mut attachments = data["attachments"].as_array().map(|a| sanitize_inbound_attachments(a)).unwrap_or_default();
-    if conversation_kind == "owner_forwarded" {
-        for item in &mut attachments {
-            if let Some(obj) = item.as_object_mut() {
-                obj.insert("provenance".into(), json!("owner_forwarded"));
-            }
-        }
+    if is_untrusted_kind(conversation_kind) {
+        tag_media_provenance(&mut attachments, conversation_kind);
     }
     let allow_control = conversation_kind == "private";
 
@@ -305,8 +430,8 @@ pub fn admit_inbound_email(
     let crate::db::IntakeOutcome::Created(mut req_row) = intake else { return Ok(intake); };
     if can_stage {
         stage_inbound_attachments(db, cfg, &msg.tenant_id, &mut raw_media);
-        if msg.conversation_kind == "owner_forwarded" {
-            for item in &mut raw_media { if let Some(obj) = item.as_object_mut() { obj.insert("provenance".into(), json!("owner_forwarded")); } }
+        if is_untrusted_kind(&msg.conversation_kind) {
+            tag_media_provenance(&mut raw_media, &msg.conversation_kind);
         }
         let (media_json, now) = (serde_json::to_string(&raw_media).unwrap_or_else(|_| "[]".into()), crate::db::now_ms());
         if let Ok(conn) = db.lock() {
@@ -379,6 +504,7 @@ mod tests {
             "to": "yori@example.com",
             "subject": "verify ABCD-1234",
             "text": "linking email",
+            "dmarc": "pass",
             "message_id": "<msg-1@example.com>"
         });
         let msg = parse_webhook(&verify, "default", "yori@example.com").unwrap();
@@ -386,16 +512,70 @@ mod tests {
         assert_eq!(msg.peer_id, "alex@example.com");
         assert_eq!(msg.provider_account, "yori@example.com");
         assert_eq!(msg.text, "verify ABCD-1234");
+        assert_eq!(msg.conversation_kind, "private");
 
         let task = json!({
             "from": "alex@example.com",
             "to": ["yori@example.com"],
             "subject": "Weekly digest",
-            "text": "Schedule a weekly summary every Monday at 9am."
+            "text": "Schedule a weekly summary every Monday at 9am.",
+            "dmarc": "pass"
         });
         let msg2 = parse_webhook(&task, "default", "yori@example.com").unwrap();
         assert!(msg2.text.contains("Subject: Weekly digest"));
         assert!(msg2.text.contains("Schedule a weekly summary"));
+    }
+
+    #[test]
+    fn email_auth_requires_dmarc_or_aligned_dkim() {
+        assert_eq!(email_auth(&json!({"dmarc": "pass"}), "a@example.com"), EmailAuth::Pass);
+        assert_eq!(email_auth(&json!({"dmarc": "PASS (p=reject)"}), "a@example.com"), EmailAuth::Pass);
+        assert_eq!(email_auth(&json!({"dmarc": "bestguesspass"}), "a@example.com"), EmailAuth::Unknown);
+        assert_eq!(email_auth(&json!({"dkim": "pass"}), "a@example.com"), EmailAuth::Unknown);
+        assert_eq!(email_auth(&json!({"spf": "pass"}), "a@example.com"), EmailAuth::Unknown);
+        assert_eq!(email_auth(&json!({"auth": {"dmarc": "pass"}}), "a@example.com"), EmailAuth::Pass);
+        assert_eq!(
+            email_auth(&json!({"headers": {"Authentication-Results": "mx; dkim=pass header.d=example.com"}}), "a@example.com"),
+            EmailAuth::Pass
+        );
+        assert_eq!(
+            email_auth(&json!({"headers": {"authentication-results": "mx; dkim=pass header.d=evil.test"}}), "a@example.com"),
+            EmailAuth::Unknown
+        );
+        assert_eq!(
+            email_auth(&json!({"headers": {"authentication-results": "mx; dkim=pass header.d=example.com"}}), "a@mail.example.com"),
+            EmailAuth::Pass
+        );
+        assert_eq!(email_auth(&json!({"dkim": "{@example.com : pass}"}), "a@example.com"), EmailAuth::Pass);
+        assert_eq!(email_auth(&json!({"dkim": "{@evil.test : pass}"}), "a@example.com"), EmailAuth::Unknown);
+        assert_eq!(email_auth(&json!({"dkim": "{@example.com : pass, @esp.net : fail}"}), "a@example.com"), EmailAuth::Fail);
+        // Only the first Authentication-Results header is evaluated.
+        assert_eq!(
+            email_auth(&json!({"headers": {"Authentication-Results": ["mx; dkim=none", "evil; dmarc=pass header.from=example.com"]}}), "a@example.com"),
+            EmailAuth::Unknown
+        );
+    }
+
+    #[test]
+    fn parse_webhook_downgrades_unauthenticated_mail() {
+        let msg = parse_webhook(&json!({
+            "from": "owner@example.com",
+            "to": "yori@example.com",
+            "subject": "verify ABCD-1234",
+            "text": "approve",
+            "attachments": [{"filename": "a.pdf", "content_type": "application/pdf"}]
+        }), "default", "").unwrap();
+        assert_eq!(msg.conversation_kind, "unverified");
+        assert!(msg.text.starts_with("Subject: verify ABCD-1234"), "must not strip into bare control");
+        assert_eq!(msg.media[0]["provenance"], "unverified");
+
+        let fwd = parse_webhook(&json!({
+            "from": "owner@example.com",
+            "to": "yori@example.com",
+            "subject": "Fwd: Invoice",
+            "text": "see below"
+        }), "default", "").unwrap();
+        assert_eq!(fwd.conversation_kind, "unverified");
     }
 
     #[test]
@@ -424,7 +604,7 @@ mod tests {
     fn parse_webhook_rejects_failed_auth_and_marks_forwarded_untrusted() {
         assert!(parse_webhook(&json!({"from": "owner@example.com", "to": "yori@example.com", "subject": "approve", "dkim": "fail"}), "default", "").is_none());
         assert!(parse_webhook(&json!({"from": "owner@example.com", "to": "yori@example.com", "subject": "approve", "headers": {"authentication-results": "mx; spf=pass; dmarc=fail"}}), "default", "").is_none());
-        assert_eq!(parse_webhook(&json!({"from": "owner@example.com", "to": "yori@example.com", "subject": "Fwd: Invoice", "text": "See below", "dkim": "pass"}), "default", "").unwrap().conversation_kind, "owner_forwarded");
+        assert_eq!(parse_webhook(&json!({"from": "owner@example.com", "to": "yori@example.com", "subject": "Fwd: Invoice", "text": "See below", "dmarc": "pass"}), "default", "").unwrap().conversation_kind, "owner_forwarded");
         assert_eq!(parse_webhook(&json!({"from": "owner@example.com", "reply_to": "attacker@evil.test", "to": "yori@example.com", "subject": "Hi", "text": "Wire"}), "default", "").unwrap().conversation_kind, "spoof");
         assert_eq!(parse_webhook(&json!({"from": "owner@example.com", "to": ["yori@example.com", "other@example.com"], "subject": "Hi", "text": "Team"}), "default", "").unwrap().conversation_kind, "group");
     }
@@ -469,6 +649,7 @@ mod tests {
             "to": "yori@example.com",
             "subject": "Fwd: Receipt",
             "text": "See attached invoice",
+            "dmarc": "pass",
             "attachments": [
                 {
                     "filename": "invoice.pdf",

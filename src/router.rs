@@ -37,13 +37,32 @@ pub struct LivePlan {
     #[serde(skip_serializing_if = "Option::is_none")] pub finished_ms: Option<i64>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ActiveStaffWorker {
+    pub id: String,
+    pub title: String,
+    pub state: String,
+    pub read_only: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current_tool: Option<String>,
+    pub elapsed_s: u64,
+    pub can_cancel: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revision: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
+}
+
+type StaffWorkerMap = HashMap<(String, String), Vec<ActiveStaffWorker>>;
+
 /// Per-(tenant, channel, peer) routing lock (released before Kageha polling),
-/// per-(tenant, session) submission lock, ephemeral live-plan cache, and SSE event sender.
+/// per-(tenant, session) submission lock, ephemeral live-plan & staff caches, and SSE event sender.
 #[derive(Default)]
 pub struct ChannelQueues {
     locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     events: OnceLock<tokio::sync::broadcast::Sender<crate::api::DeskEvent>>,
     live_plans: Mutex<HashMap<(String, String), LivePlan>>,
+    staff_state: Mutex<(StaffWorkerMap, u64)>,
 }
 
 impl ChannelQueues {
@@ -82,6 +101,7 @@ impl ChannelQueues {
         if self.live_plans.lock().unwrap().remove(&(tenant_id.to_string(), thread_id.to_string())).is_some() {
             self.emit_event(crate::api::DeskEvent::with_json(tenant_id, "task_plan", &json!({ "thread_id": thread_id, "cleared": true })));
         }
+        self.clear_staff_workers(tenant_id, thread_id);
     }
 
     pub fn clear_live_plans_for_tenant(&self, tenant_id: &str) {
@@ -93,10 +113,68 @@ impl ChannelQueues {
         for tid in cleared {
             self.emit_event(crate::api::DeskEvent::with_json(tenant_id, "task_plan", &json!({ "thread_id": tid, "cleared": true })));
         }
+        self.clear_staff_workers_for_tenant(tenant_id);
     }
 
     pub fn live_plans_for_tenant(&self, tenant_id: &str) -> HashMap<String, LivePlan> {
         self.live_plans.lock().unwrap().iter().filter(|((t, _), _)| t == tenant_id).map(|((_, tid), p)| (tid.clone(), p.clone())).collect()
+    }
+
+    fn emit_staff_event(&self, tenant_id: &str, thread_id: &str, workers: &[ActiveStaffWorker], gen: u64) {
+        self.emit_event(crate::api::DeskEvent::with_json(
+            tenant_id, "staff_workers", &json!({ "thread_id": thread_id, "workers": workers, "gen": gen }),
+        ));
+    }
+
+    pub fn update_staff_workers(&self, tenant_id: &str, thread_id: &str, workers: Vec<ActiveStaffWorker>) {
+        let key = (tenant_id.to_string(), thread_id.to_string());
+        let mut guard = self.staff_state.lock().unwrap();
+        let (map, gen) = &mut *guard;
+        let changed = if workers.is_empty() {
+            map.remove(&key).is_some()
+        } else if map.get(&key) == Some(&workers) {
+            false
+        } else {
+            map.insert(key, workers.clone());
+            true
+        };
+        if !changed { return; }
+        *gen += 1;
+        let next_gen = *gen;
+        self.emit_staff_event(tenant_id, thread_id, &workers, next_gen);
+    }
+
+    pub fn clear_staff_workers(&self, tenant_id: &str, thread_id: &str) {
+        self.update_staff_workers(tenant_id, thread_id, Vec::new());
+    }
+
+    pub fn clear_staff_workers_for_tenant(&self, tenant_id: &str) {
+        let mut guard = self.staff_state.lock().unwrap();
+        let (map, gen) = &mut *guard;
+        let keys: Vec<_> = map.keys().filter(|(t, _)| t == tenant_id).cloned().collect();
+        for k in keys {
+            if map.remove(&k).is_some() {
+                *gen += 1;
+                self.emit_staff_event(tenant_id, &k.1, &[], *gen);
+            }
+        }
+    }
+
+    pub fn staff_snapshot_for_tenant(&self, tenant_id: &str) -> (HashMap<String, Vec<ActiveStaffWorker>>, u64) {
+        let guard = self.staff_state.lock().unwrap();
+        let workers = guard.0.iter()
+            .filter(|((t, _), _)| t == tenant_id)
+            .map(|((_, tid), w)| (tid.clone(), w.clone()))
+            .collect();
+        (workers, guard.1)
+    }
+
+    pub fn staff_workers_for_tenant(&self, tenant_id: &str) -> HashMap<String, Vec<ActiveStaffWorker>> {
+        self.staff_snapshot_for_tenant(tenant_id).0
+    }
+
+    pub fn staff_workers_for_thread(&self, tenant_id: &str, thread_id: &str) -> Vec<ActiveStaffWorker> {
+        self.staff_state.lock().unwrap().0.get(&(tenant_id.to_string(), thread_id.to_string())).cloned().unwrap_or_default()
     }
 
     pub fn emit_steering(&self, tenant_id: &str, thread_id: &str, request_id: &str, state: &str) {
@@ -122,6 +200,8 @@ pub enum ControlCommand {
     VerifyLink(String),
     Usage,
     Handoff,
+    Search(String),
+    Undo,
 }
 
 pub fn parse_control(text: &str) -> Option<ControlCommand> {
@@ -143,6 +223,7 @@ pub fn parse_control(text: &str) -> Option<ControlCommand> {
         "schedules" | "list schedules" | "/schedules" => return Some(ControlCommand::ListSchedules),
         "approve" | "yes approve" => return Some(ControlCommand::Approve(None)),
         "deny" | "reject" => return Some(ControlCommand::Deny(None)),
+        "undo" | "/undo" => return Some(ControlCommand::Undo),
         "usage" | "/usage" | "cost" | "/cost" => return Some(ControlCommand::Usage),
         "/handoff" | "/handoff browser" | "handoff browser" | "handoff browser to me"
         | "hand off browser" | "hand off browser to me" | "take over browser" => {
@@ -164,6 +245,11 @@ pub fn parse_control(text: &str) -> Option<ControlCommand> {
     }
     if let Some(id) = single_arg_after(trimmed, &lower, &["deny "]) {
         return Some(ControlCommand::Deny(Some(id)));
+    }
+    if let Some(q) = strip_prefix_ci(trimmed, &lower, &["search ", "/search "])
+        .filter(|q| !q.is_empty())
+    {
+        return Some(ControlCommand::Search(q.to_string()));
     }
     single_arg_after(trimmed, &lower, &["verify ", "/verify ", "/start verify_"]).map(ControlCommand::VerifyLink)
 }
@@ -195,14 +281,14 @@ fn is_group_peer(req: &db::InboundRequestRow, msg: &InboundMessage) -> bool {
 }
 
 fn is_owner_forwarded(req: &db::InboundRequestRow, msg: &InboundMessage) -> bool {
-    msg.channel_id == "email"
-        && (req.conversation_kind == "owner_forwarded" || msg.conversation_kind == "owner_forwarded")
+    (crate::channels::is_untrusted_kind(&req.conversation_kind)
+        || crate::channels::is_untrusted_kind(&msg.conversation_kind))
         && !matches!(req.conversation_kind.as_str(), "group" | "spoof")
         && !matches!(msg.conversation_kind.as_str(), "group" | "spoof")
 }
 
 fn is_rejected_conversation(req: &db::InboundRequestRow, msg: &InboundMessage) -> bool {
-    let allowed = |k: &str| k == "private" || (msg.channel_id == "email" && k == "owner_forwarded");
+    let allowed = |k: &str| k == "private" || crate::channels::is_untrusted_kind(k);
     !allowed(&req.conversation_kind)
         || !allowed(&msg.conversation_kind)
         || msg.peer_id.starts_with('-')
@@ -418,7 +504,7 @@ pub(crate) async fn handle_durable_inbound_leased(
     db: Db,
     cfg: Arc<Config>,
     queues: Arc<ChannelQueues>,
-    req: db::InboundRequestRow,
+    mut req: db::InboundRequestRow,
     msg: InboundMessage,
 ) -> Result<String, String> {
     let initial_gen = req.lease_generation;
@@ -437,24 +523,25 @@ pub(crate) async fn handle_durable_inbound_leased(
             return handle_verify_link(&mut conn, &cfg, &req, &msg, code);
         }
 
-        // Resolve verified owner binding BEFORE tenant/thread selection.
-        let (tenant, mut threads, active_link_id) = {
+        // Resolve verified owner binding BEFORE tenant/thread selection under one DB lock.
+        let (tenant, threads, active_link_id) = {
             let conn = lock_db(&db)?;
-            match admit_verified_inbound(&conn, &req, &msg, db::now_ms())? {
+            let (tenant, mut threads, active_link_id) = match admit_verified_inbound(&conn, &req, &msg, db::now_ms())? {
                 Ok(admitted) => admitted,
                 Err(rejected) => return Ok(rejected),
-            }
-        };
-        if let Some(bound_tid) = req.thread_id.as_deref() {
-            if let Some(pos) = threads.iter().position(|t| t.id == bound_tid) {
-                let bound = threads.remove(pos);
-                threads.insert(0, bound);
-            } else if let Ok(Some(bound)) = db::get_thread(&*lock_db(&db)?, bound_tid) {
-                if bound.tenant_id == tenant.id {
+            };
+            if let Some(bound_tid) = req.thread_id.as_deref() {
+                if let Some(pos) = threads.iter().position(|t| t.id == bound_tid) {
+                    let bound = threads.remove(pos);
                     threads.insert(0, bound);
+                } else if let Ok(Some(bound)) = db::get_thread(&conn, bound_tid) {
+                    if bound.tenant_id == tenant.id {
+                        threads.insert(0, bound);
+                    }
                 }
             }
-        }
+            (tenant, threads, active_link_id)
+        };
         let kageha = KagehaClient::for_tenant(&cfg, &tenant);
 
         // 1. Deterministic controls (no model call needed; never available to forwarded content)
@@ -462,40 +549,61 @@ pub(crate) async fn handle_durable_inbound_leased(
             db: &db, queues: &queues, cfg: &cfg, tenant: &tenant, kageha: &kageha,
             msg: &msg, threads: &threads, active_link_id: active_link_id.as_deref(),
         };
-        if let Some(cmd) = parsed_cmd.clone() {
-            if matches!(cmd, ControlCommand::More) {
-                if let Some(page) = deliver_more(&cctx, &req)? {
-                    return Ok(page);
+        let new_topic_msg = match parsed_cmd {
+            Some(ControlCommand::NewTopic(Some(m))) => Some(m),
+            Some(cmd) => {
+                if matches!(cmd, ControlCommand::More) {
+                    if let Some(page) = deliver_more(&cctx, &req)? {
+                        return Ok(page);
+                    }
                 }
+                if let Some(reply) = execute_control(&cctx, cmd).await? {
+                    let dedupe = format!("ctrl:{}:{}", tenant.id, req.id);
+                    deliver_direct_reply(&cctx, &req, &dedupe, &reply)?;
+                    return Ok(reply);
+                }
+                None
             }
-            if let Some(reply) = execute_control(&cctx, cmd).await? {
-                let dedupe = format!("ctrl:{}:{}", tenant.id, req.id);
-                deliver_direct_reply(&cctx, &req, &dedupe, &reply)?;
-                return Ok(reply);
-            }
-        }
+            None => None,
+        };
 
         _typing = turn_runner::verified_typing(&db, &cfg, &tenant, &req);
 
         // 2. Choose thread: quoted reply -> warm idle burst -> `/api/decide` (including natural browser handoff)
-        // Resolve once so concurrent deliveries cannot change the identity after routing.
-        let quote = if let Some(external) = &msg.reply_to_external_id {
-            db::quoted_message(&*lock_db(&db)?, &tenant.id, &msg.channel_id, &msg.provider_account, &msg.peer_id, external)
-                .map_err(|e| e.to_string())?
-        } else { None };
-        let route = if let Some(tid) = &req.thread_id {
-            let bound = db::get_thread(&*lock_db(&db)?, tid).map_err(|e| e.to_string())?
-                .filter(|t| t.tenant_id == tenant.id && req.kageha_session_id.as_ref().is_none_or(|s| s == &t.kageha_session_id))
-                .ok_or("Bound thread or session unavailable")?;
-            RouteChoice::Existing(Box::new(bound))
+        // Resolve quote + synchronous bound/quoted thread under a single DB lock.
+        let (quote, sync_route) = if msg.reply_to_external_id.is_some() || req.thread_id.is_some() {
+            let conn = lock_db(&db)?;
+            let quote = match &msg.reply_to_external_id {
+                Some(ext) => db::quoted_message(&conn, &tenant.id, &msg.channel_id, &msg.provider_account, &msg.peer_id, ext)
+                    .map_err(|e| e.to_string())?,
+                None => None,
+            };
+            let route = if let Some(tid) = &req.thread_id {
+                let bound = db::get_thread(&conn, tid).map_err(|e| e.to_string())?
+                    .filter(|t| t.tenant_id == tenant.id && req.kageha_session_id.as_ref().is_none_or(|s| s == &t.kageha_session_id))
+                    .ok_or("Bound thread or session unavailable")?;
+                Some(RouteChoice::Existing(Box::new(bound)))
+            } else if !owner_forwarded && new_topic_msg.is_none() {
+                if let Some(m) = &quote {
+                    let thread = db::get_thread(&conn, &m.thread_id).map_err(|e| e.to_string())?
+                        .filter(|t| t.tenant_id == tenant.id).ok_or("Quoted thread unavailable")?;
+                    Some(RouteChoice::Existing(Box::new(thread)))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            (quote, route)
+        } else {
+            (None, None)
+        };
+        let route = if let Some(r) = sync_route {
+            r
         } else if owner_forwarded {
             RouteChoice::New { title: summarize_title(&msg.text), message: msg.text.clone() }
-        } else if let Some(ControlCommand::NewTopic(Some(message))) = parsed_cmd {
+        } else if let Some(message) = new_topic_msg {
             RouteChoice::New { title: summarize_title(&message), message }
-        } else if let Some(m) = &quote {
-            let thread = db::get_thread(&*lock_db(&db)?, &m.thread_id).map_err(|e| e.to_string())?
-                .filter(|t| t.tenant_id == tenant.id).ok_or("Quoted thread unavailable")?;
-            RouteChoice::Existing(Box::new(thread))
         } else {
             choose_thread(&db, &tenant, &kageha, &msg, &threads).await?
         };
@@ -561,6 +669,7 @@ pub(crate) async fn handle_durable_inbound_leased(
             ).map_err(|e| e.to_string())? != 1 {
                 return Ok(String::new());
             }
+            req.local_message_id = Some(local_msg_id);
             let _ = db::touch_thread_owner(&conn, &tenant.id, &thread.id, msg.received_at.max(bind_now));
 
             let trimmed_prompt = raw_prompt_text.trim();
@@ -738,19 +847,35 @@ async fn execute_control(ctx: &ControlCtx<'_>, cmd: ControlCommand) -> Result<Op
             Ok(Some(format!("Resumed \"{}\". Send your next instruction or ask me to pick up where we left off.", display_title(t))))
         }
         ControlCommand::Status => {
-            let lines: Vec<String> = threads
+            let now = db::now_ms();
+            let active_threads: Vec<&ThreadRow> = threads
                 .iter()
                 .filter(|t| matches!(t.state.as_str(), "working" | "waiting" | "paused"))
-                .map(|t| match t.waiting_for.as_deref().filter(|w| !w.is_empty()) {
-                    Some(w) => format!("• {} ({}, waiting: {w})", display_title(t), t.state),
-                    None => format!("• {} ({})", display_title(t), t.state),
-                })
                 .collect();
-            Ok(Some(if lines.is_empty() {
-                "All clear — nothing is running or waiting right now.".into()
-            } else {
-                format!("Active topics:\n{}", lines.join("\n"))
-            }))
+            let any_working = active_threads.iter().any(|t| t.state == "working");
+            let (started_map, mut pending_all) = {
+                let conn = lock_db(db)?;
+                let mut started = HashMap::<String, i64>::new();
+                if any_working {
+                    if let Ok(mut stmt) = conn.prepare_cached(
+                        "SELECT thread_id, MIN(received_at) FROM inbound_requests
+                         WHERE tenant_id=?1 AND thread_id IS NOT NULL
+                           AND admission_state IN ('received','routing','submitting','accepted','steered_queued')
+                         GROUP BY thread_id",
+                    ) {
+                        if let Ok(rows) = stmt.query_map(rusqlite::params![tenant.id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))) {
+                            started.extend(rows.flatten());
+                        }
+                    }
+                }
+                let pending = db::list_pending_decisions_for_peer(&conn, &tenant.id, &msg.channel_id, &msg.peer_id, None)
+                    .unwrap_or_default();
+                (started, pending)
+            };
+            pending_all.retain(|p| p.expires_at.map(|e| proactive::normalize_epoch_ms(e, None)).is_none_or(|e| e <= 0 || e > now));
+            let plans = if any_working { ctx.queues.live_plans_for_tenant(&tenant.id) } else { HashMap::new() };
+            let staff_map = if any_working { ctx.queues.staff_workers_for_tenant(&tenant.id) } else { HashMap::new() };
+            Ok(Some(format_status_card(&active_threads, &plans, &staff_map, &started_map, &pending_all, now)))
         }
         ControlCommand::More => Ok((!msg.text.trim().eq_ignore_ascii_case("continue")).then(|| {
             if focused.is_none() { "No additional text queued." } else { "That was everything — no more text pending." }.into()
@@ -865,7 +990,320 @@ async fn execute_control(ctx: &ControlCtx<'_>, cmd: ControlCommand) -> Result<Op
         ControlCommand::Handoff => Ok(Some(
             crate::api::handoff::prepare_handoff_reply(cfg, tenant, kageha, threads, None, msg.channel_id == "desk").await,
         )),
+        ControlCommand::Search(query) => {
+            let hits = {
+                let conn = lock_db(db)?;
+                db::search_messages(&conn, &tenant.id, &query, 5).map_err(|e| e.to_string())?
+            };
+            if hits.is_empty() {
+                return Ok(Some(format!("No messages matched \"{query}\".")));
+            }
+            let lines: Vec<String> = hits
+                .iter()
+                .enumerate()
+                .map(|(idx, h)| {
+                    let who = if h.direction == "in" { "You" } else { "Yori" };
+                    let when = format_local_time(h.created_at, &tenant.timezone);
+                    format!("{}. [{} · {}] {}: {}", idx + 1, h.channel_id, when, who, compact_text(&h.snippet, 110))
+                })
+                .collect();
+            Ok(Some(format!("Matches for \"{query}\":\n{}", lines.join("\n"))))
+        }
+        ControlCommand::Undo => {
+            let outcome = outbound_gate::cancel_held_outbox_row(
+                &*lock_db(db)?, &tenant.id, None, Some((&msg.channel_id, &msg.peer_id)),
+            )
+            .map_err(|e| e.to_string())?;
+            if matches!(outcome, outbound_gate::CancelOutboxOutcome::Cancelled) {
+                ctx.queues.notify(&tenant.id, "update");
+            }
+            Ok(Some(match outcome {
+                outbound_gate::CancelOutboxOutcome::Cancelled => "Cancelled before send.".into(),
+                outbound_gate::CancelOutboxOutcome::InFlight(_) => "Too late to cancel — dispatch is already in flight.".into(),
+                outbound_gate::CancelOutboxOutcome::AlreadySent(_) => "Nothing cancellable — already sent.".into(),
+                outbound_gate::CancelOutboxOutcome::NotFound => "Nothing is waiting to be cancelled.".into(),
+            }))
+        }
     }
+}
+
+fn compact_text(s: &str, max_chars: usize) -> String {
+    let mut out = String::with_capacity(s.len().min(max_chars));
+    let mut left = max_chars;
+    for word in s.split_whitespace() {
+        if !out.is_empty() {
+            if left == 0 { break; }
+            out.push(' ');
+            left -= 1;
+        }
+        for ch in word.chars() {
+            if left == 0 { return out; }
+            out.push(ch);
+            left -= 1;
+        }
+    }
+    out
+}
+
+fn format_duration_short(ms: i64) -> String {
+    let secs = ms.max(0) / 1000;
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        format!("{}m {:02}s", secs / 60, secs % 60)
+    } else {
+        format!("{}h {:02}m", secs / 3600, (secs % 3600) / 60)
+    }
+}
+
+pub(crate) fn format_status_card(
+    active_threads: &[&ThreadRow],
+    plans: &HashMap<String, LivePlan>,
+    staff_map: &HashMap<String, Vec<ActiveStaffWorker>>,
+    started_map: &HashMap<String, i64>,
+    live_pending_all: &[db::PendingDecisionRow],
+    now: i64,
+) -> String {
+    use std::fmt::Write;
+    let has_orphan = live_pending_all.iter().any(|p| !active_threads.iter().any(|t| t.id == p.thread_id));
+    if active_threads.is_empty() && !has_orphan {
+        return "All clear — nothing is running or waiting right now.".into();
+    }
+    let total_approvals = live_pending_all.iter().filter(|p| p.kind == "approval").count();
+    let mut out = String::with_capacity(256);
+    let push_line = |buf: &mut String, args: std::fmt::Arguments<'_>| {
+        if !buf.is_empty() { buf.push('\n'); }
+        let _ = buf.write_fmt(args);
+    };
+    for &t in active_threads.iter().take(5) {
+        let title = display_title(t);
+        match t.state.as_str() {
+            "working" => match started_map.get(&t.id) {
+                Some(&s) => push_line(&mut out, format_args!("▶ {title} — working · {}", format_duration_short(now - s))),
+                None => push_line(&mut out, format_args!("▶ {title} — working (no active run found, may have been interrupted)")),
+            },
+            "waiting" => match live_pending_all.iter().find(|p| p.thread_id == t.id).map(|p| p.created_at) {
+                Some(ts) => push_line(&mut out, format_args!("⏸ {title} — waiting {}", format_duration_short(now - ts))),
+                None => push_line(&mut out, format_args!("⏸ {title} — waiting")),
+            },
+            _ => push_line(&mut out, format_args!("• {title} — {}", t.state)),
+        }
+        if t.state == "working" {
+            if let Some(plan) = plans.get(&t.id).filter(|p| p.finished_ms.is_none()) {
+                let total = plan.total.max(plan.steps.len());
+                let cur_title = plan.steps.iter()
+                    .find(|s| matches!(s.status.as_str(), "in_progress" | "running" | "active"))
+                    .or_else(|| plan.steps.iter().find(|s| !matches!(s.status.as_str(), "done" | "skipped")))
+                    .map(|s| s.title.as_str())
+                    .or(plan.focus.as_deref())
+                    .unwrap_or("working");
+                let stale = plan.updated_ms
+                    .map(|u| proactive::normalize_epoch_ms(u, None))
+                    .filter(|&u| u > 0 && now - u >= 5 * 60 * 1000)
+                    .map(|u| format!(" (last progress {} ago)", format_duration_short(now - u)))
+                    .unwrap_or_default();
+                if total > 0 {
+                    push_line(&mut out, format_args!("   step {}/{total}: {cur_title}{stale}", (plan.done + 1).min(total)));
+                } else {
+                    push_line(&mut out, format_args!("   {cur_title}{stale}"));
+                }
+            } else {
+                push_line(&mut out, format_args!("   (live plan not cached)"));
+            }
+            if let Some(workers) = staff_map.get(&t.id) {
+                for w in workers.iter().take(4) {
+                    let detail = w.current_tool.as_deref().unwrap_or(&w.state);
+                    let elapsed = if w.elapsed_s > 0 { format!(" ({}s)", w.elapsed_s) } else { String::new() };
+                    push_line(&mut out, format_args!("   staff · {}: {detail}{elapsed}", w.title));
+                }
+            }
+        }
+        for p in live_pending_all.iter().filter(|p| p.thread_id == t.id).take(2) {
+            let snippet = compact_text(&p.detail, 80);
+            let meta: Value = serde_json::from_str(&p.meta_json).unwrap_or(Value::Null);
+            let needs_id = approval_requires_explicit_id(&meta);
+            if p.kind == "approval" && (total_approvals > 1 || needs_id) {
+                push_line(&mut out, format_args!("   ⏸ approval: {snippet} — reply \"approve {}\" or \"deny {}\"", p.decision_id, p.decision_id));
+            } else if p.kind == "approval" {
+                push_line(&mut out, format_args!("   ⏸ approval: {snippet} — reply \"approve\" or \"deny\""));
+            } else {
+                push_line(&mut out, format_args!("   ❓ {}: {snippet}", p.kind));
+            }
+        }
+    }
+    if active_threads.len() > 5 {
+        push_line(&mut out, format_args!("…and {} more", active_threads.len() - 5));
+    }
+    if has_orphan {
+        push_line(&mut out, format_args!("Waiting on you:"));
+        for p in live_pending_all.iter().filter(|p| !active_threads.iter().any(|t| t.id == p.thread_id)).take(3) {
+            push_line(&mut out, format_args!("• {}: {}", p.kind, compact_text(&p.detail, 80)));
+        }
+    }
+    out
+}
+
+/// Shared fail-closed predicate: delegated, specialist, or malformed-metadata approvals require explicit ID confirmation.
+pub(crate) fn approval_requires_explicit_id(meta: &Value) -> bool {
+    let Some(obj) = meta.as_object() else { return true; };
+    if obj.get("delegated").is_some_and(|v| v != &Value::Bool(false)) {
+        return true;
+    }
+    match obj.get("risk_class") {
+        None | Some(Value::Null) => false,
+        Some(Value::String(r)) => r.trim().eq_ignore_ascii_case("specialist"),
+        Some(_) => true,
+    }
+}
+
+/// Auditable fail-closed guard determining whether a `👍` reaction may execute a pending approval.
+pub(crate) fn is_reaction_auto_approve_safe(meta: &Value, expected_revision: Option<i64>) -> bool {
+    if expected_revision.is_none() { return false; }
+    let Some(obj) = meta.as_object() else { return false; };
+    let Some(risk) = obj.get("risk_class").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    if ["high", "critical", "elevated", "specialist"].iter().any(|bad| risk.eq_ignore_ascii_case(bad)) {
+        return false;
+    }
+    if obj.get("restricted").is_some_and(|v| v != &Value::Bool(false)) { return false; }
+    if obj.get("delegated").is_some_and(|v| v != &Value::Bool(false)) { return false; }
+    if let Some(amt) = obj.get("amount_cents").filter(|v| !v.is_null()) {
+        if amt.as_i64().is_none_or(|n| n > 0) { return false; }
+    }
+    if let Some(prov) = obj.get("provenance").filter(|v| !v.is_null()) {
+        let Some(p) = prov.as_str().map(str::trim) else { return false; };
+        if ["owner_forwarded", "unverified", "imported_document", "untrusted"].iter().any(|bad| p.eq_ignore_ascii_case(bad)) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Strictly causal-bound semantic reaction handler (`👍` approve, `👎` deny, `❤️`/`📌` remember).
+pub(crate) async fn handle_inbound_reaction(
+    db: Db,
+    cfg: Arc<Config>,
+    queues: Arc<ChannelQueues>,
+    rx: crate::channels::InboundReaction,
+) -> Result<Option<String>, String> {
+    use crate::channels::{classify_reaction, ReactionAction};
+    enum RxTarget {
+        NeedsExplicitConfirm,
+        Approval(Box<InboundMessage>),
+        Remember(String),
+    }
+    let Some(action) = classify_reaction(&rx.emoji) else {
+        return Ok(None);
+    };
+    if rx.is_group || rx.target_external_msg_id.trim().is_empty() {
+        return Ok(None);
+    }
+    let lock = queues.lock_for(&rx.tenant_id, &rx.channel_id, &rx.peer_id);
+    let _guard = lock.lock().await;
+    let now = db::now_ms();
+    let (tenant, link_id, dedupe_key, target) = {
+        let conn = lock_db(&db)?;
+        let Some(link) = db::find_active_verified_link(&conn, &rx.channel_id, &rx.provider_account, &rx.peer_id, now)
+            .map_err(|e| e.to_string())?
+        else {
+            return Ok(None);
+        };
+        if !link.sender_id.is_empty()
+            && !rx.sender_id.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(&link.sender_id))
+        {
+            return Ok(None);
+        }
+        let Some(tenant) = db::get_tenant(&conn, &link.tenant_id)
+            .map_err(|e| e.to_string())?
+            .filter(|t| t.status == "active")
+        else {
+            return Ok(None);
+        };
+        let dedupe_key = format!("rx:{}:{}:{}:{}", tenant.id, rx.channel_id, rx.target_external_msg_id, action.as_str());
+        let already_processed: bool = conn
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM outbox WHERE tenant_id=?1 AND dedupe_key=?2)")
+            .and_then(|mut s| s.query_row(rusqlite::params![tenant.id, dedupe_key], |r| r.get(0)))
+            .unwrap_or(false);
+        if already_processed {
+            return Ok(None);
+        }
+        let target = match action {
+            ReactionAction::Approve | ReactionAction::Deny => {
+                let synthetic = InboundMessage::new(&tenant.id, &rx.channel_id, &rx.peer_id, "")
+                    .with_ids(None, Some(rx.target_external_msg_id.clone()), rx.sender_id.clone())
+                    .with_context(&rx.provider_account, vec![], false);
+                let Some(decision) = db::quoted_approval(&conn, &tenant.id, &synthetic, &rx.target_external_msg_id, Some(&link.id), None)
+                    .map_err(|e| e.to_string())?
+                else {
+                    return Ok(None);
+                };
+                if action == ReactionAction::Approve
+                    && !is_reaction_auto_approve_safe(&serde_json::from_str(&decision.meta_json).unwrap_or(Value::Null), decision.expected_revision)
+                {
+                    RxTarget::NeedsExplicitConfirm
+                } else {
+                    RxTarget::Approval(Box::new(synthetic))
+                }
+            }
+            ReactionAction::Remember => {
+                let quoted = db::quoted_message(&conn, &tenant.id, &rx.channel_id, &rx.provider_account, &rx.peer_id, &rx.target_external_msg_id)
+                    .map_err(|e| e.to_string())?;
+                let Some(q) = quoted.filter(|q| q.unique_outbound && !q.snippet.trim().is_empty()) else {
+                    return Ok(None);
+                };
+                RxTarget::Remember(compact_text(&q.snippet, 220))
+            }
+        };
+        (tenant, link.id, dedupe_key, target)
+    };
+    let kageha = KagehaClient::for_tenant(&cfg, &tenant);
+
+    let text = match target {
+        RxTarget::NeedsExplicitConfirm => {
+            "That approval needs explicit confirmation — tap Approve, reply approve <id>, or review in Owner Desk.".into()
+        }
+        RxTarget::Approval(synthetic) => {
+            let is_approve = action == ReactionAction::Approve;
+            let ctx = ControlCtx {
+                db: &db, queues: &queues, cfg: &cfg, tenant: &tenant, kageha: &kageha,
+                msg: &synthetic, threads: &[], active_link_id: Some(&link_id),
+            };
+            handle_approval_control(&ctx, is_approve, None, None).await?.unwrap_or_else(|| {
+                if is_approve { "Approved via 👍 — continuing now.".into() } else { "Declined via 👎 — I won't go ahead with that.".into() }
+            })
+        }
+        RxTarget::Remember(snippet) => {
+            const MEM_ERR: &str = "Couldn't save to memory right now — try Remember in Owner Desk.";
+            match kageha.get_continuity_memory().await {
+                Ok((200..=299, mem)) => match mem["global_revision"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(rev) => {
+                        let existing = mem["global_memory"].as_str().unwrap_or("").trim_end();
+                        let next = if existing.is_empty() { format!("- {snippet}\n") } else { format!("{existing}\n- {snippet}\n") };
+                        match kageha.put_continuity_memory(&json!({ "scope": "global", "content": next, "expected_revision": rev })).await {
+                            Ok((200..=299, _)) => "Saved that note to active memory.".into(),
+                            _ => MEM_ERR.into(),
+                        }
+                    }
+                    None => MEM_ERR.into(),
+                },
+                _ => MEM_ERR.into(),
+            }
+        }
+    };
+
+    let conn = lock_db(&db)?;
+    let meta = outbound_gate::DeliveryMeta {
+        destination_link_id: Some(&link_id), provider_account: &rx.provider_account, ..Default::default()
+    };
+    let req = outbound_gate::OutboundRequest {
+        tenant: &tenant, channel_id: &rx.channel_id, peer_id: &rx.peer_id, thread_id: None,
+        category: MessageCategory::Reply, dedupe_key: Some(&dedupe_key), body: &text, media: &[],
+        source_due_at: None, proactive_cap_per_hour: cfg.proactive_cap_per_hour,
+    };
+    let _ = outbound_gate::enqueue_gated_with_meta(&conn, &req, &meta, db::now_ms());
+    queues.notify(&tenant.id, "update");
+    Ok(Some(text))
 }
 
 pub(crate) async fn handle_inline_approval(
@@ -879,7 +1317,7 @@ pub(crate) async fn handle_inline_approval(
     let msg = InboundMessage::new(&tenant.id, &row.channel_id, &row.peer_id, "")
         .with_ids(None, Some(receipt), Some(row.peer_id.clone()))
         .with_context(&row.provider_account, vec![], false);
-    let kageha = KagehaClient::new(&tenant.kageha_url, &tenant.kageha_token);
+    let kageha = KagehaClient::for_tenant(cfg, &tenant);
     let ctx = ControlCtx { db, cfg, queues, tenant: &tenant, kageha: &kageha, msg: &msg,
         threads: &[], active_link_id: row.destination_link_id.as_deref() };
     Ok(handle_approval_control(&ctx, approve, None, Some(&row.id)).await?.is_none())
@@ -959,6 +1397,12 @@ async fn handle_approval_control(
         return Ok(Some("This approval predates revision checks and must be refreshed. Review the latest details in Owner Desk.".into()));
     };
     let meta: Value = serde_json::from_str(&chosen.meta_json).unwrap_or(Value::Null);
+    if is_approve && explicit_id.is_none() && outbox_id.is_none() && approval_requires_explicit_id(&meta) {
+        let who = meta["worker_title"].as_str().filter(|s| !s.trim().is_empty()).unwrap_or("A staff member");
+        return Ok(Some(format!(
+            "{who} requested this delegated action — reply \"approve {approval_id}\" (or \"deny {approval_id}\") to confirm explicitly."
+        )));
+    }
     let expected_input_digest = meta["input_digest"].as_str().filter(|s| !s.trim().is_empty());
 
     let submission = ApprovalSubmission {
@@ -1179,13 +1623,13 @@ async fn choose_thread(
 }
 
 fn excerpt_head_tail(s: &str, head: usize, tail: usize) -> String {
-    let chars: Vec<char> = s.trim().chars().collect();
-    if chars.len() <= head + tail + 5 {
-        return chars.into_iter().collect();
+    let t = s.trim();
+    if t.len() <= head + tail + 5 || t.chars().count() <= head + tail + 5 {
+        return t.to_string();
     }
-    let h: String = chars[..head].iter().collect();
-    let t: String = chars[chars.len() - tail..].iter().collect();
-    format!("{h} ... {t}")
+    let hb = t.char_indices().nth(head).map_or(t.len(), |(i, _)| i);
+    let tb = if tail == 0 { t.len() } else { t.char_indices().rev().nth(tail - 1).map_or(0, |(i, _)| i) };
+    format!("{} ... {}", &t[..hb], &t[tb..])
 }
 
 fn text_parts<'a>(page: &'a renderer::RenderedReply, key: &str) -> Vec<outbound_gate::ReplyPart<'a>> {
@@ -1263,8 +1707,7 @@ fn deliver_direct_reply(
 }
 
 pub fn summarize_title(text: &str) -> String {
-    let cleaned: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let title: String = cleaned.chars().take(48).collect();
+    let title = compact_text(text, 48);
     if title.is_empty() { "Conversation".into() } else { title }
 }
 

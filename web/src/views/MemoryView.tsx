@@ -27,12 +27,79 @@ const EMPTY_SLOT: MemSlot = { draft: "", server: "", rev: null, available: false
 const EMPTY_ACT: ActState = { items: [], hasMore: false, cursor: null, nextTs: null, metrics: null, loading: false, more: false, unavailable: false, error: null };
 const KIND_META: Record<string, [string, string]> = { approval: ["Approval", "warn"], grant: ["Grant", "accent"], schedule: ["Schedule", ""] };
 const ACTIVITY_FILTERS: Array<[ActivityKind, string]> = [["all", "All"], ["approval", "Approvals"], ["grant", "Grants"], ["schedule", "Schedules"]];
+const RESERVED_PREF_KEYS = new Set(["red_lines", "soul_preset"]);
+const DIGEST_WARN_CHARS = 1400;
+const DIGEST_MAX_CHARS = 1600;
+const SOUL_PRESETS = [
+  { id: "calm_crisp", label: "Calm & crisp", communication: "Calm, crisp, and direct — clear answers with zero filler or hype." },
+  { id: "brief_executive", label: "Brief executive", communication: "Brief executive style — lead with the bottom line, key tradeoffs, and concise next steps." },
+  { id: "warm_reflective", label: "Warm & reflective", communication: "Warm and reflective — thoughtful, empathetic tone while staying grounded and practical." },
+] as const;
 const Muted = ({ t }: { t: string }) => <p className="muted" style={{ margin: 0 }}>{t}</p>;
 
+const asPrefsObject = (raw: unknown): Record<string, any> =>
+  raw && typeof raw === "object" && !Array.isArray(raw) ? { ...(raw as Record<string, any>) } : {};
+
 const readPreferences = (raw: unknown): Array<[string, string]> =>
-  raw && typeof raw === "object" && !Array.isArray(raw)
-    ? Object.entries(raw as Record<string, unknown>).filter(([k]) => k.trim()).map(([k, v]) => [k, typeof v === "string" ? v : v == null ? "" : JSON.stringify(v)])
-    : [];
+  Object.entries(asPrefsObject(raw))
+    .filter(([k]) => k.trim() && !RESERVED_PREF_KEYS.has(k.trim()))
+    .map(([k, v]) => [k, typeof v === "string" ? v : v == null ? "" : JSON.stringify(v)]);
+
+const readRedLines = (rawPrefs: Record<string, any>): string => {
+  const rl = rawPrefs.red_lines;
+  return typeof rl === "string" ? rl : Array.isArray(rl) ? rl.map((x) => String(x ?? "")).filter(Boolean).join("\n") : "";
+};
+
+function estimateProfileDigestChars(
+  profile: OwnerProfile,
+  rawPrefs: Record<string, any>,
+  genericPrefs: Array<[string, string]>,
+  redLines: string,
+  contacts: ContactEntry[],
+): number {
+  const lines: string[] = [];
+  const [name, tz, comm, notes] = [(profile.name || "").trim(), (profile.timezone || "").trim(), (profile.communication || "").trim(), (profile.notes || "").trim()];
+  const [soul, rl] = [typeof rawPrefs.soul_preset === "string" ? rawPrefs.soul_preset.trim() : "", redLines.trim()];
+  if (name) lines.push(`Name: ${name}`);
+  if (tz) lines.push(`Timezone: ${tz}`);
+  if (comm) lines.push(`Communication: ${comm}`);
+  if (soul) lines.push(`Persona: ${soul}`);
+  if (rl) lines.push(`Red-lines:\n${rl}`);
+  if (genericPrefs.length > 0) lines.push("Preferences:", ...genericPrefs.map(([k, v]) => `- ${k}: ${v}`));
+  if (contacts.length > 0) lines.push("Contacts:", ...contacts.map((c) => `- ${[c.name, c.role, c.contact, c.notes].filter(Boolean).join(" · ")}`));
+  if (notes) lines.push(`Notes: ${notes}`);
+  return lines.length === 0 ? 0 : lines.join("\n").length;
+}
+
+function filterMarkdownMemory(markdown: string, rawQuery: string): { text: string; matchCount: number } {
+  const q = rawQuery.trim().toLowerCase();
+  if (!q || !markdown) return { text: "", matchCount: 0 };
+  const sections: Array<{ heading: string | null; body: string[] }> = [];
+  let cur: { heading: string | null; body: string[] } = { heading: null, body: [] };
+  for (const line of markdown.split(/\r?\n/)) {
+    if (/^#{1,6}\s+/.test(line)) {
+      if (cur.heading !== null || cur.body.length > 0) sections.push(cur);
+      cur = { heading: line, body: [] };
+    } else cur.body.push(line);
+  }
+  if (cur.heading !== null || cur.body.length > 0) sections.push(cur);
+  const out: string[] = [];
+  let matchCount = 0;
+  for (const sec of sections) {
+    if (sec.heading !== null && sec.heading.toLowerCase().includes(q)) {
+      matchCount += 1 + sec.body.filter((l) => l.trim().length > 0).length;
+      out.push(sec.heading, ...sec.body);
+    } else {
+      const hits = sec.body.filter((l) => l.toLowerCase().includes(q));
+      if (hits.length > 0) {
+        matchCount += hits.length;
+        if (sec.heading !== null) out.push(sec.heading);
+        out.push(...hits);
+      }
+    }
+  }
+  return { text: out.join("\n").trim(), matchCount };
+}
 
 const readContacts = (raw: unknown): ContactEntry[] =>
   Array.isArray(raw) ? raw.map((it) => {
@@ -74,12 +141,30 @@ const dedupeActivity = (base: ActivityItem[], incoming: ActivityItem[]) => {
   return [...base, ...incoming.filter((x) => { const k = `${x.kind}:${x.id}`; if (seen.has(k)) return false; seen.add(k); return true; })];
 };
 
-function MemoryEditorCard({ title, desc, ariaLabel, placeholder, saveLabel, busyTag, minHeight, slot, readOnly, readOnlyMsg, busy, extraRight, conflictText, onDraft, onSave, onDiscard, onReload, emptyText }: {
+function MemoryEditorCard({ title, desc, ariaLabel, placeholder, saveLabel, busyTag, minHeight, slot, readOnly, readOnlyMsg, busy, extraRight, enableFilter, conflictText, onDraft, onSave, onDiscard, onReload, emptyText }: {
   title: React.ReactNode; desc: string; ariaLabel: string; placeholder: string; saveLabel: string; busyTag: string;
   minHeight: number; slot: MemSlot; readOnly: boolean; readOnlyMsg: string; busy: string | null; extraRight?: React.ReactNode;
-  conflictText: string; emptyText?: string; onDraft: (v: string) => void; onSave: (e: React.FormEvent) => void; onDiscard: () => void; onReload: () => void;
+  enableFilter?: boolean; conflictText: string; emptyText?: string; onDraft: (v: string) => void; onSave: (e: React.FormEvent) => void; onDiscard: () => void; onReload: () => void;
 }) {
   const dirty = slot.draft !== slot.server;
+  const [filterQuery, setFilterQuery] = useState("");
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const focusPendingRef = useRef(false);
+  const isFiltering = Boolean(enableFilter && filterQuery.trim().length > 0);
+  const filtered = isFiltering ? filterMarkdownMemory(slot.draft, filterQuery) : { text: "", matchCount: 0 };
+
+  useEffect(() => {
+    if (!isFiltering && focusPendingRef.current) {
+      focusPendingRef.current = false;
+      textareaRef.current?.focus();
+    }
+  }, [isFiltering]);
+
+  const jumpToEdit = () => {
+    focusPendingRef.current = true;
+    setFilterQuery("");
+  };
+
   return (
     <Card title={title} icon={<FileText size={16} />} desc={desc} right={!emptyText && (
       <div className="row" style={{ gap: 6 }}>{readOnly && <span className="pill">Read-only</span>}{slot.rev && <span className="pill tabular" title={slot.rev}>Rev {slot.rev.slice(0, 7)}</span>}{extraRight}</div>
@@ -92,7 +177,36 @@ function MemoryEditorCard({ title, desc, ariaLabel, placeholder, saveLabel, busy
               <button type="button" className="btn primary sm" onClick={onReload}><RefreshCw size={12} /> Reload Latest</button>
             </div>
           )}
-          <textarea aria-label={ariaLabel} className="mono" style={{ minHeight, fontSize: 12.5 }} value={slot.draft} readOnly={readOnly} placeholder={placeholder} onChange={(e) => onDraft(e.target.value)} />
+          {enableFilter && (
+            <div className="row" style={{ gap: 6 }}>
+              <input
+                style={{ flex: 1 }}
+                aria-label="Filter sections or bullets"
+                placeholder="Filter sections or bullets…"
+                value={filterQuery}
+                onChange={(e) => setFilterQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") e.preventDefault();
+                  else if (e.key === "Escape" && filterQuery.length > 0) { e.preventDefault(); jumpToEdit(); }
+                }}
+              />
+            </div>
+          )}
+          {isFiltering ? (
+            <div className="subcard stack" style={{ marginTop: 0 }}>
+              <div className="between">
+                <span className="subtle">Read-only preview · {filtered.matchCount} {filtered.matchCount === 1 ? "match" : "matches"} (full memory.md preserved)</span>
+                <button type="button" className="btn primary sm" onClick={jumpToEdit}>Jump to edit</button>
+              </div>
+              {filtered.text ? (
+                <pre className="preview-code mono" aria-label="Filtered active memory preview" style={{ maxHeight: 280 }}>{filtered.text}</pre>
+              ) : (
+                <Muted t="No matching sections or bullets." />
+              )}
+            </div>
+          ) : (
+            <textarea ref={textareaRef} aria-label={ariaLabel} className="mono" style={{ minHeight, fontSize: 12.5 }} value={slot.draft} readOnly={readOnly} placeholder={placeholder} onChange={(e) => onDraft(e.target.value)} />
+          )}
           {readOnly ? <div className="subtle">{readOnlyMsg}</div> : (
             <div className="between">
               <span className="subtle">{dirty ? "Unsaved changes" : "In sync with Kageha"}</span>
@@ -245,12 +359,58 @@ export function MemoryView({ profile, setProfile, dirtyProfile, grants, suggesti
   }
 
   const updateField = (k: string, v: any) => { dirtyProfile.current = true; setProfile({ ...profile, [k]: v }); };
-  const [prefs, contacts] = [readPreferences(profile.preferences), readContacts(profile.contacts)];
-  const addPreference = () => { const [k, v] = [inVal("pk").trim(), inVal("pv").trim()]; if (k && v) { updateField("preferences", { ...Object.fromEntries(prefs), [k]: v }); setIn("pk", ""); setIn("pv", ""); } };
+  const rawPrefs = asPrefsObject(profile.preferences);
+  const [prefs, contacts, redLines] = [readPreferences(profile.preferences), readContacts(profile.contacts), readRedLines(rawPrefs)];
+  const activeSoul = typeof rawPrefs.soul_preset === "string" ? rawPrefs.soul_preset.trim() : "";
+  const digestChars = estimateProfileDigestChars(profile, rawPrefs, prefs, redLines, contacts);
+  const digestWarn = digestChars > DIGEST_WARN_CHARS && digestChars <= DIGEST_MAX_CHARS;
+  const digestOverLimit = digestChars > DIGEST_MAX_CHARS;
+  const digestTone = digestOverLimit ? "danger" : digestWarn ? "warn" : "ok";
+  const digestColor = digestOverLimit ? "var(--danger)" : digestWarn ? "var(--warn)" : undefined;
+
+  const applySoulPreset = (preset: (typeof SOUL_PRESETS)[number]) => {
+    const nextPrefs = asPrefsObject(profile.preferences);
+    nextPrefs.soul_preset = preset.id;
+    dirtyProfile.current = true;
+    setProfile({ ...profile, communication: preset.communication, preferences: nextPrefs });
+  };
+
+  const updateRedLines = (val: string) => {
+    const nextPrefs = asPrefsObject(profile.preferences);
+    if (val.length > 0) nextPrefs.red_lines = val;
+    else delete nextPrefs.red_lines;
+    updateField("preferences", nextPrefs);
+  };
+
+  const addPreference = () => {
+    const [k, v] = [inVal("pk").trim(), inVal("pv").trim()];
+    if (!k || !v) return;
+    if (RESERVED_PREF_KEYS.has(k)) { onError(`Use the dedicated section above to edit "${k}".`); return; }
+    const nextPrefs = asPrefsObject(profile.preferences);
+    nextPrefs[k] = v;
+    updateField("preferences", nextPrefs);
+    setIn("pk", ""); setIn("pv", "");
+  };
+
+  const removePreference = (key: string) => {
+    const nextPrefs = asPrefsObject(profile.preferences);
+    delete nextPrefs[key];
+    updateField("preferences", nextPrefs);
+  };
+
   const addContact = () => { const name = inVal("cn").trim(); if (name) { updateField("contacts", [...contacts, { name, ...(inVal("cr").trim() ? { role: inVal("cr").trim() } : {}), ...(inVal("ci").trim() ? { contact: inVal("ci").trim() } : {}) }]); setIn("cn", ""); setIn("cr", ""); setIn("ci", ""); } };
+
+  const globalCharCount = mem.global.draft.length;
+  const globalLineCount = globalCharCount === 0 ? 0 : mem.global.draft.replace(/\r?\n$/, "").split(/\r?\n/).length;
+  const globalEstTokens = Math.ceil(globalCharCount / 4);
+  const globalIsLean = globalLineCount <= 120 && globalCharCount <= 6000;
 
   async function saveProfile(e: React.FormEvent) {
     e.preventDefault();
+    if (digestOverLimit) {
+      onError("Profile exceeds Kageha's 1,600-char digest limit. Shorten fields before saving so red-lines are never truncated.");
+      return;
+    }
     setBusy("profile"); setConflict(null);
     try {
       const res = await apiSend<any>("/api/desk/profile", "PUT", { ...profile, expected_revision: profile.revision ?? 0 });
@@ -299,10 +459,38 @@ export function MemoryView({ profile, setProfile, dirtyProfile, grants, suggesti
             )}
             <form className="stack" onSubmit={saveProfile}>
               <div className="grid-2"><FieldList f={profile as Record<string, any>} set={updateField} specs={[{ k: "name", id: "p-name", l: "Your Name", ph: "How Yori should address you" }, { k: "timezone", id: "p-tz", l: "Home Timezone", ph: "America/Toronto" }]} /></div>
+              <div className="field">
+                <label><span>Assistant Persona (<code>SOUL</code>)</span><span className="subtle">One-click presets — freely editable below</span></label>
+                <div className="row" role="group" aria-label="Assistant Persona presets" style={{ gap: 6 }}>
+                  {SOUL_PRESETS.map((preset) => {
+                    const isActive = activeSoul === preset.id || activeSoul === preset.label;
+                    return (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        className={`activity-filter-pill ${isActive ? "active" : ""}`}
+                        aria-pressed={isActive}
+                        onClick={() => applySoulPreset(preset)}
+                      >
+                        {preset.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
               <FieldList f={profile as Record<string, any>} set={updateField} specs={[{ k: "communication", id: "p-comm", l: "Communication Style", ph: "Concise, direct, zero filler" }]} />
               <div className="field">
+                <label htmlFor="p-red-lines"><span>Custom Red-Lines</span><span className="pill warn">Hard boundaries</span></label>
+                <textarea
+                  id="p-red-lines"
+                  value={redLines}
+                  placeholder="Hard boundaries Yori must never cross, one per line"
+                  onChange={(e) => updateRedLines(e.target.value)}
+                />
+              </div>
+              <div className="field">
                 <label>Preferences</label>
-                {prefs.length > 0 && <div className="row" style={{ gap: 6, marginBottom: 8 }}>{prefs.map(([k, v]) => <span className="pref-chip" key={k}><span className="pref-chip-k">{k}:</span><span>{v}</span><button type="button" aria-label={`Remove preference ${k}`} onClick={() => updateField("preferences", Object.fromEntries(prefs.filter(([pk]) => pk !== k)))}><X size={11} /></button></span>)}</div>}
+                {prefs.length > 0 && <div className="row" style={{ gap: 6, marginBottom: 8 }}>{prefs.map(([k, v]) => <span className="pref-chip" key={k}><span className="pref-chip-k">{k}:</span><span>{v}</span><button type="button" aria-label={`Remove preference ${k}`} onClick={() => removePreference(k)}><X size={11} /></button></span>)}</div>}
                 <div className="row" style={{ gap: 6 }}>
                   <input style={{ flex: 1, minWidth: 100 }} aria-label="Preference key" placeholder="Key (e.g. airline)" value={inVal("pk")} onChange={(e) => setIn("pk", e.target.value)} />
                   <input style={{ flex: 1.4, minWidth: 120 }} aria-label="Preference value" placeholder="Value (e.g. window seat)" value={inVal("pv")} onChange={(e) => setIn("pv", e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); addPreference(); } }} />
@@ -332,8 +520,24 @@ export function MemoryView({ profile, setProfile, dirtyProfile, grants, suggesti
                 <label htmlFor="p-notes"><span>Private Notes</span><span className="pill"><Lock size={10} /> Never auto-disclosed</span></label>
                 <textarea id="p-notes" value={profile.notes || ""} placeholder="Travel preferences, VIP context, personal notes…" onChange={(e) => updateField("notes", e.target.value)} />
               </div>
+              <div className="subcard" style={{ marginTop: 0, ...(digestColor ? { borderColor: digestColor } : {}) }}>
+                <div className="between">
+                  <span style={{ fontSize: 12.5, fontWeight: 600 }}>Profile Digest Meter</span>
+                  <span className={`pill ${digestTone} tabular`}>{digestChars} / 1,600 chars</span>
+                </div>
+                <div className="progress-track">
+                  <div className="progress-fill" style={{ width: `${Math.min(100, Math.round((digestChars / DIGEST_MAX_CHARS) * 100))}%`, ...(digestColor ? { background: digestColor } : {}) }} />
+                </div>
+                <div className="subtle" role={digestOverLimit ? "alert" : digestWarn ? "status" : undefined} style={{ marginTop: digestColor ? 6 : 5, color: digestColor }}>
+                  {digestOverLimit
+                    ? `Exceeds Kageha's 1,600-char profile digest by ${digestChars - DIGEST_MAX_CHARS} chars. Save is disabled until shortened so custom red-lines are never silently truncated.`
+                    : digestWarn
+                      ? "Approaching Kageha's 1,600-char digest cap — keep notes concise so custom red-lines stay intact."
+                      : "Bounded ≤ 1,600-char digest injected on every turn without truncating your custom red-lines."}
+                </div>
+              </div>
               <div className="row">
-                <button className="btn primary" type="submit" disabled={busy !== null}>{busy === "profile" ? "Saving…" : "Save Facts"}</button>
+                <button className="btn primary" type="submit" disabled={busy !== null || digestOverLimit}>{busy === "profile" ? "Saving…" : "Save Facts"}</button>
                 <button type="button" className="btn ghost" disabled={busy !== null} onClick={() => { if (window.confirm("Clear all remembered owner facts?")) void run("clr", async () => { await apiSend("/api/desk/profile", "DELETE"); dirtyProfile.current = false; setProfile({}); setConflict(null); }, "Owner memory cleared."); }}>Clear All</button>
               </div>
             </form>
@@ -346,10 +550,17 @@ export function MemoryView({ profile, setProfile, dirtyProfile, grants, suggesti
               title={<>Global Active Memory <code style={{ fontSize: 12, fontWeight: 500 }}>memory.md</code></>}
               desc="Consolidated working notes maintained by Kageha across sessions. Optimistic revision checks prevent overwriting concurrent updates."
               ariaLabel="Global active memory markdown" placeholder={mem.loaded ? "No active memory notes yet." : "Loading active memory…"}
-              saveLabel="Save Memory" busyTag="mem_save" minHeight={220} slot={mem.global} readOnly={memReadOnly} busy={busy}
+              saveLabel="Save Memory" busyTag="mem_save" minHeight={220} slot={mem.global} readOnly={memReadOnly} busy={busy} enableFilter
               readOnlyMsg={!mem.global.available ? "Editing disabled: Kageha did not return a valid global_memory field." : "Read-only on this Kageha runtime (revision CAS not advertised)."}
               conflictText="Active memory changed elsewhere. Your draft is preserved—reload latest before saving."
-              extraRight={<button type="button" className="btn sm" disabled={busy !== null} onClick={() => void consolidateMemory()}><Sparkles size={12} /> {busy === "mem_consolidate" ? "Consolidating…" : "Consolidate"}</button>}
+              extraRight={(
+                <>
+                  <span className={`pill ${globalIsLean ? "ok" : "warn"} tabular`} title={`${globalCharCount} chars`}>
+                    {globalLineCount} lines · ~{globalEstTokens} tok · {globalIsLean ? "Lean" : "Consider consolidating"}
+                  </span>
+                  <button type="button" className="btn sm" disabled={busy !== null} onClick={() => void consolidateMemory()}><Sparkles size={12} /> {busy === "mem_consolidate" ? "Consolidating…" : "Consolidate"}</button>
+                </>
+              )}
               emptyText={!kagehaReachable ? "Connect Kageha runtime to view and edit active memory." : mem.unavailable ? "Active memory endpoint is not available on this Kageha runtime version." : undefined}
               onDraft={(v) => patchSlot("global", (p) => ({ ...p, draft: v }))} onSave={(e) => void saveMemorySlot("global", e)}
               onDiscard={() => patchSlot("global", (p) => ({ ...p, draft: p.server, conflict: null }))} onReload={() => reloadSlot("global", "active memory")}

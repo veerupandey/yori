@@ -142,6 +142,9 @@ pub fn restore_and_reconcile(backup_path: &Path, target_path: &Path) -> Result<R
     let conn = Connection::open(target_path).map_err(|e| e.to_string())?;
     invalidate_channel_config_cache_for_conn(&conn);
     init(&conn).map_err(|e| e.to_string())?;
+    // VACUUM INTO renumbers implicit rowids on TEXT PRIMARY KEY tables, so always rebuild FTS5 after restore.
+    conn.execute("INSERT INTO messages_fts(messages_fts) VALUES('rebuild')", [])
+        .map_err(|e| format!("Failed to rebuild messages_fts after restore: {e}"))?;
     #[cfg(unix)]
     prepare_private_sqlite_files(target_path);
     let now = now_ms();
@@ -253,31 +256,62 @@ fn ensure_delivery_columns(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(
         "CREATE INDEX IF NOT EXISTS idx_outbox_fifo ON outbox(tenant_id, channel_id, peer_id, created_at)
              WHERE delivery_state IN ('queued','sending');
+         CREATE INDEX IF NOT EXISTS idx_outbox_due ON outbox(next_attempt_at, created_at)
+             WHERE delivery_state='queued';
+         CREATE INDEX IF NOT EXISTS idx_outbox_sending ON outbox(tenant_id, channel_id, category, next_attempt_at)
+             WHERE delivery_state='sending';
+         CREATE INDEX IF NOT EXISTS idx_outbox_held_undo ON outbox(next_attempt_at)
+             WHERE delivery_state='held' AND suppression_reason='held_undo';
          CREATE INDEX IF NOT EXISTS idx_outbox_message ON outbox(message_id);
+         CREATE INDEX IF NOT EXISTS idx_outbox_coalesced ON outbox(suppression_reason) WHERE delivery_state='suppressed';
          CREATE INDEX IF NOT EXISTS idx_inbound_message ON inbound_requests(local_message_id);
+         CREATE INDEX IF NOT EXISTS idx_inbound_thread ON inbound_requests(tenant_id, thread_id);
          CREATE INDEX IF NOT EXISTS idx_messages_tenant_cursor ON messages(tenant_id, created_at DESC, id DESC);
          UPDATE inbound_requests SET admission_state='steer_uncertain', payload_json=NULL,
              lease_owner=NULL, lease_expires_at=0, lease_generation=lease_generation+1
-         WHERE admission_state='uncertain' AND result_status='unconfirmed';"
-    )
+         WHERE admission_state='uncertain' AND result_status='unconfirmed';",
+    )?;
+    ensure_messages_fts(conn)
 }
 
-fn ensure_columns(
-    conn: &Connection,
-    table: &str,
-    defs: &[(&str, &str)],
-) -> rusqlite::Result<Vec<String>> {
+fn ensure_messages_fts(conn: &Connection) -> rusqlite::Result<()> {
+    let existed = conn.query_row("SELECT 1 FROM sqlite_master WHERE type='table' AND name='messages_fts'", [], |_| Ok(())).optional()?.is_some();
+    conn.execute_batch(
+        "CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts
+             USING fts5(body, content='messages', content_rowid='rowid', tokenize='unicode61 remove_diacritics 2');
+         CREATE TRIGGER IF NOT EXISTS messages_ai AFTER INSERT ON messages BEGIN
+             INSERT INTO messages_fts(rowid, body) VALUES (new.rowid, new.body);
+         END;
+         CREATE TRIGGER IF NOT EXISTS messages_ad AFTER DELETE ON messages BEGIN
+             INSERT INTO messages_fts(messages_fts, rowid, body) VALUES ('delete', old.rowid, old.body);
+         END;
+         CREATE TRIGGER IF NOT EXISTS messages_au AFTER UPDATE OF body ON messages BEGIN
+             INSERT INTO messages_fts(messages_fts, rowid, body) VALUES ('delete', old.rowid, old.body);
+             INSERT INTO messages_fts(rowid, body) VALUES (new.rowid, new.body);
+         END;",
+    )?;
+    if !existed {
+        conn.execute("INSERT INTO messages_fts(messages_fts) VALUES('rebuild')", [])?;
+    }
+    Ok(())
+}
+
+fn ensure_columns(conn: &Connection, table: &str, defs: &[(&str, &str)]) -> rusqlite::Result<Vec<String>> {
     let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
-    let cols: Vec<String> = stmt
-        .query_map([], |r| r.get::<_, String>(1))?
-        .flatten()
-        .collect();
+    let cols: Vec<String> = stmt.query_map([], |r| r.get::<_, String>(1))?.flatten().collect();
     for &(name, def) in defs {
         if !cols.iter().any(|c| c == name) {
             conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {name} {def}"), [])?;
         }
     }
     Ok(cols)
+}
+
+macro_rules! cached_sql {
+    ($conn:expr, $($arg:tt)*) => {{
+        static SQL: OnceLock<String> = OnceLock::new();
+        $conn.prepare_cached(SQL.get_or_init(|| format!($($arg)*)))
+    }};
 }
 
 // Keep projections and positional decoding in sync. Only legacy defaults need custom reads.
@@ -554,28 +588,23 @@ sql_row!(map_tenant, TENANT_COLS, Tenant, |r, i|
     quiet_start => r.get::<_, i64>(i)? as u8,
     quiet_end => r.get::<_, i64>(i)? as u8,
     digest_hour => r.get::<_, Option<i64>>(i)?.map(|h| h as u8),
-    public_url, autonomy => r.get(i).unwrap_or_else(|_| "full".into()),
+    public_url, autonomy => r.get(i).unwrap_or_else(|_| "ask".into()),
     created_at, status => r.get(i).unwrap_or_else(|_| "active".into()),
     assigned_email => r.get(i).ok().flatten(),
 );
 
 pub fn get_tenant(conn: &Connection, id: &str) -> rusqlite::Result<Option<Tenant>> {
-    conn.query_row(&format!("SELECT {TENANT_COLS} FROM tenants WHERE id=?1"), [id], map_tenant)
-        .optional()
+    cached_sql!(conn, "SELECT {TENANT_COLS} FROM tenants WHERE id=?1")?.query_row([id], map_tenant).optional()
 }
 
 pub fn get_tenant_by_email(conn: &Connection, email: &str) -> rusqlite::Result<Option<Tenant>> {
-    let clean = email.trim().to_ascii_lowercase();
-    conn.query_row(
-        &format!("SELECT {TENANT_COLS} FROM tenants WHERE LOWER(assigned_email)=?1 LIMIT 1"),
-        [clean],
-        map_tenant,
-    )
-    .optional()
+    cached_sql!(conn, "SELECT {TENANT_COLS} FROM tenants WHERE LOWER(assigned_email)=?1 LIMIT 1")?
+        .query_row([email.trim().to_ascii_lowercase()], map_tenant)
+        .optional()
 }
 
 pub fn list_tenants(conn: &Connection) -> rusqlite::Result<Vec<Tenant>> {
-    let mut stmt = conn.prepare(&format!("SELECT {TENANT_COLS} FROM tenants ORDER BY created_at ASC"))?;
+    let mut stmt = cached_sql!(conn, "SELECT {TENANT_COLS} FROM tenants ORDER BY created_at ASC")?;
     let rows = stmt.query_map([], map_tenant)?.collect();
     rows
 }
@@ -930,14 +959,11 @@ sql_row!(map_thread, THREAD_COLS, ThreadRow, |r, i|
     last_owner_at => r.get(i).unwrap_or_else(|_| r.get("updated_at").unwrap_or(0)),
 );
 
-pub fn list_threads_for_tenant(
-    conn: &Connection,
-    tenant_id: &str,
-    limit: usize,
-) -> rusqlite::Result<Vec<ThreadRow>> {
-    let mut stmt = conn.prepare(&format!(
+pub fn list_threads_for_tenant(conn: &Connection, tenant_id: &str, limit: usize) -> rusqlite::Result<Vec<ThreadRow>> {
+    let mut stmt = cached_sql!(
+        conn,
         "SELECT {THREAD_COLS} FROM threads WHERE tenant_id=?1 AND peer_id != 'system' ORDER BY last_owner_at DESC, id DESC LIMIT ?2"
-    ))?;
+    )?;
     let rows = stmt.query_map(params![tenant_id, limit as i64], map_thread)?.collect();
     rows
 }
@@ -953,8 +979,7 @@ pub fn ensure_desk_system_thread(conn: &Connection, tenant_id: &str) -> rusqlite
 }
 
 pub fn get_thread(conn: &Connection, thread_id: &str) -> rusqlite::Result<Option<ThreadRow>> {
-    conn.query_row(&format!("SELECT {THREAD_COLS} FROM threads WHERE id=?1"), [thread_id], map_thread)
-        .optional()
+    cached_sql!(conn, "SELECT {THREAD_COLS} FROM threads WHERE id=?1")?.query_row([thread_id], map_thread).optional()
 }
 
 pub fn is_otp_like(text: &str) -> bool {
@@ -979,7 +1004,7 @@ pub(crate) struct QuotedMessage {
     #[serde(skip)]
     pub snippet: String,
     #[serde(skip)]
-    unique_outbound: bool,
+    pub(crate) unique_outbound: bool,
 }
 
 pub(crate) fn quoted_message(
@@ -1345,61 +1370,46 @@ pub fn record_inbound_request_with_thread(
     Ok(IntakeOutcome::Created(row))
 }
 
-pub fn get_inbound_request(
-    conn: &Connection,
-    id: &str,
-) -> rusqlite::Result<Option<InboundRequestRow>> {
-    conn.query_row(
-        &format!("SELECT {INBOUND_REQUEST_COLS} FROM inbound_requests WHERE id=?1"),
-        [id],
-        map_inbound_request,
-    )
-    .optional()
+pub fn get_inbound_request(conn: &Connection, id: &str) -> rusqlite::Result<Option<InboundRequestRow>> {
+    cached_sql!(conn, "SELECT {INBOUND_REQUEST_COLS} FROM inbound_requests WHERE id=?1")?
+        .query_row([id], map_inbound_request)
+        .optional()
 }
 
 pub fn claim_inbound_request_lease(
-    conn: &Connection,
-    id: &str,
-    lease_owner: &str,
-    lease_ttl_ms: i64,
-    now: i64,
+    conn: &Connection, id: &str, lease_owner: &str, lease_ttl_ms: i64, now: i64,
 ) -> rusqlite::Result<Option<InboundRequestRow>> {
-    let expires = now + lease_ttl_ms;
-    let changed = conn.execute(
-        "UPDATE inbound_requests
-         SET lease_owner=?1, lease_generation=lease_generation+1, lease_expires_at=?2, updated_at=?3
-         WHERE id=?4 AND (lease_expires_at <= ?3 OR lease_owner IS NULL)
-           AND (admission_state IN ('received','routing','submitting','accepted','waiting','uncertain')
-                OR (admission_state='interrupted' AND result_summary IS NULL))",
-        params![lease_owner, expires, now, id],
-    )?;
-    if changed == 0 {
-        return Ok(None);
-    }
+    let changed = conn
+        .prepare_cached(
+            "UPDATE inbound_requests
+             SET lease_owner=?1, lease_generation=lease_generation+1, lease_expires_at=?2, updated_at=?3
+             WHERE id=?4 AND (lease_expires_at <= ?3 OR lease_owner IS NULL)
+               AND (admission_state IN ('received','routing','submitting','accepted','waiting','uncertain')
+                    OR (admission_state='interrupted' AND result_summary IS NULL))",
+        )?
+        .execute(params![lease_owner, now + lease_ttl_ms, now, id])?;
+    if changed == 0 { return Ok(None); }
     get_inbound_request(conn, id)
 }
 
 pub fn claim_due_inbound_requests(
-    conn: &Connection,
-    lease_owner: &str,
-    lease_ttl_ms: i64,
-    limit: usize,
-    now: i64,
+    conn: &Connection, lease_owner: &str, lease_ttl_ms: i64, limit: usize, now: i64,
 ) -> rusqlite::Result<Vec<InboundRequestRow>> {
-    let mut stmt = conn.prepare(
-        "SELECT ir.id FROM inbound_requests ir
-         JOIN tenants t ON t.id = ir.tenant_id
-         WHERE t.status = 'active'
-           AND (ir.admission_state IN ('received','routing','submitting','accepted','waiting','uncertain')
-                OR (ir.admission_state = 'interrupted' AND ir.result_summary IS NULL))
-           AND ir.next_check_at <= ?1
-           AND (ir.lease_expires_at <= ?1 OR ir.lease_owner IS NULL)
-         ORDER BY ir.next_check_at ASC, ir.created_at ASC
-         LIMIT ?2",
-    )?;
-    let ids: Vec<String> = stmt
-        .query_map(params![now, limit.max(1) as i64], |r| r.get(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let ids: Vec<String> = {
+        let mut stmt = conn.prepare_cached(
+            "SELECT ir.id FROM inbound_requests ir
+             JOIN tenants t ON t.id = ir.tenant_id
+             WHERE t.status = 'active'
+               AND (ir.admission_state IN ('received','routing','submitting','accepted','waiting','uncertain')
+                    OR (ir.admission_state = 'interrupted' AND ir.result_summary IS NULL))
+               AND ir.next_check_at <= ?1
+               AND (ir.lease_expires_at <= ?1 OR ir.lease_owner IS NULL)
+             ORDER BY ir.next_check_at ASC, ir.created_at ASC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![now, limit.max(1) as i64], |r| r.get(0))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
     let mut claimed = Vec::new();
     for id in ids {
         if let Some(row) = claim_inbound_request_lease(conn, &id, lease_owner, lease_ttl_ms, now)? {
@@ -1647,7 +1657,7 @@ pub fn query_desk_messages(
     let clamped = limit.clamp(1, 100);
     let clean_tid = thread_id.map(str::trim).filter(|s| !s.is_empty());
     let clean_bid = before_id.map(str::trim).filter(|s| !s.is_empty());
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "WITH page AS (
              SELECT id, thread_id, channel_id, direction, body, media_json, created_at, turn_id FROM messages
              WHERE tenant_id = ?1 AND (?2 IS NULL OR thread_id = ?2)
@@ -1658,7 +1668,7 @@ pub fn query_desk_messages(
                 (SELECT CASE ir.admission_state WHEN 'steered_queued' THEN 'queued' WHEN 'steered_applied' THEN 'applied' WHEN 'steer_uncertain' THEN 'unconfirmed' ELSE NULL END
                  FROM inbound_requests ir WHERE ir.tenant_id = ?1 AND ir.local_message_id = p.id ORDER BY ir.created_at DESC LIMIT 1),
                 o.delivery_state, o.provider_receipt, o.channel_id,
-                (SELECT CASE WHEN ir.conversation_kind = 'owner_forwarded' THEN 'owner_forwarded' ELSE NULL END
+                (SELECT CASE WHEN ir.conversation_kind IN ('owner_forwarded', 'unverified') THEN ir.conversation_kind ELSE NULL END
                  FROM inbound_requests ir WHERE ir.tenant_id = ?1 AND ir.local_message_id = p.id ORDER BY ir.created_at DESC LIMIT 1),
                 (SELECT ir.result_status FROM inbound_requests ir
                  WHERE ir.tenant_id = ?1 AND p.direction = 'out' AND p.turn_id IS NOT NULL AND ir.thread_id = p.thread_id AND ir.turn_id = p.turn_id
@@ -1670,16 +1680,17 @@ pub fn query_desk_messages(
          LEFT JOIN outbox o ON o.id = (
              SELECT o2.id FROM outbox o2 WHERE o2.tenant_id = ?1 AND o2.message_id = p.id
              ORDER BY CASE o2.delivery_state WHEN 'failed' THEN 1 WHEN 'unconfirmed' THEN 2 WHEN 'held' THEN 3
-                 WHEN 'suppressed' THEN 4 WHEN 'queued' THEN 5 WHEN 'sending' THEN 5 WHEN 'accepted' THEN 6 WHEN 'delivered' THEN 7 ELSE 8 END ASC,
+                 WHEN 'cancelled' THEN 4 WHEN 'suppressed' THEN 4 WHEN 'queued' THEN 5 WHEN 'sending' THEN 5 WHEN 'accepted' THEN 6 WHEN 'delivered' THEN 7 ELSE 8 END ASC,
                o2.part_index DESC, o2.created_at DESC LIMIT 1
          ) ORDER BY p.created_at DESC, p.id DESC",
     )?;
     let mut rows: Vec<Value> = stmt.query_map(params![tenant_id, clean_tid, before_ts, clean_bid, (clamped + 1) as i64], |r| {
         let media_raw = r.get::<_, String>(5).unwrap_or_else(|_| "[]".into());
+        let media = if media_raw == "[]" { Value::Array(Vec::new()) } else { serde_json::from_str(&media_raw).unwrap_or_else(|_| json!([])) };
         let mut obj = json!({
             "id": r.get::<_, String>(0)?, "thread_id": r.get::<_, String>(1)?, "channel_id": r.get::<_, String>(2)?,
             "direction": r.get::<_, String>(3)?, "body": r.get::<_, String>(4)?,
-            "media": serde_json::from_str::<Value>(&media_raw).unwrap_or_else(|_| json!([])), "created_at": r.get::<_, i64>(6)?,
+            "media": media, "created_at": r.get::<_, i64>(6)?,
         });
         for (idx, key) in [(7, "steering_state"), (8, "delivery_state"), (9, "provider_receipt"), (10, "delivery_channel"), (11, "provenance"), (12, "turn_result_status")] {
             if let Some(v) = r.get::<_, Option<String>>(idx)? { obj[key] = json!(v); }
@@ -1717,12 +1728,13 @@ pub fn resolve_verified_replay_origin(conn: &Connection, tenant_id: &str, messag
 pub fn list_pending_decisions_for_peer(
     conn: &Connection, tenant_id: &str, channel_id: &str, peer_id: &str, kind_filter: Option<&str>,
 ) -> rusqlite::Result<Vec<PendingDecisionRow>> {
-    let mut stmt = conn.prepare(&format!(
+    let mut stmt = cached_sql!(
+        conn,
         "SELECT {PENDING_DECISION_COLS} FROM pending_decisions pd
          WHERE pd.tenant_id=?1 AND pd.status='pending' AND (?4 IS NULL OR pd.kind=?4)
            AND (?2='desk' OR EXISTS (SELECT 1 FROM threads t WHERE t.id=pd.thread_id AND t.tenant_id=pd.tenant_id AND t.channel_id=?2 AND t.peer_id=?3))
          ORDER BY pd.updated_at DESC"
-    ))?;
+    )?;
     let rows = stmt.query_map(params![tenant_id, channel_id, peer_id, kind_filter], map_pending_decision)?.collect();
     rows
 }
@@ -1770,7 +1782,7 @@ sql_row!(map_verified_link, VERIFIED_LINK_COLS, VerifiedChannelLink, |r, i|
 );
 
 pub fn list_verified_links(conn: &Connection, tenant_id: &str) -> rusqlite::Result<Vec<VerifiedChannelLink>> {
-    let mut stmt = conn.prepare(&format!("SELECT {VERIFIED_LINK_COLS} FROM verified_channel_links WHERE tenant_id=?1 ORDER BY updated_at DESC"))?;
+    let mut stmt = cached_sql!(conn, "SELECT {VERIFIED_LINK_COLS} FROM verified_channel_links WHERE tenant_id=?1 ORDER BY updated_at DESC")?;
     let rows = stmt.query_map([tenant_id], map_verified_link)?.collect();
     rows
 }
@@ -1778,18 +1790,20 @@ pub fn list_verified_links(conn: &Connection, tenant_id: &str) -> rusqlite::Resu
 pub fn find_active_verified_link(
     conn: &Connection, channel_id: &str, provider_account: &str, peer_id: &str, now: i64,
 ) -> rusqlite::Result<Option<VerifiedChannelLink>> {
-    conn.query_row(
-        &format!("SELECT {VERIFIED_LINK_COLS} FROM verified_channel_links
-                  WHERE channel_id=?1 AND provider_account=?2 AND peer_id=?3 AND status='active' AND (expires_at IS NULL OR expires_at > ?4) LIMIT 1"),
-        params![channel_id, provider_account, peer_id, now], map_verified_link,
-    ).optional()
+    cached_sql!(
+        conn,
+        "SELECT {VERIFIED_LINK_COLS} FROM verified_channel_links
+         WHERE channel_id=?1 AND provider_account=?2 AND peer_id=?3 AND status='active' AND (expires_at IS NULL OR expires_at > ?4) LIMIT 1"
+    )?
+    .query_row(params![channel_id, provider_account, peer_id, now], map_verified_link)
+    .optional()
 }
 
 pub fn is_verified_link_active_by_id(conn: &Connection, tenant_id: &str, link_id: &str, now: i64) -> rusqlite::Result<bool> {
-    conn.query_row(
+    conn.prepare_cached(
         "SELECT EXISTS(SELECT 1 FROM verified_channel_links WHERE id=?1 AND tenant_id=?2 AND status='active' AND (expires_at IS NULL OR expires_at > ?3))",
-        params![link_id, tenant_id, now], |r| r.get(0),
-    )
+    )?
+    .query_row(params![link_id, tenant_id, now], |r| r.get(0))
 }
 
 pub fn retire_expired_verified_links(conn: &Connection, now: i64) -> rusqlite::Result<usize> {
@@ -1953,6 +1967,157 @@ pub fn query_usage_report(
         },
         "tasks": tasks,
     }))
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SearchMessageHit {
+    pub id: String,
+    pub thread_id: String,
+    pub thread_title: String,
+    pub channel_id: String,
+    pub direction: String,
+    pub snippet: String,
+    pub created_at: i64,
+}
+
+/// Sanitizes arbitrary user search input into safe quoted FTS5 prefix tokens so punctuation
+/// or FTS5 operators (`"`, `:`, `*`, `-`, `OR`, `NOT`) can never cause SQLite syntax errors.
+pub fn sanitize_fts5_query(raw: &str) -> Option<String> {
+    let mut out = String::new();
+    let (mut tokens, mut start, mut has_alnum) = (0usize, 0usize, false);
+    let flush = |out: &mut String, start: usize, has_alnum: &mut bool, tokens: &mut usize| {
+        if *has_alnum { out.push_str("\"*"); *tokens += 1; } else { out.truncate(start); }
+        *has_alnum = false;
+    };
+    for c in raw.trim().chars().filter(|&c| !c.is_control()).take(256) {
+        if c.is_whitespace() {
+            if out.len() > start {
+                flush(&mut out, start, &mut has_alnum, &mut tokens);
+                if tokens == 12 { break; }
+                start = out.len();
+            }
+        } else {
+            if out.len() == start {
+                if !out.is_empty() { out.push(' '); }
+                out.push('"');
+            }
+            if c == '"' { out.push_str("\"\""); } else { out.push(c); }
+            has_alnum |= c.is_alphanumeric();
+        }
+    }
+    if out.len() > start && tokens < 12 {
+        flush(&mut out, start, &mut has_alnum, &mut tokens);
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+pub fn search_messages(
+    conn: &Connection, tenant_id: &str, raw_query: &str, limit: usize,
+) -> rusqlite::Result<Vec<SearchMessageHit>> {
+    let Some(match_expr) = sanitize_fts5_query(raw_query) else { return Ok(Vec::new()) };
+    let mut stmt = conn.prepare_cached(
+        "SELECT m.id, m.thread_id, COALESCE(t.title, ''), m.channel_id, m.direction,
+                snippet(messages_fts, 0, '', '', '…', 16), m.created_at
+         FROM messages_fts
+         JOIN messages m ON m.rowid = messages_fts.rowid
+         LEFT JOIN threads t ON t.id = m.thread_id AND t.tenant_id = m.tenant_id
+         WHERE messages_fts MATCH ?1 AND m.tenant_id = ?2
+         ORDER BY messages_fts.rank, m.created_at DESC
+         LIMIT ?3",
+    )?;
+    let rows = stmt.query_map(params![match_expr, tenant_id, limit.clamp(1, 50) as i64], |r| {
+        Ok(SearchMessageHit {
+            id: r.get(0)?, thread_id: r.get(1)?, thread_title: r.get(2)?,
+            channel_id: r.get(3)?, direction: r.get(4)?, snippet: r.get(5)?, created_at: r.get(6)?,
+        })
+    })?;
+    rows.collect()
+}
+
+const UNDO_GRACE_NS: &str = "outbound_policy";
+const UNDO_GRACE_KEY: &str = "undo_grace_ms";
+
+pub fn get_undo_grace_ms(conn: &Connection, tenant_id: &str) -> rusqlite::Result<i64> {
+    let val = conn
+        .prepare_cached("SELECT val_int FROM kv_state WHERE tenant_id=?1 AND ns=?2 AND k=?3")?
+        .query_row(params![tenant_id, UNDO_GRACE_NS, UNDO_GRACE_KEY], |r| r.get::<_, i64>(0))
+        .optional()?
+        .unwrap_or(0);
+    Ok(if val <= 0 { 0 } else { val.clamp(5_000, 60_000) })
+}
+
+pub fn set_undo_grace_ms(conn: &Connection, tenant_id: &str, grace_ms: i64) -> rusqlite::Result<i64> {
+    let clamped = if grace_ms <= 0 { 0 } else { grace_ms.clamp(5_000, 60_000) };
+    conn.execute(
+        "INSERT INTO kv_state(tenant_id, ns, k, val_text, val_int, expires_at, updated_at)
+         VALUES (?1, ?2, ?3, '', ?4, 0, ?5)
+         ON CONFLICT(tenant_id, ns, k) DO UPDATE SET val_int=excluded.val_int, updated_at=excluded.updated_at",
+        params![tenant_id, UNDO_GRACE_NS, UNDO_GRACE_KEY, clamped, now_ms()],
+    )?;
+    Ok(clamped)
+}
+
+fn mark_tokens_burned_in_media_json(raw: &str, tokens: &[&str], burned_at: i64) -> Option<String> {
+    if raw.len() <= 2
+        || !tokens.iter().any(|t| !t.is_empty() && (!t.bytes().all(|b| b >= 0x20 && b != b'"' && b != b'\\') || raw.contains(*t)))
+    {
+        return None;
+    }
+    let mut items: Vec<Value> = serde_json::from_str(raw).ok()?;
+    let mut changed = false;
+    for item in &mut items {
+        if item["token"].as_str().is_some_and(|tok| tokens.contains(&tok)) {
+            if let Some(obj) = item.as_object_mut() {
+                for k in ["url", "desk_url", "local_path"] { obj.remove(k); }
+                obj.insert("ephemeral_burned".into(), json!(true));
+                obj.insert("burned_at".into(), json!(burned_at));
+                changed = true;
+            }
+        }
+    }
+    changed.then(|| serde_json::to_string(&items).unwrap_or_else(|_| raw.to_string()))
+}
+
+pub(crate) fn mark_ephemeral_media_batch_burned(
+    conn: &Connection, tenant_id: &str, request_id: &str, local_message_id: Option<&str>, tokens: &[&str], burned_at: i64,
+) -> rusqlite::Result<bool> {
+    if tokens.is_empty() { return Ok(false); }
+    {
+        let mut del = conn.prepare_cached("DELETE FROM media_blobs WHERE token=?1 AND tenant_id=?2")?;
+        for &tok in tokens { del.execute(params![tok, tenant_id])?; }
+    }
+    if let Some(raw) = conn
+        .prepare_cached("SELECT media_json FROM inbound_requests WHERE id=?1 AND tenant_id=?2 AND media_json!='[]'")?
+        .query_row(params![request_id, tenant_id], |r| r.get::<_, String>(0))
+        .optional()?
+    {
+        if let Some(updated) = mark_tokens_burned_in_media_json(&raw, tokens, burned_at) {
+            conn.prepare_cached("UPDATE inbound_requests SET media_json=?1, updated_at=?2 WHERE id=?3 AND tenant_id=?4")?
+                .execute(params![updated, burned_at, request_id, tenant_id])?;
+        }
+    }
+    if let Some(mid) = local_message_id {
+        if let Some(raw) = conn
+            .prepare_cached("SELECT media_json FROM messages WHERE id=?1 AND tenant_id=?2 AND media_json!='[]'")?
+            .query_row(params![mid, tenant_id], |r| r.get::<_, String>(0))
+            .optional()?
+        {
+            if let Some(updated) = mark_tokens_burned_in_media_json(&raw, tokens, burned_at) {
+                conn.prepare_cached("UPDATE messages SET media_json=?1 WHERE id=?2 AND tenant_id=?3")?
+                    .execute(params![updated, mid, tenant_id])?;
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Removes an ephemeral `media_blobs` row and marks the matching entry as burned in both
+/// `inbound_requests.media_json` and `messages.media_json`.
+#[cfg(test)]
+pub fn mark_ephemeral_media_burned(
+    conn: &Connection, tenant_id: &str, request_id: &str, local_message_id: Option<&str>, token: &str, burned_at: i64,
+) -> rusqlite::Result<()> {
+    mark_ephemeral_media_batch_burned(conn, tenant_id, request_id, local_message_id, &[token], burned_at).map(|_| ())
 }
 
 #[cfg(test)]

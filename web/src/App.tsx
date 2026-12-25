@@ -1,24 +1,30 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Brain, CalendarClock, Cpu, FolderOpen, Globe, Mail, MessageCircle,
   MessageSquare, Moon, PhoneCall, Plug, RefreshCw, Settings, Sun,
 } from "lucide-react";
 import {
-  api, ApiError, apiSend, ContinuityMemory, DeskMessage, FileItem, LivePlan, makeClientRequestId,
+  ActiveStaffWorker, api, ApiError, apiSend, ContinuityMemory, DeskMessage, FileItem, LivePlan, makeClientRequestId,
   MessageCursor, MessagesPage, NavSpace, Overview, OwnerProfile, PendingDecision, Readiness,
   ShareDraftResponse, ThemeMode, WorkInbox,
 } from "./api";
 import { AppShell } from "./components/AppShell";
 import { AuthScreen } from "./components/AuthScreen";
-import { CommandAction, CommandPalette } from "./components/CommandPalette";
+import type { CommandAction } from "./components/CommandPalette";
 import { ApprovalResult, ApprovalScope, DecisionUiState } from "./components/DecisionCard";
 import { ToastItem, ToastStack } from "./components/Toast";
-import { ConnectionsSubTab, ConnectionsView } from "./views/ConnectionsView";
+import type { ConnectionsSubTab } from "./views/ConnectionsView";
 import { DeskView, EscalateReasoningEffort, WorkInboxStatus } from "./views/DeskView";
-import { FilesView } from "./views/FilesView";
-import { MemoryView } from "./views/MemoryView";
-import { ScheduleView } from "./views/ScheduleView";
-import { SettingsSubTab, SettingsView } from "./views/SettingsView";
+import type { SettingsSubTab } from "./views/SettingsView";
+
+const CommandPalette = lazy(() => import("./components/CommandPalette").then((m) => ({ default: m.CommandPalette })));
+const ConnectionsView = lazy(() => import("./views/ConnectionsView").then((m) => ({ default: m.ConnectionsView })));
+const FilesView = lazy(() => import("./views/FilesView").then((m) => ({ default: m.FilesView })));
+const MemoryView = lazy(() => import("./views/MemoryView").then((m) => ({ default: m.MemoryView })));
+const ScheduleView = lazy(() => import("./views/ScheduleView").then((m) => ({ default: m.ScheduleView })));
+const SettingsView = lazy(() => import("./views/SettingsView").then((m) => ({ default: m.SettingsView })));
+
+const viewFallback = <div className="muted" style={{ padding: 24 }}>Loading…</div>;
 
 type AuthState = { authenticated: boolean; mode: "local" | "hub"; tenant_id?: string };
 const MainView = ({ label, children }: { label: string; children: React.ReactNode }) => (
@@ -106,6 +112,8 @@ function AuthenticatedDesk({ tenantId, mode, onSessionExpired, onTenantChanged }
   const [workInbox, setWorkInbox] = useState<WorkInbox | null>(null);
   const [workInboxStatus, setWorkInboxStatus] = useState<WorkInboxStatus>("loading");
   const [livePlans, setLivePlans] = useState<Record<string, LivePlan>>({});
+  const [staffWorkers, setStaffWorkers] = useState<Record<string, ActiveStaffWorker[]>>({});
+  const staffGenRef = useRef(0);
   const [steeringStates, setSteeringStates] = useState<Record<string, "queued" | "applied" | "unconfirmed">>({});
   const [decisionUi, setDecisionUi] = useState<Record<string, DecisionUiState>>({});
 
@@ -142,14 +150,15 @@ function AuthenticatedDesk({ tenantId, mode, onSessionExpired, onTenantChanged }
 
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const toastSeq = useRef(1);
+  const [draftProvenance, setDraftProvenance] = useState<string | null>(null);
 
-  const pushToast = useCallback((kind: "ok" | "error", text: string) => {
+  const pushToast = useCallback((kind: "ok" | "error", text: string, action?: ToastItem["action"]) => {
     if (!text) return;
     const id = toastSeq.current++;
-    setToasts((p) => [...(kind === "ok" ? p.filter((t) => t.kind !== "error") : p).slice(-3), { id, kind, text }]);
-    if (kind === "ok") setTimeout(() => setToasts((p) => p.filter((t) => t.id !== id)), 4500);
+    setToasts((p) => [...(kind === "ok" ? p.filter((t) => t.kind !== "error") : p).slice(-3), { id, kind, text, action }]);
+    if (kind === "ok") setTimeout(() => setToasts((p) => p.filter((t) => t.id !== id)), action ? 8000 : 4500);
   }, []);
-  const onNotice = useCallback((m: string) => pushToast("ok", m), [pushToast]);
+  const onNotice = useCallback((m: string, action?: ToastItem["action"]) => pushToast("ok", m, action), [pushToast]);
   const onError = useCallback((m: string) => pushToast("error", m), [pushToast]);
 
   const kagehaReachable = readiness ? readiness.runtime.reachable : true;
@@ -206,6 +215,10 @@ function AuthenticatedDesk({ tenantId, mode, onSessionExpired, onTenantChanged }
         return next;
       });
     }
+    if (ov.staff_workers && ((ov.staff_gen ?? 0) > staffGenRef.current || staffGenRef.current === 0)) {
+      staffGenRef.current = ov.staff_gen ?? staffGenRef.current;
+      setStaffWorkers(ov.staff_workers);
+    }
     const knownReqIds = new Set((ov.pending_requests || []).map((r) => r.id));
     const knownClientIds = new Set((ov.pending_requests || []).map((r) => r.client_send_id).filter(Boolean));
     const settledInMsgs = headMsgs.filter((m) => m.direction === "in" && m.channel_id === "desk");
@@ -250,6 +263,7 @@ function AuthenticatedDesk({ tenantId, mode, onSessionExpired, onTenantChanged }
       if (target === "schedule") {
         load("/api/desk/schedules", (d) => setSchedules(Array.isArray(d) ? d : d.jobs || d.schedules || []));
         load("/api/desk/kageha/monitoring", (d) => setMonitors(d.monitors || []));
+        load("/api/desk/integrations", (d) => { setIntegrations(d || {}); if (d?.public_url) setPublicUrl(d.public_url); });
       } else if (target === "connections") {
         load("/api/desk/integrations", (d) => { setIntegrations(d || {}); if (d?.public_url) setPublicUrl(d.public_url); });
         load("/api/desk/kageha/monitoring", (d) => setMonitors(d.monitors || []));
@@ -326,11 +340,13 @@ function AuthenticatedDesk({ tenantId, mode, onSessionExpired, onTenantChanged }
       const sharedFiles: FileItem[] = Array.isArray(data?.files)
         ? data.files.filter((f) => Boolean(f?.token)).map((f) => ({
             token: f.token, filename: f.filename || f.name || "shared-file",
-            mime_type: f.mime_type || "application/octet-stream", size_bytes: typeof f.size_bytes === "number" ? f.size_bytes : 0, url: f.url || f.desk_url,
+            mime_type: f.mime_type || "application/octet-stream", size_bytes: typeof f.size_bytes === "number" ? f.size_bytes : 0,
+            url: f.url || f.desk_url, provenance: "share_target",
           }))
         : [];
-      if (sharedText) setDraft((prev) => (prev.trim() ? `${prev.trimEnd()}\n\n${sharedText}` : sharedText));
+      if (sharedText) { setDraft((prev) => (prev.trim() ? `${prev.trimEnd()}\n\n${sharedText}` : sharedText)); setDraftProvenance("share_target"); }
       if (sharedFiles.length) {
+        setDraftProvenance("share_target");
         setAttachedFiles((prev) => {
           const seen = new Set(prev.map((x) => x.token));
           return [...prev, ...sharedFiles.filter((f) => !seen.has(f.token) && Boolean(seen.add(f.token)))];
@@ -404,7 +420,7 @@ function AuthenticatedDesk({ tenantId, mode, onSessionExpired, onTenantChanged }
     let timer: ReturnType<typeof setTimeout> | null = null;
     const scheduleRefresh = () => { if (!timer) timer = setTimeout(() => { timer = null; void refreshOverviewOnly(); }, 180); };
     const es = new EventSource("/api/desk/stream", { withCredentials: true });
-    es.addEventListener("ready", () => { setLiveConnected(true); setStreamOffline(false); void refreshCore(space); });
+    es.addEventListener("ready", () => { staffGenRef.current = 0; setStaffWorkers({}); setLiveConnected(true); setStreamOffline(false); void refreshCore(space); });
     es.addEventListener("inbound", scheduleRefresh);
     es.addEventListener("update", scheduleRefresh);
     es.addEventListener("task_plan", (ev: MessageEvent) => {
@@ -417,6 +433,24 @@ function AuthenticatedDesk({ tenantId, mode, onSessionExpired, onTenantChanged }
           const cur = prev[p.thread_id];
           if (!cur || cur.turn_id !== p.turn_id || (p.revision ?? 0) >= (cur.revision ?? 0)) next[p.thread_id] = p;
           return next;
+        });
+      } catch { /* ignore malformed SSE payload */ }
+    });
+    es.addEventListener("staff_workers", (ev: MessageEvent) => {
+      try {
+        const d = JSON.parse(ev.data) as { thread_id?: string; workers?: ActiveStaffWorker[]; gen?: number };
+        if (!d?.thread_id) return;
+        if (typeof d.gen === "number") {
+          if (d.gen <= staffGenRef.current) return;
+          staffGenRef.current = d.gen;
+        }
+        setStaffWorkers((prev) => {
+          const tid = d.thread_id!;
+          if (!d.workers?.length) {
+            if (!(tid in prev)) return prev;
+            const next = { ...prev }; delete next[tid]; return next;
+          }
+          return { ...prev, [tid]: d.workers };
         });
       } catch { /* ignore malformed SSE payload */ }
     });
@@ -445,39 +479,64 @@ function AuthenticatedDesk({ tenantId, mode, onSessionExpired, onTenantChanged }
     return () => { cancelled = true; if (timer) clearTimeout(timer); };
   }, [hasPendingSend, refreshOverviewOnly]);
 
-  async function uploadFile(file: File): Promise<FileItem | null> {
+  async function uploadFile(file: File, opts?: { ephemeral?: boolean }): Promise<FileItem | null> {
     setUploading(true);
     try {
       const form = new FormData(); form.append("file", file);
-      const res = await fetch("/api/desk/files", { method: "POST", credentials: "include", body: form });
+      const endpoint = opts?.ephemeral ? "/api/desk/files?ephemeral=1" : "/api/desk/files";
+      const res = await fetch(endpoint, { method: "POST", credentials: "include", body: form });
       const d = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(d.error || "Upload failed");
-      const f = d.file || d;
-      const uploaded: FileItem = { token: d.token || f.token, filename: d.filename || f.filename || file.name, mime_type: d.mime_type || f.mime_type || file.type || "application/octet-stream", size_bytes: d.size_bytes || f.size_bytes || file.size, url: d.url || f.url };
-      onNotice(`Uploaded ${uploaded.filename}.`);
+      const first = Array.isArray(d.files) ? d.files[0] : (d.file || d);
+      const uploaded: FileItem = {
+        token: first?.token || d.token,
+        filename: first?.filename || d.filename || file.name,
+        mime_type: first?.mime_type || d.mime_type || file.type || "application/octet-stream",
+        size_bytes: first?.size_bytes || d.size_bytes || file.size,
+        url: first?.url || d.url,
+        ...(opts?.ephemeral ? { ephemeral: true, ephemeral_audio: true } : {}),
+      };
+      if (!opts?.ephemeral) onNotice(`Uploaded ${uploaded.filename}.`);
       await refreshSpace("files", kagehaReachable);
       return uploaded.token ? uploaded : null;
     } catch (err: any) { onError(err.message); return null; }
     finally { setUploading(false); }
   }
 
-  async function sendDeskMessage(e?: React.FormEvent) {
+  async function sendDeskMessage(
+    e?: React.FormEvent,
+    opts?: { textOverride?: string; extraFiles?: FileItem[]; ephemeralAudio?: boolean; contentProvenance?: string },
+  ) {
     e?.preventDefault();
-    const text = draft.trim() || (attachedFiles.length ? "(attached file)" : "");
+    const filesSnap = [...attachedFiles, ...(opts?.extraFiles || [])];
+    const baseText = opts?.textOverride !== undefined ? opts.textOverride : draft;
+    const text = baseText.trim() || (filesSnap.length ? "(attached file)" : "");
     if (!text || sending) return;
-    const filesSnap = [...attachedFiles];
-    const sig = `${activeThreadId || ""}::${text}::${filesSnap.map((f) => f.token).join(",")}`;
+    const prov = opts?.contentProvenance || draftProvenance || (filesSnap.some((f) => f.provenance === "share_target") ? "share_target" : null);
+    const sig = `${activeThreadId || ""}::${text}::${filesSnap.map((f) => f.token).join(",")}::${Boolean(opts?.ephemeralAudio)}`;
     if (!draftKeyRef.current || draftKeyRef.current.sig !== sig) draftKeyRef.current = { sig, id: makeClientRequestId("desk") };
     const clientSendId = draftKeyRef.current.id;
     setSending(true);
     try {
       const res = await apiSend<{ request_id?: string }>("/api/desk/send", "POST", {
-        text, async: true, client_send_id: clientSendId, ...(activeThreadId ? { thread_id: activeThreadId } : {}), media: filesSnap.map((f) => ({ token: f.token })),
+        text,
+        async: true,
+        client_send_id: clientSendId,
+        ...(activeThreadId ? { thread_id: activeThreadId } : {}),
+        ...(opts?.ephemeralAudio ? { ephemeral_audio: true } : {}),
+        ...(prov ? { content_provenance: prov } : {}),
+        media: filesSnap.map((f) => ({
+          token: f.token,
+          mime_type: f.mime_type,
+          name: f.filename,
+          ...(f.provenance ? { provenance: f.provenance } : {}),
+          ...(f.ephemeral_audio || opts?.ephemeralAudio ? { ephemeral_audio: true } : {}),
+        })),
       });
       draftKeyRef.current = null;
       if (res.request_id) setAcceptedSends((prev) => prev.some((s) => s.requestId === res.request_id) ? prev : [...prev, { requestId: res.request_id!, clientSendId, text, createdAt: Date.now() }]);
-      if (draftRef.current.trim() === draft.trim()) setDraft("");
-      if (attachedRef.current.map((f) => f.token).join(",") === filesSnap.map((f) => f.token).join(",")) setAttachedFiles([]);
+      if (draftRef.current.trim() === draft.trim()) { setDraft(""); setDraftProvenance(null); }
+      if (attachedRef.current.map((f) => f.token).join(",") === attachedFiles.map((f) => f.token).join(",")) setAttachedFiles([]);
       await refreshOverviewOnly();
     } catch (err: any) {
       if (err instanceof ApiError && err.data?.code) { draftKeyRef.current = null; void refreshCore(); }
@@ -520,25 +579,77 @@ function AuthenticatedDesk({ tenantId, mode, onSessionExpired, onTenantChanged }
     }
   }
 
-  async function rememberDeskMessage(m: DeskMessage): Promise<boolean> {
-    const raw = (m.body || "").replace(/\s+/g, " ").trim().replace(/^[-*•]\s+/, "");
-    if (!raw) return false;
-    const snippet = raw.length > 220 ? `${raw.slice(0, 217).trimEnd()}…` : raw;
+  const normMemoryLine = (s: string) =>
+    s.replace(/^[-*•]\s+/, "").replace(/[^\w\s]/g, "").replace(/\s+/g, " ").trim().toLowerCase();
+
+  async function appendGlobalMemoryLine(rawLine: string, opts?: { onUndo?: () => void }): Promise<boolean> {
+    const clean = rawLine.replace(/\s+/g, " ").trim().replace(/^[-*•]\s+/, "");
+    if (!clean) return false;
+    const snippet = clean.length > 220 ? `${clean.slice(0, 217).trimEnd()}…` : clean;
     try {
       const cur = await api<ContinuityMemory>("/api/desk/kageha/continuity/memory");
       const content = typeof cur?.global_memory === "string" ? cur.global_memory : undefined;
       const revision = typeof cur?.global_revision === "string" && cur.global_revision.length > 0 ? cur.global_revision : null;
       if (content === undefined || !revision) { onError("Active memory revision guard is unavailable on this Kageha runtime."); return false; }
-      await apiSend("/api/desk/kageha/continuity/memory", "PUT", {
-        scope: "global", content: content.trimEnd() ? `${content.trimEnd()}\n- ${snippet}\n` : `- ${snippet}\n`, expected_revision: revision,
+      const targetNorm = normMemoryLine(snippet);
+      const alreadyExists = content.split(/\r?\n/).some((line) => normMemoryLine(line) === targetNorm);
+      if (alreadyExists) {
+        onNotice("Already in active memory (memory.md).");
+        return true;
+      }
+      const nextContent = content.trimEnd() ? `${content.trimEnd()}\n- ${snippet}\n` : `- ${snippet}\n`;
+      const putRes = await apiSend<ContinuityMemory>("/api/desk/kageha/continuity/memory", "PUT", {
+        scope: "global", content: nextContent, expected_revision: revision,
       });
-      onNotice("Saved to active memory (memory.md).");
+      let nextRev = typeof putRes?.global_revision === "string" && putRes.global_revision.length > 0 ? putRes.global_revision : null;
+      if (!nextRev) {
+        const after = await api<ContinuityMemory>("/api/desk/kageha/continuity/memory").catch(() => null);
+        nextRev = typeof after?.global_revision === "string" && after.global_revision.length > 0 ? after.global_revision : null;
+      }
+      onNotice(
+        "Saved to active memory (memory.md).",
+        nextRev
+          ? {
+              label: "Undo remember",
+              onClick: () => {
+                void (async () => {
+                  try {
+                    await apiSend("/api/desk/kageha/continuity/memory", "PUT", {
+                      scope: "global", content, expected_revision: nextRev,
+                    });
+                    opts?.onUndo?.();
+                    onNotice("Reverted active memory (memory.md).");
+                  } catch (e: any) {
+                    onError(e instanceof ApiError && e.status === 409
+                      ? "memory.md changed elsewhere — open Memory → Active Memory to review."
+                      : (e?.message || "Could not undo memory change."));
+                  }
+                })();
+              },
+            }
+          : undefined,
+      );
       return true;
     } catch (err: any) {
       onError(err instanceof ApiError && err.status === 409
         ? "Active memory changed elsewhere (409 conflict) — please retry or edit in Memory → Active Memory."
         : (err?.message || "Failed to save to active memory."));
       return false;
+    }
+  }
+
+  async function rememberDeskMessage(m: DeskMessage, onUndo?: () => void): Promise<boolean> {
+    return appendGlobalMemoryLine(m.body || "", { onUndo });
+  }
+
+  async function cancelOutboxDelivery(outboxId: string): Promise<void> {
+    try {
+      const res = await apiSend<{ message?: string }>(`/api/desk/outbox/${encodeURIComponent(outboxId)}/cancel`, "POST");
+      onNotice(res?.message || "Cancelled before send.");
+      await refreshOverviewOnly();
+    } catch (err: any) {
+      onError(err?.message || "Could not cancel delivery.");
+      await refreshOverviewOnly();
     }
   }
 
@@ -622,27 +733,50 @@ function AuthenticatedDesk({ tenantId, mode, onSessionExpired, onTenantChanged }
           <DeskView
             overview={overview} readiness={readiness} profile={profile} responsibilities={responsibilities}
             activeModel={activeModel} acceptedSends={acceptedSends} kagehaReachable={kagehaReachable}
-            workInbox={workInbox} workInboxStatus={workInboxStatus} livePlans={livePlans} steeringStates={steeringStates}
+            workInbox={workInbox} workInboxStatus={workInboxStatus} livePlans={livePlans} staffWorkers={staffWorkers} steeringStates={steeringStates}
             decisionUi={decisionUi} activeThreadId={activeThreadId} onSelectThread={selectThread}
             messages={mergedMessages} earlierLoadSeq={earlierLoadSeq} hasMoreMessages={hasMoreMessages} loadingEarlier={loadingEarlier}
             onLoadEarlierMessages={loadEarlierMessages} draft={draft} setDraft={setDraft} attachedFiles={attachedFiles}
             onRemoveAttachment={(tok) => setAttachedFiles((p) => p.filter((f) => f.token !== tok))}
             onUploadAndAttach={async (file) => { const up = await uploadFile(file); if (up) setAttachedFiles((p) => (p.some((f) => f.token === up.token) ? p : [...p, up])); }}
+            onUploadFile={uploadFile}
             uploading={uploading} sending={sending} onSend={sendDeskMessage}
             onDecideApproval={decideApproval} onAnswerQuestion={answerQuestion} onResumeBrowser={resumeBrowserHandoff}
-            onRefreshDesk={refreshDecision} onRememberMessage={rememberDeskMessage} onThinkHarder={thinkHarderOnPrompt}
+            onRefreshDesk={refreshDecision} onRememberMessage={rememberDeskMessage} onSaveMemoryNote={appendGlobalMemoryLine}
+            onCancelOutbox={cancelOutboxDelivery} onThinkHarder={thinkHarderOnPrompt}
             onControlThread={(tid, action) => runAction(() => apiSend(`/api/desk/threads/${tid}/control`, "POST", { action }))}
+            onStopStaffWorker={(tid, w) => runAction(async () => {
+              const res = await apiSend<{ status?: string }>(`/api/desk/threads/${tid}/staff/${encodeURIComponent(w.id)}/stop`, "POST", {
+                ...(w.revision != null ? { expected_revision: w.revision } : {}),
+                ...(w.turn_id ? { expected_turn_id: w.turn_id } : {}),
+              });
+              const msg = res?.status === "stopped" ? "Staff worker stopped."
+                : res?.status === "stopping" ? "Stopping staff worker…"
+                : res?.status === "already_finished" ? "Staff worker had already finished."
+                : "Stop sent (couldn't confirm termination yet).";
+              onNotice(msg);
+            })}
             onOpenModels={() => openSettings("models")} onOpenRuntime={() => openSettings("runtime")} onUnlockVault={unlockVault}
-            onRetryReadiness={() => void refreshCore("desk")} onOpenUsage={() => openSettings("usage")} onGoConnections={(tab) => openConn(tab || "messaging")}
+            onRetryReadiness={() => void refreshCore("desk")} onOpenUsage={() => openSettings("usage")}
+            onGoConnections={(tab) => openConn(tab || "messaging")}
+            onOpenPalette={() => setPaletteOpen(true)} onGoSchedule={() => setSpace("schedule")}
           />
         )}
-        {space === "schedule" && <MainView label="Schedule and Routines"><ScheduleView timezone={overview?.tenant.timezone} schedules={schedules} monitors={monitors} kagehaReachable={kagehaReachable} onUpdated={refreshAll} onNotice={onNotice} onError={onError} /></MainView>}
-        {space === "files" && <MainView label="Files and Deliverables"><FilesView files={files} uploading={uploading} onUpload={uploadFile} onDelete={(tok) => runAction(() => apiSend(`/api/desk/files/${tok}`, "DELETE"), "File removed.")} onAttachToDesk={(f) => { setAttachedFiles((p) => (p.some((x) => x.token === f.token) ? p : [...p, f])); setSpace("desk"); onNotice(`Attached ${f.filename} to Desk.`); }} /></MainView>}
-        {space === "connections" && <MainView label="Connections"><ConnectionsView mode={mode} subTab={connSubTab} onSubTabChange={setConnSubTab} externalDrawer={connDrawer} onClearExternalDrawer={() => setConnDrawer(null)} links={overview?.links || []} preferredLinkId={overview?.preferred_link_id || null} monitors={monitors} channels={channels} integrations={integrations} publicUrl={publicUrl} kagehaReachable={kagehaReachable} onUpdated={refreshAll} onNotice={onNotice} onError={onError} /></MainView>}
-        {space === "memory" && <MainView label="Memory and Boundaries"><MemoryView profile={profile} setProfile={setProfile} dirtyProfile={dirtyProfile} grants={grants} suggestions={suggestions} skills={skills} kagehaReachable={kagehaReachable} activeSessionId={activeSessionId} onUpdated={refreshAll} onNotice={onNotice} onError={onError} /></MainView>}
-        {space === "settings" && <MainView label="Settings"><SettingsView subTab={settingsSubTab} onSubTabChange={setSettingsSubTab} overview={overview} setOverview={setOverview} readiness={readiness} dirtySettings={dirtySettings} mode={mode} kagehaReachable={kagehaReachable} kagehaMeta={kagehaMeta} integrations={integrations} onUpdated={refreshAll} onGoDesk={() => setSpace("desk")} onNotice={onNotice} onError={onError} /></MainView>}
+        {space !== "desk" && (
+          <Suspense fallback={viewFallback}>
+            {space === "schedule" && <MainView label="Schedule and Routines"><ScheduleView timezone={overview?.tenant.timezone} schedules={schedules} monitors={monitors} kagehaReachable={kagehaReachable} readiness={readiness} integrations={integrations} onUpdated={refreshAll} onNotice={onNotice} onError={onError} /></MainView>}
+            {space === "files" && <MainView label="Files and Deliverables"><FilesView files={files} uploading={uploading} onUpload={uploadFile} onDelete={(tok) => runAction(() => apiSend(`/api/desk/files/${tok}`, "DELETE"), "File removed.")} onAttachToDesk={(f) => { setAttachedFiles((p) => (p.some((x) => x.token === f.token) ? p : [...p, f])); setSpace("desk"); onNotice(`Attached ${f.filename} to Desk.`); }} /></MainView>}
+            {space === "connections" && <MainView label="Connections"><ConnectionsView mode={mode} subTab={connSubTab} onSubTabChange={setConnSubTab} externalDrawer={connDrawer} onClearExternalDrawer={() => setConnDrawer(null)} links={overview?.links || []} preferredLinkId={overview?.preferred_link_id || null} monitors={monitors} channels={channels} integrations={integrations} publicUrl={publicUrl} kagehaReachable={kagehaReachable} onUpdated={refreshAll} onNotice={onNotice} onError={onError} /></MainView>}
+            {space === "memory" && <MainView label="Memory and Boundaries"><MemoryView profile={profile} setProfile={setProfile} dirtyProfile={dirtyProfile} grants={grants} suggestions={suggestions} skills={skills} kagehaReachable={kagehaReachable} activeSessionId={activeSessionId} onUpdated={refreshAll} onNotice={onNotice} onError={onError} /></MainView>}
+            {space === "settings" && <MainView label="Settings"><SettingsView subTab={settingsSubTab} onSubTabChange={setSettingsSubTab} overview={overview} setOverview={setOverview} readiness={readiness} dirtySettings={dirtySettings} mode={mode} kagehaReachable={kagehaReachable} kagehaMeta={kagehaMeta} integrations={integrations} onUpdated={refreshAll} onGoDesk={() => setSpace("desk")} onNotice={onNotice} onError={onError} /></MainView>}
+          </Suspense>
+        )}
       </AppShell>
-      <CommandPalette open={paletteOpen} actions={commandActions} onClose={() => setPaletteOpen(false)} />
+      {paletteOpen && (
+        <Suspense fallback={null}>
+          <CommandPalette open={paletteOpen} actions={commandActions} onClose={() => setPaletteOpen(false)} onJumpToThread={(tid) => { setSpace("desk"); selectThread(tid); }} />
+        </Suspense>
+      )}
       <ToastStack items={toasts} onDismiss={(id) => setToasts((p) => p.filter((t) => t.id !== id))} />
     </>
   );

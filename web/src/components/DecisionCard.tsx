@@ -68,20 +68,24 @@ export function DecisionCard({ decision: d, kagehaUrl, variant = "inline", uiSta
 
   const busy = uiState?.busy ?? localBusy;
   const conflictMsg = uiState?.conflict ?? null;
-  const meta = d.meta || {};
+  const meta = (d.meta || {}) as Record<string, any>;
   const provenance = meta.provenance || (d as any).provenance;
   const isForwarded = provenance === "owner_forwarded";
   const isUntrusted = isForwarded || provenance === "imported_document" || provenance === "untrusted";
   const isRestricted = Boolean(meta.restricted);
+  const isDelegated = Boolean(meta.delegated);
+  const isSpecialist = String(meta.risk_class || "").trim().toLowerCase() === "specialist";
+  const workerTitle = typeof meta.worker_title === "string" && meta.worker_title.trim() ? meta.worker_title.trim() : "A staff member";
 
   const allowedScopes = useMemo<ApprovalScope[]>(() => {
+    if (isDelegated || isSpecialist) return ["once"];
     const raw = Array.isArray(meta.eligible_scopes) ? meta.eligible_scopes : [];
     const list = (["once", "session", "full"] as ApprovalScope[]).filter((s) =>
       s === "once" ? raw.length === 0 || raw.includes("once")
         : !isRestricted && !isUntrusted && (s !== "full" || meta.standing_grant_eligible !== false) && raw.includes(s),
     );
     return list.length ? list : ["once"];
-  }, [isRestricted, isUntrusted, meta.eligible_scopes, meta.standing_grant_eligible]);
+  }, [isDelegated, isRestricted, isSpecialist, isUntrusted, meta.eligible_scopes, meta.standing_grant_eligible]);
 
   const scopesKey = allowedScopes.join(",");
   useEffect(() => { setSelectedScope((cur) => (allowedScopes.includes(cur) ? cur : "once")); }, [d.id, scopesKey]);
@@ -143,8 +147,9 @@ export function DecisionCard({ decision: d, kagehaUrl, variant = "inline", uiSta
         {expiry && <span className={`pill tabular ${expiry.expired ? "danger" : "warn"}`}>{expiry.label}</span>}
       </div>
 
-      {isApproval && (chips.length > 0 || isUntrusted) && (
+      {isApproval && (chips.length > 0 || isUntrusted || isDelegated) && (
         <div className="decision-chips">
+          {isDelegated && <span className="decision-chip warn"><span className="decision-chip-k">Staff</span><span>{workerTitle} (delegated · once only)</span></span>}
           {isUntrusted && <span className="provenance-badge"><Mail size={11} /> {isForwarded ? "Forwarded email · untrusted" : "Imported document · untrusted"}</span>}
           {chips.map((c) => <span key={c.label} className={`decision-chip ${c.tone || ""}`}><span className="decision-chip-k">{c.label}</span><span className="mono">{c.value}</span></span>)}
         </div>

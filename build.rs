@@ -51,6 +51,7 @@ fn collect_files(root: &Path, dir: &Path, out: &mut Vec<String>) {
     for entry in read.flatten() {
         let path = entry.path();
         if path.is_dir() {
+            println!("cargo:rerun-if-changed={}", path.display());
             collect_files(root, &path, out);
         } else if path.is_file() {
             if let Ok(rel) = path.strip_prefix(root) {

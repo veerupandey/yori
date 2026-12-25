@@ -114,7 +114,13 @@ impl Config {
         let kageha_resource_dir = env_path("KAGEHA_RESOURCE_DIR")
             .filter(|p| p.is_dir())
             .or_else(|| kageha_bin.as_deref().and_then(|b| discover_kageha_resources_in(b, &data_dir)));
-        let autonomy = crate::turn_runner::normalized_autonomy(&env::var("YORI_AUTONOMY").unwrap_or_default()).into();
+        let raw_autonomy = env::var("YORI_AUTONOMY").unwrap_or_default();
+        let norm_autonomy = crate::turn_runner::normalized_autonomy(&raw_autonomy);
+        let trimmed_autonomy = raw_autonomy.trim();
+        if !trimmed_autonomy.is_empty() && norm_autonomy == "ask" && !trimmed_autonomy.eq_ignore_ascii_case("ask") {
+            eprintln!("[yori] YORI_AUTONOMY={trimmed_autonomy:?} unrecognized; failing closed to ask");
+        }
+        let autonomy = norm_autonomy.into();
         let auth_secret = non_empty_env("YORI_AUTH_SECRET").unwrap_or_else(|| load_or_create_auth_secret(&data_dir));
 
         Self {

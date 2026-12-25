@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from "react";
-import { ArrowRight, BarChart3, Check, Cpu, ExternalLink, KeyRound, Lock, Moon, RefreshCw, Server, Shield, Sliders, Sparkles, Zap } from "lucide-react";
-import { api, apiSend, formatTokens, formatUsd, Overview, Readiness, useFields, useRun } from "../api";
+import { ArrowRight, BarChart3, Check, Cpu, ExternalLink, KeyRound, Lock, Moon, RefreshCw, Server, Shield, Sliders, Smartphone, Sparkles, Zap } from "lucide-react";
+import { api, apiSend, CaptureTokenMint, CaptureTokenStatus, formatTokens, formatUsd, Overview, Readiness, StaffListResponse, useFields, useRun } from "../api";
 import { Card, CopyRow, FieldList, TabBar } from "../components/UiKit";
 
 export type SettingsSubTab = "preferences" | "models" | "usage" | "runtime";
@@ -43,6 +43,13 @@ const PRESETS = [
 const postSetup = <T = any>(path: string, body: unknown = {}) => apiSend<T>(`/api/desk/kageha/provider-setup/${path}`, "POST", body);
 const modelLabel = (m: { id: string; display_name?: string }) => (m.display_name?.trim() ? `${m.display_name} (${m.id})` : m.id);
 const isQuiet = (h: number, s: number, e: number) => (s === e ? false : s < e ? h >= s && h < e : h >= s || h < e);
+const UNDO_OPTIONS = [[0, "Off (send immediately)"], [15000, "15 seconds"], [30000, "30 seconds"]] as const;
+const SHORTCUT_STEPS = [
+  "Open Shortcuts → New Shortcut → add “Get Contents of URL” (Method POST, URL above).",
+  "Add headers: Authorization = Bearer <token>, Idempotency-Key = a new UUID each run; JSON body: text = Provided Input, remember = true.",
+  "Action Button / Back Tap: Settings → Action Button → Shortcut → pick it, with “Ask for Input” (or Dictate Text) first.",
+  "Safari Share Sheet: enable “Show in Share Sheet” (accept URLs/Text). Apple Watch: turn on “Show on Apple Watch” for a dictation shortcut.",
+] as const;
 const runtimeStateLabel = (state?: string) => ({
   missing_binary: "Missing binary",
   spawn_failed: "Failed to start",
@@ -75,6 +82,12 @@ export function SettingsView({
   const [testReceipt, setTestReceipt] = useState<{ ok: boolean; model: string; detail: string; ms?: number } | null>(null);
   const [keyResult, setKeyResult] = useState<Array<{ label: string; ok: boolean; detail?: string }> | null>(null);
   const [runtimeProbeErr, setRuntimeProbeErr] = useState<string | null>(null);
+  const [capture, setCapture] = useState<CaptureTokenStatus | null>(null);
+  const [captureToken, setCaptureToken] = useState<string | null>(null);
+  const [staffData, setStaffData] = useState<StaffListResponse | null>(null);
+  const [staffErr, setStaffErr] = useState<string | null>(null);
+  const [hirePrompt, setHirePrompt] = useState("");
+  const [hireDraft, setHireDraft] = useState<{ id: string; name: string; description: string; system_prompt: string; preset: string; expected_revision?: number } | null>(null); // in-memory only; never persisted
 
   const vaultLocked = Boolean(localVaultLocked || setup?.credentials?.locked || readiness?.vault.state === "locked");
 
@@ -117,7 +130,22 @@ export function SettingsView({
     if (sync) await onUpdated();
   });
 
+  const loadCapture = () => run("cap_load", async () => setCapture(await api<CaptureTokenStatus>("/api/desk/capture/token")));
+  const loadStaff = async () => {
+    try {
+      setStaffErr(null);
+      setStaffData(await api<StaffListResponse>("/api/desk/staff"));
+    } catch (err: any) {
+      setStaffErr(err?.message || null);
+    }
+  };
+
   useEffect(() => {
+    if (subTab === "preferences") {
+      void loadCapture();
+      if (kagehaReachable) void loadStaff();
+    }
+    if (subTab !== "preferences") setCaptureToken(null);
     if (subTab === "models" && kagehaReachable) void loadSetup();
     if (subTab === "usage") void loadUsage(false);
   }, [subTab, kagehaReachable, readiness?.vault.state]);
@@ -148,6 +176,10 @@ export function SettingsView({
   const qStart = overview?.tenant.quiet_start ?? 22;
   const qEnd = overview?.tenant.quiet_end ?? 8;
   const dHour = overview?.tenant.digest_hour ?? null;
+  const undoMs = overview?.tenant.undo_grace_ms ?? 0;
+  const captureCurl = captureToken && capture
+    ? `curl -X POST '${capture.capture_url}' -H 'Authorization: Bearer ${captureToken}' -H "Idempotency-Key: $(uuidgen)" -H 'Content-Type: application/json' -d '{"text":"Buy oat milk","remember":true}'`
+    : "";
   const activePreset = PRESETS.find((p) => p.provider === val("cProv"));
   const filteredDiscovered = discovered.filter((id) => !discFilter.trim() || id.toLowerCase().includes(discFilter.trim().toLowerCase()));
 
@@ -188,10 +220,11 @@ export function SettingsView({
         />
 
         {subTab === "preferences" && overview && (
+          <div className="stack" style={{ gap: 16 }}>
           <form className="stack" style={{ gap: 16 }} onSubmit={(e) => {
             e.preventDefault();
             void run("prefs", async () => {
-              await apiSend("/api/desk/settings", "PUT", { timezone: overview.tenant.timezone, quiet_start: overview.tenant.quiet_start, quiet_end: overview.tenant.quiet_end, digest_hour: overview.tenant.digest_hour, autonomy });
+              await apiSend("/api/desk/settings", "PUT", { timezone: overview.tenant.timezone, quiet_start: overview.tenant.quiet_start, quiet_end: overview.tenant.quiet_end, digest_hour: overview.tenant.digest_hour, autonomy, undo_grace_ms: undoMs });
               dirtySettings.current = false; await onUpdated();
             }, "Preferences & quiet hours saved.");
           }}>
@@ -222,9 +255,142 @@ export function SettingsView({
                   ))}
                 </div>
               </div>
+              <div className="field" style={{ marginTop: 16, maxWidth: 320 }}>
+                <label htmlFor="s-undo">Proactive Undo Grace Window</label>
+                <select id="s-undo" value={undoMs} onChange={(e) => setTenant({ undo_grace_ms: Number(e.target.value) })}>
+                  {UNDO_OPTIONS.map(([ms, label]) => <option key={ms} value={ms}>{label}</option>)}
+                </select>
+                <span className="subtle" style={{ fontSize: 12 }}>Holds proactive messages briefly so you can reply <code>undo</code> or cancel in Desk before send. Never holds direct replies or approvals.</span>
+              </div>
               <div style={{ marginTop: 16 }}><button type="submit" className="btn primary" disabled={busy !== null}>{busy === "prefs" ? "Saving…" : "Save Preferences"}</button></div>
             </Card>
+
+            <Card title="iOS Shortcut & Quick Capture" icon={<Smartphone size={16} />} desc="Send text from your iPhone, Action Button, Share Sheet, or Watch straight into Yori with a revocable capture token." right={(
+              <div className="row">
+                <span className={`pill ${capture?.active ? "ok" : ""}`}>{capture?.active ? `Active since ${capture.created_at ? new Date(capture.created_at).toLocaleString() : "unknown"}` : "Not set up"}</span>
+                {capture && !capture.public_url_is_https && <span className="pill warn">Needs public HTTPS — start Tunnel in Runtime</span>}
+              </div>
+            )}>
+              <div className="row" style={{ marginBottom: 12 }}>
+                <button type="button" className="btn primary sm" disabled={busy !== null} onClick={() => run("cap_mint", async () => {
+                  const res = await apiSend<CaptureTokenMint>("/api/desk/capture/token", "POST");
+                  setCapture({ ...res, active: true }); setCaptureToken(res.token);
+                }, capture?.active ? "Capture token rotated; the previous token no longer works." : "Capture token generated.")}>{capture?.active ? "Rotate token" : "Generate token"}</button>
+                {capture?.active && <button type="button" className="btn sm" disabled={busy !== null} onClick={() => run("cap_revoke", async () => {
+                  await apiSend("/api/desk/capture/token", "DELETE");
+                  setCaptureToken(null); setCapture(await api<CaptureTokenStatus>("/api/desk/capture/token"));
+                }, "Capture token revoked.")}>Revoke</button>}
+              </div>
+              {captureToken && capture && (
+                <div className="stack" style={{ gap: 8, marginBottom: 12 }}>
+                  <span className="subtle" style={{ fontSize: 12 }}>Shown once — copy it now; it is not stored in this browser.</span>
+                  <CopyRow text={captureToken} label="capture token" onNotice={onNotice} />
+                  <CopyRow text={capture.capture_url} label="capture URL" onNotice={onNotice} />
+                  <CopyRow text={captureCurl} label="curl command" onNotice={onNotice} />
+                </div>
+              )}
+              {capture?.active && !captureToken && <div className="subtle" style={{ fontSize: 12, marginBottom: 12 }}>Token hidden. Rotate to mint a new one. Endpoint: <code>{capture.capture_url}</code></div>}
+              <details>
+                <summary className="subtle" style={{ cursor: "pointer", fontSize: 12.5 }}>Apple Shortcuts recipe</summary>
+                <ol className="subtle" style={{ fontSize: 12.5, lineHeight: 1.5, margin: "8px 0 0", paddingLeft: 18 }}>{SHORTCUT_STEPS.map((s) => <li key={s}>{s}</li>)}</ol>
+              </details>
+              <p className="subtle" style={{ fontSize: 12, margin: "12px 0 0" }}>Captured items are fenced as untrusted (cannot run <code>approve</code> or <code>stop</code>). Receipts confirm received, not done.</p>
+            </Card>
           </form>
+
+            <Card title="Chief of Staff · Specialist Staff" icon={<Sparkles size={16} />} desc="Bounded, read-only specialists Yori can consult on demand. Permissions are locked server-side." right={staffData ? <span className="pill tabular">{staffData.staff.length} hired</span> : undefined}>
+              {!kagehaReachable ? (
+                <p className="subtle" style={{ margin: 0 }}>Connect Kageha in Runtime settings to manage specialist staff.</p>
+              ) : staffErr ? (
+                <p className="subtle" style={{ margin: 0 }}>{staffErr}</p>
+              ) : (
+                <div className="stack" style={{ gap: 12 }}>
+                  <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+                    {(staffData?.presets || []).map((p) => {
+                      const hired = staffData?.staff.some((s) => s.id === p.id);
+                      return (
+                        <button key={p.id} type="button" className={`btn sm ${hired ? "ghost" : ""}`} disabled={busy !== null || Boolean(hired)} title={hired ? `${p.label} is already hired` : p.summary} onClick={() => run(`staff_preset_${p.id}`, async () => {
+                          await apiSend(`/api/desk/staff/${encodeURIComponent(p.id)}`, "PUT", { name: p.label, description: p.summary, system_prompt: p.default_prompt, preset: p.id });
+                          await loadStaff();
+                        }, `Hired ${p.label} (read-only).`)}>
+                          {hired ? `✓ ${p.label}` : `+ Add ${p.label}`}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <div className="row" style={{ gap: 8 }}>
+                    <input type="text" value={hirePrompt} onChange={(e) => setHirePrompt(e.target.value)} placeholder="Hire custom staff in one sentence (e.g. compare refundable flights, never book)…" aria-label="Describe custom staff role" style={{ flex: 1 }} />
+                    <button type="button" className="btn sm" disabled={busy !== null || !hirePrompt.trim()} onClick={() => run("staff_draft", async () => {
+                      const res = await apiSend<{ draft: { description: string; system_prompt: string } }>("/api/desk/staff/draft", "POST", { prompt: hirePrompt.trim() });
+                      const rawSlug = hirePrompt.trim().toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 28) || "specialist";
+                      const slug = rawSlug === "main" || rawSlug === "draft" ? `${rawSlug}-staff` : rawSlug;
+                      setHireDraft({ id: slug, name: hirePrompt.trim().slice(0, 48), description: res.draft.description, system_prompt: res.draft.system_prompt, preset: "skeptic" });
+                    })}>{busy === "staff_draft" ? "Drafting…" : "Draft Role"}</button>
+                  </div>
+                  {hireDraft && (() => {
+                    const isEdit = hireDraft.expected_revision != null;
+                    const lockedCanonical = isEdit && Boolean(staffData?.presets.some((p) => p.id === hireDraft.id));
+                    const preset = staffData?.presets.find((p) => p.id === hireDraft.preset) || staffData?.presets[0];
+                    return (
+                      <div className="subcard stack" style={{ gap: 8, borderColor: "var(--accent)" }}>
+                        {isEdit && <div className="subtle" style={{ fontSize: 11.5 }}>Editing <strong>{hireDraft.id}</strong> (rev {hireDraft.expected_revision}) · fails safely if modified elsewhere.</div>}
+                        <div className="grid-2" style={{ gap: 8 }}>
+                          <div className="field"><label>Name</label><input value={hireDraft.name} onChange={(e) => setHireDraft({ ...hireDraft, name: e.target.value })} /></div>
+                          <div className="field">
+                            <label>Locked Capability Preset</label>
+                            <select value={hireDraft.preset} disabled={lockedCanonical} onChange={(e) => setHireDraft({ ...hireDraft, preset: e.target.value })}>
+                              {(staffData?.presets || []).map((p) => <option key={p.id} value={p.id}>{p.label}</option>)}
+                            </select>
+                          </div>
+                        </div>
+                        {!isEdit && (
+                          <div className="field">
+                            <label>Staff ID (lowercase slug)</label>
+                            <input value={hireDraft.id} onChange={(e) => setHireDraft({ ...hireDraft, id: e.target.value.toLowerCase().replace(/[^a-z0-9_-]/g, "") })} />
+                          </div>
+                        )}
+                        {preset && <div className="grid-2" style={{ gap: 8, fontSize: 12 }}><div><strong style={{ color: "var(--success)" }}>Can:</strong> {preset.can.join(" · ")}</div><div><strong style={{ color: "var(--warn)" }}>Cannot:</strong> {preset.cannot.join(" · ")}</div></div>}
+                        <div className="field"><label>{isEdit ? "Instructions" : "Drafted Instructions"} (model cannot change permissions)</label><textarea rows={3} value={hireDraft.system_prompt} onChange={(e) => setHireDraft({ ...hireDraft, system_prompt: e.target.value })} /></div>
+                        <div className="row" style={{ gap: 8 }}>
+                          <button type="button" className="btn primary sm" disabled={busy !== null || !hireDraft.id.trim()} onClick={() => run("staff_hire", async () => {
+                            try {
+                              await apiSend(`/api/desk/staff/${encodeURIComponent(hireDraft.id)}`, "PUT", hireDraft);
+                              setHireDraft(null); if (!isEdit) setHirePrompt("");
+                            } finally { await loadStaff(); }
+                          }, `${isEdit ? "Saved" : "Hired"} ${hireDraft.name} (read-only).`)}>{isEdit ? "Save Changes" : "Hire Staff"}</button>
+                          <button type="button" className="btn ghost sm" onClick={() => setHireDraft(null)}>Cancel</button>
+                        </div>
+                      </div>
+                    );
+                  })()}
+                  {staffData && staffData.staff.length > 0 && (
+                    <div className="stack" style={{ gap: 6 }}>
+                      {staffData.staff.map((s) => (
+                        <div className="subcard between" key={s.id} style={{ gap: 10 }}>
+                          <div style={{ minWidth: 0 }}>
+                            <div className="row" style={{ gap: 6 }}><strong style={{ fontSize: 13 }}>{s.name}</strong><span className="pill" style={{ fontSize: 10.5 }}>{s.preset}</span>{s.read_only && <span className="pill ok" style={{ fontSize: 10.5 }}>Read only</span>}</div>
+                            {s.description && <div className="subtle" style={{ fontSize: 12, marginTop: 2 }}>{s.description}</div>}
+                          </div>
+                          <div className="row" style={{ gap: 4, flexShrink: 0 }}>
+                            {s.preset !== "custom" && s.revision != null && (
+                              <button type="button" className="btn ghost sm" disabled={busy !== null} onClick={() => setHireDraft({ id: s.id, name: s.name, description: s.description, system_prompt: s.system_prompt, preset: s.preset, expected_revision: s.revision! })}>Edit</button>
+                            )}
+                            <button type="button" className="btn ghost sm" disabled={busy !== null} onClick={() => run(`staff_del_${s.id}`, async () => {
+                              const q = s.revision != null ? `?expected_revision=${encodeURIComponent(String(s.revision))}` : "";
+                              try {
+                                await apiSend(`/api/desk/staff/${encodeURIComponent(s.id)}${q}`, "DELETE");
+                                if (hireDraft?.id === s.id) setHireDraft(null);
+                              } finally { await loadStaff(); }
+                            }, `Removed ${s.name}.`)}>Remove</button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+            </Card>
+          </div>
         )}
 
         {subTab === "models" && (
@@ -431,22 +597,20 @@ export function SettingsView({
                   </Card>
                 </div>
 
-                {(setup?.search?.options || true) && (
-                  <Card title="Web Search & Media Generation" icon={<Sparkles size={16} />} desc="Optional web search backend and standalone Gemini key for image & video generation.">
-                    <div className="grid-2">
-                      {setup?.search?.options ? (
-                        <div className="row">
-                          <select style={{ flex: 1 }} {...inp("search", "auto")}>{setup.search.options.map((o) => <option key={o.id} value={o.id}>{o.label}{o.ready ? " ✓" : ""}</option>)}</select>
-                          <button type="button" className="btn sm" onClick={() => run("s_save", () => postSetup("search", { backend: val("search", "auto") }), "Saved search backend.")}>Save Search</button>
-                        </div>
-                      ) : <span className="subtle">Web search uses Kageha’s automatic default.</span>}
+                <Card title="Web Search & Media Generation" icon={<Sparkles size={16} />} desc="Optional web search backend and standalone Gemini key for image & video generation.">
+                  <div className="grid-2">
+                    {setup?.search?.options ? (
                       <div className="row">
-                        <input style={{ flex: 1 }} type="password" placeholder={geminiImg ? "Gemini media key connected (paste to replace)" : "Optional Gemini Image/Video key"} {...inp("gImgKey")} />
-                        <button type="button" className="btn sm" disabled={!val("gImgKey").trim()} onClick={() => run("gimg", async () => { await postSetup("gemini-images", { api_key: val("gImgKey").trim() }); set("gImgKey", ""); await loadSetup(); await onUpdated(); }, "Saved Gemini Media key.")}>Save</button>
+                        <select style={{ flex: 1 }} {...inp("search", "auto")}>{setup.search.options.map((o) => <option key={o.id} value={o.id}>{o.label}{o.ready ? " ✓" : ""}</option>)}</select>
+                        <button type="button" className="btn sm" onClick={() => run("s_save", () => postSetup("search", { backend: val("search", "auto") }), "Saved search backend.")}>Save Search</button>
                       </div>
+                    ) : <span className="subtle">Web search uses Kageha’s automatic default.</span>}
+                    <div className="row">
+                      <input style={{ flex: 1 }} type="password" placeholder={geminiImg ? "Gemini media key connected (paste to replace)" : "Optional Gemini Image/Video key"} {...inp("gImgKey")} />
+                      <button type="button" className="btn sm" disabled={!val("gImgKey").trim()} onClick={() => run("gimg", async () => { await postSetup("gemini-images", { api_key: val("gImgKey").trim() }); set("gImgKey", ""); await loadSetup(); await onUpdated(); }, "Saved Gemini Media key.")}>Save</button>
                     </div>
-                  </Card>
-                )}
+                  </div>
+                </Card>
               </>
             )}
           </div>

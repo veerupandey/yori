@@ -102,7 +102,10 @@ async function startSocket() {
       const media = await extractInboundMedia(msg);
       if (!text.trim() && !media.length) continue;
 
-      const replyTo = msg.message.extendedTextMessage?.contextInfo?.stanzaId || null;
+      const ci = Object.values(msg.message || {}).find((v) => v && typeof v === "object" && v.contextInfo)?.contextInfo;
+      const replyTo = msg.message.extendedTextMessage?.contextInfo?.stanzaId || ci?.stanzaId || null;
+      const forwardingScore = Number(ci?.forwardingScore || 0);
+      const isForwarded = Boolean(ci?.isForwarded) || forwardingScore > 0;
       const headers = { "content-type": "application/json" };
       if (SECRET) headers["x-yori-sidecar-secret"] = SECRET;
       await fetch(`${YORI_URL}/hooks/whatsapp-qr`, {
@@ -114,6 +117,8 @@ async function startSocket() {
           sender: msg.key.participant || remote,
           account: myNorm || "",
           is_group: remote.endsWith("@g.us"),
+          is_forwarded: isForwarded,
+          forwarding_score: forwardingScore,
           text,
           reply_to_id: replyTo,
           media,

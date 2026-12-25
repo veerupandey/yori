@@ -1,7 +1,7 @@
 use crate::channels::{
-    check_media_size, get_cursor, intake_poller_msg, media_mime, media_name, media_str, media_url,
-    poller_http_client, read_media_bytes, save_cursor, send_json_checked, spawn_poller_inbound, ChannelSendError,
-    InboundMessage,
+    check_media_size, classify_reaction, get_cursor, intake_poller_msg, media_mime, media_name,
+    media_str, media_url, poller_http_client, read_media_bytes, save_cursor, send_json_checked,
+    spawn_poller_inbound, ChannelSendError, InboundMessage, InboundReaction,
 };
 use crate::config::{Config, TelegramConfig};
 use crate::db::{self, Db, OutboxRow, DEFAULT_TENANT};
@@ -18,15 +18,18 @@ fn tg_api_base() -> String {
         .unwrap_or_else(|| "https://api.telegram.org".into())
 }
 
-fn tg_url(token: &str, method: &str) -> String {
-    format!("{}/bot{token}/{method}", tg_api_base())
+fn tg_base(token: &str) -> String { format!("{}/bot{token}", tg_api_base()) }
+fn tg_url(token: &str, method: &str) -> String { format!("{}/{method}", tg_base(token)) }
+fn tg_id_str(v: &Value) -> Option<String> { v.as_i64().map(|n| n.to_string()).or_else(|| v.as_str().map(str::to_string)) }
+fn chat_allowed(allowed: &[String], chat_id: &str) -> bool { allowed.is_empty() || allowed.iter().any(|id| id == chat_id) }
+fn reaction_emojis(val: &Value) -> impl Iterator<Item = &str> {
+    val.as_array().into_iter().flatten().filter(|r| r["type"].as_str() == Some("emoji")).filter_map(|r| r["emoji"].as_str())
 }
 
 pub fn parse_update(update: &Value, tenant_id: &str, allowed: &[String]) -> Option<InboundMessage> {
     let msg = update.get("message").or_else(|| update.get("edited_message"))?;
-    let id_str = |v: &Value| v.as_i64().map(|n| n.to_string()).or_else(|| v.as_str().map(str::to_string));
-    let chat_id = id_str(&msg["chat"]["id"])?;
-    if !allowed.is_empty() && !allowed.iter().any(|id| id == &chat_id) {
+    let chat_id = tg_id_str(&msg["chat"]["id"])?;
+    if !chat_allowed(allowed, &chat_id) {
         return None;
     }
     let text = msg["text"].as_str().or_else(|| msg["caption"].as_str()).unwrap_or("").trim().to_string();
@@ -57,15 +60,45 @@ pub fn parse_update(update: &Value, tenant_id: &str, allowed: &[String]) -> Opti
     }
     let chat_type = msg["chat"]["type"].as_str().unwrap_or("");
     let is_group = matches!(chat_type, "group" | "supergroup" | "channel") || (chat_type.is_empty() && chat_id.starts_with('-'));
+    let is_forwarded = ["forward_origin", "forward_from", "forward_from_chat", "forward_sender_name", "forward_date", "external_reply"]
+        .iter()
+        .any(|k| !msg[*k].is_null());
     Some(
         InboundMessage::new(tenant_id, "telegram", chat_id, text)
             .with_ids(
                 msg["message_id"].as_i64().map(|n| n.to_string()),
                 msg["reply_to_message"]["message_id"].as_i64().map(|n| n.to_string()),
-                id_str(&msg["from"]["id"]),
+                tg_id_str(&msg["from"]["id"]),
             )
-            .with_context("", media, is_group),
+            .with_context("", media, is_group)
+            .mark_forwarded(is_forwarded),
     )
+}
+
+pub fn parse_reaction(update: &Value, tenant_id: &str, allowed: &[String]) -> Option<InboundReaction> {
+    let rx = update.get("message_reaction")?;
+    if rx["chat"]["type"].as_str() != Some("private") || rx["user"]["is_bot"].as_bool() == Some(true) {
+        return None;
+    }
+    let chat_id = tg_id_str(&rx["chat"]["id"])?;
+    let user_id = tg_id_str(&rx["user"]["id"])?;
+    if user_id != chat_id || !chat_allowed(allowed, &chat_id) {
+        return None;
+    }
+    let msg_id = rx["message_id"].as_i64().filter(|&n| n > 0)?.to_string();
+    let added_emoji = reaction_emojis(&rx["new_reaction"])
+        .find(|e| classify_reaction(e).is_some() && !reaction_emojis(&rx["old_reaction"]).any(|old| old == *e))?;
+    Some(InboundReaction {
+        tenant_id: tenant_id.to_string(),
+        channel_id: "telegram".into(),
+        provider_account: String::new(),
+        peer_id: chat_id,
+        sender_id: Some(user_id),
+        target_external_msg_id: msg_id,
+        emoji: added_emoji.to_string(),
+        is_group: false,
+        received_at: crate::db::now_ms(),
+    })
 }
 
 pub async fn get_me(http: &reqwest::Client, token: &str) -> Result<(i64, Option<String>), String> {
@@ -140,10 +173,12 @@ async fn post_telegram_file(
     let bytes = read_media_bytes(local_path, &format!("Telegram read {filename}"))
         .await
         .map_err(ChannelSendError::Permanent)?;
-    let part = (!mime.is_empty())
-        .then(|| reqwest::multipart::Part::bytes(bytes.clone()).file_name(filename.to_string()).mime_str(mime).ok())
-        .flatten()
-        .unwrap_or_else(|| reqwest::multipart::Part::bytes(bytes).file_name(filename.to_string()));
+    let part = reqwest::multipart::Part::bytes(bytes).file_name(filename.to_string());
+    let part = if !mime.is_empty() && reqwest::multipart::Part::bytes(&[][..]).mime_str(mime).is_ok() {
+        part.mime_str(mime).expect("validated mime")
+    } else {
+        part
+    };
     let form = reqwest::multipart::Form::new().text("chat_id", chat_id.to_string()).part(field.to_string(), part);
     post_tg_req(http.post(format!("{base}/{method}")).multipart(form), method).await
 }
@@ -172,7 +207,7 @@ fn callback_target(
     let chat = &q["message"]["chat"];
     let peer = chat["id"].as_i64().filter(|id| *id > 0)?.to_string();
     if chat["type"] != "private" || q["from"]["id"] != chat["id"] || q["from"]["is_bot"] == true
-        || (!tg.allowed_chat_ids.is_empty() && !tg.allowed_chat_ids.contains(&peer)) { return None; }
+        || !chat_allowed(&tg.allowed_chat_ids, &peer) { return None; }
     let receipt = q["message"]["message_id"].as_i64().filter(|id| *id > 0)?.to_string();
     let account = tg.bot_token.as_deref()?.split(':').next().filter(|s| !s.is_empty())?;
     let data = q["data"].as_str()?;
@@ -211,7 +246,7 @@ pub(crate) async fn handle_callback(
 ) {
     let (Some(token), Some(id)) = (tg.bot_token.as_deref(), media_str(q, "id")) else { return };
     let (text, clear) = callback_response(db, cfg, queues, tg, tenant, q).await;
-    send_feedback(http, &format!("{}/bot{token}", tg_api_base()), q, id, text, clear).await;
+    send_feedback(http, &tg_base(token), q, id, text, clear).await;
 }
 
 async fn send_feedback(http: &reqwest::Client, base: &str, q: &Value, id: &str, text: &str, clear: bool) {
@@ -234,7 +269,7 @@ pub async fn send(
     markup: Option<Value>,
 ) -> Result<Option<String>, ChannelSendError> {
     let token = cfg.bot_token.as_deref().ok_or_else(|| ChannelSendError::Permanent("TELEGRAM_BOT_TOKEN is not configured".into()))?;
-    send_to_base(http, &format!("{}/bot{token}", tg_api_base()), chat_id, body, media, markup).await
+    send_to_base(http, &tg_base(token), chat_id, body, media, markup).await
 }
 
 fn should_fallback_send_voice_to_audio(err_msg: &str) -> bool {
@@ -363,7 +398,7 @@ pub fn spawn_poller(db: Db, cfg: Arc<Config>, queues: Arc<ChannelQueues>) {
             let cursor = offset.to_string();
             let updates = http.get(tg_url(token, "getUpdates")).query(&[
                 ("timeout", "25"), ("offset", cursor.as_str()),
-                ("allowed_updates", r#"["message","edited_message","callback_query"]"#),
+                ("allowed_updates", r#"["message","edited_message","callback_query","message_reaction"]"#),
             ]);
             let Ok(resp) = updates.send().await.and_then(reqwest::Response::error_for_status) else {
                 tokio::time::sleep(Duration::from_secs(3)).await;
@@ -374,6 +409,12 @@ pub fn spawn_poller(db: Db, cfg: Arc<Config>, queues: Arc<ChannelQueues>) {
                 let uid = upd["update_id"].as_i64();
                 let parsed = if let Some(q) = upd.get("callback_query") {
                     handle_callback(&db, &cfg, &queues, &http, &tg_cfg, None, q).await;
+                    None
+                } else if let Some(mut rx) = parse_reaction(upd, DEFAULT_TENANT, &tg_cfg.allowed_chat_ids) {
+                    rx.provider_account = account_key.clone();
+                    if let Err(e) = crate::router::handle_inbound_reaction(db.clone(), cfg.clone(), queues.clone(), rx).await {
+                        eprintln!("Telegram reaction error: {e}");
+                    }
                     None
                 } else {
                     parse_update(upd, DEFAULT_TENANT, &tg_cfg.allowed_chat_ids)

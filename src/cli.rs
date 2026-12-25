@@ -2,7 +2,7 @@ use crate::config;
 use crate::db;
 use crate::kageha::KagehaClient;
 use serde_json::{json, Value};
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Read, Write};
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -683,6 +683,432 @@ pub async fn run_usage(args: &[String]) -> Result<(), String> {
             if t["usage_partial"] == true { "*" } else { " " },
             t["input_tokens"], t["output_tokens"], cost, t["prompt_preview"].as_str().unwrap_or(""),
         );
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ImportSource {
+    OpenClaw,
+    Hermes,
+    Goose,
+}
+
+impl ImportSource {
+    fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "openclaw" | "claw" | "clawdbot" | "moltbot" => Some(Self::OpenClaw),
+            "hermes" => Some(Self::Hermes),
+            "goose" => Some(Self::Goose),
+            _ => None,
+        }
+    }
+    fn label(self) -> &'static str {
+        match self {
+            Self::OpenClaw => "openclaw",
+            Self::Hermes => "hermes",
+            Self::Goose => "goose",
+        }
+    }
+}
+
+struct ImportedSkill {
+    name: String,
+    description: String,
+    content: String,
+}
+
+struct ImportPlan {
+    source: ImportSource,
+    profile_blocks: Vec<(String, String)>,
+    memory_blocks: Vec<(String, String)>,
+    skills: Vec<ImportedSkill>,
+    warnings: Vec<String>,
+    skipped: Vec<String>,
+}
+
+/// Scans imported markdown/recipe text and redacts obvious secrets BEFORE dry-run display or HTTP upload.
+pub(crate) fn strip_secret_lines(file_label: &str, raw: &str) -> (String, Vec<String>) {
+    const PREFIXES: &[&str] = &[
+        "sk-", "sk-ant-", "sk-proj-", "aiza", "ghp_", "gho_", "github_pat_", "xoxb-", "xoxp-",
+        "akia", "ya29.", "yori_cap_", "yori_gw_", "yori_br_",
+    ];
+    const SECRET_KEYS: &[&str] = &[
+        "api_key", "api-key", "secret", "token", "password", "private_key", "credential", "authorization", "bearer",
+    ];
+    let is_delim = |c: char| {
+        c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '=' | ':' | ',' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | ';')
+    };
+    let (mut out, mut warnings, mut in_pem, mut has_out) = (String::with_capacity(raw.len()), Vec::new(), false, false);
+    let mut emit = |indent: &str, text: &str| {
+        if has_out { out.push('\n'); }
+        has_out = true;
+        out.push_str(indent);
+        out.push_str(text);
+    };
+    for (idx, line) in raw.lines().enumerate() {
+        let line_no = idx + 1;
+        let trimmed = line.trim();
+        let indent = &line[..line.len() - line.trim_start().len()];
+        let lower = trimmed.to_ascii_lowercase();
+        let is_pem_end = lower.contains("-----end ") && lower.contains("private key-----");
+        if lower.contains("-----begin ") && lower.contains("private key-----") {
+            if !is_pem_end { in_pem = true; }
+            emit(indent, "[REDACTED by yori import]");
+            warnings.push(format!("{file_label}:{line_no} (private key block)"));
+            continue;
+        }
+        if in_pem {
+            if is_pem_end { in_pem = false; }
+            continue;
+        }
+        let has_token = PREFIXES.iter().any(|p| lower.split(is_delim).any(|t| t.starts_with(p) && t.len() >= p.len() + 8));
+        let has_jwt = trimmed.split(is_delim).any(|t| t.starts_with("eyJ") && t.len() >= 40 && t.matches('.').count() >= 2);
+        let has_assign = trimmed.find(['=', ':']).is_some_and(|i| {
+            let kl = trimmed[..i].trim().to_ascii_lowercase();
+            let vc = trimmed[i + 1..].trim().trim_matches(['"', '\'', '`']);
+            kl.len() <= 48
+                && SECRET_KEYS.iter().any(|kw| kl.contains(kw))
+                && vc.len() >= 8
+                && !vc.starts_with(['$', '<'])
+                && !vc.starts_with("{{")
+                && !matches!(vc.to_ascii_lowercase().as_str(), "changeme" | "your_key_here" | "redacted" | "placeholder")
+        });
+        if has_token || has_jwt || has_assign {
+            emit(indent, "[REDACTED by yori import]");
+            warnings.push(format!("{file_label}:{line_no} (secret pattern)"));
+        } else {
+            emit("", line);
+        }
+    }
+    (out, warnings)
+}
+
+fn read_bounded_utf8(path: &std::path::Path, root_canon: &std::path::Path) -> Result<Option<String>, String> {
+    const MAX_BYTES: u64 = 256 * 1024;
+    let canon = std::fs::canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if !canon.starts_with(root_canon) {
+        return Ok(None);
+    }
+    let meta = std::fs::metadata(&canon).map_err(|e| format!("{}: {e}", path.display()))?;
+    if !meta.is_file() || meta.len() > MAX_BYTES {
+        return Ok(None);
+    }
+    Ok(String::from_utf8(std::fs::read(&canon).map_err(|e| format!("{}: {e}", path.display()))?).ok())
+}
+
+fn parse_goose_recipe(filename: &str, raw: &str) -> Option<ImportedSkill> {
+    use std::fmt::Write as _;
+    let fallback = filename.trim_end_matches(".yaml").trim_end_matches(".yml").trim_end_matches(".json");
+    let (mut title, mut desc, mut instr, mut prompt) = (String::new(), String::new(), String::new(), String::new());
+    if filename.ends_with(".json") {
+        let v: Value = serde_json::from_str(raw).ok()?;
+        title = v["title"].as_str().or_else(|| v["name"].as_str()).unwrap_or("").trim().to_string();
+        desc = v["description"].as_str().unwrap_or("").trim().to_string();
+        instr = v["instructions"].as_str().unwrap_or("").to_string();
+        prompt = v["prompt"].as_str().unwrap_or("").to_string();
+    } else {
+        // Lean zero-crate YAML subset extractor for Goose recipe top-level scalar & block-scalar fields.
+        let lines: Vec<&str> = raw.lines().collect();
+        let mut i = 0;
+        while i < lines.len() {
+            let line = lines[i];
+            i += 1;
+            if line.starts_with([' ', '\t']) || line.trim_start().starts_with('#') { continue; }
+            let Some((k, rest)) = line.split_once(':') else { continue };
+            let vt = rest.trim();
+            let val = if matches!(vt, "|" | ">" | "|-" | ">-") {
+                let mut block = Vec::new();
+                while i < lines.len() && (lines[i].starts_with("  ") || lines[i].starts_with('\t') || lines[i].trim().is_empty()) {
+                    block.push(lines[i].strip_prefix("  ").unwrap_or(lines[i]).trim_end());
+                    i += 1;
+                }
+                block.join("\n").trim().to_string()
+            } else {
+                vt.trim_matches(['"', '\'']).to_string()
+            };
+            match k.trim() {
+                "title" | "name" if title.is_empty() => title = val,
+                "description" => desc = val,
+                "instructions" => instr = val,
+                "prompt" => prompt = val,
+                _ => {}
+            }
+        }
+        if title.is_empty() && instr.is_empty() && prompt.is_empty() { return None; }
+    }
+    let name = if title.is_empty() { fallback.to_string() } else { title };
+    let description = if desc.is_empty() { "Imported Goose recipe".into() } else { desc };
+    let mut content = format!("# {name}\n\n{description}\n");
+    if !instr.is_empty() { let _ = write!(content, "\n## Instructions\n\n{instr}\n"); }
+    if !prompt.is_empty() { let _ = write!(content, "\n## Prompt\n\n{prompt}\n"); }
+    Some(ImportedSkill { name, description, content })
+}
+
+enum ImportBucket { Profile, Memory, Skill, GooseRecipe }
+
+fn classify_import_file(source: ImportSource, lower_name: &str, lower_rel: &str) -> Option<ImportBucket> {
+    match source {
+        ImportSource::OpenClaw | ImportSource::Hermes => match lower_name {
+            "soul.md" | "user.md" | "identity.md" => Some(ImportBucket::Profile),
+            "memory.md" => Some(ImportBucket::Memory),
+            "skill.md" => Some(ImportBucket::Skill),
+            n if n.ends_with(".md") && (lower_rel.contains("memory/") || lower_rel.contains("memories/")) => Some(ImportBucket::Memory),
+            n if n.ends_with(".md") && lower_rel.contains("skills/") => Some(ImportBucket::Skill),
+            _ => None,
+        },
+        ImportSource::Goose => match lower_name {
+            ".goosehints" | "user.md" => Some(ImportBucket::Profile),
+            "memory.md" => Some(ImportBucket::Memory),
+            n if n.ends_with(".yaml") || n.ends_with(".yml") || n.ends_with(".json") => Some(ImportBucket::GooseRecipe),
+            _ => None,
+        },
+    }
+}
+
+fn collect_import_plan(source: ImportSource, input_path: &std::path::Path) -> Result<ImportPlan, String> {
+    if !input_path.exists() {
+        return Err(format!("Import path does not exist: {}", input_path.display()));
+    }
+    let mut plan = ImportPlan {
+        source, profile_blocks: Vec::new(), memory_blocks: Vec::new(),
+        skills: Vec::new(), warnings: Vec::new(), skipped: Vec::new(),
+    };
+    let root = if input_path.is_file() { input_path.parent().unwrap_or(input_path) } else { input_path };
+    let root_canon = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let (mut visited, mut queue) = (0usize, vec![input_path.to_path_buf()]);
+    while let Some(cur) = queue.pop() {
+        if visited >= 50 {
+            plan.skipped.push("File cap (50) reached; remaining files skipped".into());
+            break;
+        }
+        let Ok(sym_meta) = std::fs::symlink_metadata(&cur) else { continue };
+        if sym_meta.file_type().is_symlink() {
+            plan.skipped.push(format!("Skipped symlink: {}", cur.display()));
+            continue;
+        }
+        if sym_meta.is_dir() {
+            let Ok(rd) = std::fs::read_dir(&cur) else { continue };
+            let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+            entries.sort();
+            for e in entries {
+                if !matches!(e.file_name().and_then(|s| s.to_str()).unwrap_or(""), ".git" | "node_modules" | "target" | ".venv") {
+                    queue.push(e);
+                }
+            }
+            continue;
+        }
+        let fname = cur.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        let rel = cur.strip_prefix(root).unwrap_or(&cur).to_string_lossy().into_owned();
+        let lower_name = fname.to_ascii_lowercase();
+        let Some(bucket) = classify_import_file(source, &lower_name, &rel.to_ascii_lowercase()) else { continue };
+        let Ok(Some(raw)) = read_bounded_utf8(&cur, &root_canon) else { continue };
+        visited += 1;
+        let (clean, warns) = strip_secret_lines(&rel, &raw);
+        plan.warnings.extend(warns);
+        if clean.trim().is_empty() { continue; }
+        match bucket {
+            ImportBucket::Profile => plan.profile_blocks.push((rel, clean)),
+            ImportBucket::Memory => plan.memory_blocks.push((rel, clean)),
+            ImportBucket::Skill => {
+                let skill_name = cur
+                    .parent()
+                    .and_then(|p| (lower_name == "skill.md").then(|| p.file_name().and_then(|s| s.to_str())).flatten())
+                    .unwrap_or_else(|| fname.trim_end_matches(".md"))
+                    .to_string();
+                plan.skills.push(ImportedSkill {
+                    name: skill_name,
+                    description: format!("Imported from {} ({rel})", source.label()),
+                    content: clean,
+                });
+            }
+            ImportBucket::GooseRecipe => if let Some(sk) = parse_goose_recipe(fname, &clean) { plan.skills.push(sk); },
+        }
+    }
+    Ok(plan)
+}
+
+pub async fn run_import(args: &[String]) -> Result<(), String> {
+    run_import_with_cfg(args, &config::Config::from_env()).await
+}
+
+pub(crate) async fn run_import_with_cfg(args: &[String], cfg: &config::Config) -> Result<(), String> {
+    let dry_run = args.iter().any(|a| a == "--dry-run");
+    let positional: Vec<&str> = args.iter().filter(|a| !a.starts_with('-')).map(String::as_str).collect();
+    if positional.len() < 2 {
+        return Err("Usage: yori import <openclaw|hermes|goose> <path> [--dry-run]".into());
+    }
+    let source = ImportSource::parse(positional[0])
+        .ok_or_else(|| format!("Unsupported import source {:?}. Expected openclaw, hermes, or goose.", positional[0]))?;
+    let plan = collect_import_plan(source, std::path::Path::new(positional[1]))?;
+    let (k_url, k_tok, _) = resolve_kageha_connection(cfg);
+    let src_label = plan.source.label();
+    let total_bytes = |bs: &[(String, String)]| bs.iter().map(|(_, s)| s.len()).sum::<usize>();
+
+    println!("Import plan ({src_label}):");
+    println!("  Target Kageha: {}", config::redact_url_credentials(&k_url));
+    println!("  Profile files: {} ({} bytes)", plan.profile_blocks.len(), total_bytes(&plan.profile_blocks));
+    println!("  Memory files:  {} ({} bytes)", plan.memory_blocks.len(), total_bytes(&plan.memory_blocks));
+    println!("  Skills/recipes: {} (will stage DISABLED for owner review)", plan.skills.len());
+    for sk in &plan.skills { println!("    - {} ({} bytes) [will stage DISABLED]", sk.name, sk.content.len()); }
+    if !plan.warnings.is_empty() {
+        println!("  Secret redactions ({}):", plan.warnings.len());
+        for w in &plan.warnings { println!("    ! {w}"); }
+    }
+    if !plan.skipped.is_empty() {
+        println!("  Skipped ({}):", plan.skipped.len());
+        for s in &plan.skipped { println!("    - {s}"); }
+    }
+    if dry_run {
+        println!("Dry run complete — zero changes applied.");
+        return Ok(());
+    }
+    if k_url.trim().is_empty() {
+        return Err("Kageha URL is not configured. Run `yori serve` or set KAGEHA_URL first.".into());
+    }
+    let client = KagehaClient::new(&k_url, &k_tok);
+    if !plan.profile_blocks.is_empty() {
+        let raw_prof = client.get_owner_profile().await
+            .map_err(|e| format!("Failed to read existing Owner Profile before import (aborting to avoid overwrite): {e}"))?;
+        let mut prof = raw_prof.get("profile").filter(|v| v.is_object()).cloned().unwrap_or(raw_prof);
+        let rev = prof["revision"].as_i64().unwrap_or(0);
+        let existing_notes = prof["notes"].as_str().unwrap_or("").trim();
+        let merged: String = plan.profile_blocks.iter().map(|(f, s)| format!("### {f}\n{}", s.trim())).collect::<Vec<_>>().join("\n\n");
+        let block = format!("## Imported from {src_label}\n{merged}");
+        let next_notes = if existing_notes.is_empty() { block } else { format!("{existing_notes}\n\n{block}") };
+        if let Some(obj) = prof.as_object_mut() {
+            obj.insert("notes".into(), json!(next_notes.chars().take(1400).collect::<String>()));
+            obj.insert("revision".into(), json!(rev + 1));
+            obj.insert("expected_revision".into(), json!(rev));
+        }
+        client.put_owner_profile(&prof).await?;
+        println!("  ✓ Updated Owner Profile over Kageha HTTP.");
+    }
+    if !plan.memory_blocks.is_empty() {
+        let (status, mem) = client.get_continuity_memory().await?;
+        if !(200..300).contains(&status) {
+            eprintln!("  ! Skipped active memory import (Kageha returned HTTP {status}).");
+        } else if let Some(rev) = mem["global_revision"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            let existing = mem["global_memory"].as_str().unwrap_or("").trim_end();
+            let addition = plan.memory_blocks.iter()
+                .map(|(f, s)| format!("## Imported from {src_label} ({f})\n{}", s.trim()))
+                .collect::<Vec<_>>().join("\n\n");
+            let next = if existing.is_empty() { format!("{addition}\n") } else { format!("{existing}\n\n{addition}\n") };
+            let (put_status, put_body) = client
+                .put_continuity_memory(&json!({ "scope": "global", "content": next, "expected_revision": rev })).await?;
+            if (200..300).contains(&put_status) {
+                println!("  ✓ Appended active memory over Kageha HTTP (CAS verified).");
+            } else {
+                eprintln!("  ! Active memory update rejected (HTTP {put_status}): {}", put_body["error"].as_str().unwrap_or("conflict"));
+            }
+        } else {
+            eprintln!("  ! Skipped active memory import (Kageha did not return global_revision for CAS).");
+        }
+    }
+    for sk in &plan.skills {
+        let payload = json!({
+            "action": "save", "name": sk.name, "description": sk.description, "content": sk.content,
+            "archived": true, "enabled": false, "trust_origin": format!("imported:{src_label}"),
+        });
+        match client.post_extension_skill(&payload).await {
+            Ok((200..=299, _)) => println!("  ✓ Staged skill \"{}\" (DISABLED for review).", sk.name),
+            Ok((code @ (400 | 404 | 405 | 501), _)) => println!("  - Skipped skill \"{}\" (unsupported by Kageha HTTP API: HTTP {code}).", sk.name),
+            Ok((code, body)) => eprintln!("  ! Skill \"{}\" returned HTTP {code}: {}", sk.name, body["error"].as_str().unwrap_or("error")),
+            Err(e) => eprintln!("  ! Failed to stage skill \"{}\": {e}", sk.name),
+        }
+    }
+    Ok(())
+}
+
+fn is_loopback_base_url(url: &str) -> bool {
+    reqwest::Url::parse(url).ok().and_then(|u| u.host_str().map(str::to_string)).is_some_and(|h| {
+        matches!(h.trim_matches(['[', ']']), "127.0.0.1" | "localhost" | "::1")
+    })
+}
+
+pub(crate) fn resolve_capture_token(cfg: &config::Config, base_url: &str) -> Option<String> {
+    if let Some(tok) = config::non_empty_env("YORI_CAPTURE_TOKEN") { return Some(tok); }
+    // NEVER send local admin bootstrap.token to a non-loopback remote host!
+    if !is_loopback_base_url(base_url) { return None; }
+    config::non_empty_env("YORI_BOOTSTRAP_TOKEN").or_else(|| {
+        std::fs::read_to_string(cfg.data_dir.join("bootstrap.token"))
+            .ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+    })
+}
+
+pub async fn run_capture(args: &[String]) -> Result<(), String> {
+    let cfg = config::Config::from_env();
+    let (mut remember, mut as_json, mut url_override) = (false, false, None::<String>);
+    let (mut files, mut words, mut i) = (Vec::<PathBuf>::new(), Vec::<&str>::new(), 0);
+    while i < args.len() {
+        match args[i].as_str() {
+            "--remember" | "-r" => remember = true,
+            "--json" => as_json = true,
+            "--file" | "-f" => {
+                i += 1;
+                files.push(PathBuf::from(args.get(i).ok_or("--file requires a path")?));
+            }
+            "--url" => {
+                i += 1;
+                url_override = Some(args.get(i).ok_or("--url requires a base URL")?.trim().trim_end_matches('/').to_string());
+            }
+            other => words.push(other),
+        }
+        i += 1;
+    }
+    if files.len() > 4 { return Err("At most 4 files can be captured at once".into()); }
+    let mut text = words.join(" ").trim().to_string();
+    if text.is_empty() && !io::stdin().is_terminal() {
+        let mut buf = Vec::new();
+        let _ = io::stdin().take(64 * 1024).read_to_end(&mut buf);
+        text = String::from_utf8_lossy(&buf).trim().to_string();
+    }
+    if text.is_empty() && files.is_empty() {
+        return Err("Nothing to capture. Pass text, pipe stdin, or provide --file <path>.".into());
+    }
+    let base_url = url_override
+        .or_else(|| config::non_empty_env("YORI_CAPTURE_URL").map(|u| u.trim_end_matches('/').to_string()))
+        .unwrap_or_else(|| format!("http://{}", config::local_authority(&cfg.bind)));
+    let token = resolve_capture_token(&cfg, &base_url).ok_or_else(|| {
+        if is_loopback_base_url(&base_url) {
+            "No capture token found. Set YORI_CAPTURE_TOKEN or start Yori with `yori serve`.".to_string()
+        } else {
+            "YORI_CAPTURE_TOKEN is required when targeting a remote Yori URL.".to_string()
+        }
+    })?;
+    let http = reqwest::Client::builder().timeout(std::time::Duration::from_secs(20)).build().map_err(|e| e.to_string())?;
+    let idem = format!("cli-{}", uuid::Uuid::new_v4().simple());
+    let req = http.post(format!("{base_url}/api/desk/capture")).bearer_auth(&token).header("Idempotency-Key", &idem);
+    let req = if !files.is_empty() {
+        let mut form = reqwest::multipart::Form::new()
+            .text("text", text)
+            .text("remember", if remember { "true" } else { "false" })
+            .text("client_capture_id", idem);
+        for path in &files {
+            let bytes = std::fs::read(path).map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
+            if bytes.len() > 16 * 1024 * 1024 { return Err(format!("{} exceeds the 16 MB upload limit", path.display())); }
+            let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("capture.bin").to_string();
+            form = form.part("file", reqwest::multipart::Part::bytes(bytes).file_name(fname));
+        }
+        req.multipart(form)
+    } else {
+        req.json(&json!({ "text": text, "remember": remember, "source": "cli", "client_capture_id": idem }))
+    };
+    let resp = match req.send().await {
+        Ok(r) => r,
+        Err(e) if e.is_connect() => return Err(format!("Yori is not running at {}. Start it with `yori serve`.", config::redact_url_credentials(&base_url))),
+        Err(e) => return Err(format!("Capture request failed: {e}")),
+    };
+    let status = resp.status();
+    let body: Value = resp.json().await.unwrap_or(Value::Null);
+    if !status.is_success() || body["ok"] != true {
+        return Err(format!("Capture failed (HTTP {}): {}", status.as_u16(), body["error"].as_str().unwrap_or("capture rejected")));
+    }
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&body).unwrap_or_else(|_| body.to_string()));
+    } else {
+        let req_id = body["request_id"].as_str().unwrap_or("ok");
+        println!("{}", if remember { format!("Received — queued to remember ({req_id}).") } else { format!("Received ({req_id}).") });
     }
     Ok(())
 }

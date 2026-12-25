@@ -393,13 +393,14 @@ pub async fn overview(State(st): State<AppState>, headers: HeaderMap, Query(q): 
         }).collect();
         let deliveries = query_json_rows(
             conn,
-            "SELECT id, thread_id, channel_id, peer_id, category, delivery_state, provider_receipt, suppression_reason, created_at, sent_at, confirmed_at FROM outbox WHERE tenant_id=?1 ORDER BY created_at DESC LIMIT 30",
+            "SELECT id, thread_id, channel_id, peer_id, category, delivery_state, provider_receipt, suppression_reason, created_at, sent_at, confirmed_at, next_attempt_at FROM outbox WHERE tenant_id=?1 ORDER BY created_at DESC LIMIT 30",
             &tenant.id,
             |r| Ok(json!({
                 "id": r.get::<_, String>(0)?, "thread_id": r.get::<_, Option<String>>(1)?, "channel_id": r.get::<_, String>(2)?,
                 "peer_id": r.get::<_, String>(3)?, "category": r.get::<_, String>(4)?, "delivery_state": r.get::<_, String>(5)?,
                 "provider_receipt": r.get::<_, Option<String>>(6)?, "suppression_reason": r.get::<_, Option<String>>(7)?,
                 "created_at": r.get::<_, i64>(8)?, "sent_at": r.get::<_, Option<i64>>(9)?, "confirmed_at": r.get::<_, Option<i64>>(10)?,
+                "next_attempt_at": r.get::<_, i64>(11)?,
             })),
         );
         let usage_today = db::query_usage_report(conn, &tenant.id, "today", Some(db::now_ms() - 86_400_000), 0).map(|r| r["summary"].clone()).unwrap_or(Value::Null);
@@ -417,11 +418,13 @@ pub async fn overview(State(st): State<AppState>, headers: HeaderMap, Query(q): 
             "created_at": r.get::<_, i64>(8)?, "updated_at": r.get::<_, i64>(9)?,
         })))?.collect()).unwrap_or_default();
         let morning_brief = db::get_morning_brief_snapshot(conn, &tenant.id).ok().flatten().filter(|s| s["silent_ok"] != true);
+        let (staff_workers, staff_gen) = st.queues.staff_snapshot_for_tenant(&tenant.id);
         json_res!({
             "tenant": {
                 "id": tenant.id, "slug": tenant.slug, "timezone": tenant.timezone,
                 "quiet_start": tenant.quiet_start, "quiet_end": tenant.quiet_end,
                 "digest_hour": tenant.digest_hour, "autonomy": tenant.autonomy,
+                "undo_grace_ms": db::get_undo_grace_ms(conn, &tenant.id).unwrap_or(0),
                 "kageha_url": crate::config::redact_url_credentials(&tenant.kageha_url),
                 "kageha_url_has_credentials": crate::config::url_has_credentials(&tenant.kageha_url),
                 "kageha_source": tenant.kageha_source, "public_url": crate::config::redact_url_credentials(&public_url),
@@ -430,10 +433,58 @@ pub async fn overview(State(st): State<AppState>, headers: HeaderMap, Query(q): 
             "reminders": [], "events": [], "morning_brief": morning_brief,
             "messages": msg_page.messages, "has_more_messages": msg_page.has_more, "next_before": msg_page.next_before,
             "live_plans": st.queues.live_plans_for_tenant(&tenant.id),
+            "staff_workers": staff_workers,
+            "staff_gen": staff_gen,
             "pending_decisions": pending_decisions, "pending_requests": pending_requests, "deliveries": deliveries,
             "links": db::list_verified_links(conn, &tenant.id).unwrap_or_default(),
             "preferred_link_id": db::get_preferred_link_id(conn, &tenant.id).ok().flatten(), "usage_today": usage_today,
         })
+    })
+}
+
+pub async fn search_messages(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    with_authed_tenant(&st, &headers, |conn, tenant| {
+        let raw_q = q.get("q").map(|s| s.trim()).unwrap_or("");
+        if raw_q.is_empty() {
+            return json_res!({ "query": "", "results": [] });
+        }
+        let limit = q.get("limit").and_then(|s| s.parse::<usize>().ok()).unwrap_or(20).clamp(1, 50);
+        match db::search_messages(conn, &tenant.id, raw_q, limit) {
+            Ok(results) => json_res!({ "query": raw_q, "results": results }),
+            Err(e) => db_err(e),
+        }
+    })
+}
+
+pub async fn cancel_outbox(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(outbox_id): Path<String>,
+) -> Response {
+    with_authed_tenant(&st, &headers, |conn, tenant| {
+        match outbound_gate::cancel_held_outbox_row(conn, &tenant.id, Some(outbox_id.trim()), None) {
+            Ok(outbound_gate::CancelOutboxOutcome::Cancelled) => {
+                st.notify(&tenant.id, "update");
+                json_res!({ "ok": true, "delivery_state": "cancelled", "message": "Cancelled before send." })
+            }
+            Ok(outbound_gate::CancelOutboxOutcome::InFlight(state)) => json_status(
+                StatusCode::CONFLICT,
+                json!({ "ok": false, "delivery_state": state, "error": "Too late to cancel — dispatch is already in flight." }),
+            ),
+            Ok(outbound_gate::CancelOutboxOutcome::AlreadySent(state)) => json_status(
+                StatusCode::CONFLICT,
+                json!({ "ok": false, "delivery_state": state, "error": "Nothing cancellable — already sent." }),
+            ),
+            Ok(outbound_gate::CancelOutboxOutcome::NotFound) => err_json(
+                StatusCode::NOT_FOUND,
+                "No cancellable held message matched that ID.",
+            ),
+            Err(e) => db_err(e),
+        }
     })
 }
 
@@ -550,11 +601,31 @@ pub async fn send_message(State(st): State<AppState>, headers: HeaderMap, Json(b
         }
     }
     let tid = tenant.id.clone();
+    let mut media = body["media"].as_array().cloned().unwrap_or_default();
+    if body["ephemeral_audio"] == true {
+        for item in &mut media {
+            let is_audio = item["kind"].as_str() == Some("audio")
+                || item["mime_type"].as_str().is_some_and(|m| m.starts_with("audio/"));
+            if is_audio {
+                if let Some(obj) = item.as_object_mut() {
+                    obj.insert("ephemeral_audio".into(), json!(true));
+                }
+            }
+        }
+    }
+    let is_shared = trimmed_str(&body, "content_provenance") == Some("share_target")
+        || media.iter().any(|m| m["provenance"].as_str().is_some_and(|p| !p.trim().is_empty()));
+    let conversation_kind = if is_shared {
+        crate::channels::tag_media_provenance(&mut media, "share_target");
+        "owner_forwarded".to_string()
+    } else {
+        "private".to_string()
+    };
     let msg = InboundMessage {
         tenant_id: tenant.id, channel_id: "desk".into(), peer_id: "owner".into(), text,
         external_msg_id: client_send_id, reply_to_external_id: body["reply_to"].as_str().map(str::to_string),
-        media: body["media"].as_array().cloned().unwrap_or_default(), received_at: db::now_ms(),
-        provider_account: String::new(), sender_id: Some("owner".into()), conversation_kind: "private".into(), reasoning_effort,
+        media, received_at: db::now_ms(),
+        provider_account: String::new(), sender_id: Some("owner".into()), conversation_kind, reasoning_effort,
     };
     let binding = bound_thread.as_ref().map(|(t, s)| (t.as_str(), s.as_str()));
     let intake = try_res!(super::record_inbound_with_thread(&*lock_db!(st), &msg, binding).map_err(IntoResponse::into_response));
@@ -632,8 +703,10 @@ async fn decide_approval_inner(st: AppState, headers: HeaderMap, path_id: Option
                 return bad_req(format!("Requested scope '{scope}' is not eligible for this approval"));
             }
         }
-        if meta["restricted"] == true && scope != "once" {
-            return bad_req("Requested scope is not eligible for this restricted approval");
+        let is_delegated = meta["delegated"].as_bool() == Some(true);
+        let is_specialist = meta["risk_class"].as_str().is_some_and(|r| r.trim().eq_ignore_ascii_case("specialist"));
+        if (meta["restricted"] == true || is_delegated || is_specialist) && scope != "once" {
+            return bad_req("Requested scope is not eligible for this approval (once only)");
         }
     }
     let sub = crate::kageha::ApprovalSubmission {
@@ -1125,16 +1198,27 @@ pub async fn update_tenant_settings(State(st): State<AppState>, headers: HeaderM
         ) {
             return db_err(e);
         }
+        let undo_grace_ms = if let Some(val) = body.get("undo_grace_ms").and_then(Value::as_i64) {
+            match db::set_undo_grace_ms(conn, &tenant.id, val) {
+                Ok(v) => v,
+                Err(e) => return db_err(e),
+            }
+        } else {
+            db::get_undo_grace_ms(conn, &tenant.id).unwrap_or(0)
+        };
         st.notify(&tenant.id, "update");
         if next_autonomy != tenant.autonomy && !tenant.kageha_url.is_empty() {
             let (k_url, k_tok, auto) = (tenant.kageha_url.clone(), tenant.kageha_token.clone(), next_autonomy.clone());
             tokio::spawn(async move {
-                let _ = KagehaClient::new(&k_url, &k_tok).set_global_permissions(&auto).await;
+                if let Err(e) = KagehaClient::new(&k_url, &k_tok).set_global_permissions(&auto).await {
+                    eprintln!("[yori] failed to sync global permissions ({auto}) to Kageha: {e}");
+                }
             });
         }
         json_res!({
             "ok": true, "timezone": tz, "quiet_start": qs, "quiet_end": qe,
             "digest_hour": digest_hour, "autonomy": next_autonomy,
+            "undo_grace_ms": undo_grace_ms,
             "public_url": next_public_url.unwrap_or_else(|| st.cfg.public_url.clone()),
         })
     })
@@ -1253,9 +1337,11 @@ fn multipart_field_mime(field: &axum::extract::multipart::Field<'_>, filename: &
     }
 }
 
-async fn stage_multipart_file(
+const EPHEMERAL_MEDIA_TTL_MS: i64 = 30 * 60 * 1000;
+
+async fn stage_multipart_file_with_ttl(
     st: &AppState, tenant_id: &str, media_dir: &std::path::Path, field: axum::extract::multipart::Field<'_>,
-    fallback_name: &str, too_large_msg: &str,
+    fallback_name: &str, too_large_msg: &str, ttl_ms: i64,
 ) -> Result<Option<(String, std::path::PathBuf, Value)>, Response> {
     let filtered: String = field.file_name().unwrap_or(fallback_name).chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ' ')).take(120).collect();
@@ -1273,7 +1359,7 @@ async fn stage_multipart_file(
         let _ = tokio::fs::remove_file(&disk_path).await;
         return Err(db_err(e));
     }
-    let (expires_at, size_bytes) = (db::now_ms() + MEDIA_TTL_MS, bytes.len() as i64);
+    let (expires_at, size_bytes) = (db::now_ms() + ttl_ms, bytes.len() as i64);
     let insert_res = st.db.lock().map_err(|_| "Database lock failed".to_string()).and_then(|conn| {
         conn.execute(
             "INSERT INTO media_blobs(token, tenant_id, filename, mime_type, path, size_bytes, expires_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -1288,8 +1374,24 @@ async fn stage_multipart_file(
     Ok(Some((token, disk_path, entry)))
 }
 
-pub async fn upload_file(State(st): State<AppState>, headers: HeaderMap, mut multipart: Multipart) -> Response {
+async fn stage_multipart_file(
+    st: &AppState, tenant_id: &str, media_dir: &std::path::Path, field: axum::extract::multipart::Field<'_>,
+    fallback_name: &str, too_large_msg: &str,
+) -> Result<Option<(String, std::path::PathBuf, Value)>, Response> {
+    stage_multipart_file_with_ttl(st, tenant_id, media_dir, field, fallback_name, too_large_msg, MEDIA_TTL_MS).await
+}
+
+pub async fn upload_file(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+    mut multipart: Multipart,
+) -> Response {
     let tenant = require_tenant!(st, headers);
+    let ephemeral = q
+        .get("ephemeral")
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+    let ttl_ms = if ephemeral { EPHEMERAL_MEDIA_TTL_MS } else { MEDIA_TTL_MS };
     let mut uploaded = Vec::new();
     let media_dir = st.cfg.media_dir();
     let _ = std::fs::create_dir_all(&media_dir);
@@ -1297,7 +1399,13 @@ pub async fn upload_file(State(st): State<AppState>, headers: HeaderMap, mut mul
         let field = match multipart.next_field().await {
             Ok(Some(f)) => f, Ok(None) => break, Err(e) => return bad_req(format!("Upload failed: {e}")),
         };
-        if let Some((_, _, entry)) = try_res!(stage_multipart_file(&st, &tenant.id, &media_dir, field, "upload.bin", "File exceeds 16 MB limit").await) {
+        if let Some((_, _, mut entry)) = try_res!(stage_multipart_file_with_ttl(&st, &tenant.id, &media_dir, field, "upload.bin", "File exceeds 16 MB limit", ttl_ms).await) {
+            if ephemeral {
+                entry["ephemeral"] = json!(true);
+                if entry["mime_type"].as_str().is_some_and(|m| m.starts_with("audio/")) {
+                    entry["ephemeral_audio"] = json!(true);
+                }
+            }
             uploaded.push(entry);
         }
     }
@@ -1462,10 +1570,11 @@ async fn forward_public_integration(st: AppState, headers: HeaderMap, method: Me
         let conn = lock_db!(st);
         match db::get_tenant(&conn, &tenant_id) { Ok(Some(t)) => t, _ => return StatusCode::NOT_FOUND.into_response() }
     };
+    if tenant.status != "active" { return StatusCode::FORBIDDEN.into_response(); }
     let ct = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok());
     let forwarded_headers: Vec<(String, String)> = ["x-hub-signature-256", "x-shopify-hmac-sha256", "x-shopify-topic", "x-shopify-shop-domain", "x-shopify-api-version", "x-shopify-webhook-id"]
         .into_iter().filter_map(|name| headers.get(name).and_then(|v| v.to_str().ok()).map(|v| (name.into(), v.into()))).collect();
-    let res = kageha_for(&tenant).proxy_raw_with_headers(method, &format!("integrations/{}", subpath.trim_start_matches('/')), uri.query(), body.to_vec(), ct, &forwarded_headers).await;
+    let res = KagehaClient::for_tenant(&st.cfg, &tenant).proxy_raw_with_headers(method, &format!("integrations/{}", subpath.trim_start_matches('/')), uri.query(), body.to_vec(), ct, &forwarded_headers).await;
     forward_kageha_res(&st, Some(&tenant.id), 400, res)
 }
 
@@ -1620,7 +1729,7 @@ pub async fn revoke_channel_link(State(st): State<AppState>, headers: HeaderMap,
 
 pub async fn test_verified_link(State(st): State<AppState>, headers: HeaderMap, Path(link_id): Path<String>) -> Response {
     let now = db::now_ms();
-    let (tenant_id, outbox_row) = try_res!(with_authed_tenant_result(&st, &headers, |conn, tenant| {
+    let (tenant_id, outbox_row, queued_for_bridge) = try_res!(with_authed_tenant_result(&st, &headers, |conn, tenant| {
         let link = match db::get_verified_link_by_id(conn, &tenant.id, &link_id) {
             Ok(Some(l)) if l.status == "active" && l.expires_at.is_none_or(|e| e > now) => l,
             Ok(_) => return Err(err_json(StatusCode::NOT_FOUND, "Active verified channel link not found")),
@@ -1646,18 +1755,27 @@ pub async fn test_verified_link(State(st): State<AppState>, headers: HeaderMap, 
             Ok(None) => return Err(err_json(StatusCode::CONFLICT, "Duplicate test ping")),
             Err(e) => return Err(db_err(e)),
         };
+        if row.channel_id == "mac_imessage" && !st.cfg.mac_messages_local {
+            return Ok((tenant.id, row, true));
+        }
         // Mark `sending` before synchronous receipt-backed dispatch so outbox dispatcher doesn't race.
+        let mut row = row;
         let _ = conn.execute("UPDATE outbox SET delivery_state='sending', status='claimed', attempts=attempts+1 WHERE id=?1", [&row.id]);
-        Ok((tenant.id, row))
+        row.attempts += 1;
+        row.delivery_state = "sending".into();
+        Ok((tenant.id, row, false))
     }));
-    let _outcome = crate::channels::dispatch_claimed_row(&st.http, &st.db, &st.cfg, &outbox_row).await;
+    if !queued_for_bridge {
+        let _outcome = crate::channels::dispatch_claimed_row(&st.http, &st.db, &st.cfg, &outbox_row).await;
+    }
     let final_row = db_read_or(&st, None, |conn| {
         conn.query_row(&format!("SELECT {} FROM outbox WHERE id=?1", db::OUTBOX_SELECT_COLS), [&outbox_row.id], db::map_outbox).ok()
     });
     st.notify(&tenant_id, "update");
     match final_row {
         Some(row) => json_res!({
-            "ok": matches!(row.delivery_state.as_str(), "accepted" | "delivered"),
+            "ok": matches!(row.delivery_state.as_str(), "accepted" | "delivered")
+                || (queued_for_bridge && row.delivery_state == "queued"),
             "outbox_id": row.id, "channel_id": row.channel_id, "peer_id": row.peer_id,
             "delivery_state": row.delivery_state, "provider_receipt": row.provider_receipt, "suppression_reason": row.suppression_reason,
         }),
@@ -1965,7 +2083,11 @@ pub async fn share_target(State(st): State<AppState>, headers: HeaderMap, req: a
                 return bad_req("At most 4 files may be shared at once");
             }
             match stage_multipart_file(&st, &tenant.id, &media_dir, field, "shared.bin", "Shared file exceeds 16 MB limit").await {
-                Ok(Some((tok, path, entry))) => { staged.push((tok, path)); files.push(entry); }
+                Ok(Some((tok, path, mut entry))) => {
+                    entry["provenance"] = json!("share_target");
+                    staged.push((tok, path));
+                    files.push(entry);
+                }
                 Ok(None) => {}
                 Err(resp) => { cleanup_staged_blobs(&st, &tenant.id, &staged).await; return resp; }
             }
@@ -1992,6 +2114,217 @@ pub async fn share_target(State(st): State<AppState>, headers: HeaderMap, req: a
     }).err();
     if let Some(e) = save_err { cleanup_staged_blobs(&st, &tenant.id, &staged).await; return db_err(e); }
     (StatusCode::SEE_OTHER, [(header::LOCATION, format!("/desk/#desk?share_draft={draft_id}")), (header::CACHE_CONTROL, "no-store".into())]).into_response()
+}
+
+fn capture_url_for(tenant: &Tenant, cfg: &crate::config::Config) -> (String, bool) {
+    let pub_url = db::effective_public_url(tenant, &cfg.public_url);
+    (format!("{}/api/desk/capture", pub_url.trim_end_matches('/')), pub_url.starts_with("https://"))
+}
+
+pub async fn capture_token_status(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    with_authed_tenant(&st, &headers, |conn, tenant| {
+        let created_at = auth::capture_token_info(conn, &tenant.id).ok().flatten();
+        let (capture_url, is_https) = capture_url_for(tenant, &st.cfg);
+        json_res!({ "ok": true, "active": created_at.is_some(), "created_at": created_at, "capture_url": capture_url, "public_url_is_https": is_https })
+    })
+}
+
+pub async fn capture_token_mint(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    with_authed_tenant(&st, &headers, |conn, tenant| match auth::rotate_capture_token(conn, &tenant.id) {
+        Ok((token, created_at)) => {
+            let (capture_url, is_https) = capture_url_for(tenant, &st.cfg);
+            json_res!({ "ok": true, "active": true, "token": token, "created_at": created_at, "capture_url": capture_url, "public_url_is_https": is_https })
+        }
+        Err(e) => db_err(e),
+    })
+}
+
+pub async fn capture_token_revoke(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    with_authed_tenant(&st, &headers, |conn, tenant| match auth::revoke_capture_tokens(conn, &tenant.id) {
+        Ok(revoked) => json_res!({ "ok": true, "revoked": revoked }),
+        Err(e) => db_err(e),
+    })
+}
+
+/// Token-authenticated quick capture endpoint for iOS Shortcuts, Action Button, Safari Share Sheet,
+/// Apple Watch, and `yori capture`. Accepts `yori_cap_` capture bearer tokens (or the local
+/// `bootstrap.token` bearer in local single-owner mode — never cookies). All captured inputs are
+/// fenced as untrusted (`conversation_kind = "owner_forwarded"`) so a leaked token can never run
+/// `approve`, `stop`, or steer active runs.
+pub async fn capture(State(st): State<AppState>, headers: HeaderMap, req: axum::extract::Request) -> Response {
+    let Some(bearer) = bearer_token(&headers) else {
+        return err_json(StatusCode::UNAUTHORIZED, "Missing capture bearer token");
+    };
+    let now = db::now_ms();
+    // Single DB lock for token verification, active-tenant lookup, and 60s rate-limit check.
+    let tenant = {
+        let conn = lock_db!(st);
+        let resolved_tid = match auth::verify_gateway_token(&conn, bearer, "capture") {
+            Ok(Some(tid)) => Some(tid),
+            Ok(None) => {
+                // Zero-ceremony local CLI fallback: accept explicit local bootstrap bearer (not cookies) on non-forwarded local mode.
+                let is_local_bootstrap = st.cfg.mode == crate::config::Mode::Local
+                    && !super::has_proxy_headers(&headers)
+                    && auth::ct_eq(bearer.as_bytes(), st.local_bootstrap_token.as_bytes());
+                is_local_bootstrap.then(|| db::DEFAULT_TENANT.to_string())
+            }
+            Err(e) => return db_err(e),
+        };
+        let Some(tid) = resolved_tid else {
+            return err_json(StatusCode::UNAUTHORIZED, "Invalid or revoked capture token");
+        };
+        let tenant = match db::get_tenant(&conn, &tid) {
+            Ok(Some(t)) if t.status == "active" => t,
+            Ok(Some(_)) => return err_json(StatusCode::FORBIDDEN, "Workspace is inactive"),
+            Ok(None) => return err_json(StatusCode::UNAUTHORIZED, "Unknown workspace"),
+            Err(e) => return db_err(e),
+        };
+        let recent_captures: i64 = match conn.query_row(
+            "SELECT COUNT(*) FROM inbound_requests
+             WHERE tenant_id=?1 AND channel_id='desk' AND conversation_kind='owner_forwarded' AND created_at >= ?2",
+            params![tenant.id, now - 60_000],
+            |r| r.get(0),
+        ) {
+            Ok(n) => n,
+            Err(e) => return db_err(e),
+        };
+        if recent_captures >= 20 {
+            return err_json(StatusCode::TOO_MANY_REQUESTS, "Capture rate limit reached (max 20/min)");
+        }
+        tenant
+    };
+
+    let hdr_idem = headers.get("idempotency-key").and_then(|v| v.to_str().ok()).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let is_multipart = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|s| s.to_ascii_lowercase().starts_with("multipart/form-data"));
+    let (mut title, mut text, mut url, mut remember, mut body_idem, mut media, mut staged) =
+        (String::new(), String::new(), String::new(), false, None::<String>, Vec::<Value>::new(), Vec::new());
+
+    if is_multipart {
+        let mut multipart = match Multipart::from_request(req, &st).await {
+            Ok(mp) => mp,
+            Err(e) => return bad_req(format!("Invalid multipart capture payload: {e}")),
+        };
+        let media_dir = st.cfg.media_dir();
+        let _ = std::fs::create_dir_all(&media_dir);
+        loop {
+            let field = match multipart.next_field().await {
+                Ok(Some(f)) => f,
+                Ok(None) => break,
+                Err(_) => { cleanup_staged_blobs(&st, &tenant.id, &staged).await; return bad_req("Capture upload failed or exceeded size limit"); }
+            };
+            let fname = field.name().unwrap_or("").to_string();
+            if field.file_name().is_some() || matches!(fname.as_str(), "file" | "files" | "audio") {
+                if media.len() >= MAX_SHARE_FILES {
+                    cleanup_staged_blobs(&st, &tenant.id, &staged).await;
+                    return bad_req("At most 4 files may be captured at once");
+                }
+                let fallback = if fname == "audio" { "capture-audio.m4a" } else { "capture.bin" };
+                match stage_multipart_file(&st, &tenant.id, &media_dir, field, fallback, "Captured file exceeds 16 MB limit").await {
+                    Ok(Some((tok, path, mut entry))) => {
+                        if fname == "audio" || entry["mime_type"].as_str().is_some_and(|m| m.starts_with("audio/")) {
+                            entry["kind"] = json!("audio");
+                        }
+                        entry["provenance"] = json!("owner_forwarded");
+                        staged.push((tok, path));
+                        media.push(entry);
+                    }
+                    Ok(None) => {}
+                    Err(resp) => { cleanup_staged_blobs(&st, &tenant.id, &staged).await; return resp; }
+                }
+            } else if matches!(fname.as_str(), "title" | "text" | "url" | "remember" | "client_capture_id") {
+                let bytes = match field.bytes().await {
+                    Ok(b) if b.len() <= MAX_SHARE_TEXT_BYTES => b,
+                    Ok(_) => { cleanup_staged_blobs(&st, &tenant.id, &staged).await; return err_json(StatusCode::PAYLOAD_TOO_LARGE, "Capture text field exceeds 64 KB limit"); }
+                    Err(e) => { cleanup_staged_blobs(&st, &tenant.id, &staged).await; return bad_req(e.to_string()); }
+                };
+                let val = String::from_utf8_lossy(&bytes).trim().to_string();
+                match fname.as_str() {
+                    "title" => title = val,
+                    "text" => text = val,
+                    "url" => url = val,
+                    "remember" => remember = matches!(val.to_ascii_lowercase().as_str(), "1" | "true" | "yes"),
+                    "client_capture_id" if !val.is_empty() => body_idem = Some(val),
+                    _ => {}
+                }
+            }
+        }
+    } else {
+        let bytes = match axum::body::to_bytes(req.into_body(), 256 * 1024).await {
+            Ok(b) => b,
+            Err(_) => return err_json(StatusCode::PAYLOAD_TOO_LARGE, "Capture JSON payload too large"),
+        };
+        let body: Value = match serde_json::from_slice(&bytes) {
+            Ok(v) => v,
+            Err(e) => return bad_req(format!("Invalid JSON capture payload: {e}")),
+        };
+        for (key, dst) in [("title", &mut title), ("text", &mut text), ("url", &mut url)] {
+            if let Some(s) = body.get(key).and_then(Value::as_str) {
+                if s.len() > MAX_SHARE_TEXT_BYTES {
+                    return err_json(StatusCode::PAYLOAD_TOO_LARGE, format!("Capture `{key}` exceeds 64 KB limit"));
+                }
+                *dst = s.trim().to_string();
+            }
+        }
+        remember = body["remember"].as_bool().unwrap_or(false);
+        body_idem = trimmed_str(&body, "client_capture_id").or_else(|| trimmed_str(&body, "client_send_id")).map(str::to_string);
+        if let Some(arr) = body.get("media").and_then(Value::as_array) {
+            let tokens: Vec<&str> = arr.iter().take(MAX_SHARE_FILES).filter_map(|item| trimmed_str(item, "token")).collect();
+            if !tokens.is_empty() {
+                if let Ok(conn) = st.db.lock() {
+                    for tok in tokens {
+                        if let Ok((filename, mime_type, size_bytes, expires_at)) = conn.query_row(
+                            "SELECT filename, mime_type, size_bytes, expires_at FROM media_blobs
+                             WHERE token=?1 AND tenant_id=?2 AND expires_at > ?3",
+                            params![tok, tenant.id, now],
+                            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?)),
+                        ) {
+                            let mut entry = file_entry_json(tok, &filename, &mime_type, size_bytes, expires_at);
+                            if mime_type.starts_with("audio/") { entry["kind"] = json!("audio"); }
+                            entry["provenance"] = json!("owner_forwarded");
+                            media.push(entry);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let composed = compose_shared_text(&title, &text, &url);
+    if composed.is_empty() && media.is_empty() { return bad_req("Nothing to capture"); }
+    let final_text = if remember && !composed.is_empty() { format!("Remember this:\n{composed}") }
+        else if remember { "Remember this attached item.".to_string() }
+        else { composed };
+    let msg = InboundMessage {
+        tenant_id: tenant.id.clone(), channel_id: "desk".into(), peer_id: "owner".into(), text: final_text,
+        external_msg_id: hdr_idem.or(body_idem).map(|k| format!("cap:{k}")), reply_to_external_id: None,
+        media, received_at: now, provider_account: String::new(), sender_id: Some("owner".into()),
+        conversation_kind: "owner_forwarded".into(), reasoning_effort: None,
+    };
+    let intake = {
+        let conn = lock_db!(st);
+        super::record_inbound_with_thread(&conn, &msg, None)
+    };
+    let intake = match intake {
+        Ok(out) => out,
+        Err(code) => { cleanup_staged_blobs(&st, &tenant.id, &staged).await; return code.into_response(); }
+    };
+    let (request_id, thread_id, duplicate, recorded_at) = match intake {
+        db::IntakeOutcome::Created(row) => {
+            let (id, tid, rec) = (row.id.clone(), row.thread_id.clone(), row.received_at);
+            super::spawn_durable_inbound(&st, row, msg, false);
+            (id, tid, false, rec)
+        }
+        db::IntakeOutcome::Duplicate(row) => {
+            cleanup_staged_blobs(&st, &tenant.id, &staged).await;
+            (row.id, row.thread_id, true, row.received_at)
+        }
+    };
+    st.notify(&tenant.id, "update");
+    json_status(StatusCode::ACCEPTED, json!({
+        "ok": true, "status": "received",
+        "mode": if remember { "remember_requested" } else { "captured" },
+        "request_id": request_id, "thread_id": thread_id, "received_at": recorded_at, "duplicate": duplicate,
+    }))
 }
 
 pub async fn get_share_draft(State(st): State<AppState>, headers: HeaderMap, Path(draft_id): Path<String>) -> Response {
@@ -2104,4 +2437,371 @@ pub async fn push_test(State(st): State<AppState>, headers: HeaderMap, body: Byt
             Err(e) => db_err(e),
         }
     })
+}
+
+// ── Chief of Staff · Scoped Specialist Staff & Active Worker Controls ──
+
+const STAFF_DENY_COMMON: &[&str] = &["shell", "browser", "mcp_call", "agent_spawn", "write_file", "edit_file", "create_file", "patch_file"];
+const STAFF_DENY_NET: &[&str] = &["web_search", "news_search", "web_fetch"];
+const SHARED_RUNTIME_ERR: &str = "Staff is disabled because multiple tenants share this Kageha runtime.";
+
+struct StaffPreset {
+    id: &'static str,
+    label: &'static str,
+    summary: &'static str,
+    can: &'static [&'static str],
+    cannot: &'static [&'static str],
+    allow: &'static [&'static str],
+    deny_net: bool,
+    deny_extra: &'static [&'static str],
+    inherit_kb: bool,
+    default_prompt: &'static str,
+}
+
+impl StaffPreset {
+    fn deny_list(&self) -> Vec<&'static str> {
+        let mut out = STAFF_DENY_COMMON.to_vec();
+        if self.deny_net { out.extend_from_slice(STAFF_DENY_NET); }
+        out.extend_from_slice(self.deny_extra);
+        out
+    }
+}
+
+const STAFF_PRESETS: &[StaffPreset] = &[
+    StaffPreset {
+        id: "researcher", label: "Researcher",
+        summary: "Public web & news research with source links — cannot open private files or accounts.",
+        can: &["Search public web and news", "Fetch and verify public URLs", "Synthesize comparisons with citations"],
+        cannot: &["Open private files, memory, or inbox", "Run shell or browser actions", "Send messages or spend money"],
+        allow: &["web_search", "news_search", "web_fetch"], deny_net: false,
+        deny_extra: &["integration_read", "memory_search", "memory_get", "read_file"], inherit_kb: false,
+        default_prompt: "Read-only public web researcher for the Chief of Staff. Verify claims with primary sources, cite links, note gaps honestly, and never propose unauthorized actions.",
+    },
+    StaffPreset {
+        id: "skeptic", label: "Skeptic & Reviewer",
+        summary: "Challenges assumptions, spots missing terms, and pressure-tests supplied proposals offline.",
+        can: &["Inspect supplied documents and images", "Challenge hidden assumptions and edge cases", "Highlight missing clauses and downside risks"],
+        cannot: &["Access the web or external network", "Read private email or calendar", "Edit files, run shell, or send messages"],
+        allow: &["read_file", "view_image"], deny_net: true, deny_extra: &["integration_read"], inherit_kb: false,
+        default_prompt: "Independent Skeptic & Reviewer for the Chief of Staff. Pressure-test proposals and contracts; surface hidden assumptions, missing numbers, and failure modes concisely.",
+    },
+    StaffPreset {
+        id: "librarian", label: "Librarian",
+        summary: "Searches your local workspace knowledge bases and files offline with zero network egress.",
+        can: &["Search attached workspace knowledge bases", "Read local workspace reference files"],
+        cannot: &["Access the web or external network", "Modify files or run shell commands", "Send external messages"],
+        allow: &["knowledge_search", "knowledge_list", "read_file"], deny_net: true, deny_extra: &["integration_read"], inherit_kb: true,
+        default_prompt: "Read-only Librarian for the Chief of Staff. Retrieve exact facts and quotes from workspace knowledge and files with clear paths; never invent citations.",
+    },
+];
+
+fn find_staff_preset(id: &str) -> Option<&'static StaffPreset> { STAFF_PRESETS.iter().find(|p| p.id == id) }
+
+fn valid_staff_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 48 && !matches!(id, "main" | "draft")
+        && id.bytes().next().is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+}
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes { return s.to_owned(); }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) { end -= 1; }
+    s[..end].to_owned()
+}
+
+/// Parse and normalize a Kageha endpoint into `scheme://host:port` using a real URL parser,
+/// numeric u16 ports, and parsed IP addresses (unifying localhost, 127.0.0.1, 0.0.0.0, ::1,
+/// ::, and IPv4-mapped IPv6 loopback into `"loopback"`). Returns `None` on invalid endpoints
+/// so Hub shared-runtime detection fails closed.
+pub(crate) fn canonical_kageha_endpoint(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() { return None; }
+    let parsed = reqwest::Url::parse(trimmed).ok()?;
+    let scheme = parsed.scheme();
+    if !matches!(scheme, "http" | "https") { return None; }
+    let port = parsed.port_or_known_default()?;
+    let raw_host = parsed.host_str()?.trim().trim_end_matches('.').to_ascii_lowercase();
+    let unbracketed = raw_host.trim_start_matches('[').trim_end_matches(']');
+    let host = if unbracketed == "localhost" {
+        "loopback".to_owned()
+    } else if let Ok(ip) = unbracketed.parse::<std::net::IpAddr>() {
+        let is_local = match ip {
+            std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_unspecified(),
+            std::net::IpAddr::V6(v6) => {
+                v6.is_loopback()
+                    || v6.is_unspecified()
+                    || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback() || v4.is_unspecified())
+            }
+        };
+        if is_local { "loopback".to_owned() } else { ip.to_string() }
+    } else {
+        unbracketed.to_owned()
+    };
+    Some(format!("{scheme}://{host}:{port}"))
+}
+
+/// Fail-closed Hub shared-runtime detector: counts ALL tenants (active or disabled) sharing the
+/// same canonical Kageha endpoint, failing closed (`true`) on DB error or invalid endpoint.
+pub(crate) fn is_shared_kageha_runtime(conn: &Connection, cfg: &crate::config::Config, tenant: &Tenant) -> bool {
+    if cfg.mode != crate::config::Mode::Hub { return false; }
+    let Some(target) = canonical_kageha_endpoint(db::effective_kageha(cfg, tenant).0) else { return true; };
+    let Ok(tenants) = db::list_tenants(conn) else { return true; };
+    tenants.iter()
+        .filter(|t| canonical_kageha_endpoint(db::effective_kageha(cfg, t).0).as_deref() == Some(target.as_str()))
+        .count() > 1
+}
+
+fn require_staff_tenant(st: &AppState, headers: &HeaderMap) -> Result<Tenant, Response> {
+    with_authed_tenant_result(st, headers, |conn, tenant| {
+        if is_shared_kageha_runtime(conn, &st.cfg, &tenant) {
+            return Err(err_json(StatusCode::FORBIDDEN, SHARED_RUNTIME_ERR));
+        }
+        Ok(tenant)
+    })
+}
+
+fn require_staff_thread(st: &AppState, headers: &HeaderMap, thread_id: &str) -> Result<(Tenant, db::ThreadRow), Response> {
+    with_authed_tenant_result(st, headers, |conn, tenant| {
+        if is_shared_kageha_runtime(conn, &st.cfg, &tenant) {
+            return Err(err_json(StatusCode::FORBIDDEN, SHARED_RUNTIME_ERR));
+        }
+        let thread = db::get_thread(conn, thread_id).ok().flatten()
+            .filter(|t| t.tenant_id == tenant.id)
+            .ok_or_else(|| err_json(StatusCode::NOT_FOUND, "Thread not found"))?;
+        Ok((tenant, thread))
+    })
+}
+
+fn map_kageha_staff(res: Result<(u16, Value), String>, on_ok: impl FnOnce(Value) -> Response) -> Response {
+    match res {
+        Ok((s, raw)) if (200..300).contains(&s) => on_ok(raw),
+        Ok((s, raw)) => json_status(StatusCode::from_u16(s).unwrap_or(StatusCode::BAD_GATEWAY), raw),
+        Err(e) => bad_gw(e),
+    }
+}
+
+fn is_active_worker_state(state: &str) -> bool {
+    matches!(state, "queued" | "running" | "waiting_input" | "cancelling")
+}
+
+fn is_terminal_worker_state(state: &str) -> bool {
+    matches!(state, "succeeded" | "failed" | "cancelled" | "interrupted" | "unverified")
+}
+
+fn active_workers_only(workers: Vec<router::ActiveStaffWorker>) -> Vec<router::ActiveStaffWorker> {
+    workers.into_iter().filter(|w| is_active_worker_state(&w.state)).collect()
+}
+
+fn preset_matches_allow(agent: &Value) -> &'static str {
+    let Some(allow) = agent["tool_policy"]["allow"].as_array().filter(|a| !a.is_empty()) else {
+        return "custom";
+    };
+    let count = allow.iter().filter_map(Value::as_str).count();
+    STAFF_PRESETS.iter()
+        .find(|p| p.allow.len() == count && p.allow.iter().all(|a| allow.iter().any(|v| v.as_str() == Some(*a))))
+        .map_or("custom", |p| p.id)
+}
+
+pub(crate) fn project_active_staff_workers(raw: &Value) -> Vec<router::ActiveStaffWorker> {
+    raw["jobs"].as_array().or_else(|| raw.as_array()).into_iter().flatten().filter_map(|j| {
+        let id = j["id"].as_str()?.trim().to_string();
+        if id.is_empty() { return None; }
+        let state = j["state"].as_str().unwrap_or("unknown").to_string();
+        // Never fall back to `label` (which Kageha derives from the first 80 chars of the private objective).
+        let title = j["title"].as_str().filter(|s| !s.trim().is_empty())
+            .or_else(|| j["spec"]["persona_id"].as_str().filter(|s| !s.trim().is_empty()))
+            .unwrap_or("Staff").trim().chars().take(80).collect();
+        let current_tool = j["progress"]["current_tool"]["label"].as_str().or_else(|| j["progress"]["current_tool"]["name"].as_str())
+            .map(|s| s.trim().chars().take(60).collect::<String>()).filter(|s| !s.is_empty());
+        Some(router::ActiveStaffWorker {
+            id, title,
+            read_only: j["spec"]["read_only"].as_bool().unwrap_or(false),
+            current_tool,
+            elapsed_s: j["progress"]["elapsed_s"].as_f64().map(|v| v.max(0.0) as u64).unwrap_or(0),
+            can_cancel: j["can_cancel"].as_bool().unwrap_or(matches!(state.as_str(), "queued" | "running" | "cancelling")),
+            revision: j["revision"].as_i64(),
+            turn_id: j["progress"]["turn_id"].as_str().map(str::to_string),
+            state,
+        })
+    }).collect()
+}
+
+pub(crate) fn project_only_active_staff_workers(raw: &Value) -> Vec<router::ActiveStaffWorker> {
+    active_workers_only(project_active_staff_workers(raw))
+}
+
+pub async fn list_staff(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    let tenant = try_res!(require_staff_tenant(&st, &headers));
+    let presets: Vec<Value> = STAFF_PRESETS.iter().map(|p| json!({
+        "id": p.id, "label": p.label, "summary": p.summary, "can": p.can, "cannot": p.cannot, "default_prompt": p.default_prompt,
+    })).collect();
+    match kageha_for(&tenant).list_agents().await {
+        Ok(raw) => {
+            let staff: Vec<Value> = raw["agents"].as_array().into_iter().flatten()
+                .filter(|a| a["id"].as_str().is_some_and(|id| !matches!(id, "main" | "draft")))
+                .map(|a| {
+                    let id = a["id"].as_str().unwrap_or("");
+                    // Always derive preset & read_only strictly from effective tool_policy, never stored labels.
+                    let preset = preset_matches_allow(a);
+                    json!({
+                        "id": id, "name": a["name"].as_str().unwrap_or(id),
+                        "description": a["description"].as_str().unwrap_or(""),
+                        "system_prompt": a["system_prompt"].as_str().unwrap_or(""),
+                        "preset": preset, "read_only": preset != "custom", "revision": a["revision"],
+                    })
+                }).collect();
+            json_res!({ "ok": true, "presets": presets, "staff": staff })
+        }
+        Err(e) => bad_gw(e),
+    }
+}
+
+pub async fn draft_staff(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    let tenant = try_res!(require_staff_tenant(&st, &headers));
+    let Some(prompt) = trimmed_str(&body, "prompt").or_else(|| trimmed_str(&body, "request")) else {
+        return bad_req("Describe the staff role you want to hire.");
+    };
+    if prompt.chars().count() > 2000 { return bad_req("Role description is too long (max 2,000 characters)."); }
+    map_kageha_staff(kageha_for(&tenant).draft_agent(prompt).await, |raw| {
+        let d = raw.get("draft").unwrap_or(&raw);
+        // Extract ONLY creative text — never accept model-invented policies, models, or grants.
+        let description = truncate_utf8_bytes(d["description"].as_str().unwrap_or("").trim(), 240);
+        let system_prompt = truncate_utf8_bytes(d["system_prompt"].as_str().unwrap_or("").trim(), 8192);
+        if system_prompt.is_empty() { return bad_gw("Draft did not return usable instructions."); }
+        json_res!({ "ok": true, "draft": { "description": description, "system_prompt": system_prompt } })
+    })
+}
+
+pub async fn upsert_staff(State(st): State<AppState>, headers: HeaderMap, Path(agent_id): Path<String>, Json(body): Json<Value>) -> Response {
+    let tenant = try_res!(require_staff_tenant(&st, &headers));
+    let id = agent_id.trim();
+    if !valid_staff_id(id) { return bad_req("Invalid staff id (use 1–48 lowercase letters, digits, '-' or '_'; 'main' and 'draft' are reserved)."); }
+    let Some(preset) = find_staff_preset(trimmed_str(&body, "preset").unwrap_or("")) else {
+        return bad_req("Unknown staff preset. Choose researcher, skeptic, or librarian.");
+    };
+    if find_staff_preset(id).is_some() && preset.id != id {
+        return bad_req(format!("Built-in role '{id}' is locked to its matching capability preset."));
+    }
+    let name = truncate_utf8_bytes(trimmed_str(&body, "name").unwrap_or(preset.label), 180);
+    let description = truncate_utf8_bytes(trimmed_str(&body, "description").unwrap_or(preset.summary), 240);
+    let system_prompt = truncate_utf8_bytes(trimmed_str(&body, "system_prompt").unwrap_or(preset.default_prompt), 8192);
+    if name.is_empty() || system_prompt.is_empty() { return bad_req("name and system_prompt are required."); }
+    // Create-only unless the caller supplies expected_revision for an explicit CAS update (prevents silent overwrites).
+    let expected_rev = try_res!(parse_expected_revision(&body, None));
+    let is_update = expected_rev.is_some();
+    let mut doc = json!({
+        "schema_version": 1, "id": id, "name": name, "description": description,
+        "system_prompt": system_prompt,
+        "tool_policy": { "allow": preset.allow, "deny": preset.deny_list() },
+        "knowledge": { "inherit_workspace": preset.inherit_kb },
+    });
+    if !is_update {
+        doc["pinned_skills"] = json!([]);
+        doc["skills_restricted_to_pinned"] = json!(true);
+        doc["knowledge"]["extra_kb_ids"] = json!([]);
+    }
+    if let Some(rev) = expected_rev { doc["expected_revision"] = json!(rev); }
+    map_kageha_staff(kageha_for(&tenant).upsert_agent(id, &doc, is_update).await, |raw| {
+        let receipt_id = raw["agent"]["id"].as_str().or_else(|| raw["id"].as_str());
+        if receipt_id != Some(id) {
+            return bad_gw("Kageha returned an unexpected staff save receipt.");
+        }
+        st.notify(&tenant.id, "update");
+        json_res!({ "ok": true, "id": id, "preset": preset.id, "kageha": raw })
+    })
+}
+
+pub async fn delete_staff(State(st): State<AppState>, headers: HeaderMap, Path(agent_id): Path<String>, Query(q): Query<HashMap<String, String>>) -> Response {
+    let tenant = try_res!(require_staff_tenant(&st, &headers));
+    let id = agent_id.trim();
+    if !valid_staff_id(id) { return bad_req("Invalid staff id ('main' and 'draft' cannot be deleted)."); }
+    let expected_rev = try_res!(parse_expected_revision(&Value::Null, Some(&q)));
+    map_kageha_staff(kageha_for(&tenant).delete_agent(id, expected_rev).await, |raw| {
+        if raw["deleted"] != true || raw["id"].as_str() != Some(id) {
+            return bad_gw("Kageha returned an unexpected staff delete receipt.");
+        }
+        st.notify(&tenant.id, "update");
+        json_res!({ "ok": true, "deleted": true, "id": id, "kageha": raw })
+    })
+}
+
+pub async fn thread_staff(State(st): State<AppState>, headers: HeaderMap, Path(thread_id): Path<String>) -> Response {
+    let (tenant, thread) = try_res!(require_staff_thread(&st, &headers, &thread_id));
+    if thread.kageha_session_id.trim().is_empty() { return json_res!({ "ok": true, "thread_id": thread.id, "workers": [] }); }
+    match kageha_for(&tenant).list_session_jobs(&thread.kageha_session_id).await {
+        Ok(raw) => {
+            let workers = project_active_staff_workers(&raw);
+            let active = workers.iter().filter(|w| is_active_worker_state(&w.state)).cloned().collect::<Vec<_>>();
+            if active.is_empty() || thread.state == "working" {
+                st.queues.update_staff_workers(&tenant.id, &thread.id, active);
+            }
+            json_res!({ "ok": true, "thread_id": thread.id, "workers": workers })
+        }
+        Err(e) => bad_gw(e),
+    }
+}
+
+pub async fn stop_thread_staff(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path((thread_id, job_id)): Path<(String, String)>,
+    body: Option<Json<Value>>,
+) -> Response {
+    let (tenant, thread) = try_res!(require_staff_thread(&st, &headers, &thread_id));
+    if thread.kageha_session_id.trim().is_empty() { return err_json(StatusCode::NOT_FOUND, "Staff worker not found in this thread"); }
+    let kageha = kageha_for(&tenant);
+    let family = match kageha.list_session_jobs(&thread.kageha_session_id).await {
+        Ok(v) => project_active_staff_workers(&v),
+        Err(e) => return bad_gw(e),
+    };
+    let Some(target) = family.iter().find(|w| w.id == job_id) else {
+        return err_json(StatusCode::NOT_FOUND, "Staff worker not found in this thread");
+    };
+    let req_body = body.map(|Json(v)| v).unwrap_or(Value::Null);
+    if let Some(exp_rev) = try_res!(parse_expected_revision(&req_body, None)) {
+        if target.revision != Some(exp_rev) {
+            return err_json(StatusCode::CONFLICT, "Staff worker changed since displayed; refresh before stopping.");
+        }
+    }
+    if let Some(raw_tid) = req_body.get("expected_turn_id").filter(|v| !v.is_null()) {
+        let Some(exp_tid) = raw_tid.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+            return bad_req("expected_turn_id must be a non-empty string.");
+        };
+        if target.turn_id.as_deref() != Some(exp_tid) {
+            return err_json(StatusCode::CONFLICT, "Staff worker moved to a new run; refresh before stopping.");
+        }
+    }
+    if !target.can_cancel {
+        return err_json(StatusCode::CONFLICT, "Staff worker already finished.");
+    }
+    let (cancelled_flag, raw_receipt) = match kageha.cancel_job(&job_id, &thread.kageha_session_id, target.revision, target.turn_id.as_deref()).await {
+        Ok((s, raw)) if (200..300).contains(&s) => (raw["cancelled"].as_bool(), raw),
+        Ok((s, raw)) => return json_status(StatusCode::from_u16(s).unwrap_or(StatusCode::BAD_GATEWAY), raw),
+        Err(e) => return bad_gw(e),
+    };
+    let receipt_job_ok = raw_receipt.get("job_id").and_then(Value::as_str) == Some(job_id.as_str());
+    if raw_receipt["ok"] != true || !receipt_job_ok || cancelled_flag.is_none() {
+        return bad_gw("Kageha did not confirm staff cancellation receipt.");
+    }
+    let verify_status = match kageha.list_session_jobs(&thread.kageha_session_id).await {
+        Ok(after_raw) if after_raw["jobs"].is_array() || after_raw.is_array() => {
+            let after = project_active_staff_workers(&after_raw);
+            let exact_job = after.iter().find(|w| w.id == job_id).cloned();
+            let active = active_workers_only(after);
+            if active.is_empty() || thread.state == "working" {
+                st.queues.update_staff_workers(&tenant.id, &thread.id, active);
+            }
+            match (cancelled_flag, exact_job) {
+                (Some(true), Some(j)) if is_terminal_worker_state(&j.state) => "stopped",
+                (Some(true), Some(j)) if is_active_worker_state(&j.state) => "stopping",
+                (Some(false), Some(j)) if is_terminal_worker_state(&j.state) => "already_finished",
+                (Some(false), Some(j)) if is_active_worker_state(&j.state) => "not_cancelled",
+                _ => "unconfirmed",
+            }
+        }
+        _ => "unconfirmed",
+    };
+    st.notify(&tenant.id, "update");
+    json_res!({ "ok": true, "job_id": job_id, "status": verify_status })
 }

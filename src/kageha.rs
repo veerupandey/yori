@@ -263,6 +263,16 @@ impl KagehaClient {
         Ok((status, text, val))
     }
 
+    async fn checked_json(&self, req: reqwest::RequestBuilder, label: &str, fallback_err: &str) -> Result<(u16, Value), String> {
+        let (status, text, parsed) = self.exec_json(req, label).await?;
+        let body = if status.is_success() || parsed.as_object().is_some_and(|m| !m.is_empty()) {
+            parsed
+        } else {
+            json!({ "ok": false, "error": error_snippet(&parsed, &text, fallback_err) })
+        };
+        Ok((status.as_u16(), body))
+    }
+
     async fn send_json(
         &self,
         method: Method,
@@ -721,16 +731,19 @@ impl KagehaClient {
     pub async fn delete_owner_profile(&self) -> Result<(), String> {
         self.send_json(Method::DELETE, "/api/owner-profile", None, None, "delete_owner_profile").await.map(|_| ())
     }
+    pub async fn get_continuity_memory(&self) -> Result<(u16, Value), String> {
+        self.checked_json(self.req(Method::GET, "/api/continuity/memory", Some(20)), "get_continuity_memory", "Failed to read memory").await
+    }
+    pub async fn put_continuity_memory(&self, payload: &Value) -> Result<(u16, Value), String> {
+        self.checked_json(self.req(Method::PUT, "/api/continuity/memory", Some(20)).json(payload), "put_continuity_memory", "Failed to save memory").await
+    }
+    pub async fn post_extension_skill(&self, payload: &Value) -> Result<(u16, Value), String> {
+        self.checked_json(self.req(Method::POST, "/api/extensions/skills", Some(20)).json(payload), "post_extension_skill", "Failed to stage skill").await
+    }
     pub async fn list_schedules(&self) -> Result<Value, String> { self.get_json("/api/schedules", 45).await }
 
     pub async fn schedule_op(&self, payload: &Value) -> Result<(u16, Value), String> {
-        let (status, text, parsed) = self.exec_json(self.req(Method::POST, "/api/schedules", None).json(payload), "schedule_op").await?;
-        let body = if status.is_success() || parsed.as_object().is_some_and(|m| !m.is_empty()) {
-            parsed
-        } else {
-            json!({ "ok": false, "error": error_snippet(&parsed, &text, "Schedule operation failed") })
-        };
-        Ok((status.as_u16(), body))
+        self.checked_json(self.req(Method::POST, "/api/schedules", None).json(payload), "schedule_op", "Schedule operation failed").await
     }
 
     pub async fn create_schedule_checked(&self, spec: &Value) -> Result<(u16, Value), String> {
@@ -835,6 +848,84 @@ impl KagehaClient {
     }
     pub async fn set_allowance_consent(&self, consent: bool) -> Result<Value, String> {
         self.send_json(Method::POST, "/api/allowance/consent", Some(&json!({ "personal_fallback_consent": consent })), Some(15), "set_allowance_consent").await
+    }
+
+    // ── Chief of Staff & Specialist Staff (strictly typed, scoped HTTP boundary) ──
+
+    pub async fn list_agents(&self) -> Result<Value, String> {
+        self.get_json("/api/agents", 10).await
+    }
+
+    pub async fn draft_agent(&self, description: &str) -> Result<(u16, Value), String> {
+        self.checked_json(
+            self.req(Method::POST, "/api/agents/draft", Some(30)).json(&json!({ "prompt": description, "request": description })),
+            "draft_agent",
+            "Failed to draft specialist instructions",
+        )
+        .await
+    }
+
+    pub async fn upsert_agent(&self, id: &str, body: &Value, update: bool) -> Result<(u16, Value), String> {
+        let (method, path) = if update {
+            (Method::PUT, format!("/api/agents/{id}"))
+        } else {
+            (Method::POST, "/api/agents".to_string())
+        };
+        self.checked_json(
+            self.req(method, &path, Some(15)).json(body),
+            "upsert_agent",
+            "Failed to save staff member",
+        )
+        .await
+    }
+
+    pub async fn delete_agent(&self, id: &str, expected_revision: Option<i64>) -> Result<(u16, Value), String> {
+        let mut req = self.req(Method::DELETE, &format!("/api/agents/{id}"), Some(15));
+        if let Some(rev) = expected_revision {
+            req = req.json(&json!({ "expected_revision": rev }));
+        }
+        self.checked_json(req, "delete_agent", "Failed to remove staff member").await
+    }
+
+    /// Always requires a non-empty `session_id` so Yori never enumerates unscoped runtime jobs.
+    pub async fn list_session_jobs(&self, session_id: &str) -> Result<Value, String> {
+        let sid = session_id.trim();
+        if sid.is_empty() {
+            return Err("session_id is required for scoped staff lookup".into());
+        }
+        let (status, text, val) = self
+            .exec_json(self.req(Method::GET, "/api/jobs", Some(8)).query(&[("session_id", sid)]), "list_session_jobs")
+            .await?;
+        if !status.is_success() {
+            return Err(http_error_message("list_session_jobs", status, &val, &text));
+        }
+        Ok(val)
+    }
+
+    pub async fn cancel_job(
+        &self,
+        job_id: &str,
+        root_session_id: &str,
+        expected_revision: Option<i64>,
+        expected_turn_id: Option<&str>,
+    ) -> Result<(u16, Value), String> {
+        let jid = job_id.trim();
+        if jid.is_empty() || jid.contains(['/', '\\', '?', '#']) {
+            return Err("Invalid staff job id".into());
+        }
+        let mut body = json!({ "expected_root_session_id": root_session_id });
+        if let Some(rev) = expected_revision {
+            body["expected_revision"] = json!(rev);
+        }
+        if let Some(tid) = expected_turn_id.filter(|s| !s.trim().is_empty()) {
+            body["expected_turn_id"] = json!(tid);
+        }
+        self.checked_json(
+            self.req(Method::POST, &format!("/api/jobs/{jid}/cancel"), Some(15)).json(&body),
+            "cancel_job",
+            "Failed to stop staff worker",
+        )
+        .await
     }
 
     pub async fn proxy_raw(

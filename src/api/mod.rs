@@ -32,7 +32,7 @@ use tokio::sync::broadcast;
 
 include!(concat!(env!("OUT_DIR"), "/web_assets.rs"));
 
-pub const SSE_EVENT_ALLOWLIST: &[&str] = &["ready", "inbound", "update", "task_plan", "steering"];
+pub const SSE_EVENT_ALLOWLIST: &[&str] = &["ready", "inbound", "update", "task_plan", "steering", "staff_workers"];
 const EMAIL_WEBHOOK_BODY_LIMIT: usize = 24 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
@@ -104,6 +104,8 @@ pub fn build_router(state: AppState) -> Router {
         // Owner Desk API
         .route("/api/desk/overview", get(desk::overview))
         .route("/api/desk/messages", get(desk::list_messages))
+        .route("/api/desk/search", get(desk::search_messages))
+        .route("/api/desk/outbox/{id}/cancel", post(desk::cancel_outbox))
         .route("/api/desk/readiness", get(desk::readiness))
         .route("/api/desk/usage", get(desk::usage_report))
         .route("/api/desk/allowance", get(desk::get_allowance))
@@ -114,6 +116,11 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/desk/approvals/{id}", post(desk::decide_approval_by_id))
         .route("/api/desk/questions", post(desk::answer_question))
         .route("/api/desk/threads/{id}/control", post(desk::thread_control))
+        .route("/api/desk/threads/{id}/staff", get(desk::thread_staff))
+        .route("/api/desk/threads/{id}/staff/{job_id}/stop", post(desk::stop_thread_staff))
+        .route("/api/desk/staff", get(desk::list_staff))
+        .route("/api/desk/staff/draft", post(desk::draft_staff))
+        .route("/api/desk/staff/{agent_id}", put(desk::upsert_staff).delete(desk::delete_staff))
         .route("/api/desk/profile", get(desk::get_profile).put(desk::put_profile).delete(desk::delete_profile))
         .route("/api/desk/schedules", get(desk::list_schedules).post(desk::create_schedule))
         .route(
@@ -161,6 +168,17 @@ pub fn build_router(state: AppState) -> Router {
             post(desk::share_target).layer(axum::extract::DefaultBodyLimit::max(66 * 1024 * 1024)),
         )
         .route("/api/desk/share-draft/{draft_id}", get(desk::get_share_draft))
+        // Authenticated Capture Kit (iOS Shortcuts, Action Button, CLI quick capture)
+        .route(
+            "/api/desk/capture/token",
+            get(desk::capture_token_status)
+                .post(desk::capture_token_mint)
+                .delete(desk::capture_token_revoke),
+        )
+        .route(
+            "/api/desk/capture",
+            post(desk::capture).layer(axum::extract::DefaultBodyLimit::max(18 * 1024 * 1024)),
+        )
         // Authenticated VAPID Web Push endpoints
         .route("/api/desk/push/vapid-key", get(desk::push_vapid_key))
         .route("/api/desk/push/subscribe", post(desk::push_subscribe).delete(desk::push_unsubscribe))
@@ -278,7 +296,7 @@ fn session_cookie_header(raw_token: &str, secure: bool) -> String {
     )
 }
 
-fn has_proxy_headers(headers: &HeaderMap) -> bool {
+pub(crate) fn has_proxy_headers(headers: &HeaderMap) -> bool {
     [
         "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "forwarded",
         "cf-connecting-ip", "cf-ray", "x-real-ip", "true-client-ip", "via",
@@ -321,7 +339,9 @@ fn is_https_request(st: &AppState, headers: &HeaderMap) -> bool {
 }
 
 fn is_tenant_active(conn: &rusqlite::Connection, tenant_id: &str) -> bool {
-    db::get_tenant(conn, tenant_id).ok().flatten().is_some_and(|t| t.status == "active")
+    conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM tenants WHERE id=?1 AND status='active')")
+        .and_then(|mut s| s.query_row([tenant_id], |r| r.get::<_, bool>(0)))
+        .unwrap_or(false)
 }
 
 pub(crate) fn safe_external_error_summary(err: &str) -> String {
@@ -549,6 +569,15 @@ pub(crate) fn spawn_durable_inbound(
     });
 }
 
+fn spawn_inbound_reaction(st: &AppState, label: &'static str, rx: crate::channels::InboundReaction) {
+    let (db_c, cfg_c, q_c) = (st.db.clone(), st.cfg.clone(), st.queues.clone());
+    tokio::spawn(async move {
+        if let Err(e) = router::handle_inbound_reaction(db_c, cfg_c, q_c, rx).await {
+            eprintln!("{label} webhook reaction error: {e}");
+        }
+    });
+}
+
 fn persist_webhook_event(
     st: &AppState,
     mut msg: crate::channels::InboundMessage,
@@ -558,17 +587,16 @@ fn persist_webhook_event(
     if msg.provider_account.is_empty() {
         msg.provider_account = provider_account.to_string();
     }
-    // Resolve authoritative tenant BEFORE durable intake.
-    if msg.channel_id != "desk" {
-        let conn = st.db.lock().map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        if let Ok(Some(link)) = db::find_active_verified_link(
-            &conn, &msg.channel_id, &msg.provider_account, &msg.peer_id, db::now_ms(),
-        ) {
-            msg.tenant_id = link.tenant_id;
-        }
-    }
     let intake = {
         let conn = st.db.lock().map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        // Resolve authoritative tenant BEFORE durable intake.
+        if msg.channel_id != "desk" {
+            if let Ok(Some(link)) = db::find_active_verified_link(
+                &conn, &msg.channel_id, &msg.provider_account, &msg.peer_id, db::now_ms(),
+            ) {
+                msg.tenant_id = link.tenant_id;
+            }
+        }
         if !is_tenant_active(&conn, &msg.tenant_id) {
             return Err(StatusCode::FORBIDDEN);
         }
@@ -629,6 +657,12 @@ async fn hook_telegram(
         // Sender metadata must come from Telegram even on the local webhook.
         if tg_cfg.webhook_secret.as_deref().is_none_or(|s| s.trim().is_empty()) { return StatusCode::UNAUTHORIZED; }
         telegram::handle_callback(&st.db, &st.cfg, &st.queues, &st.http, &tg_cfg, Some(tenant_id), callback).await;
+    } else if payload.get("message_reaction").is_some() {
+        if tg_cfg.webhook_secret.as_deref().is_none_or(|s| s.trim().is_empty()) { return StatusCode::UNAUTHORIZED; }
+        if let Some(mut rx) = telegram::parse_reaction(&payload, tenant_id, &tg_cfg.allowed_chat_ids) {
+            rx.provider_account = tg_cfg.bot_token.as_deref().and_then(|t| t.split(':').next()).unwrap_or("bot").to_string();
+            spawn_inbound_reaction(&st, "Telegram", rx);
+        }
     } else if let Some(msg) = telegram::parse_update(&payload, tenant_id, &tg_cfg.allowed_chat_ids) {
         let event = payload["update_id"].as_i64().map(|uid| format!("upd:{uid}"));
         let account = tg_cfg.bot_token.as_deref().and_then(|t| t.split(':').next()).unwrap_or("bot");
@@ -669,6 +703,12 @@ async fn hook_linq(
                 let _ = db::record_pending_linq_sender(&conn, tenant_id, &sender, chat_id.as_deref(), &preview);
             }
             st.notify(tenant_id, "update");
+        }
+        linq::LinqWebhookOutcome::Reaction(mut rx) => {
+            if rx.provider_account.is_empty() {
+                rx.provider_account = linq_cfg.from_number.as_deref().unwrap_or("").to_string();
+            }
+            spawn_inbound_reaction(&st, "Linq", rx);
         }
         linq::LinqWebhookOutcome::Accepted(msg) => {
             let ext_for_tapback = msg.external_msg_id.clone();
@@ -867,7 +907,7 @@ async fn hook_twilio_delegated_voice(
 ) -> Response {
     let (form, tenant_id) = try_res!(verified_twilio_form(&st, &headers, &uri, &q, &body));
     let tenant = try_res!(load_tenant_or_404(&st, tenant_id));
-    let kageha = KagehaClient::new(&tenant.kageha_url, &tenant.kageha_token);
+    let kageha = KagehaClient::for_tenant(&st.cfg, &tenant);
     let call = match kageha
         .proxy_raw(reqwest::Method::GET, &format!("voice/calls/{call_id}"), None, Vec::new(), None)
         .await
@@ -960,7 +1000,7 @@ async fn hook_twilio_voice_status(
         _ => None,
     };
     if let Some(kind) = mapped_kind {
-        let kageha = KagehaClient::new(&tenant.kageha_url, &tenant.kageha_token);
+        let kageha = KagehaClient::for_tenant(&st.cfg, &tenant);
         let ev_res = desk::post_voice_event(
             &kageha,
             &call_id,
@@ -1009,15 +1049,15 @@ async fn hook_twilio_voice_owner_leg(
         Ok(a) => a, Err((code, msg)) => return err_json(code, msg),
     };
     if is_ans || is_fail {
-        let kageha = KagehaClient::new(&tenant.kageha_url, &tenant.kageha_token);
+        let kageha = KagehaClient::for_tenant(&st.cfg, &tenant);
         let ev_id = format!("owner-leg:{attempt_id}:{child_sid}:{raw_status}:{}", twilio_seq(&form));
         if is_ans { voice_ws::clear_active_stream(&tenant.id, &call_id); }
         let ev = if is_ans { json!({"event_id": ev_id, "kind": "owner_leg_answered", "child_call_sid": child_sid, "owner_phone": attempt.owner_phone}) }
                  else { json!({"event_id": ev_id, "kind": "owner_leg_failed", "child_call_sid": child_sid, "reason": raw_status}) };
         let _ = desk::post_voice_event(&kageha, &call_id, &ev).await;
-        let payload = serde_json::to_vec(&if is_ans { json!({"owner_leg_verified": true, "child_call_sid": child_sid}) } else { json!({"owner_leg_verified": false, "reason": raw_status}) }).unwrap_or_default();
-        let take_res = kageha.proxy_raw(reqwest::Method::POST, &format!("voice/calls/{call_id}/takeover"), None, payload, Some("application/json")).await;
-        if is_fail && matches!(take_res, Ok((200..=299, _, _, _))) {
+        let payload = if is_ans { json!({"owner_leg_verified": true, "child_call_sid": child_sid}) } else { json!({"owner_leg_verified": false, "reason": raw_status}) };
+        let take_res = desk::kageha_proxy_json(&kageha, reqwest::Method::POST, &format!("voice/calls/{call_id}/takeover"), &payload).await;
+        if is_fail && matches!(take_res, Ok((200..=299, _, _))) {
             enqueue_voice_owner_notice(&st, &tenant, &format!("voice-takeover-fallback:{}:{call_id}:{attempt_id}", tenant.id),
                 &format!("Live call takeover to {} did not connect ({raw_status}). Any pending decision was preserved; review next steps in Owner Desk.", attempt.owner_phone));
         }
@@ -1167,15 +1207,14 @@ async fn serve_signed_media(
         let Ok(conn) = st.db.lock() else {
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         };
-        conn.query_row(
+        conn.prepare_cached(
             "SELECT m.filename, m.mime_type, m.path, m.expires_at, t.status
              FROM media_blobs m
              JOIN tenants t ON t.id = m.tenant_id
              WHERE m.token=?1",
-            [&token],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .ok()
+        .and_then(|mut s| s.query_row([&token], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))).ok())
     };
     let Some((filename, mime_type, path, expires_at, tenant_status)) = row else {
         return StatusCode::NOT_FOUND.into_response();
@@ -1194,7 +1233,7 @@ async fn serve_signed_media(
 
 async fn serve_desk_index() -> Response {
     if let Some((mime, bytes)) = embedded_asset("index.html") {
-        return (StatusCode::OK, [(header::CONTENT_TYPE, mime)], bytes).into_response();
+        return desk_asset_response("index.html", mime, bytes);
     }
     Html(
         "<!doctype html><html><body style='font-family:system-ui;padding:2rem'>\
@@ -1217,6 +1256,10 @@ pub(crate) fn desk_asset_response(clean: &str, mime: &'static str, bytes: &'stat
         builder = builder
             .header(header::CACHE_CONTROL, "no-cache")
             .header("Service-Worker-Allowed", "/desk/");
+    } else if clean == "index.html" {
+        builder = builder.header(header::CACHE_CONTROL, "no-cache");
+    } else if clean.starts_with("assets/") {
+        builder = builder.header(header::CACHE_CONTROL, "public, max-age=31536000, immutable");
     }
     builder
         .body(axum::body::Body::from(bytes))
@@ -1228,7 +1271,7 @@ async fn serve_desk_asset(Path(path): Path<String>) -> Response {
     if let Some((mime, bytes)) = embedded_asset(clean) {
         return desk_asset_response(clean, mime, bytes);
     }
-    if clean == "sw.js" || clean == "manifest.webmanifest" {
+    if clean == "sw.js" || clean == "manifest.webmanifest" || clean.starts_with("assets/") {
         return StatusCode::NOT_FOUND.into_response();
     }
     serve_desk_index().await
@@ -1237,7 +1280,7 @@ async fn serve_desk_asset(Path(path): Path<String>) -> Response {
 async fn serve_root_asset(Path(path): Path<String>) -> Response {
     let key = format!("assets/{}", path.trim_start_matches('/'));
     if let Some((mime, bytes)) = embedded_asset(&key) {
-        return (StatusCode::OK, [(header::CONTENT_TYPE, mime)], bytes).into_response();
+        return desk_asset_response(&key, mime, bytes);
     }
     StatusCode::NOT_FOUND.into_response()
 }
@@ -1461,10 +1504,15 @@ mod tests {
 
     #[tokio::test]
     async fn pwa_headers_and_authenticated_share_target_and_single_use_draft() {
-        // 1. Service worker & manifest response headers
+        // 1. Service worker, index, manifest & hashed lazy-chunk asset headers
         let sw_resp = desk_asset_response("sw.js", "application/javascript; charset=utf-8", b"// sw");
         assert_eq!(sw_resp.headers().get(header::CACHE_CONTROL).unwrap(), "no-cache");
         assert_eq!(sw_resp.headers().get("service-worker-allowed").unwrap(), "/desk/");
+        let idx_resp = desk_asset_response("index.html", "text/html; charset=utf-8", b"<!doctype html>");
+        assert_eq!(idx_resp.headers().get(header::CACHE_CONTROL).unwrap(), "no-cache");
+        let chunk_resp = desk_asset_response("assets/SettingsView-abc123.js", "application/javascript; charset=utf-8", b"export {}");
+        assert_eq!(chunk_resp.headers().get(header::CONTENT_TYPE).unwrap(), "application/javascript; charset=utf-8");
+        assert_eq!(chunk_resp.headers().get(header::CACHE_CONTROL).unwrap(), "public, max-age=31536000, immutable");
         let manifest_resp = desk_asset_response("manifest.webmanifest", "application/json; charset=utf-8", b"{}");
         assert_eq!(
             manifest_resp.headers().get(header::CONTENT_TYPE).unwrap(),

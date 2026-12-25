@@ -44,6 +44,7 @@ export interface DeliveryRecord {
   id: string; thread_id: string | null; channel_id: string; peer_id: string; category: string;
   delivery_state: string; provider_receipt: string | null; suppression_reason: string | null;
   created_at: number; sent_at: number | null; confirmed_at: number | null;
+  next_attempt_at?: number | null;
 }
 
 export interface VerifiedChannelLink {
@@ -52,8 +53,15 @@ export interface VerifiedChannelLink {
   verified_at: number; revoked_at: number | null; expires_at: number | null; updated_at: number;
 }
 
-export interface MediaItem { token?: string; url?: string; desk_url?: string; mime_type?: string; name?: string; size_bytes?: number; provenance?: string; }
-export interface FileItem { token: string; filename: string; mime_type: string; size_bytes: number; url?: string; created_at?: number; }
+export interface MediaItem {
+  token?: string; url?: string; desk_url?: string; mime_type?: string; name?: string;
+  size_bytes?: number; provenance?: string;
+  ephemeral_audio?: boolean; ephemeral_burned?: boolean; burned_at?: number;
+}
+export interface FileItem {
+  token: string; filename: string; mime_type: string; size_bytes: number;
+  url?: string; created_at?: number; provenance?: string; ephemeral?: boolean; ephemeral_audio?: boolean;
+}
 export interface DeskMessage {
   id: string; thread_id: string; channel_id: string; direction: "in" | "out";
   body: string; media?: MediaItem[]; created_at: number;
@@ -66,6 +74,22 @@ export interface DeskMessage {
   delivery_channel?: string | null;
 }
 
+export interface BriefCard {
+  id?: string;
+  title: string;
+  summary?: string;
+  body?: string;
+  category?: string;
+  priority?: string;
+  cta_prompt?: string;
+}
+
+export interface BriefCoverage {
+  checked_sources?: string[];
+  skipped?: Array<{ source: string; reason: string }>;
+  generated_at?: number | string;
+}
+
 export interface MorningBrief {
   id: string;
   date_local: string;
@@ -75,6 +99,35 @@ export interface MorningBrief {
   due_at?: number;
   silent_ok?: boolean;
   delivery_state?: string;
+  cards?: BriefCard[];
+  coverage?: BriefCoverage;
+}
+
+export interface SearchHit {
+  id: string;
+  thread_id: string;
+  thread_title: string;
+  channel_id: string;
+  direction: "in" | "out" | string;
+  snippet: string;
+  created_at: number;
+}
+
+export interface SearchResponse {
+  query: string;
+  results: SearchHit[];
+}
+
+export interface CaptureTokenStatus {
+  ok?: boolean;
+  active: boolean;
+  created_at?: number | null;
+  capture_url: string;
+  public_url_is_https: boolean;
+}
+
+export interface CaptureTokenMint extends CaptureTokenStatus {
+  token: string;
 }
 
 export interface ScheduleRun {
@@ -93,6 +146,43 @@ export interface LivePlan {
   focus?: string | null; done: number; total: number; steps: LivePlanStep[];
   updated_ms?: number | null; finished_ms?: number | null;
   cleared?: boolean;
+}
+
+export interface ActiveStaffWorker {
+  id: string;
+  title: string;
+  state: string;
+  read_only: boolean;
+  current_tool?: string | null;
+  elapsed_s: number;
+  can_cancel: boolean;
+  revision?: number | null;
+  turn_id?: string | null;
+}
+
+export interface StaffPreset {
+  id: string;
+  label: string;
+  summary: string;
+  can: string[];
+  cannot: string[];
+  default_prompt: string;
+}
+
+export interface StaffMember {
+  id: string;
+  name: string;
+  description: string;
+  system_prompt: string;
+  preset: string;
+  read_only: boolean;
+  revision?: number | null;
+}
+
+export interface StaffListResponse {
+  ok?: boolean;
+  presets: StaffPreset[];
+  staff: StaffMember[];
 }
 
 export interface MessageCursor { created_at: number; id: string; }
@@ -173,7 +263,7 @@ export interface Overview {
   tenant: {
     id: string; slug: string; timezone: string; quiet_start: number; quiet_end: number;
     digest_hour: number | null; autonomy?: "full" | "auto_review" | "ask"; kageha_url: string;
-    kageha_source?: string; public_url?: string;
+    kageha_source?: string; public_url?: string; undo_grace_ms?: number;
   };
   mode: "local" | "hub";
   threads: Thread[];
@@ -185,6 +275,8 @@ export interface Overview {
   preferred_link_id?: string | null;
   usage_today?: any;
   live_plans?: Record<string, LivePlan>;
+  staff_workers?: Record<string, ActiveStaffWorker[]>;
+  staff_gen?: number;
   morning_brief?: MorningBrief | null;
   has_more_messages?: boolean;
   next_before?: MessageCursor | null;
@@ -303,8 +395,9 @@ export const channelLabel = (channelId: string) => CHANNEL_LABELS[channelId] || 
 
 const DELIVERY_STATUSES: Record<string, { label: string; tone: "ok" | "warn" | "danger" }> = {
   delivered: { label: "Delivered", tone: "ok" }, accepted: { label: "Sent", tone: "ok" },
-  held: { label: "Held (quiet hours / paused)", tone: "warn" }, queued: { label: "Sending", tone: "warn" },
+  held: { label: "Held (quiet hours / undo)", tone: "warn" }, queued: { label: "Sending", tone: "warn" },
   sending: { label: "Sending", tone: "warn" }, unconfirmed: { label: "Unconfirmed", tone: "warn" },
+  cancelled: { label: "Cancelled", tone: "warn" },
 };
 export const friendlyDeliveryStatus = (state: string) => DELIVERY_STATUSES[state] || { label: state || "Failed", tone: "danger" as const };
 export const toMs = (ts: number) => (ts > 1e11 ? ts : ts * 1000);

@@ -82,6 +82,81 @@ impl InboundMessage {
         }
         self
     }
+
+    pub(crate) fn mark_forwarded(mut self, forwarded: bool) -> Self {
+        if forwarded && self.conversation_kind == "private" {
+            self.conversation_kind = "owner_forwarded".into();
+            tag_media_provenance(&mut self.media, "owner_forwarded");
+        }
+        self
+    }
+}
+
+pub(crate) fn is_untrusted_kind(kind: &str) -> bool {
+    matches!(kind, "owner_forwarded" | "unverified")
+}
+
+pub(crate) fn tag_media_provenance(media: &mut [Value], kind: &str) {
+    for item in media {
+        if let Some(obj) = item.as_object_mut() {
+            obj.insert("provenance".into(), serde_json::json!(kind));
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReactionAction {
+    Approve,
+    Deny,
+    Remember,
+}
+
+impl ReactionAction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Approve => "approve",
+            Self::Deny => "deny",
+            Self::Remember => "remember",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InboundReaction {
+    pub tenant_id: String,
+    pub channel_id: String,
+    pub provider_account: String,
+    pub peer_id: String,
+    pub sender_id: Option<String>,
+    pub target_external_msg_id: String,
+    pub emoji: String,
+    pub is_group: bool,
+    pub received_at: i64,
+}
+
+/// Strictly classifies supported reaction emojis / tapback names into semantic micro-actions.
+pub fn classify_reaction(raw: &str) -> Option<ReactionAction> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "like" | "thumbs_up" | "+1" => return Some(ReactionAction::Approve),
+        "dislike" | "thumbs_down" | "-1" => return Some(ReactionAction::Deny),
+        "love" | "heart" | "pin" | "pushpin" => return Some(ReactionAction::Remember),
+        _ => {}
+    }
+    // Strip skin-tone modifiers (U+1F3FB..=U+1F3FF) and variation selector U+FE0F.
+    let base: String = trimmed
+        .chars()
+        .filter(|&c| !matches!(c, '\u{1F3FB}'..='\u{1F3FF}' | '\u{FE0F}'))
+        .collect();
+    match base.as_str() {
+        "👍" => Some(ReactionAction::Approve),
+        "👎" => Some(ReactionAction::Deny),
+        "❤" | "📌" => Some(ReactionAction::Remember),
+        _ => None,
+    }
 }
 
 #[derive(Debug, Clone)]

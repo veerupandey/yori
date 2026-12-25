@@ -1,23 +1,62 @@
 import React, { useState } from "react";
 import {
-  AlertTriangle, CalendarClock, ChevronDown, ChevronUp, Clock, Eye, Globe,
-  History, Pause, Pencil, Play, Plus, RefreshCw, Repeat, Sparkles, Trash2, X,
+  AlertTriangle, CalendarClock, ChevronDown, ChevronUp, Clock, Download, Eye, Globe,
+  History, Pause, Pencil, Play, Plus, RefreshCw, Repeat, Sparkles, Trash2, Upload, X,
 } from "lucide-react";
-import { api, ApiError, apiSend, makeClientRequestId, ScheduleRun, toMs, useFields } from "../api";
+import { api, ApiError, apiSend, makeClientRequestId, Readiness, ScheduleRun, toMs, useFields } from "../api";
 import { Card, FieldList, TabBar } from "../components/UiKit";
+import { BUILTIN_RECIPES, interpolateRecipe, isValidHttpsUrl, parseRecipeJson, YoriRecipe } from "../recipes";
 
 type ScheduleTab = "routines" | "watchers";
 type ScheduleLifecycle = "active" | "paused" | "ended";
 interface Props {
   timezone?: string; schedules: any[]; monitors: any[]; kagehaReachable: boolean;
+  readiness?: Readiness | null; integrations?: any;
   onUpdated: () => Promise<void>; onNotice: (msg: string) => void; onError: (msg: string) => void;
 }
 
-const ROUTINE_TEMPLATES = [
-  { id: "morning_brief", label: "Morning Brief", meta: "08:00 daily", name: "Morning Brief", cadence: "daily", time: "08:00", instruction: "Prepare my Morning Brief with Needs your decision, Today & deadlines, Handled & tracking, and any Coverage gaps. Stage any suggested replies without sending." },
-  { id: "weekly_review", label: "Weekly Review", meta: "09:00 weekly", name: "Weekly Review", cadence: "weekly", time: "09:00", instruction: "Review what was completed this week, summarize open follow-ups and commitments, and highlight top priorities for next week." },
-  { id: "inbox_triage", label: "Inbox Triage", meta: "08:30 weekdays", name: "Inbox Triage", cadence: "weekdays", time: "08:30", instruction: "Scan unread important messages, surface anything requiring my decision or reply, and stage concise draft replies without sending." },
-] as const;
+const REQ_LABELS: Record<string, string> = {
+  model: "Model",
+  gmail: "Gmail",
+  "google-calendar": "Calendar",
+  "google-drive": "Drive",
+  github: "GitHub",
+  watcher: "Watcher",
+};
+
+function recipeBadges(
+  recipe: YoriRecipe,
+  kagehaReachable: boolean,
+  readiness?: Readiness | null,
+  integrations?: any,
+): Array<{ label: string; tone: "ok" | "warn" }> {
+  if (!kagehaReachable) return [{ label: "Offline", tone: "warn" }];
+  const missing: Array<{ label: string; tone: "ok" | "warn" }> = [];
+  if (readiness?.vault?.state === "locked" && (recipe.requires || []).some((r) => r !== "watcher")) {
+    missing.push({ label: "Unlock Vault", tone: "warn" });
+  }
+  for (const req of recipe.requires || []) {
+    if (req === "model") {
+      if (readiness && readiness.chat?.state !== "ready") {
+        missing.push({ label: "Connect Model", tone: "warn" });
+      }
+    } else if (req === "watcher") {
+      // Kageha reachability already verified above.
+    } else if (integrations) {
+      const connected = Boolean(integrations?.providers?.[req]?.connected);
+      if (!connected) {
+        missing.push({ label: `Connect ${REQ_LABELS[req] || req}`, tone: "warn" });
+      }
+    }
+  }
+  return missing.length > 0 ? missing : [{ label: "Ready", tone: "ok" }];
+}
+
+const formatCadenceSecs = (secs?: number | null) =>
+  !secs || !Number.isFinite(secs) ? "Periodic" : secs < 3600 ? `Every ${Math.max(1, Math.round(secs / 60))}m` : secs < 86400 ? `Every ${Math.round(secs / 3600)}h` : secs === 86400 ? "Daily" : `Every ${Math.round(secs / 86400)}d`;
+
+const recipeMeta = (r: YoriRecipe) =>
+  r.kind === "watcher" ? formatCadenceSecs(r.watcher_cadence_secs || 3600) : `${r.time || "08:00"} ${r.cadence || "daily"}`;
 
 const CADENCE_OPTS: Array<[string, string]> = [["daily", "Daily"], ["weekdays", "Weekdays"], ["weekly", "Weekly"], ["monthly", "Monthly"], ["once", "One-time reminder"]];
 const WATCHER_CADENCES: Array<[string, string]> = [["900", "Every 15 min"], ["3600", "Every 1 hour"], ["21600", "Every 6 hours"], ["86400", "Daily"]];
@@ -30,9 +69,6 @@ function formatScheduleTs(raw: unknown, tz: string): string | null {
   const fmt = { month: "short" as const, day: "numeric" as const, hour: "numeric" as const, minute: "2-digit" as const };
   try { return new Date(ms).toLocaleString([], { timeZone: tz, ...fmt }); } catch { return new Date(ms).toLocaleString([], fmt); }
 }
-
-const formatCadenceSecs = (secs?: number | null) =>
-  !secs || !Number.isFinite(secs) ? "Periodic" : secs < 3600 ? `Every ${Math.max(1, Math.round(secs / 60))}m` : secs < 86400 ? `Every ${Math.round(secs / 3600)}h` : secs === 86400 ? "Daily" : `Every ${Math.round(secs / 86400)}d`;
 
 function watcherHealth(m: any): { label: string; tone: string; unsupported: boolean } {
   if (m.supported === false || m.status === "unsupported") return { label: "Unsupported", tone: "warn", unsupported: true };
@@ -81,7 +117,7 @@ function RoutineForm({
   );
 }
 
-export function ScheduleView({ timezone, schedules, monitors, kagehaReachable, onUpdated, onNotice, onError }: Props) {
+export function ScheduleView({ timezone, schedules, monitors, kagehaReachable, readiness, integrations, onUpdated, onNotice, onError }: Props) {
   const [tab, setTab] = useState<ScheduleTab>("routines");
   const [showForm, setShowForm] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
@@ -93,12 +129,97 @@ export function ScheduleView({ timezone, schedules, monitors, kagehaReachable, o
   const [historyLoading, setHistoryLoading] = useState<Record<string, boolean>>({});
   const [watchUrl, setWatchUrl] = useState("");
   const [watchCadence, setWatchCadence] = useState("3600");
+  const [recipes, setRecipes] = useState<YoriRecipe[]>(() => BUILTIN_RECIPES);
+  const [selectedRecipeId, setSelectedRecipeId] = useState<string | null>(BUILTIN_RECIPES[0]?.id ?? null);
+  const [recipeParams, setRecipeParams] = useState<Record<string, Record<string, string>>>({});
+  const [showImport, setShowImport] = useState(false);
+  const [importRaw, setImportRaw] = useState("");
+  const [importError, setImportError] = useState<string | null>(null);
 
   const { f, setF, val, set } = useFields({ cadence: "daily", time: "08:00" });
   const ownerTz = timezone || Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
   const todayIso = () => {
     try { return new Intl.DateTimeFormat("en-CA", { timeZone: ownerTz, year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date()); }
     catch { return new Date().toISOString().slice(0, 10); }
+  };
+
+  const selectedRecipe = recipes.find((r) => r.id === selectedRecipeId) || recipes[0] || null;
+  const activeParamValues = (r: YoriRecipe) => {
+    const out: Record<string, string> = {};
+    for (const p of r.params || []) {
+      out[p.key] = recipeParams[r.id]?.[p.key] ?? p.defaultValue ?? "";
+    }
+    return out;
+  };
+  const setRecipeParam = (recipeId: string, key: string, value: string) =>
+    setRecipeParams((prev) => ({ ...prev, [recipeId]: { ...(prev[recipeId] || {}), [key]: value } }));
+
+  const handleUseRecipe = (recipe: YoriRecipe) => {
+    const vals = activeParamValues(recipe);
+    const resolved = interpolateRecipe(recipe, vals);
+    if (recipe.kind === "watcher") {
+      const candidateUrl = (vals.url || resolved.watcher_url || "").trim();
+      if (!candidateUrl || !isValidHttpsUrl(candidateUrl)) {
+        return onError("Enter a valid https:// URL for this watcher recipe first.");
+      }
+      setWatchUrl(candidateUrl);
+      setWatchCadence(String(resolved.watcher_cadence_secs || 3600));
+      setTab("watchers");
+      onNotice(`Loaded "${resolved.title}" URL into Watchers.`);
+      return;
+    }
+    setF({
+      name: resolved.title,
+      cadence: resolved.cadence || "daily",
+      time: resolved.time || "08:00",
+      date: todayIso(),
+      instruction: resolved.instruction,
+    });
+    setTab("routines");
+    setShowForm(true);
+    onNotice(`Pre-filled routine from "${resolved.title}".`);
+  };
+
+  const handleExportRecipe = (recipe: YoriRecipe) => {
+    const json = JSON.stringify(recipe, null, 2);
+    try {
+      const blob = new Blob([json], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `${recipe.id}.yori-recipe.json`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      onNotice(`Exported "${recipe.title}" JSON.`);
+    } catch {
+      navigator.clipboard?.writeText(json).then(
+        () => onNotice(`Copied "${recipe.title}" JSON to clipboard.`),
+        () => onError("Could not export recipe JSON."),
+      );
+    }
+  };
+
+  const applyImportedJson = (raw: string) => {
+    setImportError(null);
+    const res = parseRecipeJson(raw);
+    if (!res.ok) {
+      setImportError(res.error);
+      return;
+    }
+    setRecipes((prev) => [res.recipe, ...prev.filter((r) => r.id !== res.recipe.id)]);
+    setSelectedRecipeId(res.recipe.id);
+    setImportRaw("");
+    setShowImport(false);
+    onNotice(`Imported recipe "${res.recipe.title}".`);
+  };
+
+  const handleImportFile = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    file.text().then((text) => applyImportedJson(text)).catch(() => setImportError("Could not read selected file."));
   };
 
   async function runSchedMutation(tag: string, fn: () => Promise<void>, okMsg?: string) {
@@ -176,19 +297,110 @@ export function ScheduleView({ timezone, schedules, monitors, kagehaReachable, o
               </div>
             )}
 
-            <div className="subcard" style={{ marginTop: 0 }}>
-              <div className="between" style={{ marginBottom: 8 }}>
-                <span className="row" style={{ gap: 6, fontSize: 12.5, fontWeight: 600 }}><Sparkles size={13} style={{ color: "var(--accent)" }} /> Make a Routine</span>
-                <span className="subtle">One-click templates pre-fill the form below</span>
+            <Card
+              title="Recipe Gallery"
+              icon={<Sparkles size={16} />}
+              desc="Curated routines and watchers with pre-flight connector checks. Export or import portable yori.recipe/v1 JSON."
+              right={
+                <button
+                  type="button"
+                  className="btn sm"
+                  onClick={() => { setShowImport((v) => !v); setImportError(null); }}
+                >
+                  <Upload size={13} /> {showImport ? "Close Import" : "Import JSON"}
+                </button>
+              }
+            >
+              {showImport && (
+                <div className="subcard stack" style={{ marginTop: 0, marginBottom: 12, borderColor: "var(--accent)" }}>
+                  <div className="between">
+                    <strong style={{ fontSize: 13 }}>Import Recipe JSON (yori.recipe/v1)</strong>
+                    <label className="btn ghost sm" style={{ cursor: "pointer" }}>
+                      <Upload size={12} /> Choose File
+                      <input type="file" accept=".json,application/json" style={{ display: "none" }} onChange={handleImportFile} />
+                    </label>
+                  </div>
+                  <textarea
+                    value={importRaw}
+                    onChange={(e) => { setImportRaw(e.target.value); if (importError) setImportError(null); }}
+                    placeholder='Paste JSON with "schema": "yori.recipe/v1" (HTTPS watcher URLs only, no credentials)'
+                    style={{ minHeight: 96, fontFamily: "var(--font-mono)", fontSize: 12 }}
+                  />
+                  {importError && (
+                    <div className="subtle" role="alert" style={{ color: "var(--danger)" }}>
+                      {importError}
+                    </div>
+                  )}
+                  <div className="row">
+                    <button
+                      type="button"
+                      className="btn primary sm"
+                      disabled={!importRaw.trim()}
+                      onClick={() => applyImportedJson(importRaw)}
+                    >
+                      Validate &amp; Import
+                    </button>
+                    <button
+                      type="button"
+                      className="btn ghost sm"
+                      onClick={() => { setShowImport(false); setImportError(null); }}
+                    >
+                      <X size={12} /> Cancel
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              <div className="recipe-grid">
+                {recipes.map((recipe) => {
+                  const selected = selectedRecipe?.id === recipe.id;
+                  const badges = recipeBadges(recipe, kagehaReachable, readiness, integrations);
+                  const values = activeParamValues(recipe);
+                  return (
+                    <div
+                      key={recipe.id}
+                      className={`recipe-card ${selected ? "selected" : ""}`}
+                      onClick={() => setSelectedRecipeId(recipe.id)}
+                    >
+                      <div className="between" style={{ alignItems: "flex-start", gap: 8 }}>
+                        <div style={{ minWidth: 0, flex: 1 }}>
+                          <div className="row" style={{ gap: 6 }}>
+                            <strong style={{ fontSize: 13.5 }}>{recipe.title}</strong>
+                            <span className="pill tabular">{recipeMeta(recipe)}</span>
+                          </div>
+                          {recipe.summary && <div className="subtle" style={{ marginTop: 3 }}>{recipe.summary}</div>}
+                        </div>
+                        <div className="recipe-badge-row">
+                          {badges.map((b) => <span key={b.label} className={`pill ${b.tone}`}>{b.label}</span>)}
+                        </div>
+                      </div>
+
+                      {selected && recipe.params && recipe.params.length > 0 && (
+                        <div className="stack" style={{ gap: 8 }} onClick={(e) => e.stopPropagation()}>
+                          {recipe.params.map((p) => (
+                            <div className="field" key={`${recipe.id}-${p.key}`}>
+                              <label htmlFor={`recipe-${recipe.id}-${p.key}`}>{p.label}</label>
+                              <input
+                                id={`recipe-${recipe.id}-${p.key}`}
+                                type={p.type === "url" ? "url" : p.type === "time" ? "time" : "text"}
+                                placeholder={p.placeholder}
+                                value={values[p.key] ?? ""}
+                                onChange={(e) => setRecipeParam(recipe.id, p.key, e.target.value)}
+                              />
+                            </div>
+                          ))}
+                        </div>
+                      )}
+
+                      <div className="row" style={{ gap: 6 }} onClick={(e) => e.stopPropagation()}>
+                        <button type="button" className="btn primary sm" onClick={() => handleUseRecipe(recipe)}>Use Recipe</button>
+                        <button type="button" className="btn ghost sm" onClick={() => handleExportRecipe(recipe)}><Download size={12} /> Export JSON</button>
+                      </div>
+                    </div>
+                  );
+                })}
               </div>
-              <div className="row" style={{ gap: 8 }}>
-                {ROUTINE_TEMPLATES.map((tpl) => (
-                  <button key={tpl.id} type="button" className="template-chip" onClick={() => { setF({ name: tpl.name, cadence: tpl.cadence, time: tpl.time, date: todayIso(), instruction: tpl.instruction }); setShowForm(true); }}>
-                    <strong>{tpl.label}</strong><span className="subtle tabular">{tpl.meta}</span>
-                  </button>
-                ))}
-              </div>
-            </div>
+            </Card>
 
             {(showForm || !schedules.length) && (
               <Card title="New Routine or Reminder" icon={<CalendarClock size={16} />} style={showForm ? { borderColor: "var(--accent)" } : undefined}>

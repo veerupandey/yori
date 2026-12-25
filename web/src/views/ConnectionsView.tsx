@@ -59,8 +59,20 @@ const MONITOR_KINDS = [
   { kind: "calendar" as const, title: "Calendar Watch", desc: "Watch schedule changes for commitments and availability.", key: "monCal", cadKey: "cadCal" },
 ];
 
+const fmtMonitorTs = (sec?: number | null) =>
+  sec ? new Date(sec * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }) : null;
 const submit = (fn: () => void) => (e: React.FormEvent) => { e.preventDefault(); fn(); };
 const kagehaInt = <T = any>(path: string, method: "POST" | "PUT" | "DELETE" = "POST", body?: unknown) => apiSend<T>(`/api/desk/kageha/integrations/${path}`, method, body);
+
+function validateVaultPath(raw: string): { ok: true; path: string } | { ok: false; error: string } {
+  const trimmed = raw.trim();
+  if (!trimmed) return { ok: false, error: "Enter a local Markdown vault folder path." };
+  const stripped = trimmed.replace(/[\\/]+$/, "");
+  if (!stripped || stripped === "~" || /^[a-zA-Z]:$/.test(stripped)) {
+    return { ok: false, error: "Root or home directory (/ or ~) is not allowed — choose a specific vault folder." };
+  }
+  return { ok: true, path: trimmed };
+}
 
 const SubNotice = ({ title, warn, mb, body, copy, copyLabel, onNotice }: { title?: string; warn?: boolean; mb?: number; body: React.ReactNode; copy?: string; copyLabel?: string; onNotice?: (m: string) => void }) => (
   <div className="subcard stack" style={{ ...(mb ? { marginBottom: mb } : {}), ...(warn ? { borderColor: "var(--warn)" } : {}), gap: 6 }}>
@@ -362,6 +374,10 @@ export function ConnectionsView({ mode, subTab, onSubTabChange, externalDrawer, 
   const allGmail: any[] = [...(gmail.id ? [{ ...gmail, isPrimary: true }] : []), ...(Array.isArray(gmail.accounts) ? gmail.accounts.map((a: any) => ({ ...a, isPrimary: false })) : [])];
   const connectedGmail = allGmail.filter((a) => a.connected && a.email);
   const mcpServers: any[] = Array.isArray(integrations.mcp?.servers) ? integrations.mcp.servers : Array.isArray(integrations.mcp) ? integrations.mcp : [];
+  const obsidianServer = mcpServers.find((s: any) => s?.name === "obsidian-vault");
+  const granolaServer = mcpServers.find((s: any) => s?.name === "granola");
+  const rawVaultInput = v("obsidianVaultPath");
+  const vaultCheck = validateVaultPath(rawVaultInput);
   const prov = (id: string) => integrations.providers?.[id] || {};
   const activeChannelForm = CHANNEL_FORMS.find((c) => c.id === drawer);
   const activeOther = OTHER_PROVIDERS.find((p) => p.id === drawer && prov(p.id).supported !== false);
@@ -460,13 +476,100 @@ export function ConnectionsView({ mode, subTab, onSubTabChange, externalDrawer, 
                   { id: "github", name: "GitHub", ready: Boolean(prov("github").connected), desc: prov("github").email || prov("github").handle || "Repos, issues & PRs (OAuth or PAT)", icon: <Link2 size={18} />, foot: scopePillFor("github", prov("github")) },
                 ].filter((t) => prov(t.id).supported !== false))}
                 <Card title="MCP Tool Servers" icon={<Server size={16} />} right={<button type="button" className="btn primary sm" onClick={() => setDrawer("mcp")}><Plus size={14} /> Add MCP Server</button>}>
+                  <div className="subcard stack" style={{ marginTop: 0, marginBottom: 14, gap: 10 }}>
+                    <div className="between">
+                      <div>
+                        <strong style={{ fontSize: 13 }}>1-Click Read-Only Knowledge Presets</strong>
+                        <div className="subtle" style={{ marginTop: 1 }}>Attach personal notes and meeting transcripts strictly in read-only mode.</div>
+                      </div>
+                      <span className="pill">Read-only</span>
+                    </div>
+
+                    {mode === "local" && (
+                      <form
+                        className="list-item stack"
+                        style={{ padding: "8px 0 2px", gap: 6 }}
+                        onSubmit={submit(() => {
+                          if (!vaultCheck.ok) { onError(vaultCheck.error); return; }
+                          const vaultPath = vaultCheck.path;
+                          void run("mcp_preset:obsidian", async () => {
+                            await apiSend("/api/desk/kageha/mcp", "POST", {
+                              name: "obsidian-vault",
+                              transport: "stdio",
+                              command: "npx",
+                              args: ["-y", "@modelcontextprotocol/server-filesystem", vaultPath],
+                              read_only: true,
+                              enabled: true,
+                            });
+                            set("obsidianVaultPath", "");
+                          }, "Connected Obsidian / Local Markdown Vault (read-only).");
+                        })}
+                      >
+                        <div className="between">
+                          <div>
+                            <div className="row" style={{ gap: 6 }}>
+                              <strong style={{ fontSize: 13 }}>Obsidian / Local Markdown Vault</strong>
+                              <span className="pill">stdio · local</span>
+                              {obsidianServer && <span className="pill ok">Connected</span>}
+                            </div>
+                            <div className="subtle" style={{ marginTop: 2 }}>Search and cite local Markdown notes via filesystem MCP without write permissions.</div>
+                          </div>
+                        </div>
+                        <div className="row" style={{ gap: 6 }}>
+                          <input
+                            style={{ flex: 1, minWidth: 220 }}
+                            aria-label="Obsidian or Local Markdown Vault path"
+                            placeholder="/Users/you/Documents/ObsidianVault"
+                            value={rawVaultInput}
+                            onChange={(e) => set("obsidianVaultPath", e.target.value)}
+                          />
+                          <button type="submit" className="btn primary sm" disabled={busy !== null || !vaultCheck.ok}>
+                            {busy === "mcp_preset:obsidian" ? "Connecting…" : "Connect Vault"}
+                          </button>
+                        </div>
+                        {rawVaultInput.trim().length > 0 && !vaultCheck.ok && (
+                          <div className="subtle" role="alert" style={{ color: "var(--danger)" }}>{vaultCheck.error}</div>
+                        )}
+                      </form>
+                    )}
+
+                    <div className="list-item between" style={{ padding: mode === "local" ? "10px 0 0" : "4px 0 0" }}>
+                      <div>
+                        <div className="row" style={{ gap: 6 }}>
+                          <strong style={{ fontSize: 13 }}>Granola MCP (Meeting Notes)</strong>
+                          <span className="pill">http</span>
+                          {granolaServer && (granolaServer.oauth_pending === true ? <span className="pill warn">OAuth Pending</span> : <span className="pill ok">Connected</span>)}
+                        </div>
+                        <div className="subtle" style={{ marginTop: 2 }}>Query meeting notes and action items directly from <code>mcp.granola.ai</code>.</div>
+                      </div>
+                      <button
+                        type="button"
+                        className="btn primary sm"
+                        disabled={busy !== null}
+                        onClick={() => void run("mcp_preset:granola", async () => {
+                          const res = await apiSend<any>("/api/desk/kageha/mcp", "POST", {
+                            name: "granola",
+                            transport: "http",
+                            url: "https://mcp.granola.ai/mcp",
+                            read_only: true,
+                            enabled: true,
+                          });
+                          if (typeof res?.authorization_url === "string" && res.authorization_url) {
+                            window.open(res.authorization_url, "_blank", "noopener,noreferrer");
+                          }
+                        }, "Connected Granola MCP (read-only).")}
+                      >
+                        {busy === "mcp_preset:granola" ? "Connecting…" : "Connect Read-Only"}
+                      </button>
+                    </div>
+                  </div>
                   {!mcpServers.length ? <p className="muted" style={{ margin: 0 }}>No external MCP servers yet. Yori can build and register them automatically, or add one here.</p> : mcpServers.map((s: any) => {
                     const [cbKey, fb, cbVal] = [`mcpOauthCb:${s.name}`, mcpOauthFeedback[s.name], v(`mcpOauthCb:${s.name}`)];
                     return (
                       <div className="list-item" key={s.name}>
                         <div className="between">
                           <div>
-                            <div className="row" style={{ gap: 6 }}><strong>{s.name}</strong><span className="pill">{s.transport || "http"}</span>{s.oauth_pending === true ? <span className="pill warn">OAuth Pending</span> : s.enabled !== false && <span className="pill ok">Enabled</span>}</div>
+                            <div className="row" style={{ gap: 6 }}><strong>{s.name}</strong><span className="pill">{s.transport || "http"}</span>{s.read_only === true && <span className="pill">Read-only</span>}{s.oauth_pending === true ? <span className="pill warn">OAuth Pending</span> : s.enabled !== false && <span className="pill ok">Enabled</span>}</div>
                             <div className="subtle mono" style={{ marginTop: 2 }}>{s.url || [s.command, ...(s.args || [])].join(" ")}</div>
                           </div>
                           <div className="row" style={{ gap: 6 }}>
@@ -509,8 +612,7 @@ export function ConnectionsView({ mode, subTab, onSubTabChange, externalDrawer, 
                   {MONITOR_KINDS.map((m) => {
                     const row = monitors.find((x) => x.source_kind === m.kind);
                     const [active, unsupported] = [row?.enabled ? row : undefined, row?.supported === false || row?.status === "unsupported"];
-                    const fmtTs = (sec?: number | null) => sec ? new Date(sec * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }) : null;
-                    const [lastChecked, nextCheck] = [fmtTs(active?.last_checked_at), fmtTs(active?.next_check_at)];
+                    const [lastChecked, nextCheck] = [fmtMonitorTs(active?.last_checked_at), fmtMonitorTs(active?.next_check_at)];
                     return (
                       <div className="list-item between" key={m.kind}>
                         <div style={{ flex: 1, minWidth: 220 }}>

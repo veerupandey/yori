@@ -39,7 +39,8 @@
     "inbound",
     "update",
     "task_plan",
-    "steering"
+    "steering",
+    "staff_workers"
   ],
   "kageha_proxy_exact": [
     "meta",

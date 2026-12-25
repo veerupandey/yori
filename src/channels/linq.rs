@@ -1,6 +1,6 @@
 use crate::channels::{
-    classify_http_status, classify_reqwest_error, media_mime, media_name, media_url, pick_str,
-    ChannelSendError, InboundMessage,
+    classify_http_status, classify_reaction, classify_reqwest_error, media_mime, media_name,
+    media_url, pick_str, ChannelSendError, InboundMessage, InboundReaction,
 };
 use crate::config::LinqConfig;
 use serde_json::{json, Value};
@@ -15,48 +15,101 @@ pub enum LinqWebhookOutcome {
         preview: String,
     },
     Accepted(InboundMessage),
+    Reaction(InboundReaction),
 }
 
-pub fn parse_webhook(payload: &Value, tenant_id: &str, allowed_senders: &[String]) -> LinqWebhookOutcome {
-    if let Some(ev) = payload["event_type"].as_str().or_else(|| payload["type"].as_str()) {
-        if !ev.eq_ignore_ascii_case("message.received") {
-            return LinqWebhookOutcome::Ignored;
-        }
-    }
-    let data = payload.get("data").unwrap_or(payload);
+struct LinqEnvelope<'a> {
+    chat_id: Option<&'a str>,
+    peer_id: String,
+    sender_identity: String,
+    provider_account: &'a str,
+    is_group: bool,
+}
+
+fn extract_envelope<'a>(data: &'a Value) -> Option<LinqEnvelope<'a>> {
     if data["direction"].as_str().is_some_and(|d| d.eq_ignore_ascii_case("outbound"))
         || data["from_me"].as_bool() == Some(true)
         || data["is_from_me"].as_bool() == Some(true)
     {
-        return LinqWebhookOutcome::Ignored;
+        return None;
     }
-
     let chat_id = pick_str(&[&data["chat_id"], &data["chat"]["id"]]);
     let sender_handle = pick_str(&[&data["from"], &data["sender_handle"]["handle"]]);
-    let Some(peer_id) = chat_id.or(sender_handle).map(str::to_string) else {
-        return LinqWebhookOutcome::Ignored;
-    };
+    let peer_id = chat_id.or(sender_handle)?.to_string();
     let sender_identity = sender_handle.unwrap_or(&peer_id).to_string();
+    let is_group = data["chat"]["is_group"].as_bool() == Some(true)
+        || data["is_group"].as_bool() == Some(true)
+        || data["chat"]["type"].as_str().is_some_and(|t| t.eq_ignore_ascii_case("group"))
+        || data["chat"]["handles"].as_array().is_some_and(|h| h.len() > 2);
+    let provider_account = pick_str(&[&data["to"], &data["phone_number"], &data["recipient_handle"]["handle"]]).unwrap_or("");
+    Some(LinqEnvelope { chat_id, peer_id, sender_identity, provider_account, is_group })
+}
+
+fn sender_allowed(allowed_senders: &[String], identities: &[&str]) -> bool {
+    allowed_senders.iter().map(|s| s.trim()).any(|a| {
+        a == "*" || identities.iter().any(|id| a.eq_ignore_ascii_case(id))
+    })
+}
+
+fn parse_linq_reaction(data: &Value, tenant_id: &str, allowed_senders: &[String]) -> LinqWebhookOutcome {
+    if data["operation"].as_str().is_some_and(|o| o.eq_ignore_ascii_case("remove")) {
+        return LinqWebhookOutcome::Ignored;
+    }
+    let Some(env) = extract_envelope(data) else { return LinqWebhookOutcome::Ignored; };
+    if !sender_allowed(allowed_senders, &[&env.sender_identity]) {
+        return LinqWebhookOutcome::Ignored;
+    }
+    let Some(target_msg_id) = pick_str(&[
+        &data["target_message_id"], &data["reaction"]["message_id"],
+        &data["reply_to"]["message_id"], &data["message_id"],
+    ]) else { return LinqWebhookOutcome::Ignored; };
+    let Some(raw_emoji) = [
+        &data["emoji"], &data["reaction"]["emoji"], &data["reaction"]["type"], &data["tapback"], &data["type"],
+    ]
+    .into_iter()
+    .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
+    .find(|cand| classify_reaction(cand).is_some())
+    else { return LinqWebhookOutcome::Ignored; };
+    LinqWebhookOutcome::Reaction(InboundReaction {
+        tenant_id: tenant_id.to_string(),
+        channel_id: "linq".into(),
+        provider_account: env.provider_account.to_string(),
+        peer_id: env.peer_id,
+        sender_id: Some(env.sender_identity),
+        target_external_msg_id: target_msg_id.to_string(),
+        emoji: raw_emoji.to_string(),
+        is_group: env.is_group,
+        received_at: crate::db::now_ms(),
+    })
+}
+
+pub fn parse_webhook(payload: &Value, tenant_id: &str, allowed_senders: &[String]) -> LinqWebhookOutcome {
+    let data = payload.get("data").unwrap_or(payload);
+    if let Some(ev) = payload["event_type"].as_str().or_else(|| payload["type"].as_str()) {
+        if ["reaction.added", "message.reaction", "tapback.added"].iter().any(|k| ev.eq_ignore_ascii_case(k)) {
+            return parse_linq_reaction(data, tenant_id, allowed_senders);
+        }
+        if !ev.eq_ignore_ascii_case("message.received") {
+            return LinqWebhookOutcome::Ignored;
+        }
+    }
+    let Some(env) = extract_envelope(data) else { return LinqWebhookOutcome::Ignored; };
 
     let mut text = pick_str(&[&data["text"], &data["body"]]).unwrap_or("").to_string();
     let mut media = Vec::new();
     for part in data["parts"].as_array().into_iter().flatten() {
         match part["type"].as_str() {
-            Some("text") => {
-                if let Some(v) = part["value"].as_str() {
-                    if !text.is_empty() { text.push('\n'); }
-                    text.push_str(v.trim());
-                }
-            }
-            Some("media" | "attachment") => {
-                if let Some(url) = part["url"].as_str().or_else(|| part["value"].as_str()) {
-                    media.push(json!({
-                        "url": url,
-                        "mime_type": media_mime(part, "application/octet-stream"),
-                        "name": part["filename"].as_str().unwrap_or("attachment"),
-                    }));
-                }
-            }
+            Some("text") => if let Some(v) = part["value"].as_str() {
+                if !text.is_empty() { text.push('\n'); }
+                text.push_str(v.trim());
+            },
+            Some("media" | "attachment") => if let Some(url) = part["url"].as_str().or_else(|| part["value"].as_str()) {
+                media.push(json!({
+                    "url": url,
+                    "mime_type": media_mime(part, "application/octet-stream"),
+                    "name": part["filename"].as_str().unwrap_or("attachment"),
+                }));
+            },
             _ => {}
         }
     }
@@ -64,28 +117,25 @@ pub fn parse_webhook(payload: &Value, tenant_id: &str, allowed_senders: &[String
         return LinqWebhookOutcome::Ignored;
     }
 
-    let is_allowed = allowed_senders.iter().map(|s| s.trim()).any(|a| {
-        a == "*" || a.eq_ignore_ascii_case(&sender_identity) || a.eq_ignore_ascii_case(&peer_id)
-            || chat_id.is_some_and(|c| a.eq_ignore_ascii_case(c))
-    });
-    if !is_allowed {
+    if !sender_allowed(allowed_senders, &[&env.sender_identity, &env.peer_id]) {
         let preview = if text.is_empty() { format!("[{} attachment(s)]", media.len()) } else { text.chars().take(120).collect() };
-        return LinqWebhookOutcome::PendingSender { sender: sender_identity, chat_id: chat_id.map(str::to_string), preview };
+        return LinqWebhookOutcome::PendingSender {
+            sender: env.sender_identity,
+            chat_id: env.chat_id.map(str::to_string),
+            preview,
+        };
     }
 
-    let is_group = data["chat"]["is_group"].as_bool() == Some(true)
-        || data["is_group"].as_bool() == Some(true)
-        || data["chat"]["type"].as_str().is_some_and(|t| t.eq_ignore_ascii_case("group"))
-        || data["chat"]["handles"].as_array().is_some_and(|h| h.len() > 2);
-    let provider_account = pick_str(&[&data["to"], &data["phone_number"], &data["recipient_handle"]["handle"]]).unwrap_or("");
+    let is_forwarded = data["is_forwarded"].as_bool() == Some(true);
     LinqWebhookOutcome::Accepted(
-        InboundMessage::new(tenant_id, "linq", peer_id, text)
+        InboundMessage::new(tenant_id, "linq", env.peer_id, text)
             .with_ids(
                 pick_str(&[&data["id"], &data["message_id"]]).map(str::to_string),
                 pick_str(&[&data["reply_to"]["message_id"], &data["reply_to_id"]]).map(str::to_string),
-                Some(sender_identity),
+                Some(env.sender_identity),
             )
-            .with_context(provider_account, media, is_group),
+            .with_context(env.provider_account, media, env.is_group)
+            .mark_forwarded(is_forwarded),
     )
 }
 

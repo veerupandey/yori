@@ -28,7 +28,7 @@ pub fn process_daily_digests(conn: &Connection, cfg: &Config, now_millis: i64) -
         }
 
         // Legacy digest_hour stays local. SQLite's single MAX selects one recent preview per count.
-        let preview = |sql: &str| conn.query_row(sql, [&tenant.id], |r| {
+        let preview = |sql: &str| conn.prepare_cached(sql)?.query_row([&tenant.id], |r| {
             let label = r.get::<_, Option<String>>(1)?;
             Ok((r.get::<_, i64>(0)?, label.as_deref().map(crate::router::summarize_title)))
         });
@@ -38,7 +38,7 @@ pub fn process_daily_digests(conn: &Connection, cfg: &Config, now_millis: i64) -
             "SELECT count(*), detail, max(updated_at) FROM pending_decisions WHERE tenant_id=?1 AND status='pending'")?;
         if topics + pending == 0 { continue; }
 
-        let dedupe = format!("digest:{}:{:04}-{:02}-{:02}", tenant.id, local.year(), local.month(), local.day());
+        let dedupe = format!("digest:{}:{today_local}", tenant.id);
         let base = db::effective_public_url(&tenant, &cfg.public_url);
         let highlights = [detail, title].into_iter().flatten().collect::<Vec<_>>().join(" · ");
         let body = format!("{topics} active/waiting topic(s), {pending} pending decision(s)\n{highlights}\n{base}/desk/");
@@ -186,19 +186,15 @@ pub fn resolve_proactive_destination(
     }
 
     // If any verified link exists for this tenant, use an active verified link or hold if all revoked.
-    let links = db::list_verified_links(conn, &tenant.id)?;
+    let mut links = db::list_verified_links(conn, &tenant.id)?;
     if !links.is_empty() {
-        if let Some(active) = links
-            .iter()
-            .find(|l| l.status == "active" && l.expires_at.is_none_or(|exp| exp > now))
-            .cloned()
-        {
-            return Ok(verified_dest_from_link(active, origin_tid));
+        if let Some(pos) = links.iter().position(|l| l.status == "active" && l.expires_at.is_none_or(|exp| exp > now)) {
+            return Ok(verified_dest_from_link(links.swap_remove(pos), origin_tid));
         }
-        let last = &links[0];
+        let last = links.swap_remove(0);
         return Ok(ProactiveDest::Held {
-            channel_id: last.channel_id.clone(),
-            peer_id: last.peer_id.clone(),
+            channel_id: last.channel_id,
+            peer_id: last.peer_id,
             reason: "verified_link_revoked_or_expired",
         });
     }
@@ -231,14 +227,15 @@ fn origin_peer_for_session(
     let Some(sid) = origin_session_id.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
-    let mut stmt = conn.prepare(
+    conn.prepare_cached(
         "SELECT channel_id, peer_id, id FROM threads
          WHERE tenant_id=?1 AND kageha_session_id=?2 ORDER BY updated_at DESC LIMIT 1",
-    )?;
-    let mut rows = stmt.query(params![tenant_id, sid])?;
-    rows.next()?.map(|r| Ok((r.get(0)?, r.get(1)?, Some(r.get(2)?)))).transpose()
+    )?
+    .query_row(params![tenant_id, sid], |r| Ok((r.get(0)?, r.get(1)?, Some(r.get(2)?))))
+    .optional()
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn ingest_kageha_notifications(
     conn: &mut Connection, cfg: &Config, tenant: &Tenant, items: &[Value], unit_hint: Option<&str>, now: i64,
 ) -> rusqlite::Result<Vec<String>> {
@@ -277,11 +274,33 @@ fn extract_iso_date(raw: &str) -> Option<&str> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn morning_brief_snapshot(id: &str, date_local: String, title: &str, body: &str, created_at: i64, due_at: i64, silent_ok: bool, delivery_state: &str) -> Value {
-    serde_json::json!({
+fn morning_brief_snapshot(
+    id: &str,
+    date_local: String,
+    title: &str,
+    body: &str,
+    created_at: i64,
+    due_at: i64,
+    silent_ok: bool,
+    delivery_state: &str,
+    item: Option<&Value>,
+) -> Value {
+    let mut snap = serde_json::json!({
         "id": id, "date_local": date_local, "title": title, "body": body,
         "created_at": created_at, "due_at": due_at, "silent_ok": silent_ok, "delivery_state": delivery_state,
-    })
+    });
+    if let Some(src) = item {
+        if let Some(arr) = src.get("cards").and_then(Value::as_array) {
+            let valid: Vec<Value> = arr.iter().filter(|v| v.is_object()).take(6).cloned().collect();
+            if !valid.is_empty() {
+                snap["cards"] = Value::Array(valid);
+            }
+        }
+        if let Some(cov) = src.get("coverage").filter(|v| v.is_object()) {
+            snap["coverage"] = cov.clone();
+        }
+    }
+    snap
 }
 
 pub fn ingest_kageha_silent_runs(conn: &Connection, tenant: &Tenant, silent_runs: &[Value], unit_hint: Option<&str>, now: i64) -> rusqlite::Result<usize> {
@@ -295,7 +314,7 @@ pub fn ingest_kageha_silent_runs(conn: &Connection, tenant: &Tenant, silent_runs
             else { item["due_local"].as_str().and_then(extract_iso_date).map(str::to_string).unwrap_or_else(|| local_date_string(due_at, &tenant.timezone)) };
         let id = item["id"].as_str().or_else(|| item["schedule_id"].as_str()).unwrap_or_default();
         let title = item["title"].as_str().or_else(|| item["job_name"].as_str()).unwrap_or("Morning Brief");
-        let snap = morning_brief_snapshot(id, date_local, title, "", created.unwrap_or(due_at), due_at, true, "silent");
+        let snap = morning_brief_snapshot(id, date_local, title, "", created.unwrap_or(due_at), due_at, true, "silent", Some(item));
         if db::upsert_morning_brief_snapshot(conn, &tenant.id, &snap, now)? { recorded += 1; }
     }
     Ok(recorded)
@@ -323,7 +342,7 @@ fn ingest(
         .unwrap_or(if morning_brief { "Morning Brief" } else { "Scheduled check" });
     if is_silent_notification(item, summary) {
         if morning_brief {
-            let snap = morning_brief_snapshot(nid, local_date_string(due_at, &tenant.timezone), title, "", created.unwrap_or(due_at), due_at, true, "silent");
+            let snap = morning_brief_snapshot(nid, local_date_string(due_at, &tenant.timezone), title, "", created.unwrap_or(due_at), due_at, true, "silent", Some(item));
             db::upsert_morning_brief_snapshot(conn, &tenant.id, &snap, now)?;
         }
         return Ok(true);
@@ -337,14 +356,14 @@ fn ingest(
         format!("knotif:{}:{nid}", tenant.id)
     };
     let tx = conn.transaction()?;
-    let existing: Option<String> = tx.query_row(
+    let existing: Option<String> = tx.prepare_cached(
         "SELECT delivery_state FROM outbox WHERE tenant_id=?1 AND dedupe_key=?2
          UNION ALL SELECT delivery_state FROM schedule_deliveries WHERE tenant_id=?1 AND schedule_id=?3 AND due_at=?4 LIMIT 1",
-        params![tenant.id, dedupe, nid, due_at], |r| r.get(0),
-    ).optional()?;
+    )?.query_row(params![tenant.id, dedupe, nid, due_at], |r| r.get(0)).optional()?;
     if let Some(state) = existing {
         if held || state != "held" { return Ok(!held); }
-        tx.execute("UPDATE outbox SET dedupe_key=NULL WHERE tenant_id=?1 AND dedupe_key=?2 AND delivery_state='held'", params![tenant.id, dedupe])?;
+        tx.prepare_cached("UPDATE outbox SET dedupe_key=NULL WHERE tenant_id=?1 AND dedupe_key=?2 AND delivery_state='held'")?
+            .execute(params![tenant.id, dedupe])?;
     }
     let category = if kind.eq_ignore_ascii_case("reminder") { MessageCategory::Reminder }
         else if milestone || ["allowance_depleted", "web_diff", "monitor"].iter().any(|k| kind.eq_ignore_ascii_case(k)) { MessageCategory::Event }
@@ -361,17 +380,17 @@ fn ingest(
             responsibility_revision: item["responsibility_revision"].as_i64(), ..Default::default()
         },
     })?;
-    let mut delivery_state = "queued".to_string();
-    if let Some(row) = row {
-        delivery_state = row.delivery_state.clone();
-        tx.execute(
+    let delivery_state = if let Some(row) = row {
+        tx.prepare_cached(
             "INSERT INTO schedule_deliveries(tenant_id, schedule_id, due_at, delivered_at, outbox_id, delivery_state) VALUES (?1, ?2, ?3, 0, ?4, ?5)
              ON CONFLICT(tenant_id, schedule_id, due_at) DO UPDATE SET delivered_at=0, outbox_id=excluded.outbox_id, delivery_state=excluded.delivery_state",
-            params![tenant.id, nid, due_at, row.id, row.delivery_state],
-        )?;
-    }
+        )?.execute(params![tenant.id, nid, due_at, row.id, row.delivery_state])?;
+        row.delivery_state
+    } else {
+        "queued".to_string()
+    };
     if morning_brief {
-        let snap = morning_brief_snapshot(nid, local_date_string(due_at, &tenant.timezone), title, summary, created.unwrap_or(due_at), due_at, false, &delivery_state);
+        let snap = morning_brief_snapshot(nid, local_date_string(due_at, &tenant.timezone), title, summary, created.unwrap_or(due_at), due_at, false, &delivery_state, Some(item));
         db::upsert_morning_brief_snapshot(&tx, &tenant.id, &snap, now)?;
     }
     tx.commit()?;
@@ -408,6 +427,41 @@ async fn poll_kageha_schedules(db: &Db, cfg: &Config) {
         .for_each_concurrent(4, |tenant| poll_tenant(db, cfg, tenant)).await;
 }
 
+/// A surfaced scheduled run: attach the deliverables the run left behind, exactly as the
+/// interactive reply path would, then ingest the notification carrying that media.
+async fn schedule_run(
+    db: &Db, cfg: &Config, tenant: &Tenant, client: &KagehaClient, item: &Value, unit: Option<&str>,
+) -> bool {
+    let mut refs = Vec::new();
+    crate::turn_runner::collect_artifacts(&mut refs, item, &["deliverable_refs"]);
+    let mut item_for_ingest = std::borrow::Cow::Borrowed(item);
+    let media = if refs.is_empty() { Vec::new() } else {
+        for entry in &mut refs { entry["explicit"] = true.into(); }
+        let session = item["session_id"].as_str()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| item["origin_session_id"].as_str())
+            .unwrap_or_default();
+        let (staged, missing, omitted) =
+            crate::turn_runner::stage_turn_artifacts(db, cfg, tenant, client, session, &refs).await;
+        if !missing.is_empty() || omitted > 0 {
+            let count = missing.len() + omitted;
+            eprintln!("yori: scheduled run {} left {} file(s) unattached ({} failed to stage, {} over the limit)",
+                item["id"].as_str().unwrap_or_default(), count, missing.len(), omitted);
+            let note = format!("{count} file(s) could not be attached.");
+            let dst = item_for_ingest.to_mut();
+            if let Some(s) = dst.get("summary").and_then(Value::as_str) {
+                dst["summary"] = format!("{s}\n{note}").into();
+            } else if let Some(b) = dst.get("body").and_then(Value::as_str) {
+                dst["body"] = format!("{b}\n{note}").into();
+            }
+        }
+        staged
+    };
+    let Ok(mut conn) = db.lock() else { return false };
+    ingest(&mut conn, cfg, tenant, &item_for_ingest, &media, unit, db::now_ms())
+        .is_ok_and(|ingested| ingested)
+}
+
 async fn poll_tenant(db: &Db, cfg: &Config, tenant: Tenant) {
     let client = KagehaClient::for_tenant(cfg, &tenant);
     let unit_hint = client.capabilities().await.ok().and_then(|c| c.schedule_time_unit);
@@ -423,9 +477,7 @@ async fn poll_tenant(db: &Db, cfg: &Config, tenant: Tenant) {
             let session = item["origin_session_id"].as_str().unwrap_or_default();
             owner_notify(db, cfg, &tenant, &client, item, session, unit_hint.as_deref()).await.unwrap_or(false)
         } else {
-            db.lock().is_ok_and(|mut conn| ingest_kageha_notifications(
-                &mut conn, cfg, &tenant, std::slice::from_ref(item), unit_hint.as_deref(), db::now_ms(),
-            ).is_ok_and(|ids| !ids.is_empty()))
+            schedule_run(db, cfg, &tenant, &client, item, unit_hint.as_deref()).await
         };
         if read { let _ = client.mark_notification_read(item["id"].as_str().unwrap_or_default()).await; }
     }
@@ -447,6 +499,77 @@ pub fn spawn_proactive_loop(db: Db, cfg: Arc<Config>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn schedule_run_attaches_the_deliverables_the_run_left_behind() {
+        use axum::{routing::get, Router};
+        let app = Router::new().route(
+            "/api/sessions/sess-brief/files/workspace/outputs/vocab-brief.pdf",
+            get(|| async {
+                ([("content-type", "application/pdf")], b"%PDF-1.4 brief".to_vec())
+            }),
+        );
+        let addr = crate::integration_tests::spawn_router(app).await;
+        let url = format!("http://{addr}");
+        let dir = tempfile::tempdir().unwrap();
+        let db = db::open_memory().unwrap();
+        let mut cfg = Config::from_env();
+        cfg.data_dir = dir.path().to_path_buf();
+        let now = db::now_ms();
+        let tenant = {
+            let conn = db.lock().unwrap();
+            let tenant = db::ensure_default_tenant(&conn, &url, "tok", "UTC", 22, 8).unwrap();
+            db::create_thread(&conn, "default", "telegram", "42", "sess-brief", "Vocab").unwrap();
+            tenant
+        };
+        let client = KagehaClient::new(url, "tok");
+        let item = json!({
+            "id": "turn-brief", "kind": "schedule_run", "title": "Daily Vocab",
+            "summary": "Morning edition ready",
+            "session_id": "sess-brief", "origin_session_id": "sess-brief",
+            "created_at": now - 1000, "due_at": now - 1000,
+            "deliverable_refs": [{"path": "workspace/outputs/vocab-brief.pdf"}],
+        });
+        assert!(schedule_run(&db, &cfg, &tenant, &client, &item, Some("seconds")).await);
+
+        let conn = db.lock().unwrap();
+        let media_json: String = conn
+            .query_row("SELECT media_json FROM outbox WHERE result_ref='turn-brief'", [], |r| r.get(0))
+            .unwrap();
+        assert!(media_json.contains("vocab-brief.pdf"), "{media_json}");
+        assert!(media_json.contains("application/pdf"), "{media_json}");
+        let staged: Value = serde_json::from_str(&media_json).unwrap();
+        assert_eq!(staged.as_array().unwrap().len(), 1, "one deliverable, one media item: {media_json}");
+        assert_eq!(staged[0]["name"], "vocab-brief.pdf");
+        assert_eq!(staged[0]["kageha_path"], "workspace/outputs/vocab-brief.pdf");
+        assert_eq!(staged[0]["explicit"], true);
+        let local_path: String = staged[0]["local_path"].as_str().unwrap().to_owned();
+        assert_eq!(std::fs::read(&local_path).unwrap(), b"%PDF-1.4 brief");
+    }
+
+    #[tokio::test]
+    async fn schedule_run_without_deliverables_stays_text_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = db::open_memory().unwrap();
+        let mut cfg = Config::from_env();
+        cfg.data_dir = dir.path().to_path_buf();
+        let now = db::now_ms();
+        let tenant = {
+            let conn = db.lock().unwrap();
+            let tenant = db::ensure_default_tenant(&conn, "http://127.0.0.1:1", "tok", "UTC", 22, 8).unwrap();
+            db::create_thread(&conn, "default", "telegram", "42", "sess-plain", "Plain").unwrap();
+            tenant
+        };
+        let client = KagehaClient::new("http://127.0.0.1:1", "tok");
+        let item = json!({"id": "turn-plain", "kind": "schedule_run", "title": "Check",
+            "summary": "Nothing due today", "session_id": "sess-plain",
+            "created_at": now - 1000, "due_at": now - 1000});
+        assert!(schedule_run(&db, &cfg, &tenant, &client, &item, Some("seconds")).await);
+        let media_json: String = db.lock().unwrap()
+            .query_row("SELECT media_json FROM outbox WHERE result_ref='turn-plain'", [], |r| r.get(0)).unwrap();
+        assert_eq!(media_json, "[]");
+    }
 
     #[test]
     fn overdue_kageha_reminder_emits_honest_missed_notice_instead_of_stale_reminder() {

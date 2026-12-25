@@ -131,7 +131,7 @@ fn load(st: &AppState, token: &str, tenant_id: String, session_id: String, threa
         revoke_relays(&token_hash);
         return Err((StatusCode::FORBIDDEN, "Workspace is not active.").into_response());
     }
-    let kageha = KagehaClient::new(&tenant.kageha_url, &tenant.kageha_token);
+    let kageha = KagehaClient::for_tenant(&st.cfg, &tenant);
     Ok(HandoffCtx { tenant, session_id, thread_id, kageha, token_hash, exp_ms })
 }
 

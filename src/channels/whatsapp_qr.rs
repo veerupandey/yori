@@ -143,11 +143,16 @@ pub fn parse_webhook(payload: &Value, tenant_id: &str) -> Option<InboundMessage>
     let media = payload["media"].as_array().cloned().unwrap_or_default();
     if text.is_empty() && media.is_empty() { return None; }
     let is_group = payload["is_group"].as_bool() == Some(true) || peer_id.ends_with("@g.us");
+    let is_forwarded = payload["is_forwarded"].as_bool() == Some(true)
+        || payload["isForwarded"].as_bool() == Some(true)
+        || payload["forwarding_score"].as_u64().unwrap_or(0) > 0
+        || payload["forwardingScore"].as_u64().unwrap_or(0) > 0;
     let sender = pick_str(&[&payload["sender"], &payload["from"]]).map(str::to_string).or_else(|| Some(peer_id.clone()));
     Some(
         InboundMessage::new(tenant_id, "whatsapp_qr", peer_id, text)
             .with_ids(payload["id"].as_str().map(str::to_string), payload["reply_to_id"].as_str().map(str::to_string), sender)
-            .with_context(payload["account"].as_str().unwrap_or("").trim(), media, is_group),
+            .with_context(payload["account"].as_str().unwrap_or("").trim(), media, is_group)
+            .mark_forwarded(is_forwarded),
     )
 }
 

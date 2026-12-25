@@ -46,11 +46,11 @@ pub fn create_session(conn: &Connection, tenant_id: &str, role: &str) -> rusqlit
     let raw = random_token(32);
     let hash = sha256_hex(&raw);
     let now = now_ms();
-    conn.execute(
+    conn.prepare_cached(
         "INSERT INTO auth_sessions(token_hash, tenant_id, role, expires_at, last_seen_at)
          VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![hash, tenant_id, role, now + SESSION_TTL_MS, now],
-    )?;
+    )?
+    .execute(params![hash, tenant_id, role, now + SESSION_TTL_MS, now])?;
     Ok(raw)
 }
 
@@ -61,28 +61,30 @@ pub fn verify_and_slide_session(
     let hash = sha256_hex(raw_token);
     let now = now_ms();
     let found: Option<(String, String, i64, String)> = conn
-        .query_row(
+        .prepare_cached(
             "SELECT s.tenant_id, s.role, s.expires_at, t.status
              FROM auth_sessions s
              JOIN tenants t ON t.id = s.tenant_id
              WHERE s.token_hash=?1",
-            [&hash],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )
+        )?
+        .query_row([&hash], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
         .optional()?;
     let Some((tenant_id, role, expires_at, tenant_status)) = found else {
         return Ok(None);
     };
     if expires_at <= now || tenant_status != "active" {
         if expires_at <= now {
-            let _ = conn.execute("DELETE FROM auth_sessions WHERE token_hash=?1", [&hash]);
+            if let Ok(mut stmt) = conn.prepare_cached("DELETE FROM auth_sessions WHERE token_hash=?1") {
+                let _ = stmt.execute([&hash]);
+            }
         }
         return Ok(None);
     }
-    let _ = conn.execute(
+    if let Ok(mut stmt) = conn.prepare_cached(
         "UPDATE auth_sessions SET last_seen_at=?1, expires_at=?2 WHERE token_hash=?3",
-        params![now, now + SESSION_TTL_MS, &hash],
-    );
+    ) {
+        let _ = stmt.execute(params![now, now + SESSION_TTL_MS, &hash]);
+    }
     Ok(Some(SessionAuth { tenant_id, role }))
 }
 
@@ -307,12 +309,13 @@ pub fn claim_invite_for_provisioning(
     Ok(ProvisionClaimOutcome::Created(op))
 }
 
-pub fn issue_gateway_token(
+fn issue_scoped_token(
     conn: &Connection,
     tenant_id: &str,
     scope: &str,
+    prefix: &str,
 ) -> rusqlite::Result<String> {
-    let token = format!("yori_gw_{}", random_token(24));
+    let token = format!("{prefix}{}", random_token(24));
     let hash = sha256_hex(&token);
     conn.execute(
         "INSERT INTO managed_gateway_tokens(token_hash, tenant_id, scope, created_at)
@@ -322,19 +325,58 @@ pub fn issue_gateway_token(
     Ok(token)
 }
 
+pub fn issue_gateway_token(
+    conn: &Connection,
+    tenant_id: &str,
+    scope: &str,
+) -> rusqlite::Result<String> {
+    issue_scoped_token(conn, tenant_id, scope, "yori_gw_")
+}
+
+/// Revokes any active capture tokens for `tenant_id` and issues a fresh `yori_cap_` token.
+pub fn rotate_capture_token(conn: &Connection, tenant_id: &str) -> rusqlite::Result<(String, i64)> {
+    let now = now_ms();
+    let tx = conn.unchecked_transaction()?;
+    tx.execute(
+        "UPDATE managed_gateway_tokens SET revoked_at=?1
+         WHERE tenant_id=?2 AND scope='capture' AND revoked_at IS NULL",
+        params![now, tenant_id],
+    )?;
+    let token = issue_scoped_token(&tx, tenant_id, "capture", "yori_cap_")?;
+    tx.commit()?;
+    Ok((token, now))
+}
+
+pub fn revoke_capture_tokens(conn: &Connection, tenant_id: &str) -> rusqlite::Result<usize> {
+    conn.prepare_cached(
+        "UPDATE managed_gateway_tokens SET revoked_at=?1
+         WHERE tenant_id=?2 AND scope='capture' AND revoked_at IS NULL",
+    )?
+    .execute(params![now_ms(), tenant_id])
+}
+
+pub fn capture_token_info(conn: &Connection, tenant_id: &str) -> rusqlite::Result<Option<i64>> {
+    conn.prepare_cached(
+        "SELECT created_at FROM managed_gateway_tokens
+         WHERE tenant_id=?1 AND scope='capture' AND revoked_at IS NULL
+         ORDER BY created_at DESC LIMIT 1",
+    )?
+    .query_row(params![tenant_id], |r| r.get(0))
+    .optional()
+}
+
 pub fn verify_gateway_token(
     conn: &Connection,
     bearer: &str,
     required_scope: &str,
 ) -> rusqlite::Result<Option<String>> {
     let hash = sha256_hex(bearer);
-    conn.query_row(
+    conn.prepare_cached(
         "SELECT g.tenant_id FROM managed_gateway_tokens g
          JOIN tenants t ON t.id = g.tenant_id
          WHERE g.token_hash=?1 AND g.scope=?2 AND g.revoked_at IS NULL AND t.status='active'",
-        params![hash, required_scope],
-        |r| r.get(0),
-    )
+    )?
+    .query_row(params![hash, required_scope], |r| r.get(0))
     .optional()
 }
 
@@ -350,12 +392,9 @@ pub fn issue_bridge_token(conn: &Connection, tenant_id: &str) -> rusqlite::Resul
 
 pub fn verify_bridge_token(conn: &Connection, bearer: &str) -> rusqlite::Result<Option<String>> {
     let hash = sha256_hex(bearer);
-    conn.query_row(
-        "SELECT id FROM tenants WHERE bridge_token_hash=?1 AND status='active'",
-        [&hash],
-        |r| r.get(0),
-    )
-    .optional()
+    conn.prepare_cached("SELECT id FROM tenants WHERE bridge_token_hash=?1 AND status='active'")?
+        .query_row([&hash], |r| r.get(0))
+        .optional()
 }
 
 pub const LINK_CHALLENGE_TTL_MS: i64 = 10 * 60 * 1000; // 10 minutes
@@ -694,8 +733,7 @@ pub fn verify_linq_signature_at(
     if (now_secs - ts_secs).abs() > LINQ_WEBHOOK_SKEW_SECS {
         return false;
     }
-    let prefix = format!("{ts_trimmed}.");
-    let Some(expected) = hmac_sha256_hex(secret, &[prefix.as_bytes(), body]) else {
+    let Some(expected) = hmac_sha256_hex(secret, &[ts_trimmed.as_bytes(), b".", body]) else {
         return false;
     };
     let cleaned = signature_hex.strip_prefix("sha256=").unwrap_or(signature_hex).trim();
@@ -712,15 +750,14 @@ pub fn verify_twilio_signature(
     sorted_params: &[(String, String)],
     header_sig: &str,
 ) -> bool {
-    let mut data = String::from(full_url);
-    for (k, v) in sorted_params {
-        data.push_str(k);
-        data.push_str(v);
-    }
     let Ok(mut mac) = HmacSha1::new_from_slice(auth_token.as_bytes()) else {
         return false;
     };
-    mac.update(data.as_bytes());
+    mac.update(full_url.as_bytes());
+    for (k, v) in sorted_params {
+        mac.update(k.as_bytes());
+        mac.update(v.as_bytes());
+    }
     let expected = base64::engine::general_purpose::STANDARD.encode(mac.finalize().into_bytes());
     ct_eq(expected.as_bytes(), header_sig.trim().as_bytes())
 }
