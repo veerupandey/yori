@@ -805,36 +805,13 @@ function AuthenticatedDesk({ tenantId, mode, onSessionExpired, onTenantChanged }
         scheduleCount={schedules.length} fileCount={files.length} yoriStatus={yoriStatus} quietHoursUntil={quietHoursUntil}
         streamOffline={streamOffline} kagehaReachable={kagehaReachable}
         vaultLocked={vaultLocked} onUnlockVault={unlockVault}
+        securityBanner={mode === "hub" && security && !security.has_password && !securityNudgeDismissed ? {
+          text: "Secure your Personal Desk — set a password so you can sign in on any browser or device without needing another invite link.",
+          action: "Set Password",
+          onAction: () => { setSpace("settings"); setSettingsSubTab("preferences"); },
+          onDismiss: () => setSecurityNudgeDismissed(true),
+        } : null}
       >
-        {mode === "hub" && security && !security.has_password && !securityNudgeDismissed && (
-          <div className="banners">
-            <div className="banner" role="status">
-              <div className="banner-left">
-                <Shield size={16} />
-                <span>Secure your Personal Desk — set a password so you can sign in on any browser or device without needing another invite link.</span>
-              </div>
-              <div className="row" style={{ gap: 6, flexShrink: 0 }}>
-                <button
-                  type="button"
-                  className="btn sm primary"
-                  onClick={() => { setSpace("settings"); setSettingsSubTab("preferences"); }}
-                >
-                  Set Password
-                </button>
-                <button
-                  type="button"
-                  className="btn ghost sm icon-only"
-                  aria-label="Dismiss security reminder"
-                  title="Dismiss"
-                  onClick={() => setSecurityNudgeDismissed(true)}
-                  style={{ fontSize: 16, lineHeight: 1 }}
-                >
-                  ×
-                </button>
-              </div>
-            </div>
-          </div>
-        )}
         {space === "desk" && (
           <DeskView
             overview={overview} readiness={readiness} profile={profile} responsibilities={responsibilities}

@@ -15,7 +15,9 @@ interface Props {
   pendingCount: number; scheduleCount: number; fileCount: number;
   yoriStatus?: YoriMarkStatus; quietHoursUntil?: string | null;
   streamOffline: boolean; kagehaReachable: boolean; vaultLocked: boolean;
-  onUnlockVault: () => void; children: React.ReactNode;
+  onUnlockVault: () => void;
+  securityBanner?: { text: string; action: string; onAction: () => void; onDismiss: () => void } | null;
+  children: React.ReactNode;
 }
 
 const THEMES = [
@@ -27,7 +29,7 @@ const THEMES = [
 export function AppShell({
   space, onSelectSpace, mode, settingsSubTab, liveConnected, syncing, onSync, theme, onThemeChange,
   onOpenPalette, onOpenModels, onOpenDiagnostics, activeModel, readyModelCount, pendingCount, scheduleCount,
-  fileCount, yoriStatus = "calm", quietHoursUntil, streamOffline, kagehaReachable, vaultLocked, onUnlockVault, children,
+  fileCount, yoriStatus = "calm", quietHoursUntil, streamOffline, kagehaReachable, vaultLocked, onUnlockVault, securityBanner, children,
 }: Props) {
   const navItems: Array<{ id: NavSpace; label: string; shortLabel: string; icon: React.ReactNode; badge?: number; alert?: boolean }> = [
     { id: "desk", label: "Desk", shortLabel: "Desk", icon: <MessageSquare size={17} />, badge: pendingCount || undefined, alert: pendingCount > 0 },
@@ -115,8 +117,17 @@ export function AppShell({
           </div>
         </header>
 
-        {banners.length > 0 && (
+        {(banners.length > 0 || securityBanner) && (
           <div className="banners">
+            {securityBanner && (
+              <div className="banner" role="status">
+                <div className="banner-left"><Lock size={16} /><span>{securityBanner.text}</span></div>
+                <div className="row" style={{ gap: 6, flexShrink: 0 }}>
+                  <button type="button" className="btn sm primary" onClick={securityBanner.onAction}>{securityBanner.action}</button>
+                  <button type="button" className="btn ghost sm icon-only" aria-label="Dismiss security reminder" title="Dismiss" onClick={securityBanner.onDismiss} style={{ fontSize: 16, lineHeight: 1 }}>×</button>
+                </div>
+              </div>
+            )}
             {banners.map((b) => (
               <div className="banner" role="alert" key={b.key}>
                 <div className="banner-left">{b.icon}<span>{b.text}</span></div>

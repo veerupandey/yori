@@ -113,6 +113,7 @@ export function SettingsView({
   const [discovered, setDiscovered] = useState<string[]>([]);
   const [discFilter, setDiscFilter] = useState("");
   const [codexUrl, setCodexUrl] = useState<string | null>(null);
+  const [codexDevice, setCodexDevice] = useState<{ verification_url: string; user_code: string } | null>(null);
   const [testReceipt, setTestReceipt] = useState<{ ok: boolean; model: string; detail: string; ms?: number } | null>(null);
   const [keyResult, setKeyResult] = useState<Array<{ label: string; ok: boolean; detail?: string }> | null>(null);
   const [runtimeProbeErr, setRuntimeProbeErr] = useState<string | null>(null);
@@ -214,13 +215,46 @@ export function SettingsView({
     if (subTab === "usage") void loadUsage(false);
   }, [subTab, mode, kagehaReachable, readiness?.vault.state]);
 
-  // Auto-refresh Codex models when returning to the tab after authorization.
+  // Auto-refresh Codex models when returning to the tab after authorization, or poll device-auth completion.
   useEffect(() => {
-    if (!codexUrl) return;
-    const onFocus = () => void postSetup<ProviderSetup>("codex/refresh").then((d) => { applySetup(d); void onUpdated(); }).catch(() => null);
+    if (!codexUrl && !codexDevice) return;
+    let stopped = false;
+    const finishCodex = async () => {
+      try {
+        const d = await postSetup<ProviderSetup>("codex/refresh");
+        if (stopped) return;
+        applySetup(d);
+        setCodexUrl(null);
+        setCodexDevice(null);
+        await onUpdated();
+        onNotice("Connected ChatGPT Codex.");
+      } catch { /* ignore */ }
+    };
+    const checkStatus = async () => {
+      if (codexDevice) {
+        try {
+          const st = await api<{ login_state?: string }>("/api/desk/kageha/provider-setup/codex/login");
+          if (stopped) return;
+          if (st.login_state === "completed") {
+            await finishCodex();
+          } else if (st.login_state === "failed" || st.login_state === "cancelled") {
+            setCodexDevice(null);
+            if (st.login_state === "failed") onError("ChatGPT Codex sign-in expired or failed. Try again.");
+          }
+        } catch { /* ignore */ }
+      } else if (codexUrl) {
+        void postSetup<ProviderSetup>("codex/refresh").then((d) => { if (!stopped) { applySetup(d); void onUpdated(); } }).catch(() => null);
+      }
+    };
+    const onFocus = () => { void checkStatus(); };
     window.addEventListener("focus", onFocus);
-    return () => window.removeEventListener("focus", onFocus);
-  }, [codexUrl, onUpdated]);
+    const timer = codexDevice ? window.setInterval(() => { void checkStatus(); }, 3000) : null;
+    return () => {
+      stopped = true;
+      window.removeEventListener("focus", onFocus);
+      if (timer != null) window.clearInterval(timer);
+    };
+  }, [codexUrl, codexDevice, onUpdated]);
 
   const readyModels = (setup?.models || []).filter((m) => m.ready);
   const isReady = (id: string) => Boolean(setup?.connections?.some((c) => c.id === id && c.ready) || readyModels.some((m) => m.provider === id));
@@ -833,26 +867,57 @@ export function SettingsView({
                         ))}
                       </div>
                     )}
-                    {mode === "hub" && !isReady("openai-codex-app") ? (
-                      <div className="subcard stack" style={{ marginTop: 14, gap: 4 }}>
+                    <div className="subcard between" style={{ marginTop: 14 }}>
+                      <div>
                         <strong style={{ fontSize: 13 }}>ChatGPT Codex Sign-In</strong>
-                        <div className="subtle">ChatGPT Codex desktop OAuth requires local host access. On Hosted Hub, connect an OpenAI, Anthropic, Gemini, or OpenRouter API key above.</div>
-                      </div>
-                    ) : (
-                      <>
-                        <div className="subcard between" style={{ marginTop: 14 }}>
-                          <div><strong style={{ fontSize: 13 }}>ChatGPT Codex Sign-In</strong><div className="subtle">{isReady("openai-codex-app") ? "Connected via ChatGPT subscription" : "Use your ChatGPT Plus / Pro subscription"}</div></div>
-                          <div className="row">
-                            <button type="button" className="btn sm" disabled={busy !== null} onClick={() => run("codex_in", async () => {
-                              const r = await postSetup<{ authorization_url?: string }>("codex/login");
-                              if (r.authorization_url) { setCodexUrl(r.authorization_url); window.open(r.authorization_url, "_blank", "noopener,noreferrer"); }
-                            }, "Codex sign-in opened. Return here or click Refresh once authorized.")}>Sign In</button>
-                            <button type="button" className="btn sm" disabled={busy !== null} onClick={() => run("codex_ref", async () => { applySetup(await postSetup<ProviderSetup>("codex/refresh")); setCodexUrl(null); await onUpdated(); }, "Refreshed Codex models.")}>Refresh</button>
-                          </div>
+                        <div className="subtle">
+                          {isReady("openai-codex-app")
+                            ? "Connected via ChatGPT subscription"
+                            : mode === "hub"
+                              ? "Use your ChatGPT Plus / Pro subscription via one-time device code"
+                              : "Use your ChatGPT Plus / Pro subscription"}
                         </div>
-                        {codexUrl && <div className="subcard between" style={{ marginTop: 8 }}><span className="subtle">Popup blocked?</span><a className="btn sm" href={codexUrl} target="_blank" rel="noreferrer">Open Codex Sign-In <ExternalLink size={12} /></a></div>}
-                      </>
+                      </div>
+                      <div className="row">
+                        <button type="button" className="btn sm" disabled={busy !== null} onClick={() => run("codex_in", async () => {
+                          const r = await postSetup<{ authorization_url?: string; verification_url?: string; user_code?: string; mode?: string }>(
+                            "codex/login",
+                            mode === "hub" ? { device_auth: true } : {},
+                          );
+                          if (r.user_code && (r.verification_url || r.authorization_url)) {
+                            setCodexDevice({ verification_url: r.verification_url || r.authorization_url || "", user_code: r.user_code });
+                            setCodexUrl(null);
+                            onNotice("Enter the one-time code on OpenAI to finish Codex sign-in.");
+                          } else if (r.authorization_url) {
+                            setCodexUrl(r.authorization_url);
+                            setCodexDevice(null);
+                            window.open(r.authorization_url, "_blank", "noopener,noreferrer");
+                            onNotice("Codex sign-in opened. Return here or click Refresh once authorized.");
+                          }
+                        })}>Sign In</button>
+                        <button type="button" className="btn sm" disabled={busy !== null} onClick={() => run("codex_ref", async () => { applySetup(await postSetup<ProviderSetup>("codex/refresh")); setCodexUrl(null); setCodexDevice(null); await onUpdated(); }, "Refreshed Codex models.")}>Refresh</button>
+                      </div>
+                    </div>
+                    {codexDevice && (
+                      <div className="subcard stack" style={{ marginTop: 8, gap: 10 }}>
+                        <div className="between">
+                          <strong style={{ fontSize: 13 }}>Finish ChatGPT Sign-In</strong>
+                          <button type="button" className="btn ghost sm" disabled={busy !== null} onClick={() => void run("codex_cancel", async () => {
+                            await apiSend("/api/desk/kageha/provider-setup/codex/login", "DELETE");
+                            setCodexDevice(null);
+                          }, "Cancelled Codex sign-in.")}>Cancel</button>
+                        </div>
+                        <div className="subtle">1. Copy this one-time device code, then click Open OpenAI Sign-In and paste it:</div>
+                        <CopyRow text={codexDevice.user_code} label="Codex device code" strong onNotice={onNotice} />
+                        <div className="row" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
+                          <a className="btn primary sm" href={codexDevice.verification_url} target="_blank" rel="noreferrer">
+                            Open OpenAI Sign-In <ExternalLink size={12} />
+                          </a>
+                          <span className="subtle" style={{ fontSize: 12 }}>Waiting for OpenAI approval… auto-detects once complete</span>
+                        </div>
+                      </div>
                     )}
+                    {codexUrl && !codexDevice && <div className="subcard between" style={{ marginTop: 8 }}><span className="subtle">Popup blocked?</span><a className="btn sm" href={codexUrl} target="_blank" rel="noreferrer">Open Codex Sign-In <ExternalLink size={12} /></a></div>}
                   </Card>
 
                   <Card title="Local / Custom Endpoint" icon={<Server size={16} />}>

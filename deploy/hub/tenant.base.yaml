@@ -33,3 +33,4 @@ services:
       KAGEHA_RESOURCE_DIR: /opt/kageha/resources
       KAGEHA_RESOURCE_ROOT: /opt/kageha/resources
       KAGEHA_CHROMIUM_BIN: /usr/bin/chromium
+      KAGEHA_CODEX_DEVICE_AUTH: "1"
