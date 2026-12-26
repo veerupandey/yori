@@ -7,7 +7,11 @@ WORKDIR /src
 RUN apt-get update && apt-get install -y --no-install-recommends pkg-config libssl-dev \
  && rm -rf /var/lib/apt/lists/*
 COPY . .
-RUN cargo build --release --locked -p kageha-loop --bin kageha-loop -p kageha-browser --bin kageha-browser
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/src/target \
+    cargo build --release --locked -p kageha-loop --bin kageha-loop -p kageha-browser --bin kageha-browser \
+ && mkdir -p /out \
+ && cp /src/target/release/kageha-loop /src/target/release/kageha-browser /out/
 
 FROM debian:trixie-slim
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -19,8 +23,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
  && mkdir -p /opt/kageha/bin /opt/kageha/resources /data \
  && chown -R 10001:10001 /opt/kageha /data
 
-COPY --from=builder /src/target/release/kageha-loop /opt/kageha/bin/kageha-loop
-COPY --from=builder /src/target/release/kageha-browser /opt/kageha/bin/kageha-browser
+COPY --from=builder /out/kageha-loop /opt/kageha/bin/kageha-loop
+COPY --from=builder /out/kageha-browser /opt/kageha/bin/kageha-browser
 COPY --from=builder /src/resources /opt/kageha/resources
 RUN cat <<'EOF' > /opt/kageha/bin/entrypoint.sh
 #!/usr/bin/env bash
