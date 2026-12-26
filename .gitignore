@@ -13,3 +13,6 @@
 /deploy/hub/.env.*
 !/deploy/hub/.env.example
 /deploy/hub/tenants/
+
+__pycache__/
+*.pyc
