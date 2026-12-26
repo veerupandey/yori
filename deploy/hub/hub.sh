@@ -412,7 +412,7 @@ install_chain_atomic() {
   # Unconditionally drop cross-bridge traffic to sibling tenant/Docker bridges (covers public IPv6 prefixes too).
   "$tool" -A "$tmp" -o yt-+ -j DROP
   # Permit Docker-DNAT hairpin traffic to Caddy HTTPS (:443) so tenants can reach /api/managed/* on direct-DNS VPS hosts.
-  "$tool" -A "$tmp" -m conntrack --ctstatus DNAT -p tcp --dport 443 -j RETURN
+  "$tool" -A "$tmp" -m conntrack --ctstate DNAT -p tcp --dport 443 -j RETURN
   "$tool" -A "$tmp" -o br-+ -j DROP
   "$tool" -A "$tmp" -o docker+ -j DROP
   local cidr
