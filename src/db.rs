@@ -188,17 +188,23 @@ pub fn open_memory() -> rusqlite::Result<Db> {
 fn init(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;")?;
     let user_version = conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?;
-    if user_version >= 3 {
+    if user_version >= 4 {
         return Ok(());
+    }
+    if user_version == 3 {
+        ensure_v4_columns_and_tables(conn)?;
+        return conn.execute_batch("PRAGMA user_version = 4;");
     }
     if user_version == 2 {
         ensure_invite_quota_columns(conn)?;
-        return conn.execute_batch("PRAGMA user_version = 3;");
+        ensure_v4_columns_and_tables(conn)?;
+        return conn.execute_batch("PRAGMA user_version = 4;");
     }
     if user_version == 1 {
         ensure_delivery_columns(conn)?;
         ensure_invite_quota_columns(conn)?;
-        return conn.execute_batch("PRAGMA user_version = 3;");
+        ensure_v4_columns_and_tables(conn)?;
+        return conn.execute_batch("PRAGMA user_version = 4;");
     }
     invalidate_channel_config_cache_for_conn(conn);
     conn.execute_batch(include_str!("schema.sql"))?;
@@ -235,10 +241,39 @@ fn init(conn: &Connection) -> rusqlite::Result<()> {
     }
     ensure_delivery_columns(conn)?;
     ensure_invite_quota_columns(conn)?;
+    ensure_v4_columns_and_tables(conn)?;
     conn.execute_batch(
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_tenants_assigned_email ON tenants(assigned_email) WHERE assigned_email IS NOT NULL;
          CREATE INDEX IF NOT EXISTS idx_threads_owner_focus ON threads(tenant_id, last_owner_at DESC, id DESC);
-         PRAGMA user_version = 3;",
+         PRAGMA user_version = 4;",
+    )
+}
+
+fn ensure_v4_columns_and_tables(conn: &Connection) -> rusqlite::Result<()> {
+    ensure_columns(
+        conn,
+        "tenants",
+        &[
+            ("password_hash", "TEXT"),
+            ("claimed_at", "INTEGER"),
+            ("llm_daily_limit", "INTEGER NOT NULL DEFAULT 200"),
+            ("search_daily_limit", "INTEGER NOT NULL DEFAULT 100"),
+        ],
+    )?;
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS pair_codes (
+             code_hash TEXT PRIMARY KEY,
+             tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+             expires_at INTEGER NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_pair_codes_tenant ON pair_codes(tenant_id);
+         CREATE TABLE IF NOT EXISTS hub_proxy_usage (
+             tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+             day_utc TEXT NOT NULL,
+             kind TEXT NOT NULL,
+             req_count INTEGER NOT NULL DEFAULT 0,
+             PRIMARY KEY (tenant_id, day_utc, kind)
+         );",
     )
 }
 
@@ -381,6 +416,22 @@ pub struct Tenant {
     #[serde(default)]
     pub invites_used: u32,
     pub invited_by_tenant_id: Option<String>,
+    #[serde(skip_serializing, default)]
+    pub password_hash: Option<String>,
+    #[serde(default)]
+    pub claimed_at: Option<i64>,
+    #[serde(default = "default_llm_daily_limit")]
+    pub llm_daily_limit: u32,
+    #[serde(default = "default_search_daily_limit")]
+    pub search_daily_limit: u32,
+}
+
+fn default_llm_daily_limit() -> u32 {
+    200
+}
+
+fn default_search_daily_limit() -> u32 {
+    100
 }
 
 fn default_active_status() -> String {
@@ -625,6 +676,10 @@ sql_row!(map_tenant, TENANT_COLS, Tenant, |r, i|
     invite_quota => r.get::<_, i64>(i).ok().and_then(|v| u32::try_from(v).ok()).unwrap_or(0),
     invites_used => r.get::<_, i64>(i).ok().and_then(|v| u32::try_from(v).ok()).unwrap_or(0),
     invited_by_tenant_id => r.get(i).ok().flatten(),
+    password_hash => r.get(i).ok().flatten(),
+    claimed_at => r.get(i).ok().flatten(),
+    llm_daily_limit => r.get::<_, i64>(i).ok().and_then(|v| u32::try_from(v).ok()).unwrap_or(200),
+    search_daily_limit => r.get::<_, i64>(i).ok().and_then(|v| u32::try_from(v).ok()).unwrap_or(100),
 );
 
 pub fn set_tenant_invite_quota(conn: &Connection, tenant_id: &str, quota: u32) -> rusqlite::Result<Option<Tenant>> {
@@ -668,6 +723,182 @@ pub fn get_tenant(conn: &Connection, id: &str) -> rusqlite::Result<Option<Tenant
     cached_sql!(conn, "SELECT {TENANT_COLS} FROM tenants WHERE id=?1")?.query_row([id], map_tenant).optional()
 }
 
+pub fn get_tenant_by_slug(conn: &Connection, slug: &str) -> rusqlite::Result<Option<Tenant>> {
+    let clean = slug.trim().to_ascii_lowercase();
+    if clean.is_empty() {
+        return Ok(None);
+    }
+    cached_sql!(conn, "SELECT {TENANT_COLS} FROM tenants WHERE LOWER(slug)=?1 LIMIT 1")?
+        .query_row([clean], map_tenant)
+        .optional()
+}
+
+pub fn mark_tenant_claimed(conn: &Connection, tenant_id: &str) -> rusqlite::Result<()> {
+    conn.prepare_cached("UPDATE tenants SET claimed_at = COALESCE(claimed_at, ?1) WHERE id=?2")?
+        .execute(params![now_ms(), tenant_id])?;
+    Ok(())
+}
+
+pub fn is_tenant_claimed(conn: &Connection, tenant_id: &str) -> rusqlite::Result<bool> {
+    conn.prepare_cached(
+        "SELECT
+             EXISTS(SELECT 1 FROM tenants WHERE id=?1 AND (claimed_at IS NOT NULL OR password_hash IS NOT NULL))
+             OR EXISTS(SELECT 1 FROM invites WHERE tenant_id=?1 AND used_at IS NOT NULL)
+             OR EXISTS(SELECT 1 FROM auth_sessions WHERE tenant_id=?1)
+             OR EXISTS(SELECT 1 FROM tenant_provisioning_ops WHERE tenant_id=?1 AND (state='active' OR session_issued_at IS NOT NULL))",
+    )?
+    .query_row([tenant_id], |r| r.get::<_, bool>(0))
+}
+
+pub fn update_tenant_password_hash_cas(
+    conn: &Connection,
+    tenant_id: &str,
+    expected_prev_hash: Option<&str>,
+    password_hash: &str,
+) -> rusqlite::Result<bool> {
+    let changed = conn
+        .prepare_cached(
+            "UPDATE tenants SET password_hash=?1, claimed_at=COALESCE(claimed_at, ?2)
+             WHERE id=?3 AND status='active' AND password_hash IS ?4",
+        )?
+        .execute(params![password_hash, now_ms(), tenant_id, expected_prev_hash])?;
+    Ok(changed == 1)
+}
+
+pub fn list_tenant_sessions(
+    conn: &Connection,
+    tenant_id: &str,
+    now: i64,
+) -> rusqlite::Result<Vec<(String, i64, i64)>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT token_hash, last_seen_at, expires_at FROM auth_sessions
+         WHERE tenant_id=?1 AND expires_at > ?2
+         ORDER BY last_seen_at DESC",
+    )?;
+    let rows = stmt.query_map(params![tenant_id, now], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+    rows.collect()
+}
+
+pub fn revoke_other_sessions(
+    conn: &Connection,
+    tenant_id: &str,
+    keep_token_hash: Option<&str>,
+) -> rusqlite::Result<usize> {
+    // Also invalidate any pending device pair codes so a revoked session's pre-minted code cannot recreate access.
+    conn.prepare_cached("DELETE FROM pair_codes WHERE tenant_id=?1")?
+        .execute([tenant_id])?;
+    match keep_token_hash {
+        Some(keep) => conn
+            .prepare_cached("DELETE FROM auth_sessions WHERE tenant_id=?1 AND token_hash!=?2")?
+            .execute(params![tenant_id, keep]),
+        None => conn
+            .prepare_cached("DELETE FROM auth_sessions WHERE tenant_id=?1")?
+            .execute([tenant_id]),
+    }
+}
+
+pub fn set_tenant_proxy_limits(
+    conn: &Connection,
+    tenant_id: &str,
+    llm_daily_limit: Option<u32>,
+    search_daily_limit: Option<u32>,
+) -> rusqlite::Result<Option<(u32, u32)>> {
+    let changed = conn
+        .prepare_cached(
+            "UPDATE tenants
+             SET llm_daily_limit = COALESCE(?1, llm_daily_limit),
+                 search_daily_limit = COALESCE(?2, search_daily_limit)
+             WHERE id=?3",
+        )?
+        .execute(params![
+            llm_daily_limit.map(i64::from),
+            search_daily_limit.map(i64::from),
+            tenant_id,
+        ])?;
+    if changed == 0 {
+        return Ok(None);
+    }
+    conn.prepare_cached("SELECT llm_daily_limit, search_daily_limit FROM tenants WHERE id=?1")?
+        .query_row([tenant_id], |r| {
+            let llm = u32::try_from(r.get::<_, i64>(0)?).unwrap_or(0);
+            let search = u32::try_from(r.get::<_, i64>(1)?).unwrap_or(0);
+            Ok((llm, search))
+        })
+        .optional()
+}
+
+pub fn try_reserve_proxy_quota(
+    conn: &Connection,
+    tenant_id: &str,
+    day_utc: &str,
+    kind: &str,
+    limit: u32,
+) -> rusqlite::Result<(bool, u32)> {
+    let current = || -> rusqlite::Result<u32> {
+        Ok(conn
+            .prepare_cached(
+                "SELECT req_count FROM hub_proxy_usage WHERE tenant_id=?1 AND day_utc=?2 AND kind=?3",
+            )?
+            .query_row(params![tenant_id, day_utc, kind], |r| r.get::<_, i64>(0))
+            .optional()?
+            .and_then(|v| u32::try_from(v).ok())
+            .unwrap_or(0))
+    };
+    if limit == 0 {
+        return Ok((false, current()?));
+    }
+    let reserved: Option<i64> = conn
+        .prepare_cached(
+            "INSERT INTO hub_proxy_usage(tenant_id, day_utc, kind, req_count)
+             VALUES (?1, ?2, ?3, 1)
+             ON CONFLICT(tenant_id, day_utc, kind) DO UPDATE
+             SET req_count = req_count + 1
+             WHERE hub_proxy_usage.req_count < ?4
+             RETURNING req_count",
+        )?
+        .query_row(params![tenant_id, day_utc, kind, i64::from(limit)], |r| r.get(0))
+        .optional()?;
+    match reserved {
+        Some(new_count) => Ok((true, u32::try_from(new_count).unwrap_or(limit))),
+        None => Ok((false, current()?)),
+    }
+}
+
+pub fn release_proxy_quota(
+    conn: &Connection,
+    tenant_id: &str,
+    day_utc: &str,
+    kind: &str,
+) -> rusqlite::Result<()> {
+    conn.prepare_cached(
+        "UPDATE hub_proxy_usage SET req_count = MAX(0, req_count - 1)
+         WHERE tenant_id=?1 AND day_utc=?2 AND kind=?3",
+    )?
+    .execute(params![tenant_id, day_utc, kind])?;
+    Ok(())
+}
+
+pub fn get_proxy_usage(conn: &Connection, tenant_id: &str, day_utc: &str) -> rusqlite::Result<(u32, u32)> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT kind, req_count FROM hub_proxy_usage WHERE tenant_id=?1 AND day_utc=?2",
+    )?;
+    let mut llm = 0u32;
+    let mut search = 0u32;
+    let rows = stmt.query_map(params![tenant_id, day_utc], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+    })?;
+    for row in rows {
+        let (kind, count) = row?;
+        let val = u32::try_from(count).unwrap_or(0);
+        match kind.as_str() {
+            "llm" => llm = val,
+            "search" => search = val,
+            _ => {}
+        }
+    }
+    Ok((llm, search))
+}
+
 pub fn get_tenant_by_email(conn: &Connection, email: &str) -> rusqlite::Result<Option<Tenant>> {
     cached_sql!(conn, "SELECT {TENANT_COLS} FROM tenants WHERE LOWER(assigned_email)=?1 LIMIT 1")?
         .query_row([email.trim().to_ascii_lowercase()], map_tenant)
@@ -699,7 +930,7 @@ pub fn teardown_tenant_access(conn: &mut Connection, tenant_id: &str) -> rusqlit
     let now = now_ms();
     let tx = conn.transaction()?;
     let changed = tx.execute(
-        "UPDATE tenants SET status='teardown', bridge_token_hash=NULL WHERE id=?1",
+        "UPDATE tenants SET status='teardown', bridge_token_hash=NULL, password_hash=NULL WHERE id=?1",
         [tenant_id],
     )?;
     if changed == 0 {
@@ -707,6 +938,14 @@ pub fn teardown_tenant_access(conn: &mut Connection, tenant_id: &str) -> rusqlit
     }
     let _ = tx.execute(
         "DELETE FROM auth_sessions WHERE tenant_id=?1",
+        [tenant_id],
+    );
+    let _ = tx.execute(
+        "DELETE FROM pair_codes WHERE tenant_id=?1",
+        [tenant_id],
+    );
+    let _ = tx.execute(
+        "DELETE FROM invites WHERE tenant_id=?1 AND used_at IS NULL",
         [tenant_id],
     );
     let _ = tx.execute(
@@ -2344,7 +2583,7 @@ mod tests {
         {
             let conn = db.lock().unwrap();
             let ver: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-            assert_eq!(ver, 3);
+            assert_eq!(ver, 4);
             ensure_default_tenant(&conn, "http://127.0.0.1:8787", "tok", "UTC", 22, 8).unwrap();
 
             // Handoff burn lifecycle in kv_state
@@ -2577,5 +2816,119 @@ mod tests {
             let found = page.messages.iter().find(|m| m["id"] == *mid).unwrap();
             assert_eq!(found["delivery_state"], *expected, "multipart aggregation mismatch for {mid}");
         }
+    }
+
+    #[test]
+    fn v4_migration_claim_sessions_proxy_quota_and_teardown() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("v4.sqlite");
+        {
+            let db = open(&db_path).unwrap();
+            let conn = db.lock().unwrap();
+            assert_eq!(conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 4);
+            // Downgrade user_version to 3 and drop new tables to verify idempotent upgrade from v3 -> v4.
+            conn.execute_batch("DROP TABLE pair_codes; DROP TABLE hub_proxy_usage; PRAGMA user_version = 3;").unwrap();
+        }
+        let db = open(&db_path).unwrap();
+        let mut conn = db.lock().unwrap();
+        assert_eq!(conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 4);
+
+        ensure_default_tenant(&conn, "http://127.0.0.1:8787", "tok", "UTC", 22, 8).unwrap();
+        let mk_tenant = |c: &Connection, id: &str, slug: &str| {
+            c.execute(
+                "INSERT INTO tenants(id, slug, kageha_url, kageha_token, timezone, quiet_start, quiet_end, created_at)
+                 VALUES (?1, ?2, 'http://127.0.0.1:1', '', 'UTC', 22, 8, 1)",
+                params![id, slug],
+            ).unwrap();
+        };
+
+        // get_tenant_by_slug & default proxy limits
+        mk_tenant(&conn, "t_claim", "Alice");
+        let t = get_tenant_by_slug(&conn, "  alice ").unwrap().unwrap();
+        assert_eq!(t.id, "t_claim");
+        assert_eq!((t.llm_daily_limit, t.search_daily_limit), (200, 100));
+        assert!(get_tenant_by_slug(&conn, "   ").unwrap().is_none());
+        assert!(!is_tenant_claimed(&conn, "t_claim").unwrap());
+
+        // Unused invite does NOT count as claimed; used invite DOES.
+        conn.execute(
+            "INSERT INTO invites(code_hash, tenant_id, expires_at, used_at) VALUES ('inv_unused', 't_claim', 9999999999999, NULL)",
+            [],
+        ).unwrap();
+        assert!(!is_tenant_claimed(&conn, "t_claim").unwrap());
+        conn.execute("UPDATE invites SET used_at=1234 WHERE code_hash='inv_unused'", []).unwrap();
+        assert!(is_tenant_claimed(&conn, "t_claim").unwrap());
+
+        // Claim via claimed_at, password_hash, auth_sessions, provisioning op
+        mk_tenant(&conn, "t_pw", "bob");
+        assert!(update_tenant_password_hash_cas(&conn, "t_pw", None, "pbkdf2_sha256$10000$00$11").unwrap());
+        assert!(!update_tenant_password_hash_cas(&conn, "t_pw", None, "pbkdf2_sha256$10000$00$22").unwrap());
+        assert!(!update_tenant_password_hash_cas(&conn, "missing", None, "x").unwrap());
+        assert!(is_tenant_claimed(&conn, "t_pw").unwrap());
+        let t_pw = get_tenant(&conn, "t_pw").unwrap().unwrap();
+        assert!(t_pw.claimed_at.is_some());
+        assert!(t_pw.password_hash.is_some());
+        assert!(serde_json::to_value(&t_pw).unwrap().get("password_hash").is_none());
+
+        mk_tenant(&conn, "t_mark", "carol");
+        mark_tenant_claimed(&conn, "t_mark").unwrap();
+        let first_claimed = get_tenant(&conn, "t_mark").unwrap().unwrap().claimed_at;
+        assert!(first_claimed.is_some());
+        assert!(is_tenant_claimed(&conn, "t_mark").unwrap());
+        mark_tenant_claimed(&conn, "t_mark").unwrap();
+        assert_eq!(get_tenant(&conn, "t_mark").unwrap().unwrap().claimed_at, first_claimed);
+
+        mk_tenant(&conn, "t_sess", "dave");
+        conn.execute(
+            "INSERT INTO auth_sessions(token_hash, tenant_id, role, expires_at, last_seen_at) VALUES ('h_old', 't_sess', 'owner', 500, 100), ('h_a', 't_sess', 'owner', 2000, 300), ('h_b', 't_sess', 'owner', 2000, 400)",
+            [],
+        ).unwrap();
+        assert!(is_tenant_claimed(&conn, "t_sess").unwrap());
+        let active_sess = list_tenant_sessions(&conn, "t_sess", 1000).unwrap();
+        assert_eq!(active_sess.len(), 2);
+        assert_eq!(active_sess[0].0, "h_b");
+        assert_eq!(active_sess[1].0, "h_a");
+        assert_eq!(revoke_other_sessions(&conn, "t_sess", Some("h_b")).unwrap(), 2); // deletes h_old and h_a
+        assert_eq!(list_tenant_sessions(&conn, "t_sess", 1000).unwrap().len(), 1);
+        assert_eq!(revoke_other_sessions(&conn, "t_sess", None).unwrap(), 1);
+        assert!(list_tenant_sessions(&conn, "t_sess", 1000).unwrap().is_empty());
+
+        mk_tenant(&conn, "t_op", "eve");
+        conn.execute(
+            "INSERT INTO tenant_provisioning_ops(id, tenant_id, invite_code_hash, redeemer_id, state, created_at, updated_at)
+             VALUES ('op1', 't_op', 'ih1', 'r1', 'reserved', 1, 1)",
+            [],
+        ).unwrap();
+        assert!(!is_tenant_claimed(&conn, "t_op").unwrap());
+        conn.execute("UPDATE tenant_provisioning_ops SET session_issued_at=55 WHERE id='op1'", []).unwrap();
+        assert!(is_tenant_claimed(&conn, "t_op").unwrap());
+
+        // Proxy limits & atomic quota reservation / release
+        assert_eq!(set_tenant_proxy_limits(&conn, "missing", Some(10), None).unwrap(), None);
+        assert_eq!(set_tenant_proxy_limits(&conn, "t_pw", Some(2), None).unwrap(), Some((2, 100)));
+        assert_eq!(set_tenant_proxy_limits(&conn, "t_pw", None, Some(5)).unwrap(), Some((2, 5)));
+        assert_eq!(try_reserve_proxy_quota(&conn, "t_pw", "2026-12-26", "llm", 0).unwrap(), (false, 0));
+        assert_eq!(try_reserve_proxy_quota(&conn, "t_pw", "2026-12-26", "llm", 2).unwrap(), (true, 1));
+        assert_eq!(try_reserve_proxy_quota(&conn, "t_pw", "2026-12-26", "llm", 2).unwrap(), (true, 2));
+        assert_eq!(try_reserve_proxy_quota(&conn, "t_pw", "2026-12-26", "llm", 2).unwrap(), (false, 2));
+        assert_eq!(try_reserve_proxy_quota(&conn, "t_pw", "2026-12-26", "search", 5).unwrap(), (true, 1));
+        assert_eq!(get_proxy_usage(&conn, "t_pw", "2026-12-26").unwrap(), (2, 1));
+        release_proxy_quota(&conn, "t_pw", "2026-12-26", "llm").unwrap();
+        assert_eq!(get_proxy_usage(&conn, "t_pw", "2026-12-26").unwrap(), (1, 1));
+        assert_eq!(try_reserve_proxy_quota(&conn, "t_pw", "2026-12-26", "llm", 2).unwrap(), (true, 2));
+        // Release floor at 0
+        release_proxy_quota(&conn, "t_pw", "2026-12-26", "search").unwrap();
+        release_proxy_quota(&conn, "t_pw", "2026-12-26", "search").unwrap();
+        assert_eq!(get_proxy_usage(&conn, "t_pw", "2026-12-26").unwrap(), (2, 0));
+
+        // Teardown clears password_hash and pair_codes
+        conn.execute(
+            "INSERT INTO pair_codes(code_hash, tenant_id, expires_at) VALUES ('pc1', 't_pw', 9999999999999)",
+            [],
+        ).unwrap();
+        teardown_tenant_access(&mut conn, "t_pw").unwrap();
+        assert!(get_tenant(&conn, "t_pw").unwrap().unwrap().password_hash.is_none());
+        let pair_cnt: i64 = conn.query_row("SELECT COUNT(*) FROM pair_codes WHERE tenant_id='t_pw'", [], |r| r.get(0)).unwrap();
+        assert_eq!(pair_cnt, 0);
     }
 }

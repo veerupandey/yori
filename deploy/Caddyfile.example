@@ -1,10 +1,15 @@
 # Example Caddyfile for hosted Yori Hub
 {$YORI_DOMAIN} {
-    encode gzip zstd
+    # Keep admin, local-only, and internal routes off the public internet (allow Mac Bridge).
+    @private {
+        path /api/hub/* /api/auth/local /api/desk/tunnel* /hooks/whatsapp-qr* /health
+        not path /api/hub/bridge/*
+    }
+    respond @private 404
 
-    # Block internal WhatsApp sidecar hooks from public internet
-    @blocked path /hooks/whatsapp-qr*
-    respond @blocked 403
+    # Do not buffer SSE or streaming Hub AI responses with compression.
+    @zip not path /api/desk/stream /api/managed/*
+    encode @zip gzip zstd
 
     reverse_proxy 127.0.0.1:4141
 }

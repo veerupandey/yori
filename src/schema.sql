@@ -14,6 +14,10 @@ CREATE TABLE IF NOT EXISTS tenants (
     invite_quota INTEGER NOT NULL DEFAULT 0,
     invites_used INTEGER NOT NULL DEFAULT 0,
     invited_by_tenant_id TEXT,
+    password_hash TEXT,
+    claimed_at INTEGER,
+    llm_daily_limit INTEGER NOT NULL DEFAULT 200,
+    search_daily_limit INTEGER NOT NULL DEFAULT 100,
     created_at INTEGER NOT NULL
 );
 
@@ -286,6 +290,21 @@ CREATE TABLE IF NOT EXISTS kv_state (
 );
 CREATE INDEX IF NOT EXISTS idx_kv_state_expiry ON kv_state(ns, expires_at) WHERE expires_at > 0;
 CREATE INDEX IF NOT EXISTS idx_inbound_thread ON inbound_requests(tenant_id, thread_id);
+
+CREATE TABLE IF NOT EXISTS pair_codes (
+    code_hash TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    expires_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_pair_codes_tenant ON pair_codes(tenant_id);
+
+CREATE TABLE IF NOT EXISTS hub_proxy_usage (
+    tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    day_utc TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    req_count INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (tenant_id, day_utc, kind)
+);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts
     USING fts5(body, content='messages', content_rowid='rowid', tokenize='unicode61 remove_diacritics 2');

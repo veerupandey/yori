@@ -7,9 +7,11 @@ macro_rules! try_res {
     };
 }
 
+pub mod auth_desk;
 pub mod desk;
 pub mod handoff;
 pub mod hub;
+pub mod hub_proxy;
 pub mod voice_ws;
 
 use crate::auth;
@@ -89,8 +91,25 @@ pub fn build_router(state: AppState) -> Router {
         .route("/health", get(health))
         .route("/api/auth/magic", post(auth_magic_exchange))
         .route("/api/auth/invite", post(auth_invite_redeem))
+        .route(
+            "/api/auth/login",
+            post(auth_desk::auth_password_login).layer(axum::extract::DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route(
+            "/api/auth/pair",
+            post(auth_desk::auth_pair_redeem).layer(axum::extract::DefaultBodyLimit::max(16 * 1024)),
+        )
         .route("/api/auth/local", post(auth_local_login))
         .route("/api/auth/me", get(auth_me))
+        // Owner account security, password & self-serve device pairing
+        .route("/api/desk/auth/security", get(auth_desk::desk_auth_security))
+        .route(
+            "/api/desk/auth/password",
+            post(auth_desk::desk_set_password).layer(axum::extract::DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route("/api/desk/auth/pair-code", post(auth_desk::desk_create_pair_code))
+        .route("/api/desk/auth/sessions/revoke-others", post(auth_desk::desk_revoke_other_sessions))
+        .route("/api/desk/managed-proxy", get(hub_proxy::desk_managed_proxy_status))
         // Cookie-free handoffs use separate HMAC domains for browser and secret access.
         .route("/handoff/secret/{token}", get(handoff::secret).post(handoff::secret)
             .layer(axum::extract::DefaultBodyLimit::max(64 * 1024)))
@@ -200,6 +219,28 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/hub/tenants/{id}/gateway-token", post(hub::issue_tenant_gateway_token))
         .route("/api/hub/tenants/{id}/allowance", post(hub::configure_tenant_allowance))
         .route("/api/hub/tenants/{id}/invite-quota", put(hub::set_tenant_invite_quota))
+        .route(
+            "/api/hub/tenants/{id}/proxy-token",
+            post(hub_proxy::issue_tenant_proxy_token).layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
+        )
+        .route(
+            "/api/hub/tenants/{id}/proxy-limits",
+            put(hub_proxy::set_tenant_proxy_limits).layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
+        )
+        // Hub-Managed AI & Search proxy (per-tenant virtual keys; upstream master keys never enter tenant containers)
+        .route("/api/managed/v1/models", get(hub_proxy::managed_llm_models))
+        .route(
+            "/api/managed/v1/chat/completions",
+            post(hub_proxy::managed_llm_chat).layer(axum::extract::DefaultBodyLimit::max(8 * 1024 * 1024)),
+        )
+        .route(
+            "/api/managed/v1/responses",
+            post(hub_proxy::managed_llm_responses).layer(axum::extract::DefaultBodyLimit::max(8 * 1024 * 1024)),
+        )
+        .route(
+            "/api/managed/search",
+            post(hub_proxy::managed_search).layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
+        )
         .route("/api/hub/workers", get(hub::list_workers))
         .route("/api/hub/invites", post(hub::create_invite))
         .route("/api/hub/provision/redeem", post(hub::provision_redeem))
@@ -284,7 +325,7 @@ pub fn extract_session(st: &AppState, headers: &HeaderMap) -> Result<auth::Sessi
         if st.cfg.mode == crate::config::Mode::Local
             && auth::ct_eq(token.as_bytes(), st.local_bootstrap_token.as_bytes())
         {
-            return Ok(auth::SessionAuth { tenant_id: db::DEFAULT_TENANT.into(), role: "owner".into() });
+            return Ok(auth::SessionAuth { tenant_id: db::DEFAULT_TENANT.into(), role: "owner".into(), token_hash: None });
         }
         if let Some(sess) = verify(token)? {
             return Ok(sess);
@@ -409,10 +450,13 @@ pub(crate) fn enqueue_inbound_error(db: &Db, cfg: &Config, msg: &crate::channels
 
 fn issue_session_response(st: &AppState, headers: &HeaderMap, tenant_id: &str, include_token: bool) -> Response {
     let raw = match st.db.lock() {
-        Ok(conn) => match auth::create_session(&conn, tenant_id, "owner") {
-            Ok(r) => r,
-            Err(e) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-        },
+        Ok(conn) => {
+            let _ = db::mark_tenant_claimed(&conn, tenant_id);
+            match auth::create_session(&conn, tenant_id, "owner") {
+                Ok(r) => r,
+                Err(e) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+            }
+        }
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
     let secure = is_https_request(st, headers);
@@ -420,7 +464,15 @@ fn issue_session_response(st: &AppState, headers: &HeaderMap, tenant_id: &str, i
     if include_token {
         payload["token"] = json!(raw);
     }
-    (StatusCode::OK, [(header::SET_COOKIE, session_cookie_header(&raw, secure))], Json(payload)).into_response()
+    (
+        StatusCode::OK,
+        [
+            (header::SET_COOKIE, session_cookie_header(&raw, secure)),
+            (header::CACHE_CONTROL, "no-store".to_string()),
+        ],
+        Json(payload),
+    )
+        .into_response()
 }
 
 async fn auth_local_login(

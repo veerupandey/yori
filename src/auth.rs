@@ -5,6 +5,7 @@ use rand::RngCore;
 use rusqlite::{params, Connection, OptionalExtension};
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
+use std::num::NonZeroU32;
 
 type HmacSha256 = Hmac<Sha256>;
 type HmacSha1 = Hmac<Sha1>;
@@ -12,11 +13,14 @@ type HmacSha1 = Hmac<Sha1>;
 pub const SESSION_COOKIE_NAME: &str = "yori_session";
 const SESSION_TTL_MS: i64 = 14 * 24 * 60 * 60 * 1000; // 14-day sliding cookie
 pub const MAGIC_LINK_TTL_MS: i64 = 15 * 60 * 1000; // 15 minutes
+pub const PAIR_CODE_TTL_MS: i64 = 5 * 60 * 1000; // 5 minutes
+const PBKDF2_ITERS: u32 = if cfg!(test) { 10_000 } else { 600_000 };
 
 #[derive(Debug, Clone)]
 pub struct SessionAuth {
     pub tenant_id: String,
     pub role: String,
+    pub token_hash: Option<String>,
 }
 
 pub fn random_token(bytes: usize) -> String {
@@ -85,7 +89,129 @@ pub fn verify_and_slide_session(
     ) {
         let _ = stmt.execute(params![now, now + SESSION_TTL_MS, &hash]);
     }
-    Ok(Some(SessionAuth { tenant_id, role }))
+    Ok(Some(SessionAuth {
+        tenant_id,
+        role,
+        token_hash: Some(hash),
+    }))
+}
+
+pub fn hash_password(password: &str) -> Result<String, String> {
+    if !(12..=128).contains(&password.len()) {
+        return Err("Password must be between 12 and 128 bytes".into());
+    }
+    let mut salt = [0u8; 16];
+    rand::rng().fill_bytes(&mut salt);
+    let mut dk = [0u8; 32];
+    ring::pbkdf2::derive(
+        ring::pbkdf2::PBKDF2_HMAC_SHA256,
+        NonZeroU32::new(PBKDF2_ITERS).expect("non-zero PBKDF2 iterations"),
+        &salt,
+        password.as_bytes(),
+        &mut dk,
+    );
+    Ok(format!(
+        "pbkdf2_sha256${PBKDF2_ITERS}${}${}",
+        hex::encode(salt),
+        hex::encode(dk)
+    ))
+}
+
+pub fn verify_password(password: &str, encoded: &str) -> bool {
+    let mut parts = encoded.split('$');
+    let (Some(scheme), Some(iters_str), Some(salt_hex), Some(dk_hex), None) = (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) else {
+        return false;
+    };
+    if scheme != "pbkdf2_sha256" || salt_hex.len() != 32 || dk_hex.len() != 64 {
+        return false;
+    }
+    let Ok(iters) = iters_str.parse::<u32>() else {
+        return false;
+    };
+    if !(10_000..=2_000_000).contains(&iters) {
+        return false;
+    }
+    let Some(iters_nz) = NonZeroU32::new(iters) else {
+        return false;
+    };
+    let (Ok(salt), Ok(dk)) = (hex::decode(salt_hex), hex::decode(dk_hex)) else {
+        return false;
+    };
+    if salt.len() != 16 || dk.len() != 32 {
+        return false;
+    }
+    ring::pbkdf2::verify(
+        ring::pbkdf2::PBKDF2_HMAC_SHA256,
+        iters_nz,
+        &salt,
+        password.as_bytes(),
+        &dk,
+    )
+    .is_ok()
+}
+
+pub fn verify_password_dummy(password: &str) {
+    const DUMMY_SALT: [u8; 16] = [
+        0x59, 0x6f, 0x72, 0x69, 0x44, 0x75, 0x6d, 0x6d,
+        0x79, 0x53, 0x61, 0x6c, 0x74, 0x30, 0x30, 0x31,
+    ];
+    const DUMMY_DK: [u8; 32] = [0x42; 32];
+    let _ = std::hint::black_box(
+        ring::pbkdf2::verify(
+            ring::pbkdf2::PBKDF2_HMAC_SHA256,
+            NonZeroU32::new(PBKDF2_ITERS).expect("non-zero PBKDF2 iterations"),
+            &DUMMY_SALT,
+            password.as_bytes(),
+            &DUMMY_DK,
+        )
+        .is_ok(),
+    );
+}
+
+pub fn create_pair_code(conn: &Connection, tenant_id: &str) -> rusqlite::Result<(String, i64)> {
+    let now = now_ms();
+    let expires_at = now + PAIR_CODE_TTL_MS;
+    let code = format!("pair_{}", random_token(20));
+    let hash = sha256_hex(&code);
+    conn.prepare_cached("DELETE FROM pair_codes WHERE tenant_id=?1")?
+        .execute([tenant_id])?;
+    conn.prepare_cached(
+        "INSERT INTO pair_codes(code_hash, tenant_id, expires_at) VALUES (?1, ?2, ?3)",
+    )?
+    .execute(params![hash, tenant_id, expires_at])?;
+    Ok((code, expires_at))
+}
+
+pub fn consume_pair_code(conn: &Connection, raw_code: &str) -> rusqlite::Result<Option<String>> {
+    let trimmed = raw_code.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let hash = sha256_hex(trimmed);
+    let now = now_ms();
+    let tid: Option<String> = conn
+        .prepare_cached(
+            "DELETE FROM pair_codes WHERE code_hash=?1 AND expires_at>?2 RETURNING tenant_id",
+        )?
+        .query_row(params![hash, now], |r| r.get(0))
+        .optional()?;
+    let Some(tid) = tid else {
+        return Ok(None);
+    };
+    let active: bool = conn
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM tenants WHERE id=?1 AND status='active')")?
+        .query_row([&tid], |r| r.get(0))?;
+    if !active {
+        return Ok(None);
+    }
+    crate::db::mark_tenant_claimed(conn, &tid)?;
+    Ok(Some(tid))
 }
 
 pub(crate) fn hmac_sha256_hex(secret: &str, parts: &[&[u8]]) -> Option<String> {
@@ -229,6 +355,11 @@ pub fn redeem_invite(conn: &Connection, code: &str) -> rusqlite::Result<Option<S
     redeem_invite_by_hash(conn, &sha256_hex(code.trim()), now_ms())
 }
 
+pub fn revoke_unused_invites(conn: &Connection, tenant_id: &str) -> rusqlite::Result<usize> {
+    conn.prepare_cached("DELETE FROM invites WHERE tenant_id=?1 AND used_at IS NULL")?
+        .execute([tenant_id])
+}
+
 #[derive(Debug, Clone)]
 pub enum ProvisionClaimOutcome {
     Created(crate::db::ProvisioningOpRow),
@@ -331,6 +462,31 @@ pub fn issue_gateway_token(
     scope: &str,
 ) -> rusqlite::Result<String> {
     issue_scoped_token(conn, tenant_id, scope, "yori_gw_")
+}
+
+pub fn rotate_gateway_token(
+    conn: &Connection,
+    tenant_id: &str,
+    scope: &str,
+) -> rusqlite::Result<String> {
+    let now = now_ms();
+    conn.prepare_cached(
+        "UPDATE managed_gateway_tokens SET revoked_at=?1
+         WHERE tenant_id=?2 AND scope=?3 AND revoked_at IS NULL",
+    )?
+    .execute(params![now, tenant_id, scope])?;
+    let token = if scope == "llm_proxy" {
+        format!("yori_vkey_{}", random_token(32))
+    } else {
+        random_token(32)
+    };
+    let hash = sha256_hex(&token);
+    conn.prepare_cached(
+        "INSERT INTO managed_gateway_tokens(token_hash, tenant_id, scope, created_at)
+         VALUES (?1, ?2, ?3, ?4)",
+    )?
+    .execute(params![hash, tenant_id, scope, now])?;
+    Ok(token)
 }
 
 /// Revokes any active capture tokens for `tenant_id` and issues a fresh `yori_cap_` token.
@@ -789,6 +945,7 @@ mod tests {
         let raw = create_session(&conn, "default", "owner").unwrap();
         let verified = verify_and_slide_session(&conn, &raw).unwrap().unwrap();
         assert_eq!(verified.tenant_id, "default");
+        assert_eq!(verified.token_hash.as_deref(), Some(sha256_hex(&raw).as_str()));
         assert!(verify_and_slide_session(&conn, "bogus").unwrap().is_none());
     }
 
@@ -1056,5 +1213,83 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(retry, ProvisionClaimOutcome::Conflict(_)));
+    }
+
+    #[test]
+    fn password_pbkdf2_validation_and_verification() {
+        assert!(hash_password("short11byte").is_err());
+        assert!(hash_password(&"a".repeat(129)).is_err());
+
+        // Leading/trailing spaces are preserved (no trimming)
+        let pw = "  secret pass 12  ";
+        let hash = hash_password(pw).unwrap();
+        let parts: Vec<&str> = hash.split('$').collect();
+        assert_eq!(parts.len(), 4);
+        assert_eq!(parts[0], "pbkdf2_sha256");
+        assert_eq!(parts[1], "10000");
+        assert_eq!(parts[2].len(), 32);
+        assert_eq!(parts[3].len(), 64);
+
+        assert!(verify_password(pw, &hash));
+        assert!(!verify_password(pw.trim(), &hash));
+        assert!(!verify_password("wrong password 12", &hash));
+        assert!(!verify_password(pw, &format!("pbkdf2_sha256$9999${}${}", parts[2], parts[3])));
+        assert!(!verify_password(pw, &format!("pbkdf2_sha256$2000001${}${}", parts[2], parts[3])));
+        assert!(!verify_password(pw, "bad$format"));
+        assert!(hash_password(&"x".repeat(128)).is_ok());
+        verify_password_dummy(pw);
+    }
+
+    #[test]
+    fn pair_codes_revoke_unused_invites_and_rotate_gateway_tokens() {
+        let db = db::open_memory().unwrap();
+        let conn = db.lock().unwrap();
+        db::ensure_default_tenant(&conn, "http://127.0.0.1:8787", "", "UTC", 22, 8).unwrap();
+        conn.execute(
+            "INSERT INTO tenants(id, slug, kageha_url, kageha_token, timezone, quiet_start, quiet_end, created_at)
+             VALUES ('ten_p', 'pairer', 'http://127.0.0.1:8787', '', 'UTC', 22, 8, 1)",
+            [],
+        )
+        .unwrap();
+
+        // Pair code replaces previous code, consumes once, marks tenant claimed
+        let (code1, _) = create_pair_code(&conn, "ten_p").unwrap();
+        assert!(code1.starts_with("pair_"));
+        let (code2, exp2) = create_pair_code(&conn, "ten_p").unwrap();
+        assert!(exp2 > now_ms());
+        assert!(consume_pair_code(&conn, &code1).unwrap().is_none());
+        assert_eq!(consume_pair_code(&conn, &code2).unwrap().as_deref(), Some("ten_p"));
+        assert!(consume_pair_code(&conn, &code2).unwrap().is_none());
+        assert!(db::is_tenant_claimed(&conn, "ten_p").unwrap());
+
+        // Inactive tenant rejects pair code
+        let (code3, _) = create_pair_code(&conn, "ten_p").unwrap();
+        db::set_tenant_status(&conn, "ten_p", "suspended").unwrap();
+        assert!(consume_pair_code(&conn, &code3).unwrap().is_none());
+        db::set_tenant_status(&conn, "ten_p", "active").unwrap();
+
+        // revoke_unused_invites deletes unused rows ONLY, preserving used_at IS NOT NULL rows
+        let used_inv = create_invite(&conn, "ten_p", 60_000).unwrap();
+        assert_eq!(redeem_invite(&conn, &used_inv).unwrap().as_deref(), Some("ten_p"));
+        let _unused_1 = create_invite(&conn, "ten_p", 60_000).unwrap();
+        let _unused_2 = create_invite(&conn, "ten_p", 60_000).unwrap();
+        assert_eq!(revoke_unused_invites(&conn, "ten_p").unwrap(), 2);
+        let remaining_used: i64 = conn
+            .query_row("SELECT COUNT(*) FROM invites WHERE tenant_id='ten_p' AND used_at IS NOT NULL", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(remaining_used, 1);
+
+        // rotate_gateway_token revokes old token of same scope without affecting other scopes
+        let llm_1 = rotate_gateway_token(&conn, "ten_p", "llm_proxy").unwrap();
+        assert!(llm_1.starts_with("yori_vkey_"));
+        let del_1 = rotate_gateway_token(&conn, "ten_p", "deliver").unwrap();
+        assert!(!del_1.starts_with("yori_vkey_"));
+        assert_eq!(verify_gateway_token(&conn, &llm_1, "llm_proxy").unwrap().as_deref(), Some("ten_p"));
+        assert_eq!(verify_gateway_token(&conn, &del_1, "deliver").unwrap().as_deref(), Some("ten_p"));
+
+        let llm_2 = rotate_gateway_token(&conn, "ten_p", "llm_proxy").unwrap();
+        assert!(verify_gateway_token(&conn, &llm_1, "llm_proxy").unwrap().is_none());
+        assert_eq!(verify_gateway_token(&conn, &llm_2, "llm_proxy").unwrap().as_deref(), Some("ten_p"));
+        assert_eq!(verify_gateway_token(&conn, &del_1, "deliver").unwrap().as_deref(), Some("ten_p"));
     }
 }

@@ -212,6 +212,97 @@ EOF
   printf '%s\n' "$tid" > "$idf"
   echo "Tenant: $slug ($tid)"
   echo "Invite: $url"
+  if [ -n "${YORI_HUB_LLM_API_KEY:-}" ] && [ -n "${YORI_HUB_LLM_UPSTREAM_URL:-}" ] && [ -n "${YORI_HUB_LLM_MODELS:-}" ]; then
+    if ! configure_tenant_proxy "$slug" "$tid" "$tok"; then
+      echo "WARNING: Hub proxy auto-setup failed for '$slug'; run './hub.sh proxy-setup $slug' to retry." >&2
+    fi
+  fi
+}
+
+configure_tenant_proxy() {
+  local slug="$1" tid="$2" tok="$3"
+  local res connect_payload connect_res default_id roles_payload summary
+  res="$(hub_api POST "/api/hub/tenants/${tid}/proxy-token")" || return 1
+
+  # Build connect payload without printing or placing the raw vkey in argv.
+  connect_payload="$(YORI_PROXY_RES="$res" YORI_FALLBACK_DOMAIN="${YORI_DOMAIN:-}" python3 - <<'PY'
+import json, os, sys
+data = json.loads(os.environ["YORI_PROXY_RES"])
+token = (data.get("token") or "").strip()
+models = [str(m).strip() for m in (data.get("models") or []) if str(m).strip()]
+base_url = (data.get("base_url") or "").strip()
+if not base_url and os.environ.get("YORI_FALLBACK_DOMAIN"):
+    base_url = f"https://{os.environ['YORI_FALLBACK_DOMAIN']}/api/managed/v1"
+if not token or not base_url:
+    sys.exit(2)
+if not models:
+    print("")
+    sys.exit(0)
+print(json.dumps({
+    "provider": "yori-hub",
+    "protocol": "openai_compat",
+    "base_url": base_url,
+    "api_key": token,
+    "models": models,
+}))
+PY
+)" || return 1
+
+  if [ -z "$connect_payload" ]; then
+    echo "Hub proxy token rotated ($slug); YORI_HUB_LLM_MODELS is empty so Kageha provider connect was skipped."
+    return 0
+  fi
+
+  connect_res="$(yori_curl POST "http://kageha-${slug}:8787/api/provider-setup/connect" "$tok" "$connect_payload")" || return 1
+  default_id="$(YORI_CONN_RES="$connect_res" YORI_PROXY_RES="$res" python3 - <<'PY'
+import json, os
+conn = json.loads(os.environ["YORI_CONN_RES"])
+cid = (conn.get("id") or "").strip()
+if not cid:
+    models = [str(m).strip() for m in (json.loads(os.environ["YORI_PROXY_RES"]).get("models") or []) if str(m).strip()]
+    cid = f"yori-hub/{models[0]}" if models else ""
+print(cid)
+PY
+)" || return 1
+
+  if [ -n "$default_id" ]; then
+    roles_payload="$(YORI_DEF="$default_id" python3 -c 'import json,os; print(json.dumps({"default": os.environ["YORI_DEF"]}))')" || return 1
+    yori_curl POST "http://kageha-${slug}:8787/api/provider-setup/roles" "$tok" "$roles_payload" >/dev/null || return 1
+  fi
+
+  summary="$(YORI_PROXY_RES="$res" YORI_DEF="$default_id" python3 - <<'PY'
+import json, os
+d = json.loads(os.environ["YORI_PROXY_RES"])
+models = [str(m).strip() for m in (d.get("models") or []) if str(m).strip()]
+print(f"models={len(models)} default={os.environ.get('YORI_DEF','')} limits={d.get('llm_daily_limit',0)} LLM/day, {d.get('search_daily_limit',0)} search/day")
+PY
+)" || return 1
+  echo "Hub proxy configured ($slug): provider=yori-hub ${summary}"
+}
+
+cmd_proxy_setup() {
+  local slug="${1:-}"; valid_slug "$slug"; load_env; acquire_lock
+  local tid; tid="$(tenant_id "$slug")"
+  [ ! -f "$TENANTS_DIR/$slug.torn_down" ] || die "Tenant '$slug' is torn down"
+  [ ! -f "$TENANTS_DIR/$slug.suspended" ] || die "Tenant '$slug' is suspended"
+  local tok; tok="$(read_tenant_token "$slug")"
+  [ -n "$tok" ] || die "Empty KAGEHA_SERVER_TOKEN in $TENANTS_DIR/$slug.env"
+  configure_tenant_proxy "$slug" "$tid" "$tok" \
+    || die "Failed to configure Hub managed AI proxy for '$slug'"
+}
+
+cmd_proxy_limits() {
+  local slug="${1:-}" llm_daily="${2:-}" search_daily="${3:-}"
+  valid_slug "$slug"
+  [[ "$llm_daily" =~ ^[0-9]+$ ]] && [ "$llm_daily" -le 50000 ] || die "llm_daily must be an integer 0..50000"
+  [[ "$search_daily" =~ ^[0-9]+$ ]] && [ "$search_daily" -le 10000 ] || die "search_daily must be an integer 0..10000"
+  load_env
+  local tid; tid="$(tenant_id "$slug")"
+  local res l s
+  res="$(hub_api PUT "/api/hub/tenants/${tid}/proxy-limits" "{\"llm_daily_limit\":${llm_daily},\"search_daily_limit\":${search_daily}}")"
+  l="$(printf '%s' "$res" | json_field llm_daily_limit)"
+  s="$(printf '%s' "$res" | json_field search_daily_limit)"
+  echo "Proxy limits ($slug): ${l} LLM/day, ${s} search/day"
 }
 
 cmd_invite() {
@@ -316,9 +407,12 @@ install_chain_atomic() {
   "$tool" -N "$tmp" 2>/dev/null || "$tool" -F "$tmp"
   "$tool" -A "$tmp" -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
   # Always permit same-bridge Yori -> Kageha:8787 (no-op unless br_netfilter is loaded now or later by Docker).
+  # Note: tenant -> Hub proxy traffic (/api/managed/*) traverses Caddy TLS on 443, keeping Yori port 4141 closed to tenants.
   "$tool" -A "$tmp" -m physdev --physdev-is-bridged -p tcp --dport 8787 -j RETURN
   # Unconditionally drop cross-bridge traffic to sibling tenant/Docker bridges (covers public IPv6 prefixes too).
   "$tool" -A "$tmp" -o yt-+ -j DROP
+  # Permit Docker-DNAT hairpin traffic to Caddy HTTPS (:443) so tenants can reach /api/managed/* on direct-DNS VPS hosts.
+  "$tool" -A "$tmp" -m conntrack --ctstatus DNAT -p tcp --dport 443 -j RETURN
   "$tool" -A "$tmp" -o br-+ -j DROP
   "$tool" -A "$tmp" -o docker+ -j DROP
   local cidr
@@ -364,13 +458,15 @@ cmd_firewall() {
 }
 
 case "${1:-}" in
-  init)     cmd_init "${2:-}" ;;
-  add)      shift; cmd_add "$@" ;;
-  invite)   cmd_invite "${2:-}" ;;
-  quota)    cmd_quota "${2:-}" "${3:-}" ;;
-  suspend)  cmd_suspend "${2:-}" ;;
-  resume)   cmd_resume "${2:-}" ;;
-  teardown) cmd_teardown "${2:-}" "${3:-}" ;;
-  firewall) cmd_firewall ;;
-  *) echo "Usage: $0 {init <domain>|add <slug> [--quota <n>]|invite <slug>|quota <slug> <n>|suspend <slug>|resume <slug>|teardown <slug> [--purge]|firewall}" >&2; exit 2 ;;
+  init)         cmd_init "${2:-}" ;;
+  add)          shift; cmd_add "$@" ;;
+  invite)       cmd_invite "${2:-}" ;;
+  quota)        cmd_quota "${2:-}" "${3:-}" ;;
+  proxy-setup)  cmd_proxy_setup "${2:-}" ;;
+  proxy-limits) cmd_proxy_limits "${2:-}" "${3:-}" "${4:-}" ;;
+  suspend)      cmd_suspend "${2:-}" ;;
+  resume)       cmd_resume "${2:-}" ;;
+  teardown)     cmd_teardown "${2:-}" "${3:-}" ;;
+  firewall)     cmd_firewall ;;
+  *) echo "Usage: $0 {init <domain>|add <slug> [--quota <n>]|invite <slug>|quota <slug> <n>|proxy-setup <slug>|proxy-limits <slug> <llm_daily> <search_daily>|suspend <slug>|resume <slug>|teardown <slug> [--purge]|firewall}" >&2; exit 2 ;;
 esac

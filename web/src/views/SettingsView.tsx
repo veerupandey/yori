@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { ArrowRight, BarChart3, Check, Cpu, ExternalLink, KeyRound, Lock, Moon, RefreshCw, Server, Shield, Sliders, Smartphone, Sparkles, Zap } from "lucide-react";
-import { api, apiSend, CaptureTokenMint, CaptureTokenStatus, formatTokens, formatUsd, Overview, Readiness, StaffListResponse, useFields, useRun } from "../api";
+import { api, apiSend, CaptureTokenMint, CaptureTokenStatus, formatRelativeTime, formatTokens, formatUsd, Overview, Readiness, StaffListResponse, toMs, useFields, useRun } from "../api";
 import { Card, CopyRow, FieldList, TabBar } from "../components/UiKit";
 
 export type SettingsSubTab = "preferences" | "models" | "usage" | "runtime";
@@ -13,6 +13,30 @@ interface ProviderSetup {
   roles?: { default?: string; planner?: string; worker?: string; route?: string };
   search?: { configured?: string; options?: Array<{ id: string; label: string; ready?: boolean }> };
   gemini_images?: { ready?: boolean; configured?: boolean };
+}
+
+interface AuthSecurityState {
+  slug: string;
+  has_password: boolean;
+  active_sessions: number;
+  sessions: Array<{ id: string; last_seen_at: number; expires_at: number; is_current: boolean }>;
+}
+
+interface PairCodeReceipt {
+  ok: boolean;
+  code: string;
+  pair_url: string;
+  expires_at: number;
+}
+
+interface ManagedProxyState {
+  enabled: boolean;
+  models: string[];
+  llm_used_today: number;
+  llm_daily_limit: number;
+  search_enabled: boolean;
+  search_used_today: number;
+  search_daily_limit: number;
 }
 
 interface Props {
@@ -61,14 +85,24 @@ const runtimeStateLabel = (state?: string) => ({
   configured: "Connected",
 }[state || ""] || (state ? state.replace(/_/g, " ") : "Unreachable"));
 
+const fmtSessionSeen = (ts: number) => {
+  const ms = toMs(ts);
+  return Date.now() - ms >= 86_400_000
+    ? new Date(ms).toLocaleDateString([], { month: "short", day: "numeric" })
+    : formatRelativeTime(ts);
+};
+
 export function SettingsView({
   subTab, onSubTabChange, overview, setOverview, readiness, dirtySettings, mode,
   kagehaReachable, kagehaMeta, integrations, onUpdated, onGoDesk, onNotice, onError,
 }: Props) {
+  const defaultCustomPreset = mode === "hub" ? PRESETS[1] : PRESETS[0];
   const { busy, run } = useRun(onNotice, onError);
   const { f, val, set, inp } = useFields({
     kagehaUrl: overview?.tenant.kageha_url || "",
-    verifyKey: true, enableGeminiMedia: true, cProv: "ollama", cUrl: "http://127.0.0.1:11434/v1", cProto: "openai_compat", search: "auto",
+    verifyKey: true, enableGeminiMedia: true,
+    cProv: defaultCustomPreset.provider, cUrl: defaultCustomPreset.url, cProto: defaultCustomPreset.protocol,
+    search: "auto",
   });
   const [setup, setSetup] = useState<ProviderSetup | null>(null);
   const [localVaultLocked, setLocalVaultLocked] = useState(false);
@@ -88,6 +122,14 @@ export function SettingsView({
   const [staffErr, setStaffErr] = useState<string | null>(null);
   const [hirePrompt, setHirePrompt] = useState("");
   const [hireDraft, setHireDraft] = useState<{ id: string; name: string; description: string; system_prompt: string; preset: string; expected_revision?: number } | null>(null); // in-memory only; never persisted
+  const [sec, setSec] = useState<AuthSecurityState | null>(null);
+  const [secErr, setSecErr] = useState<string | null>(null);
+  const [curPw, setCurPw] = useState("");
+  const [newPw, setNewPw] = useState("");
+  const [confirmPw, setConfirmPw] = useState("");
+  const [revokeOthersOnPw, setRevokeOthersOnPw] = useState(false);
+  const [pairCode, setPairCode] = useState<PairCodeReceipt | null>(null);
+  const [managedProxy, setManagedProxy] = useState<ManagedProxyState | null>(null);
 
   const vaultLocked = Boolean(localVaultLocked || setup?.credentials?.locked || readiness?.vault.state === "locked");
 
@@ -139,16 +181,38 @@ export function SettingsView({
       setStaffErr(err?.message || null);
     }
   };
+  const loadSecurity = async () => {
+    if (mode !== "hub") return;
+    try {
+      setSecErr(null);
+      setSec(await api<AuthSecurityState>("/api/desk/auth/security"));
+    } catch (err: any) {
+      setSecErr(err?.message || "Unable to load account security details.");
+    }
+  };
+  const loadManagedProxy = async () => {
+    if (mode !== "hub") return;
+    try {
+      setManagedProxy(await api<ManagedProxyState>("/api/desk/managed-proxy"));
+    } catch { /* ignore when unavailable */ }
+  };
 
   useEffect(() => {
     if (subTab === "preferences") {
+      if (mode === "hub") void loadSecurity();
       void loadCapture();
       if (kagehaReachable) void loadStaff();
     }
-    if (subTab !== "preferences") setCaptureToken(null);
-    if (subTab === "models" && kagehaReachable) void loadSetup();
+    if (subTab !== "preferences") {
+      setCaptureToken(null);
+      setPairCode(null);
+    }
+    if (subTab === "models") {
+      if (mode === "hub") void loadManagedProxy();
+      if (kagehaReachable) void loadSetup();
+    }
     if (subTab === "usage") void loadUsage(false);
-  }, [subTab, kagehaReachable, readiness?.vault.state]);
+  }, [subTab, mode, kagehaReachable, readiness?.vault.state]);
 
   // Auto-refresh Codex models when returning to the tab after authorization.
   useEffect(() => {
@@ -219,8 +283,182 @@ export function SettingsView({
           ]}
         />
 
-        {subTab === "preferences" && overview && (
+        {subTab === "preferences" && (
           <div className="stack" style={{ gap: 16 }}>
+          {mode === "hub" && (
+            <Card
+              title="Account & Sign-In Security"
+              icon={<Shield size={16} />}
+              desc="Sign in on any browser or device with your handle and password, pair another device with a 5-minute link, or sign out other sessions."
+              right={sec ? (
+                <div className="row" style={{ gap: 6 }}>
+                  <span className="pill mono">@{sec.slug}</span>
+                  <span className={`pill ${sec.has_password ? "ok" : "warn"}`}>
+                    {sec.has_password ? "Password set" : "No password yet"}
+                  </span>
+                </div>
+              ) : undefined}
+            >
+              {!sec ? (
+                <p className="muted" style={{ margin: 0 }}>{secErr || "Loading account security…"}</p>
+              ) : (
+                <div className="stack" style={{ gap: 14 }}>
+                  <form
+                    className="stack"
+                    style={{ gap: 10 }}
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      if ((sec.has_password && !curPw) || newPw.length < 12 || newPw !== confirmPw) return;
+                      void run("auth_pw", async () => {
+                        const res = await apiSend<{ ok: boolean; has_password: boolean; revoked_sessions: number }>("/api/desk/auth/password", "POST", {
+                          ...(sec.has_password ? { current_password: curPw } : {}),
+                          new_password: newPw,
+                          revoke_others: revokeOthersOnPw,
+                        });
+                        const wasSet = sec.has_password;
+                        setCurPw(""); setNewPw(""); setConfirmPw(""); setRevokeOthersOnPw(false);
+                        await loadSecurity();
+                        await onUpdated();
+                        const revokedNote = res.revoked_sessions > 0 ? ` Signed out ${res.revoked_sessions} other ${res.revoked_sessions === 1 ? "session" : "sessions"}.` : "";
+                        onNotice(`${wasSet ? "Password updated." : "Password set."}${revokedNote}`);
+                      });
+                    }}
+                  >
+                    <strong style={{ fontSize: 13 }}>{sec.has_password ? "Change Password" : "Set Password"}</strong>
+                    {sec.has_password && (
+                      <div className="field" style={{ maxWidth: 360 }}>
+                        <label htmlFor="sec-cur-pw">Current Password</label>
+                        <input
+                          id="sec-cur-pw"
+                          type="password"
+                          autoComplete="current-password"
+                          value={curPw}
+                          onChange={(e) => setCurPw(e.target.value)}
+                          placeholder="Enter current password"
+                        />
+                      </div>
+                    )}
+                    <div className="grid-2">
+                      <div className="field">
+                        <label htmlFor="sec-new-pw">New Password (min 12 chars)</label>
+                        <input
+                          id="sec-new-pw"
+                          type="password"
+                          autoComplete="new-password"
+                          minLength={12}
+                          value={newPw}
+                          onChange={(e) => setNewPw(e.target.value)}
+                          placeholder="At least 12 characters"
+                        />
+                      </div>
+                      <div className="field">
+                        <label htmlFor="sec-conf-pw">Confirm Password</label>
+                        <input
+                          id="sec-conf-pw"
+                          type="password"
+                          autoComplete="new-password"
+                          minLength={12}
+                          value={confirmPw}
+                          onChange={(e) => setConfirmPw(e.target.value)}
+                          placeholder="Re-enter new password"
+                        />
+                      </div>
+                    </div>
+                    {newPw.length > 0 && newPw.length < 12 && (
+                      <div className="subtle" style={{ color: "var(--warn)" }}>Password must be at least 12 characters ({newPw.length}/12).</div>
+                    )}
+                    {newPw.length >= 12 && confirmPw.length > 0 && newPw !== confirmPw && (
+                      <div className="subtle" style={{ color: "var(--warn)" }}>Passwords do not match.</div>
+                    )}
+                    <label className="row" style={{ fontSize: 13, cursor: "pointer" }}>
+                      <input type="checkbox" checked={revokeOthersOnPw} onChange={(e) => setRevokeOthersOnPw(e.target.checked)} style={{ width: "auto" }} />
+                      Sign out all other devices
+                    </label>
+                    <div>
+                      <button
+                        type="submit"
+                        className="btn primary sm"
+                        disabled={busy !== null || (sec.has_password && !curPw) || newPw.length < 12 || newPw !== confirmPw}
+                      >
+                        <Lock size={13} /> {busy === "auth_pw" ? "Saving…" : sec.has_password ? "Update Password" : "Set Password"}
+                      </button>
+                    </div>
+                  </form>
+
+                  <div className="subcard stack" style={{ marginTop: 0, gap: 10 }}>
+                    <div className="between">
+                      <div>
+                        <strong style={{ fontSize: 13 }}>Pair Another Device</strong>
+                        <div className="subtle">Sign in on your phone or another browser without typing a password.</div>
+                      </div>
+                      <button
+                        type="button"
+                        className="btn sm"
+                        disabled={busy !== null}
+                        onClick={() => void run("auth_pair", async () => {
+                          const res = await apiSend<PairCodeReceipt>("/api/desk/auth/pair-code", "POST");
+                          setPairCode(res);
+                        }, "Generated a 5-minute pairing link.")}
+                      >
+                        <KeyRound size={13} /> {busy === "auth_pair" ? "Generating…" : "Generate 5-Min Pair Link"}
+                      </button>
+                    </div>
+                    {pairCode && (
+                      <div className="stack" style={{ gap: 6 }}>
+                        <div className="subtle" style={{ fontSize: 12 }}>One-time pairing link</div>
+                        <CopyRow text={pairCode.pair_url} label="pairing link" onNotice={onNotice} />
+                        <div className="subtle" style={{ fontSize: 12 }}>Pairing code</div>
+                        <CopyRow text={pairCode.code} label="pairing code" strong onNotice={onNotice} />
+                        <div className="subtle" style={{ fontSize: 12 }}>
+                          Valid for 5 minutes · single-use
+                          {pairCode.expires_at ? ` · expires ${new Date(toMs(pairCode.expires_at)).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}` : ""}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="subcard stack" style={{ marginTop: 0, gap: 8 }}>
+                    <div className="between">
+                      <div>
+                        <strong style={{ fontSize: 13 }}>Active Sessions</strong>
+                        <div className="subtle tabular">{sec.active_sessions} active {sec.active_sessions === 1 ? "session" : "sessions"}</div>
+                      </div>
+                      <button
+                        type="button"
+                        className="btn danger sm"
+                        disabled={busy !== null || sec.active_sessions <= 1}
+                        onClick={() => void run("auth_revoke_others", async () => {
+                          const res = await apiSend<{ ok: boolean; revoked: number }>("/api/desk/auth/sessions/revoke-others", "POST");
+                          await loadSecurity();
+                          onNotice(res.revoked > 0 ? `Signed out ${res.revoked} other ${res.revoked === 1 ? "device" : "devices"}.` : "No other active sessions to sign out.");
+                        })}
+                      >
+                        {busy === "auth_revoke_others" ? "Signing out…" : "Sign Out Other Devices"}
+                      </button>
+                    </div>
+                    {Array.isArray(sec.sessions) && sec.sessions.length > 0 && (
+                      <div className="stack" style={{ gap: 0 }}>
+                        {sec.sessions.map((s) => (
+                          <div className="list-item between" key={s.id} style={{ padding: "8px 0" }}>
+                            <div className="row" style={{ gap: 6 }}>
+                              <code style={{ fontSize: 12 }}>{s.id.slice(0, 12)}</code>
+                              {s.is_current && <span className="pill accent">This device</span>}
+                            </div>
+                            <div className="subtle tabular">
+                              Last active {fmtSessionSeen(s.last_seen_at)}
+                              {s.expires_at ? ` · expires ${new Date(toMs(s.expires_at)).toLocaleDateString()}` : ""}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+            </Card>
+          )}
+          {overview && (
+          <>
           <form className="stack" style={{ gap: 16 }} onSubmit={(e) => {
             e.preventDefault();
             void run("prefs", async () => {
@@ -390,11 +628,61 @@ export function SettingsView({
                 </div>
               )}
             </Card>
+          </>
+          )}
           </div>
         )}
 
         {subTab === "models" && (
           <div className="stack" style={{ gap: 16 }}>
+            {mode === "hub" && managedProxy?.enabled && (() => {
+              const llmPct = managedProxy.llm_daily_limit > 0 ? Math.min(100, Math.round((managedProxy.llm_used_today / managedProxy.llm_daily_limit) * 100)) : 0;
+              const llmAtLimit = managedProxy.llm_daily_limit > 0 && managedProxy.llm_used_today >= managedProxy.llm_daily_limit;
+              const searchPct = managedProxy.search_daily_limit > 0 ? Math.min(100, Math.round((managedProxy.search_used_today / managedProxy.search_daily_limit) * 100)) : 0;
+              const searchAtLimit = managedProxy.search_daily_limit > 0 && managedProxy.search_used_today >= managedProxy.search_daily_limit;
+              return (
+                <Card
+                  title="Hub Managed AI"
+                  icon={<Sparkles size={16} />}
+                  right={<span className="pill ok">Included</span>}
+                  desc="Ready-to-use AI models provided by this Hub. You can also connect your own personal BYOK API keys below anytime."
+                >
+                  <div className="stack" style={{ gap: 10 }}>
+                    {Array.isArray(managedProxy.models) && managedProxy.models.length > 0 && (
+                      <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+                        {managedProxy.models.map((m) => <span className="pill mono" key={m}>{m}</span>)}
+                      </div>
+                    )}
+                    <div className="subcard stack" style={{ marginTop: 0, gap: 10 }}>
+                      <div>
+                        <div className="between">
+                          <span style={{ fontSize: 12.5, fontWeight: 600 }}>Daily AI Quota</span>
+                          <span className="subtle tabular" style={llmAtLimit ? { color: "var(--warn)", fontWeight: 600 } : undefined}>
+                            {managedProxy.llm_used_today} / {managedProxy.llm_daily_limit} today
+                          </span>
+                        </div>
+                        <div className="progress-track" role="progressbar" aria-valuenow={managedProxy.llm_used_today} aria-valuemin={0} aria-valuemax={managedProxy.llm_daily_limit} aria-label="Daily AI quota">
+                          <div className="progress-fill" style={{ width: `${llmPct}%`, ...(llmAtLimit ? { background: "var(--warn)" } : {}) }} />
+                        </div>
+                      </div>
+                      {managedProxy.search_enabled && (
+                        <div>
+                          <div className="between">
+                            <span style={{ fontSize: 12.5, fontWeight: 600 }}>Daily Web Search Quota</span>
+                            <span className="subtle tabular" style={searchAtLimit ? { color: "var(--warn)", fontWeight: 600 } : undefined}>
+                              {managedProxy.search_used_today} / {managedProxy.search_daily_limit} today
+                            </span>
+                          </div>
+                          <div className="progress-track" role="progressbar" aria-valuenow={managedProxy.search_used_today} aria-valuemin={0} aria-valuemax={managedProxy.search_daily_limit} aria-label="Daily web search quota">
+                            <div className="progress-fill" style={{ width: `${searchPct}%`, ...(searchAtLimit ? { background: "var(--warn)" } : {}) }} />
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                </Card>
+              );
+            })()}
             {!kagehaReachable ? (
               <div className="card between" style={{ gap: 12 }}>
                 <div>
@@ -418,7 +706,7 @@ export function SettingsView({
                   <div className="row">
                     <span className={`pill ${readyModels.length ? "ok" : "warn"} tabular`}>{readyModels.length} ready</span>
                     {readyModels.length > 0 && <button type="button" className="btn primary sm" onClick={onGoDesk}>Start Chatting <ArrowRight size={13} /></button>}
-                    <button type="button" className="btn ghost sm" onClick={loadSetup} disabled={busy !== null}><RefreshCw size={13} className={busy === "load" ? "spin" : ""} /> Reload</button>
+                    <button type="button" className="btn ghost sm" onClick={() => { void loadSetup(); if (mode === "hub") void loadManagedProxy(); }} disabled={busy !== null}><RefreshCw size={13} className={busy === "load" ? "spin" : ""} /> Reload</button>
                   </div>
                 )}>
                   {!readyModels.length ? (
@@ -545,17 +833,26 @@ export function SettingsView({
                         ))}
                       </div>
                     )}
-                    <div className="subcard between" style={{ marginTop: 14 }}>
-                      <div><strong style={{ fontSize: 13 }}>ChatGPT Codex Sign-In</strong><div className="subtle">{isReady("openai-codex-app") ? "Connected via ChatGPT subscription" : "Use your ChatGPT Plus / Pro subscription"}</div></div>
-                      <div className="row">
-                        <button type="button" className="btn sm" disabled={busy !== null} onClick={() => run("codex_in", async () => {
-                          const r = await postSetup<{ authorization_url?: string }>("codex/login");
-                          if (r.authorization_url) { setCodexUrl(r.authorization_url); window.open(r.authorization_url, "_blank", "noopener,noreferrer"); }
-                        }, "Codex sign-in opened. Return here or click Refresh once authorized.")}>Sign In</button>
-                        <button type="button" className="btn sm" disabled={busy !== null} onClick={() => run("codex_ref", async () => { applySetup(await postSetup<ProviderSetup>("codex/refresh")); setCodexUrl(null); await onUpdated(); }, "Refreshed Codex models.")}>Refresh</button>
+                    {mode === "hub" && !isReady("openai-codex-app") ? (
+                      <div className="subcard stack" style={{ marginTop: 14, gap: 4 }}>
+                        <strong style={{ fontSize: 13 }}>ChatGPT Codex Sign-In</strong>
+                        <div className="subtle">ChatGPT Codex desktop OAuth requires local host access. On Hosted Hub, connect an OpenAI, Anthropic, Gemini, or OpenRouter API key above.</div>
                       </div>
-                    </div>
-                    {codexUrl && <div className="subcard between" style={{ marginTop: 8 }}><span className="subtle">Popup blocked?</span><a className="btn sm" href={codexUrl} target="_blank" rel="noreferrer">Open Codex Sign-In <ExternalLink size={12} /></a></div>}
+                    ) : (
+                      <>
+                        <div className="subcard between" style={{ marginTop: 14 }}>
+                          <div><strong style={{ fontSize: 13 }}>ChatGPT Codex Sign-In</strong><div className="subtle">{isReady("openai-codex-app") ? "Connected via ChatGPT subscription" : "Use your ChatGPT Plus / Pro subscription"}</div></div>
+                          <div className="row">
+                            <button type="button" className="btn sm" disabled={busy !== null} onClick={() => run("codex_in", async () => {
+                              const r = await postSetup<{ authorization_url?: string }>("codex/login");
+                              if (r.authorization_url) { setCodexUrl(r.authorization_url); window.open(r.authorization_url, "_blank", "noopener,noreferrer"); }
+                            }, "Codex sign-in opened. Return here or click Refresh once authorized.")}>Sign In</button>
+                            <button type="button" className="btn sm" disabled={busy !== null} onClick={() => run("codex_ref", async () => { applySetup(await postSetup<ProviderSetup>("codex/refresh")); setCodexUrl(null); await onUpdated(); }, "Refreshed Codex models.")}>Refresh</button>
+                          </div>
+                        </div>
+                        {codexUrl && <div className="subcard between" style={{ marginTop: 8 }}><span className="subtle">Popup blocked?</span><a className="btn sm" href={codexUrl} target="_blank" rel="noreferrer">Open Codex Sign-In <ExternalLink size={12} /></a></div>}
+                      </>
+                    )}
                   </Card>
 
                   <Card title="Local / Custom Endpoint" icon={<Server size={16} />}>
@@ -574,9 +871,9 @@ export function SettingsView({
                     }}>
                       <div className="grid-2">
                         <FieldList f={f} set={set} specs={[
-                          { k: "cProv", l: "Provider", def: "ollama", ph: "Provider" },
-                          { k: "cProto", l: "Protocol", t: "select", def: "openai_compat", opts: [["openai_compat", "OpenAI Chat"], ["openai_responses", "OpenAI Responses"], ["anthropic_compat", "Anthropic Messages"]] },
-                          { k: "cUrl", l: "Base URL", ph: "http://127.0.0.1:11434/v1" },
+                          { k: "cProv", l: "Provider", def: defaultCustomPreset.provider, ph: "Provider" },
+                          { k: "cProto", l: "Protocol", t: "select", def: defaultCustomPreset.protocol, opts: [["openai_compat", "OpenAI Chat"], ["openai_responses", "OpenAI Responses"], ["anthropic_compat", "Anthropic Messages"]] },
+                          { k: "cUrl", l: "Base URL", ph: defaultCustomPreset.url },
                           { k: "cKey", l: activePreset?.needsKey ? "API Key (required)" : "API Key (optional for local)", t: "password", ph: activePreset?.needsKey ? "sk-or-v1-..." : "Optional for Ollama / LM Studio" },
                         ]} />
                       </div>

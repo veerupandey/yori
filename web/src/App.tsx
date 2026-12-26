@@ -1,7 +1,7 @@
 import React, { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Brain, CalendarClock, Cpu, FolderOpen, Globe, Mail, MessageCircle,
-  MessageSquare, Moon, PhoneCall, Plug, RefreshCw, Settings, Sun,
+  MessageSquare, Moon, PhoneCall, Plug, RefreshCw, Settings, Shield, Sun,
 } from "lucide-react";
 import {
   ActiveStaffWorker, api, ApiError, apiSend, ContinuityMemory, DeskMessage, FileItem, LivePlan, makeClientRequestId,
@@ -27,6 +27,12 @@ const SettingsView = lazy(() => import("./views/SettingsView").then((m) => ({ de
 const viewFallback = <div className="muted" style={{ padding: 24 }}>Loading…</div>;
 
 type AuthState = { authenticated: boolean; mode: "local" | "hub"; tenant_id?: string };
+interface AuthSecuritySummary {
+  slug: string;
+  has_password: boolean;
+  active_sessions: number;
+  sessions: Array<{ id: string; last_seen_at: number; expires_at: number; is_current: boolean }>;
+}
 const MainView = ({ label, children }: { label: string; children: React.ReactNode }) => (
   <main style={{ display: "contents" }} aria-label={label}>{children}</main>
 );
@@ -41,20 +47,28 @@ function parseHashQuery(rawHash: string): { path: string; params: URLSearchParam
 export default function App() {
   const [auth, setAuth] = useState<AuthState | null>(null);
   const [authError, setAuthError] = useState<string | null>(null);
+  const [authInitialTab, setAuthInitialTab] = useState<"signin" | "invite">("signin");
 
   useEffect(() => {
     (async () => {
       setAuthError(null);
       const hash = new URLSearchParams(window.location.hash.replace(/^#/, ""));
       const onLoopback = ["127.0.0.1", "localhost", "::1", "[::1]"].includes(window.location.hostname);
+      const [magic, invite, pair] = [hash.get("magic"), hash.get("invite"), hash.get("pair")];
       try {
-        const [magic, invite] = [hash.get("magic"), hash.get("invite")];
-        if (magic || invite) {
+        if (pair) {
+          await apiSend("/api/auth/pair", "POST", { code: pair });
+          window.history.replaceState(null, "", window.location.pathname);
+        } else if (magic || invite) {
           await apiSend(magic ? "/api/auth/magic" : "/api/auth/invite", "POST", magic ? { token: magic } : { code: invite });
           window.history.replaceState(null, "", window.location.pathname);
         }
         setAuth(await api<AuthState>("/api/auth/me"));
       } catch (e: any) {
+        if (invite || pair) {
+          setAuthInitialTab("invite");
+          window.history.replaceState(null, "", window.location.pathname);
+        }
         setAuthError(e instanceof ApiError && e.status === 401 && onLoopback && /already used/i.test(e.message)
           ? "That one-time sign-in link was already used — click below to open your local Personal Desk." : e.message);
         setAuth(await api<AuthState>("/api/auth/me").catch(() => ({ authenticated: false, mode: "local" as const })));
@@ -73,13 +87,23 @@ export default function App() {
 
   if (!auth) return <div className="auth-screen"><div className="muted" role="status">Connecting to Yori…</div></div>;
   if (!auth.authenticated) {
-    return <AuthScreen mode={auth.mode} error={authError} onLocalSignIn={(token) => signIn("/api/auth/local", token ? { token } : {}, "local")} onRedeemInvite={(code) => signIn("/api/auth/invite", { code }, "hub")} />;
+    return (
+      <AuthScreen
+        mode={auth.mode}
+        error={authError}
+        initialTab={authInitialTab}
+        onLocalSignIn={(token) => signIn("/api/auth/local", token ? { token } : {}, "local")}
+        onPasswordSignIn={(slug, password) => signIn("/api/auth/login", { slug, password }, "hub")}
+        onRedeemInvite={(code) => signIn("/api/auth/invite", { code }, "hub")}
+        onRedeemPair={(code) => signIn("/api/auth/pair", { code }, "hub")}
+      />
+    );
   }
 
   return (
     <AuthenticatedDesk
       key={auth.tenant_id || "default"} tenantId={auth.tenant_id || "default"} mode={auth.mode}
-      onSessionExpired={() => setAuth({ authenticated: false, mode: auth.mode })}
+      onSessionExpired={() => { setAuthInitialTab("signin"); setAuth({ authenticated: false, mode: auth.mode }); }}
       onTenantChanged={(nextId) => setAuth({ authenticated: true, mode: auth.mode, tenant_id: nextId })}
     />
   );
@@ -99,6 +123,8 @@ function AuthenticatedDesk({ tenantId, mode, onSessionExpired, onTenantChanged }
 
   const [overview, setOverview] = useState<Overview | null>(null);
   const [readiness, setReadiness] = useState<Readiness | null>(null);
+  const [security, setSecurity] = useState<AuthSecuritySummary | null>(null);
+  const [securityNudgeDismissed, setSecurityNudgeDismissed] = useState(false);
   const [profile, setProfile] = useState<OwnerProfile>({});
   const [channels, setChannels] = useState<Record<string, any>>({});
   const [files, setFiles] = useState<FileItem[]>([]);
@@ -311,7 +337,16 @@ function AuthenticatedDesk({ tenantId, mode, onSessionExpired, onTenantChanged }
     } finally { if (seq === coreSeq.current) setSyncing(false); }
   }, [applyOverview, onError, onSessionExpired, overviewUrl, refreshSpace]);
 
-  const refreshAll = useCallback(async () => { await refreshCore(space); }, [refreshCore, space]);
+  const refreshSecurity = useCallback(async () => {
+    if (mode !== "hub") return;
+    try {
+      setSecurity(await api<AuthSecuritySummary>("/api/desk/auth/security"));
+    } catch { /* ignore when unavailable */ }
+  }, [mode]);
+
+  const refreshAll = useCallback(async () => {
+    await Promise.all([refreshCore(space), mode === "hub" ? refreshSecurity() : Promise.resolve()]);
+  }, [mode, refreshCore, refreshSecurity, space]);
 
   const consumeShareDraft = useCallback(async () => {
     const searchParams = new URLSearchParams(window.location.search);
@@ -390,6 +425,8 @@ function AuthenticatedDesk({ tenantId, mode, onSessionExpired, onTenantChanged }
   }, [consumeShareDraft, refreshOverviewOnly, resetForThread]);
 
   useEffect(() => { void refreshCore("desk"); }, [refreshCore]);
+  useEffect(() => { if (mode === "hub") void refreshSecurity(); }, [mode, refreshSecurity]);
+  useEffect(() => { if (mode === "hub" && space === "settings") void refreshSecurity(); }, [mode, space, refreshSecurity]);
   useEffect(() => { if (readiness) void refreshSpace(space, readiness.runtime.reachable); }, [space, readiness?.runtime.reachable, refreshSpace]);
 
   const selectThread = useCallback((tid: string | null) => {
@@ -769,6 +806,35 @@ function AuthenticatedDesk({ tenantId, mode, onSessionExpired, onTenantChanged }
         streamOffline={streamOffline} kagehaReachable={kagehaReachable}
         vaultLocked={vaultLocked} onUnlockVault={unlockVault}
       >
+        {mode === "hub" && security && !security.has_password && !securityNudgeDismissed && (
+          <div className="banners">
+            <div className="banner" role="status">
+              <div className="banner-left">
+                <Shield size={16} />
+                <span>Secure your Personal Desk — set a password so you can sign in on any browser or device without needing another invite link.</span>
+              </div>
+              <div className="row" style={{ gap: 6, flexShrink: 0 }}>
+                <button
+                  type="button"
+                  className="btn sm primary"
+                  onClick={() => { setSpace("settings"); setSettingsSubTab("preferences"); }}
+                >
+                  Set Password
+                </button>
+                <button
+                  type="button"
+                  className="btn ghost sm icon-only"
+                  aria-label="Dismiss security reminder"
+                  title="Dismiss"
+                  onClick={() => setSecurityNudgeDismissed(true)}
+                  style={{ fontSize: 16, lineHeight: 1 }}
+                >
+                  ×
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
         {space === "desk" && (
           <DeskView
             overview={overview} readiness={readiness} profile={profile} responsibilities={responsibilities}

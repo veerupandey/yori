@@ -51,7 +51,7 @@ fn legacy_user_version_1_migration_recreates_fts5_triggers_and_backfills_history
         let db = db::open(&db_path).unwrap();
         let conn = db.lock().unwrap();
         let ver: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(ver, 3);
+        assert_eq!(ver, 4);
         db::ensure_default_tenant(&conn, "http://127.0.0.1:1", "", "UTC", 0, 0).unwrap();
         let t = db::create_thread(&conn, DEFAULT_TENANT, "desk", "owner", "s_leg", "History").unwrap();
         tid = t.id.clone();

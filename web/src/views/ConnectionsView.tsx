@@ -12,7 +12,7 @@ export type ConnectionsSubTab = "messaging" | "apps" | "monitoring";
 interface TunnelInfo { available?: { cloudflared?: boolean; tailscale?: boolean }; active?: boolean; url?: string | null; stable?: boolean; }
 interface PushSub { id: string; label?: string; created_at?: number; }
 interface PushTest { ok?: boolean; delivery_state?: string; suppression_reason?: string | null; provider_receipt?: string | null; }
-interface InvitedMember { id: string; slug: string; status: string; created_at: number; }
+interface InvitedMember { id: string; slug: string; status: string; created_at: number; claimed?: boolean; }
 interface DeskInvitesState {
   enabled: boolean; can_invite: boolean; provisioner_ready: boolean;
   invite_quota: number; invites_used: number; invites_remaining: number;
@@ -415,7 +415,7 @@ function HubInviteCard({
         {freshLink && (
           <SubNotice
             title={`Private Invite Ready for ${freshLink.slug}`}
-            body="Share this single-use link (valid 7 days). Opening it signs them straight into their own isolated Personal Desk."
+            body="Share this single-use link (valid 7 days). Once they join, they own their desk privately and this link can no longer be reissued."
             copy={freshLink.url}
             copyLabel={`invite link for ${freshLink.slug}`}
             onNotice={onNotice}
@@ -429,25 +429,37 @@ function HubInviteCard({
                 <div>
                   <div className="row" style={{ gap: 7 }}>
                     <strong>{m.slug}</strong>
-                    <span className={`pill ${m.status === "active" ? "ok" : "warn"}`}>{m.status}</span>
+                    {m.claimed ? (
+                      <span className="pill ok">Joined</span>
+                    ) : m.status === "active" ? (
+                      <span className="pill warn">Pending</span>
+                    ) : (
+                      <span className="pill warn">{m.status}</span>
+                    )}
                   </div>
                   <div className="subtle tabular" style={{ marginTop: 2 }}>
                     Invited {new Date(m.created_at > 1e11 ? m.created_at : m.created_at * 1000).toLocaleDateString()}
                   </div>
                 </div>
-                {m.status === "active" && (
+                {m.claimed ? (
+                  <span className="subtle">Private workspace</span>
+                ) : m.status === "active" ? (
                   <button
                     type="button"
                     className="btn sm"
                     disabled={busy !== null}
                     onClick={() => void run(`hub_reissue:${m.id}`, async () => {
-                      const res = await apiSend<{ slug: string; invite_url: string }>(`/api/desk/invites/${encodeURIComponent(m.id)}/reissue`, "POST");
-                      setFreshLink({ slug: res.slug || m.slug, url: res.invite_url });
-                    }, `Minted a fresh one-time link for "${m.slug}".`)}
+                      try {
+                        const res = await apiSend<{ slug: string; invite_url: string }>(`/api/desk/invites/${encodeURIComponent(m.id)}/reissue`, "POST");
+                        setFreshLink({ slug: res.slug || m.slug, url: res.invite_url });
+                      } finally {
+                        await loadInvites();
+                      }
+                    }, `Rotated one-time link for "${m.slug}".`)}
                   >
-                    {busy === `hub_reissue:${m.id}` ? "Minting…" : "New Link"}
+                    {busy === `hub_reissue:${m.id}` ? "Rotating…" : "Rotate Link"}
                   </button>
-                )}
+                ) : null}
               </div>
             ))}
           </div>

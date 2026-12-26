@@ -34,6 +34,20 @@ pub struct Config {
     pub admin_token: Option<String>,
     pub hub_provisioner_sock: Option<PathBuf>,
     pub hub_default_invite_quota: u32,
+    #[serde(default)]
+    pub hub_llm_upstream_url: Option<String>,
+    #[serde(default)]
+    pub hub_llm_api_key: Option<String>,
+    #[serde(default)]
+    pub hub_llm_models: Vec<String>,
+    #[serde(default = "default_hub_llm_daily_limit")]
+    pub hub_llm_daily_limit: u32,
+    #[serde(default)]
+    pub hub_search_backend: Option<String>,
+    #[serde(default)]
+    pub hub_search_api_key: Option<String>,
+    #[serde(default = "default_hub_search_daily_limit")]
+    pub hub_search_daily_limit: u32,
     pub linq: LinqConfig,
     pub telegram: TelegramConfig,
     pub twilio: TwilioConfig,
@@ -127,6 +141,29 @@ impl Config {
         }
         let autonomy = norm_autonomy.into();
         let auth_secret = non_empty_env("YORI_AUTH_SECRET").unwrap_or_else(|| load_or_create_auth_secret(&data_dir));
+        let hub_llm_upstream_url = non_empty_env("YORI_HUB_LLM_UPSTREAM_URL").and_then(|raw| {
+            match validate_hub_upstream_url(&raw) {
+                Ok(valid) => Some(valid),
+                Err(reason) => {
+                    eprintln!("[yori] YORI_HUB_LLM_UPSTREAM_URL rejected ({reason}); Hub LLM proxy disabled");
+                    None
+                }
+            }
+        });
+        let hub_llm_models = env::var("YORI_HUB_LLM_MODELS")
+            .ok()
+            .map(|raw| parse_hub_llm_models(&raw))
+            .unwrap_or_default();
+        let hub_search_backend = non_empty_env("YORI_HUB_SEARCH_BACKEND").and_then(|raw| {
+            let lower = raw.to_ascii_lowercase();
+            match lower.as_str() {
+                "tavily" | "brave" | "exa" => Some(lower),
+                _ => {
+                    eprintln!("[yori] YORI_HUB_SEARCH_BACKEND={raw:?} unrecognized (expected tavily|brave|exa); Hub search proxy disabled");
+                    None
+                }
+            }
+        });
 
         Self {
             mode,
@@ -154,6 +191,13 @@ impl Config {
                 .and_then(|v| v.trim().parse::<u32>().ok())
                 .unwrap_or(0)
                 .min(1000),
+            hub_llm_upstream_url,
+            hub_llm_api_key: non_empty_env("YORI_HUB_LLM_API_KEY"),
+            hub_llm_models,
+            hub_llm_daily_limit: env_u32_clamped("YORI_HUB_LLM_DAILY_LIMIT", 200, 50_000),
+            hub_search_backend,
+            hub_search_api_key: non_empty_env("YORI_HUB_SEARCH_API_KEY"),
+            hub_search_daily_limit: env_u32_clamped("YORI_HUB_SEARCH_DAILY_LIMIT", 100, 10_000),
             linq: LinqConfig {
                 api_base: env_url("LINQ_API_BASE", "https://api.linqapp.com/api/partner/v3"),
                 api_token: non_empty_env("LINQ_API_TOKEN"),
@@ -240,6 +284,83 @@ pub(crate) fn url_has_credentials(raw: &str) -> bool {
     reqwest::Url::parse(raw)
         .ok()
         .is_some_and(|u| !u.username().is_empty() || u.password().is_some())
+}
+
+fn default_hub_llm_daily_limit() -> u32 {
+    200
+}
+
+fn default_hub_search_daily_limit() -> u32 {
+    100
+}
+
+fn env_u32_clamped(name: &str, default: u32, max: u32) -> u32 {
+    env::var(name)
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .map_or(default, |v| v.min(max))
+}
+
+fn parse_hub_llm_models(raw: &str) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for part in raw.split(',') {
+        let model = part.trim();
+        if model.is_empty() || model.chars().count() > 64 || model.chars().any(char::is_control) {
+            continue;
+        }
+        if seen.insert(model.to_string()) {
+            out.push(model.to_string());
+        }
+    }
+    out
+}
+
+pub fn validate_hub_upstream_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 2048 || trimmed.chars().any(char::is_control) {
+        return Err("Hub LLM upstream URL is invalid".into());
+    }
+    let url = reqwest::Url::parse(trimmed)
+        .map_err(|_| "Hub LLM upstream URL must be a valid URL".to_string())?;
+    if url_has_credentials(trimmed) || !url.username().is_empty() || url.password().is_some() {
+        return Err("Hub LLM upstream URL must not include embedded credentials".into());
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err("Hub LLM upstream URL must not include a query string or fragment".into());
+    }
+    let host_raw = url
+        .host_str()
+        .ok_or_else(|| "Hub LLM upstream URL must include a host".to_string())?;
+    let host = host_raw.trim_start_matches('[').trim_end_matches(']');
+    if host.is_empty() {
+        return Err("Hub LLM upstream URL must include a host".into());
+    }
+    #[cfg(test)]
+    let test_loopback = url.scheme() == "http" && matches!(host, "127.0.0.1" | "::1");
+    #[cfg(not(test))]
+    let test_loopback = false;
+
+    if url.scheme() != "https" && !test_loopback {
+        return Err("Hub LLM upstream URL must use https://".into());
+    }
+    if !test_loopback {
+        if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+            if crate::channels::web_push::is_disallowed_ip(ip) {
+                return Err(
+                    "Hub LLM upstream URL cannot target private, loopback, or metadata IP addresses"
+                        .into(),
+                );
+            }
+        }
+        let lo = host.trim_end_matches('.').to_ascii_lowercase();
+        if matches!(lo.as_str(), "localhost" | "metadata" | "metadata.google.internal")
+            || lo.ends_with(".localhost")
+        {
+            return Err("Hub LLM upstream URL cannot target localhost or metadata hostnames".into());
+        }
+    }
+    Ok(trimmed.trim_end_matches('/').to_string())
 }
 
 pub(crate) fn redact_url_credentials(raw: &str) -> String {
@@ -590,5 +711,56 @@ mod tests {
         assert_eq!(local_authority("[::]:4141"), "[::1]:4141");
         assert_eq!(local_authority("192.168.1.10:4141"), "192.168.1.10:4141");
         assert_eq!(local_authority("localhost:4141"), "localhost:4141");
+    }
+
+    #[test]
+    fn validates_hub_upstream_url_and_models() {
+        assert_eq!(
+            validate_hub_upstream_url("  https://api.openai.com/v1/  ").unwrap(),
+            "https://api.openai.com/v1"
+        );
+        assert_eq!(
+            validate_hub_upstream_url("https://openrouter.ai/api/v1///").unwrap(),
+            "https://openrouter.ai/api/v1"
+        );
+        // Test-only loopback HTTP is allowed for local mock servers.
+        assert_eq!(
+            validate_hub_upstream_url("http://127.0.0.1:18080/v1/").unwrap(),
+            "http://127.0.0.1:18080/v1"
+        );
+        assert_eq!(
+            validate_hub_upstream_url("http://[::1]:18080/v1/").unwrap(),
+            "http://[::1]:18080/v1"
+        );
+
+        for bad in [
+            "",
+            "http://api.openai.com/v1",
+            "ftp://api.openai.com/v1",
+            "https://user:pass@api.openai.com/v1",
+            "https://api.openai.com/v1?key=123",
+            "https://api.openai.com/v1#frag",
+            "https://api.openai.com/v1\x07",
+            "https://169.254.169.254/v1",
+            "https://10.0.0.5/v1",
+            "https://192.168.1.2/v1",
+            "https://127.0.0.1/v1",
+            "https://[::1]/v1",
+            "https://localhost/v1",
+            "https://metadata.google.internal/v1",
+        ] {
+            assert!(
+                validate_hub_upstream_url(bad).is_err(),
+                "expected invalid hub upstream URL to be rejected: {bad:?}"
+            );
+        }
+
+        let long_model = "a".repeat(65);
+        let max_model = "b".repeat(64);
+        let raw = format!(" gpt-4o-mini , claude-3-5-sonnet, gpt-4o-mini , , {long_model}, {max_model}, bad\x01model ");
+        assert_eq!(
+            parse_hub_llm_models(&raw),
+            vec!["gpt-4o-mini".to_string(), "claude-3-5-sonnet".to_string(), max_model]
+        );
     }
 }

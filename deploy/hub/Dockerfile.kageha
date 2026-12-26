@@ -38,7 +38,7 @@ if [ "${KAGEHA_BROWSER_EAGER:-1}" != "0" ] && [ -x /opt/kageha/bin/kageha-browse
   export KAGEHA_BROWSER_STATE_DIR=/data/browser
   rm -f /data/browser/daemon.json
   /opt/kageha/bin/kageha-browser --state-dir /data/browser --instance-id yori --application-id yori \
-    --standalone on --chromium /usr/bin/chromium --curl /usr/bin/curl >/data/browser/startup.log 2>&1 &
+    --standalone on --chromium /usr/bin/chromium --curl /usr/bin/curl >/data/tmp/browser-startup.log 2>&1 &
 fi
 exec /opt/kageha/bin/kageha-loop serve /data/workspace /data/state 0.0.0.0:8787
 EOF

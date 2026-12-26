@@ -7,7 +7,7 @@
     respond @private 404
 
     # Do not buffer SSE with response compression.
-    @zip not path /api/desk/stream
+    @zip not path /api/desk/stream /api/managed/*
     encode @zip gzip zstd
 
     reverse_proxy yori:4141

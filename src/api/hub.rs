@@ -119,9 +119,22 @@ pub async fn create_tenant(State(st): State<AppState>, headers: HeaderMap, Json(
     }
     let tx = try_res!(conn.transaction().map_err(err_500));
     if let Err(e) = tx.execute(
-        "INSERT INTO tenants(id, slug, kageha_url, kageha_token, kageha_source, timezone, quiet_start, quiet_end, status, invite_quota, invited_by_tenant_id, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 22, 8, ?7, ?8, ?9, ?10)",
-        params![id, slug, kageha_url, kageha_token, kageha_source, timezone, status, invite_quota as i64, invited_by, db::now_ms()],
+        "INSERT INTO tenants(id, slug, kageha_url, kageha_token, kageha_source, timezone, quiet_start, quiet_end, status, invite_quota, invited_by_tenant_id, llm_daily_limit, search_daily_limit, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 22, 8, ?7, ?8, ?9, ?10, ?11, ?12)",
+        params![
+            id,
+            slug,
+            kageha_url,
+            kageha_token,
+            kageha_source,
+            timezone,
+            status,
+            invite_quota as i64,
+            invited_by,
+            st.cfg.hub_llm_daily_limit as i64,
+            st.cfg.hub_search_daily_limit as i64,
+            db::now_ms()
+        ],
     ) {
         return json_err(StatusCode::CONFLICT, e.to_string());
     }
@@ -760,7 +773,10 @@ pub async fn desk_list_invites(State(st): State<AppState>, headers: HeaderMap) -
         && (tenant.invite_quota > 0 || tenant.invites_used > 0 || !invited_rows.is_empty());
     let invited: Vec<Value> = invited_rows
         .into_iter()
-        .map(|(id, slug, status, created_at)| json!({ "id": id, "slug": slug, "status": status, "created_at": created_at }))
+        .map(|(id, slug, status, created_at)| {
+            let claimed = db::is_tenant_claimed(&conn, &id).unwrap_or(false);
+            json!({ "id": id, "slug": slug, "status": status, "created_at": created_at, "claimed": claimed })
+        })
         .collect();
     Json(json!({
         "enabled": enabled,
@@ -820,16 +836,20 @@ pub async fn desk_create_invite(
                 .map(|t| (t.invite_quota, t.invites_used))
                 .unwrap_or((0, 0));
             st.notify(&sess.tenant_id, "update");
-            Json(json!({
-                "ok": true,
-                "tenant_id": res["tenant_id"],
-                "slug": res["slug"].as_str().unwrap_or(&slug),
-                "invite_url": res["invite_url"],
-                "invite_quota": quota,
-                "invites_used": used,
-                "invites_remaining": quota.saturating_sub(used),
-            }))
-            .into_response()
+            (
+                StatusCode::OK,
+                [(axum::http::header::CACHE_CONTROL, "no-store")],
+                Json(json!({
+                    "ok": true,
+                    "tenant_id": res["tenant_id"],
+                    "slug": res["slug"].as_str().unwrap_or(&slug),
+                    "invite_url": res["invite_url"],
+                    "invite_quota": quota,
+                    "invites_used": used,
+                    "invites_remaining": quota.saturating_sub(used),
+                })),
+            )
+                .into_response()
         }
         Err((code, msg)) => {
             if let Ok(conn) = st.db.lock() {
@@ -852,8 +872,9 @@ pub async fn desk_reissue_invite(
         Ok(s) => s,
         Err(code) => return code.into_response(),
     };
-    let conn = try_res!(lock_db(&st));
-    let Some(target) = db::get_tenant(&conn, &target_id).ok().flatten() else {
+    let mut conn = try_res!(lock_db(&st));
+    let tx = try_res!(conn.transaction().map_err(err_500));
+    let Some(target) = db::get_tenant(&tx, &target_id).ok().flatten() else {
         return StatusCode::NOT_FOUND.into_response();
     };
     if target.invited_by_tenant_id.as_deref() != Some(sess.tenant_id.as_str()) {
@@ -862,14 +883,24 @@ pub async fn desk_reissue_invite(
     if target.status != "active" {
         return json_err(StatusCode::CONFLICT, "That invited workspace is not active.");
     }
-    match auth::create_invite(&conn, &target.id, 7 * 24 * 60 * 60 * 1000) {
-        Ok(code) => Json(json!({
+    if try_res!(db::is_tenant_claimed(&tx, &target.id).map_err(err_500)) {
+        return json_err(
+            StatusCode::CONFLICT,
+            "This workspace has already been claimed by its owner and can no longer be reissued.",
+        );
+    }
+    try_res!(auth::revoke_unused_invites(&tx, &target.id).map_err(err_500));
+    let code = try_res!(auth::create_invite(&tx, &target.id, 7 * 24 * 60 * 60 * 1000).map_err(err_500));
+    try_res!(tx.commit().map_err(err_500));
+    (
+        StatusCode::OK,
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Json(json!({
             "ok": true,
             "tenant_id": target.id,
             "slug": target.slug,
             "invite_url": format!("{}/desk/#invite={code}", st.cfg.public_url),
-        }))
-        .into_response(),
-        Err(e) => err_500(e),
-    }
+        })),
+    )
+        .into_response()
 }

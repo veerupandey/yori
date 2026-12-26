@@ -671,6 +671,7 @@ async fn hub_per_user_invite_quota_enforces_limits_rollbacks_and_reissue_isolati
     let mut cfg = hub_cfg(dir.path());
     cfg.hub_provisioner_sock = Some(sock_path.clone());
     let addr = spawn_yori(db.clone(), Arc::new(cfg), Arc::new(ChannelQueues::default()), "boot").await;
+    let mock_kageha_addr = spawn_router(Router::new().route("/api/meta", get(|| async { Json(json!({"ok": true})) }))).await;
 
     // Start a mock Unix-socket host provisioner that registers new tenants over /api/hub/tenants
     // (or simulates failure when slug == "failme").
@@ -694,7 +695,7 @@ async fn hub_per_user_invite_quota_enforces_limits_rollbacks_and_reissue_isolati
                         .bearer_auth("hub-admin-secret")
                         .json(&json!({
                             "slug": slug,
-                            "kageha_url": format!("http://127.0.0.1:{}", 19850 + slug.len()),
+                            "kageha_url": format!("http://{mock_kageha_addr}"),
                             "kageha_token": "child-tok",
                             "invited_by": invited_by,
                         }))
@@ -755,13 +756,264 @@ async fn hub_per_user_invite_quota_enforces_limits_rollbacks_and_reissue_isolati
     assert!(ok["invite_url"].as_str().unwrap().contains("/desk/#invite="));
     let priya_id = ok["tenant_id"].as_str().unwrap().to_string();
 
-    // 6. Inviter can reissue link for priya; unrelated tenant CANNOT reissue priya's link (403).
-    let reissue_ok = client.post(format!("http://{addr}/api/desk/invites/{priya_id}/reissue"))
+    // 6. Inviter can rotate link while unclaimed (revoking previous link); unrelated tenant CANNOT (403).
+    let old_code = ok["invite_url"].as_str().unwrap().split("#invite=").nth(1).unwrap().to_string();
+    let reissue_res = client.post(format!("http://{addr}/api/desk/invites/{priya_id}/reissue"))
         .header("cookie", format!("yori_session={tok_rakesh}")).send().await.unwrap();
-    assert_eq!(reissue_ok.status(), StatusCode::OK);
+    assert_eq!(reissue_res.status(), StatusCode::OK);
+    let reissue_body: Value = reissue_res.json().await.unwrap();
+    let new_code = reissue_body["invite_url"].as_str().unwrap().split("#invite=").nth(1).unwrap().to_string();
+    assert_ne!(old_code, new_code);
     let reissue_bad = client.post(format!("http://{addr}/api/desk/invites/{priya_id}/reissue"))
         .header("cookie", format!("yori_session={tok_stranger}")).send().await.unwrap();
     assert_eq!(reissue_bad.status(), StatusCode::FORBIDDEN);
 
+    // 7. Old rotated code fails 401; new code succeeds; once claimed, inviter is permanently locked out (409).
+    let old_redeem = client.post(format!("http://{addr}/api/auth/invite"))
+        .json(&json!({"code": old_code})).send().await.unwrap();
+    assert_eq!(old_redeem.status(), StatusCode::UNAUTHORIZED);
+    let new_redeem = client.post(format!("http://{addr}/api/auth/invite"))
+        .json(&json!({"code": new_code})).send().await.unwrap();
+    assert_eq!(new_redeem.status(), StatusCode::OK);
+    let list_claimed: Value = client.get(format!("http://{addr}/api/desk/invites"))
+        .header("cookie", format!("yori_session={tok_rakesh}")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(list_claimed["invited"][0]["claimed"], true);
+    let reissue_after_claim = client.post(format!("http://{addr}/api/desk/invites/{priya_id}/reissue"))
+        .header("cookie", format!("yori_session={tok_rakesh}")).send().await.unwrap();
+    assert_eq!(reissue_after_claim.status(), StatusCode::CONFLICT);
+
     prov_task.abort();
+}
+
+#[tokio::test]
+async fn hub_owner_password_pair_code_and_session_revocation_flow() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = db::open(&dir.path().join("yori.sqlite")).unwrap();
+    let tok_initial = {
+        let conn = db.lock().unwrap();
+        conn.execute(
+            "INSERT INTO tenants(id, slug, kageha_url, kageha_token, kageha_source, timezone, quiet_start, quiet_end, status, created_at)
+             VALUES ('ten_priya', 'priya', 'http://127.0.0.1:19811', 'tok', 'configured', 'UTC', 22, 8, 'active', ?1)",
+            rusqlite::params![db::now_ms()],
+        ).unwrap();
+        auth::create_session(&conn, "ten_priya", "owner").unwrap()
+    };
+
+    let cfg = hub_cfg(dir.path());
+    let addr = spawn_yori(db.clone(), Arc::new(cfg), Arc::new(ChannelQueues::default()), "boot").await;
+    let client = reqwest::Client::new();
+
+    // 1. Security status initially shows has_password = false, 1 session.
+    let sec0: Value = client.get(format!("http://{addr}/api/desk/auth/security"))
+        .header("cookie", format!("yori_session={tok_initial}")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(sec0["slug"], "priya");
+    assert_eq!(sec0["has_password"], false);
+    assert_eq!(sec0["active_sessions"], 1);
+
+    // 2. Too-short password rejected (400); 14-char password succeeds.
+    let short = client.post(format!("http://{addr}/api/desk/auth/password"))
+        .header("cookie", format!("yori_session={tok_initial}"))
+        .json(&json!({"new_password": "short"})).send().await.unwrap();
+    assert_eq!(short.status(), StatusCode::BAD_REQUEST);
+    let set_pw = client.post(format!("http://{addr}/api/desk/auth/password"))
+        .header("cookie", format!("yori_session={tok_initial}"))
+        .json(&json!({"new_password": "correct-horse-battery"})).send().await.unwrap();
+    assert_eq!(set_pw.status(), StatusCode::OK);
+
+    // 3. Changing existing password requires current_password.
+    let no_cur = client.post(format!("http://{addr}/api/desk/auth/password"))
+        .header("cookie", format!("yori_session={tok_initial}"))
+        .json(&json!({"new_password": "another-strong-pass"})).send().await.unwrap();
+    assert_eq!(no_cur.status(), StatusCode::UNAUTHORIZED);
+
+    // 4. Unknown slug and wrong password both return identical 401 "Invalid credentials".
+    let bad_user = client.post(format!("http://{addr}/api/auth/login"))
+        .json(&json!({"slug": "nobody", "password": "correct-horse-battery"})).send().await.unwrap();
+    assert_eq!(bad_user.status(), StatusCode::UNAUTHORIZED);
+    let bad_user_body: Value = bad_user.json().await.unwrap();
+    let bad_pw = client.post(format!("http://{addr}/api/auth/login"))
+        .json(&json!({"slug": "priya", "password": "wrong-password-123"})).send().await.unwrap();
+    assert_eq!(bad_pw.status(), StatusCode::UNAUTHORIZED);
+    let bad_pw_body: Value = bad_pw.json().await.unwrap();
+    assert_eq!(bad_user_body["error"], bad_pw_body["error"]);
+
+    // 5. Valid password login issues a second session cookie.
+    let login_res = client.post(format!("http://{addr}/api/auth/login"))
+        .json(&json!({"slug": "priya", "password": "correct-horse-battery"})).send().await.unwrap();
+    assert_eq!(login_res.status(), StatusCode::OK);
+    let set_cookie = login_res.headers().get("set-cookie").unwrap().to_str().unwrap().to_string();
+    let tok_second = set_cookie.split(';').next().unwrap().strip_prefix("yori_session=").unwrap().to_string();
+
+    // 6. Generate 5-min self-pairing code -> redeem once -> reuse rejected (401).
+    let pair_meta: Value = client.post(format!("http://{addr}/api/desk/auth/pair-code"))
+        .header("cookie", format!("yori_session={tok_initial}")).send().await.unwrap().json().await.unwrap();
+    let pair_code = pair_meta["code"].as_str().unwrap().to_string();
+    assert!(pair_code.starts_with("pair_"));
+    let pair_ok = client.post(format!("http://{addr}/api/auth/pair"))
+        .json(&json!({"code": pair_code})).send().await.unwrap();
+    assert_eq!(pair_ok.status(), StatusCode::OK);
+    let pair_cookie = pair_ok.headers().get("set-cookie").unwrap().to_str().unwrap().to_string();
+    let tok_third = pair_cookie.split(';').next().unwrap().strip_prefix("yori_session=").unwrap().to_string();
+    let pair_reuse = client.post(format!("http://{addr}/api/auth/pair"))
+        .json(&json!({"code": pair_code})).send().await.unwrap();
+    assert_eq!(pair_reuse.status(), StatusCode::UNAUTHORIZED);
+
+    // 7. Revoke other sessions keeps current session alive and kills the other two.
+    let rev: Value = client.post(format!("http://{addr}/api/desk/auth/sessions/revoke-others"))
+        .header("cookie", format!("yori_session={tok_second}")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(rev["revoked"], 2);
+    let me_kept: Value = client.get(format!("http://{addr}/api/auth/me"))
+        .header("cookie", format!("yori_session={tok_second}")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(me_kept["authenticated"], true);
+    for dead in [tok_initial, tok_third] {
+        let me_dead: Value = client.get(format!("http://{addr}/api/auth/me"))
+            .header("cookie", format!("yori_session={dead}")).send().await.unwrap().json().await.unwrap();
+        assert_eq!(me_dead["authenticated"], false);
+    }
+}
+
+#[tokio::test]
+async fn hub_managed_llm_proxy_enforces_vkey_allowlist_quota_and_error_scrubbing() {
+    use axum::http::HeaderMap;
+    use axum::response::IntoResponse;
+    use axum::routing::post;
+    use axum::Router;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let saw_leak = Arc::new(AtomicBool::new(false));
+    let force_auth_err = Arc::new(AtomicBool::new(false));
+    let saw_leak_c = saw_leak.clone();
+    let force_err_c = force_auth_err.clone();
+    let upstream_app = Router::new().route(
+        "/chat/completions",
+        post(move |headers: HeaderMap, axum::Json(body): axum::Json<Value>| {
+            let saw_leak = saw_leak_c.clone();
+            let force_err = force_err_c.clone();
+            async move {
+                let auth = headers.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or("");
+                if auth != "Bearer sk-hub-master-secret-999"
+                    || headers.contains_key("cookie")
+                    || headers.contains_key("openai-organization")
+                {
+                    saw_leak.store(true, Ordering::SeqCst);
+                }
+                if force_err.load(Ordering::SeqCst) {
+                    return (
+                        StatusCode::UNAUTHORIZED,
+                        "Invalid API key sk-hub-master-secret-999 for https://api.upstream.test?key=secret",
+                    )
+                        .into_response();
+                }
+                if body["stream"] == true {
+                    let sse = "data: {\"id\":\"cmpl_1\",\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: [DONE]\n\n";
+                    return (
+                        StatusCode::OK,
+                        [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                        sse,
+                    )
+                        .into_response();
+                }
+                axum::Json(json!({"id": "cmpl_1", "model": body["model"], "choices": [{"message": {"content": "ok"}}]})).into_response()
+            }
+        }),
+    );
+    let up_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up_addr = up_listener.local_addr().unwrap();
+    let up_task = tokio::spawn(async move { axum::serve(up_listener, upstream_app).await.unwrap(); });
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = db::open(&dir.path().join("yori.sqlite")).unwrap();
+    let tok_user = {
+        let conn = db.lock().unwrap();
+        conn.execute(
+            "INSERT INTO tenants(id, slug, kageha_url, kageha_token, kageha_source, timezone, quiet_start, quiet_end, status, created_at)
+             VALUES ('ten_u1', 'u1', 'http://127.0.0.1:19821', 'tok', 'configured', 'UTC', 22, 8, 'active', ?1)",
+            rusqlite::params![db::now_ms()],
+        ).unwrap();
+        auth::create_session(&conn, "ten_u1", "owner").unwrap()
+    };
+
+    let mut cfg = hub_cfg(dir.path());
+    cfg.hub_llm_upstream_url = Some(format!("http://{up_addr}"));
+    cfg.hub_llm_api_key = Some("sk-hub-master-secret-999".into());
+    cfg.hub_llm_models = vec!["gpt-4.1-mini".into()];
+    let addr = spawn_yori(db.clone(), Arc::new(cfg), Arc::new(ChannelQueues::default()), "boot").await;
+    let client = reqwest::Client::new();
+
+    // 1. Operator mints virtual key & sets daily limit to 2.
+    let vkey_res: Value = client.post(format!("http://{addr}/api/hub/tenants/ten_u1/proxy-token"))
+        .bearer_auth("hub-admin-secret").send().await.unwrap().json().await.unwrap();
+    let vkey1 = vkey_res["token"].as_str().unwrap().to_string();
+    assert!(vkey1.starts_with("yori_vkey_"));
+    let lim_res: Value = client.put(format!("http://{addr}/api/hub/tenants/ten_u1/proxy-limits"))
+        .bearer_auth("hub-admin-secret")
+        .json(&json!({"llm_daily_limit": 2, "search_daily_limit": 5})).send().await.unwrap().json().await.unwrap();
+    assert_eq!(lim_res["llm_daily_limit"], 2);
+
+    // 2. GET /api/managed/v1/models lists only allowlisted model.
+    let models: Value = client.get(format!("http://{addr}/api/managed/v1/models"))
+        .bearer_auth(&vkey1).send().await.unwrap().json().await.unwrap();
+    assert_eq!(models["data"].as_array().unwrap().len(), 1);
+    assert_eq!(models["data"][0]["id"], "gpt-4.1-mini");
+
+    // 3. Disallowed model rejected (403) without consuming quota.
+    let bad_model = client.post(format!("http://{addr}/api/managed/v1/chat/completions"))
+        .bearer_auth(&vkey1)
+        .json(&json!({"model": "gpt-5-expensive", "messages": []})).send().await.unwrap();
+    assert_eq!(bad_model.status(), StatusCode::FORBIDDEN);
+
+    // 4. Allowed non-streaming & streaming requests succeed, strip tenant headers, inject master key.
+    let r1 = client.post(format!("http://{addr}/api/managed/v1/chat/completions"))
+        .bearer_auth(&vkey1)
+        .header("cookie", "steal=1")
+        .header("openai-organization", "evil")
+        .json(&json!({"model": "gpt-4.1-mini", "messages": [{"role": "user", "content": "hi"}]}))
+        .send().await.unwrap();
+    assert_eq!(r1.status(), StatusCode::OK);
+    assert!(!saw_leak.load(Ordering::SeqCst));
+
+    let r2 = client.post(format!("http://{addr}/api/managed/v1/chat/completions"))
+        .bearer_auth(&vkey1)
+        .json(&json!({"model": "gpt-4.1-mini", "stream": true, "messages": []}))
+        .send().await.unwrap();
+    assert_eq!(r2.status(), StatusCode::OK);
+    let stream_body = r2.text().await.unwrap();
+    assert!(stream_body.contains("data: [DONE]"));
+
+    // 5. 3rd request hits daily limit (429) and Desk status reports 2/2.
+    let r3 = client.post(format!("http://{addr}/api/managed/v1/chat/completions"))
+        .bearer_auth(&vkey1)
+        .json(&json!({"model": "gpt-4.1-mini", "messages": []})).send().await.unwrap();
+    assert_eq!(r3.status(), StatusCode::TOO_MANY_REQUESTS);
+    let desk_status: Value = client.get(format!("http://{addr}/api/desk/managed-proxy"))
+        .header("cookie", format!("yori_session={tok_user}")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(desk_status["enabled"], true);
+    assert_eq!(desk_status["llm_used_today"], 2);
+    assert_eq!(desk_status["llm_daily_limit"], 2);
+
+    // 6. Raise limit, rotate token (old token revoked 401), verify upstream 401 scrubbed to 503 with zero secret leak.
+    client.put(format!("http://{addr}/api/hub/tenants/ten_u1/proxy-limits"))
+        .bearer_auth("hub-admin-secret").json(&json!({"llm_daily_limit": 10})).send().await.unwrap();
+    let vkey2 = client.post(format!("http://{addr}/api/hub/tenants/ten_u1/proxy-token"))
+        .bearer_auth("hub-admin-secret").send().await.unwrap().json::<Value>().await.unwrap()["token"].as_str().unwrap().to_string();
+    let old_tok_res = client.get(format!("http://{addr}/api/managed/v1/models"))
+        .bearer_auth(&vkey1).send().await.unwrap();
+    assert_eq!(old_tok_res.status(), StatusCode::UNAUTHORIZED);
+
+    force_auth_err.store(true, Ordering::SeqCst);
+    let err_res = client.post(format!("http://{addr}/api/managed/v1/chat/completions"))
+        .bearer_auth(&vkey2)
+        .json(&json!({"model": "gpt-4.1-mini", "messages": []})).send().await.unwrap();
+    assert_eq!(err_res.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let err_body = err_res.text().await.unwrap();
+    assert!(!err_body.contains("sk-hub-master-secret-999"));
+
+    // 7. Suspending tenant immediately invalidates virtual key.
+    client.post(format!("http://{addr}/api/hub/tenants/ten_u1/suspend"))
+        .bearer_auth("hub-admin-secret").send().await.unwrap();
+    let susp = client.get(format!("http://{addr}/api/managed/v1/models"))
+        .bearer_auth(&vkey2).send().await.unwrap();
+    assert!(matches!(susp.status(), StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN));
+
+    up_task.abort();
 }
