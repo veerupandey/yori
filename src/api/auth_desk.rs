@@ -348,10 +348,10 @@ pub async fn desk_set_password(
     let Some(new_password) = body["new_password"].as_str() else {
         return no_store_err(StatusCode::BAD_REQUEST, "new_password is required");
     };
-    if !(12..=128).contains(&new_password.len()) {
+    if !(8..=128).contains(&new_password.len()) {
         return no_store_err(
             StatusCode::BAD_REQUEST,
-            "Password must be between 12 and 128 bytes",
+            "Password must be between 8 and 128 characters",
         );
     }
     let current_password = body["current_password"].as_str().map(str::to_string);

@@ -97,8 +97,8 @@ pub fn verify_and_slide_session(
 }
 
 pub fn hash_password(password: &str) -> Result<String, String> {
-    if !(12..=128).contains(&password.len()) {
-        return Err("Password must be between 12 and 128 bytes".into());
+    if !(8..=128).contains(&password.len()) {
+        return Err("Password must be between 8 and 128 bytes".into());
     }
     let mut salt = [0u8; 16];
     rand::rng().fill_bytes(&mut salt);
@@ -1217,7 +1217,8 @@ mod tests {
 
     #[test]
     fn password_pbkdf2_validation_and_verification() {
-        assert!(hash_password("short11byte").is_err());
+        assert!(hash_password("short7b").is_err());
+        assert!(hash_password("exact8ch").is_ok());
         assert!(hash_password(&"a".repeat(129)).is_err());
 
         // Leading/trailing spaces are preserved (no trimming)

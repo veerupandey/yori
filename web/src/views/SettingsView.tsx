@@ -308,7 +308,7 @@ export function SettingsView({
                     style={{ gap: 10 }}
                     onSubmit={(e) => {
                       e.preventDefault();
-                      if ((sec.has_password && !curPw) || newPw.length < 12 || newPw !== confirmPw) return;
+                      if ((sec.has_password && !curPw) || newPw.length < 8 || newPw !== confirmPw) return;
                       void run("auth_pw", async () => {
                         const res = await apiSend<{ ok: boolean; has_password: boolean; revoked_sessions: number }>("/api/desk/auth/password", "POST", {
                           ...(sec.has_password ? { current_password: curPw } : {}),
@@ -340,15 +340,15 @@ export function SettingsView({
                     )}
                     <div className="grid-2">
                       <div className="field">
-                        <label htmlFor="sec-new-pw">New Password (min 12 chars)</label>
+                        <label htmlFor="sec-new-pw">New Password (min 8 chars)</label>
                         <input
                           id="sec-new-pw"
                           type="password"
                           autoComplete="new-password"
-                          minLength={12}
+                          minLength={8}
                           value={newPw}
                           onChange={(e) => setNewPw(e.target.value)}
-                          placeholder="At least 12 characters"
+                          placeholder="At least 8 characters"
                         />
                       </div>
                       <div className="field">
@@ -357,17 +357,17 @@ export function SettingsView({
                           id="sec-conf-pw"
                           type="password"
                           autoComplete="new-password"
-                          minLength={12}
+                          minLength={8}
                           value={confirmPw}
                           onChange={(e) => setConfirmPw(e.target.value)}
                           placeholder="Re-enter new password"
                         />
                       </div>
                     </div>
-                    {newPw.length > 0 && newPw.length < 12 && (
-                      <div className="subtle" style={{ color: "var(--warn)" }}>Password must be at least 12 characters ({newPw.length}/12).</div>
+                    {newPw.length > 0 && newPw.length < 8 && (
+                      <div className="subtle" style={{ color: "var(--warn)" }}>Password must be at least 8 characters ({newPw.length}/8).</div>
                     )}
-                    {newPw.length >= 12 && confirmPw.length > 0 && newPw !== confirmPw && (
+                    {newPw.length >= 8 && confirmPw.length > 0 && newPw !== confirmPw && (
                       <div className="subtle" style={{ color: "var(--warn)" }}>Passwords do not match.</div>
                     )}
                     <label className="row" style={{ fontSize: 13, cursor: "pointer" }}>
@@ -378,7 +378,7 @@ export function SettingsView({
                       <button
                         type="submit"
                         className="btn primary sm"
-                        disabled={busy !== null || (sec.has_password && !curPw) || newPw.length < 12 || newPw !== confirmPw}
+                        disabled={busy !== null || (sec.has_password && !curPw) || newPw.length < 8 || newPw !== confirmPw}
                       >
                         <Lock size={13} /> {busy === "auth_pw" ? "Saving…" : sec.has_password ? "Update Password" : "Set Password"}
                       </button>
