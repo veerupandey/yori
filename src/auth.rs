@@ -1,17 +1,14 @@
 use crate::db::now_ms;
 use base64::Engine;
-use hmac::{Hmac, Mac};
 use rand::RngCore;
+use ring::rand::{SecureRandom, SystemRandom};
 use rusqlite::{params, Connection, OptionalExtension};
-use sha1::Sha1;
-use sha2::{Digest, Sha256};
 use std::num::NonZeroU32;
-
-type HmacSha256 = Hmac<Sha256>;
-type HmacSha1 = Hmac<Sha1>;
+use std::sync::OnceLock;
 
 pub const SESSION_COOKIE_NAME: &str = "yori_session";
 const SESSION_TTL_MS: i64 = 14 * 24 * 60 * 60 * 1000; // 14-day sliding cookie
+const SESSION_SLIDE_DEBOUNCE_MS: i64 = 5 * 60 * 1000; // 5-min write debounce (0ms logout/revocation lag)
 pub const MAGIC_LINK_TTL_MS: i64 = 15 * 60 * 1000; // 15 minutes
 pub const PAIR_CODE_TTL_MS: i64 = 5 * 60 * 1000; // 5 minutes
 const PBKDF2_ITERS: u32 = if cfg!(test) { 10_000 } else { 600_000 };
@@ -23,27 +20,55 @@ pub struct SessionAuth {
     pub token_hash: Option<String>,
 }
 
+/// Volatile zeroization preventing LLVM dead-store elimination under thin LTO.
+pub(crate) fn zeroize_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        // SAFETY: `b` is a valid, aligned, mutable reference inside `buf`.
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
 pub fn random_token(bytes: usize) -> String {
     let mut buf = vec![0u8; bytes];
     rand::rng().fill_bytes(&mut buf);
-    hex::encode(buf)
+    let out = hex::encode(&buf);
+    zeroize_bytes(&mut buf);
+    out
+}
+
+pub fn sha256_bytes(input: &[u8]) -> [u8; 32] {
+    let d = ring::digest::digest(&ring::digest::SHA256, input);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(d.as_ref());
+    out
 }
 
 pub fn sha256_hex(input: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(input.as_bytes());
-    hex::encode(hasher.finalize())
+    hex::encode(sha256_bytes(input.as_bytes()))
 }
 
 pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
+    if a.len() != b.len() { return false; }
     let mut diff = 0u8;
     for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
+        diff |= std::hint::black_box(x ^ y);
     }
-    diff == 0
+    std::hint::black_box(diff) == 0
+}
+
+/// Blinded constant-time secret comparison via per-boot random `ring::hmac::verify`.
+pub fn ct_eq_secret(expected: &[u8], provided: &[u8]) -> bool {
+    static BLIND_KEY: OnceLock<ring::hmac::Key> = OnceLock::new();
+    let key = BLIND_KEY.get_or_init(|| {
+        let mut raw = [0u8; 32];
+        SystemRandom::new().fill(&mut raw).expect("system CSPRNG unavailable");
+        let k = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &raw);
+        zeroize_bytes(&mut raw);
+        k
+    });
+    let tag = ring::hmac::sign(key, expected);
+    ring::hmac::verify(key, provided, tag.as_ref()).is_ok()
 }
 
 pub fn create_session(conn: &Connection, tenant_id: &str, role: &str) -> rusqlite::Result<String> {
@@ -64,16 +89,14 @@ pub fn verify_and_slide_session(
 ) -> rusqlite::Result<Option<SessionAuth>> {
     let hash = sha256_hex(raw_token);
     let now = now_ms();
-    let found: Option<(String, String, i64, String)> = conn
+    let found: Option<(String, String, i64, i64, String)> = conn
         .prepare_cached(
-            "SELECT s.tenant_id, s.role, s.expires_at, t.status
-             FROM auth_sessions s
-             JOIN tenants t ON t.id = s.tenant_id
-             WHERE s.token_hash=?1",
+            "SELECT s.tenant_id, s.role, s.expires_at, s.last_seen_at, t.status
+             FROM auth_sessions s JOIN tenants t ON t.id = s.tenant_id WHERE s.token_hash=?1",
         )?
-        .query_row([&hash], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .query_row([&hash], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
         .optional()?;
-    let Some((tenant_id, role, expires_at, tenant_status)) = found else {
+    let Some((tenant_id, role, expires_at, last_seen_at, tenant_status)) = found else {
         return Ok(None);
     };
     if expires_at <= now || tenant_status != "active" {
@@ -84,16 +107,14 @@ pub fn verify_and_slide_session(
         }
         return Ok(None);
     }
-    if let Ok(mut stmt) = conn.prepare_cached(
-        "UPDATE auth_sessions SET last_seen_at=?1, expires_at=?2 WHERE token_hash=?3",
-    ) {
-        let _ = stmt.execute(params![now, now + SESSION_TTL_MS, &hash]);
+    if now.saturating_sub(last_seen_at) >= SESSION_SLIDE_DEBOUNCE_MS {
+        if let Ok(mut stmt) = conn.prepare_cached(
+            "UPDATE auth_sessions SET last_seen_at=?1, expires_at=?2 WHERE token_hash=?3 AND last_seen_at < ?4",
+        ) {
+            let _ = stmt.execute(params![now, now + SESSION_TTL_MS, &hash, now - SESSION_SLIDE_DEBOUNCE_MS + 1]);
+        }
     }
-    Ok(Some(SessionAuth {
-        tenant_id,
-        role,
-        token_hash: Some(hash),
-    }))
+    Ok(Some(SessionAuth { tenant_id, role, token_hash: Some(hash) }))
 }
 
 pub fn hash_password(password: &str) -> Result<String, String> {
@@ -110,11 +131,9 @@ pub fn hash_password(password: &str) -> Result<String, String> {
         password.as_bytes(),
         &mut dk,
     );
-    Ok(format!(
-        "pbkdf2_sha256${PBKDF2_ITERS}${}${}",
-        hex::encode(salt),
-        hex::encode(dk)
-    ))
+    let out = format!("pbkdf2_sha256${PBKDF2_ITERS}${}${}", hex::encode(salt), hex::encode(dk));
+    zeroize_bytes(&mut dk);
+    Ok(out)
 }
 
 pub fn verify_password(password: &str, encoded: &str) -> bool {
@@ -214,33 +233,36 @@ pub fn consume_pair_code(conn: &Connection, raw_code: &str) -> rusqlite::Result<
     Ok(Some(tid))
 }
 
-pub(crate) fn hmac_sha256_hex(secret: &str, parts: &[&[u8]]) -> Option<String> {
-    let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).ok()?;
-    for part in parts {
-        mac.update(part);
-    }
-    Some(hex::encode(mac.finalize().into_bytes()))
+pub(crate) fn hmac_sha256_hex(secret: &str, parts: &[&[u8]]) -> String {
+    let mut ctx = ring::hmac::Context::with_key(&ring::hmac::Key::new(ring::hmac::HMAC_SHA256, secret.as_bytes()));
+    for part in parts { ctx.update(part); }
+    hex::encode(ctx.sign().as_ref())
+}
+
+pub(crate) fn hmac_sha1_b64(secret: &str, parts: &[&[u8]]) -> String {
+    let mut ctx = ring::hmac::Context::with_key(&ring::hmac::Key::new(
+        ring::hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY,
+        secret.as_bytes(),
+    ));
+    for part in parts { ctx.update(part); }
+    base64::engine::general_purpose::STANDARD.encode(ctx.sign().as_ref())
 }
 
 pub fn sign_magic_token(secret: &str, tenant_id: &str, now: i64) -> String {
     let payload = format!("{tenant_id}:{}", now + MAGIC_LINK_TTL_MS);
-    let sig = hmac_sha256_hex(secret, &[payload.as_bytes()]).expect("hmac key");
-    format!("{payload}:{sig}")
+    format!("{payload}:{}", hmac_sha256_hex(secret, &[payload.as_bytes()]))
 }
 
 pub fn verify_magic_token(secret: &str, token: &str, now: i64) -> Option<String> {
     let (payload, sig_hex) = token.rsplit_once(':')?;
+    if !ct_eq(hmac_sha256_hex(secret, &[payload.as_bytes()]).as_bytes(), sig_hex.as_bytes()) { return None; }
     let (tenant_id, exp_str) = payload.split_once(':')?;
     let exp: i64 = exp_str.parse().ok()?;
-    if exp < now || tenant_id.is_empty() {
-        return None;
-    }
-    let expected = hmac_sha256_hex(secret, &[payload.as_bytes()])?;
-    ct_eq(expected.as_bytes(), sig_hex.as_bytes()).then(|| tenant_id.to_string())
+    (exp >= now && !tenant_id.is_empty()).then(|| tenant_id.to_string())
 }
 
 pub fn sign_media_token(secret: &str, token: &str) -> String {
-    hmac_sha256_hex(secret, &[b"media:", token.as_bytes()]).expect("hmac key")
+    hmac_sha256_hex(secret, &[b"media:", token.as_bytes()])
 }
 
 pub fn verify_media_token(secret: &str, token: &str, sig: &str) -> bool {
@@ -249,14 +271,12 @@ pub fn verify_media_token(secret: &str, token: &str, sig: &str) -> bool {
 
 fn signed_payload(secret: &str, domain: &[u8], payload: String) -> String {
     let encoded = hex::encode(payload);
-    let sig = hmac_sha256_hex(secret, &[domain, encoded.as_bytes()]).expect("hmac key");
-    format!("{encoded}.{sig}")
+    format!("{encoded}.{}", hmac_sha256_hex(secret, &[domain, encoded.as_bytes()]))
 }
 
 fn verified_payload(secret: &str, domain: &[u8], token: &str) -> Option<String> {
     let (encoded, sig) = token.split_once('.')?;
-    let expected = hmac_sha256_hex(secret, &[domain, encoded.as_bytes()])?;
-    if !ct_eq(expected.as_bytes(), sig.as_bytes()) { return None; }
+    if !ct_eq(hmac_sha256_hex(secret, &[domain, encoded.as_bytes()]).as_bytes(), sig.as_bytes()) { return None; }
     String::from_utf8(hex::decode(encoded).ok()?).ok()
 }
 
@@ -316,15 +336,15 @@ pub fn verify_voice_stream_token(secret: &str, token: &str) -> Option<(String, S
 
 pub fn sign_provision_retry_token(secret: &str, op_id: &str, invite_code_hash: &str) -> String {
     let exp = (now_ms() + 3_600_000).to_string();
-    let sig = hmac_sha256_hex(secret, &[b"prov-retry:", op_id.as_bytes(), b"|", invite_code_hash.as_bytes(), b"|", exp.as_bytes()]).expect("hmac key");
+    let sig = hmac_sha256_hex(secret, &[b"prov-retry:", op_id.as_bytes(), b"|", invite_code_hash.as_bytes(), b"|", exp.as_bytes()]);
     format!("{exp}.{sig}")
 }
 
 pub fn verify_provision_retry_token(secret: &str, token: &str, op_id: &str, invite_code_hash: &str) -> bool {
     let Some((exp_s, sig_hex)) = token.trim().split_once('.') else { return false; };
     let Ok(exp) = exp_s.parse::<i64>() else { return false; };
-    exp >= now_ms() && hmac_sha256_hex(secret, &[b"prov-retry:", op_id.as_bytes(), b"|", invite_code_hash.as_bytes(), b"|", exp_s.as_bytes()])
-        .is_some_and(|e| ct_eq(e.as_bytes(), sig_hex.as_bytes()))
+    exp >= now_ms()
+        && ct_eq(hmac_sha256_hex(secret, &[b"prov-retry:", op_id.as_bytes(), b"|", invite_code_hash.as_bytes(), b"|", exp_s.as_bytes()]).as_bytes(), sig_hex.as_bytes())
 }
 
 pub fn create_invite(conn: &Connection, tenant_id: &str, ttl_ms: i64) -> rusqlite::Result<String> {
@@ -557,7 +577,6 @@ pub const LINK_CHALLENGE_TTL_MS: i64 = 10 * 60 * 1000; // 10 minutes
 
 fn keyed_challenge_hash(secret: &str, code: &str) -> String {
     hmac_sha256_hex(secret, &[b"link-challenge:", code.trim().to_ascii_uppercase().as_bytes()])
-        .expect("hmac key")
 }
 
 /// Issues a short-lived, single-use, cryptographically random channel verification challenge
@@ -845,7 +864,8 @@ pub fn revoke_channel_link(conn: &mut Connection, tenant_id: &str, link_id: &str
         );
         // Hold any queued outbox rows targeted at this revoked link immediately (by link ID or binding).
         let _ = tx.execute(
-            "UPDATE outbox SET delivery_state='held', status='held', suppression_reason='link_revoked_or_expired'
+            "UPDATE outbox SET delivery_state='held', status='held', suppression_reason='link_revoked_or_expired',
+                 fence=((fence >> 4) << 4) + 3
              WHERE delivery_state='queued'
                AND (destination_link_id=?1 OR (tenant_id=?2 AND channel_id=?3 AND provider_account=?4 AND peer_id=?5))",
             params![link_id, tenant_id, channel_id, provider_account, peer_id],
@@ -875,23 +895,14 @@ pub fn parse_cookie<'a>(cookie_header: &'a str, name: &str) -> Option<&'a str> {
 pub const LINQ_WEBHOOK_SKEW_SECS: i64 = 300;
 
 pub fn verify_linq_signature_at(
-    secret: &str,
-    timestamp: &str,
-    body: &[u8],
-    signature_hex: &str,
-    now_secs: i64,
+    secret: &str, timestamp: &str, body: &[u8], signature_hex: &str, now_secs: i64,
 ) -> bool {
     let ts_trimmed = timestamp.trim();
-    let Ok(raw_ts) = ts_trimmed.parse::<i64>() else {
-        return false;
-    };
+    let Ok(raw_ts) = ts_trimmed.parse::<i64>() else { return false; };
+    if raw_ts <= 0 { return false; }
     let ts_secs = if raw_ts >= 100_000_000_000 { raw_ts / 1000 } else { raw_ts };
-    if (now_secs - ts_secs).abs() > LINQ_WEBHOOK_SKEW_SECS {
-        return false;
-    }
-    let Some(expected) = hmac_sha256_hex(secret, &[ts_trimmed.as_bytes(), b".", body]) else {
-        return false;
-    };
+    if now_secs.abs_diff(ts_secs) > LINQ_WEBHOOK_SKEW_SECS as u64 { return false; }
+    let expected = hmac_sha256_hex(secret, &[ts_trimmed.as_bytes(), b".", body]);
     let cleaned = signature_hex.strip_prefix("sha256=").unwrap_or(signature_hex).trim();
     ct_eq(expected.as_bytes(), cleaned.as_bytes())
 }
@@ -901,25 +912,16 @@ pub fn verify_linq_signature(secret: &str, timestamp: &str, body: &[u8], signatu
 }
 
 pub fn verify_twilio_signature(
-    auth_token: &str,
-    full_url: &str,
-    sorted_params: &[(String, String)],
-    header_sig: &str,
+    auth_token: &str, full_url: &str, sorted_params: &[(String, String)], header_sig: &str,
 ) -> bool {
-    let Ok(mut mac) = HmacSha1::new_from_slice(auth_token.as_bytes()) else {
-        return false;
-    };
-    mac.update(full_url.as_bytes());
-    for (k, v) in sorted_params {
-        mac.update(k.as_bytes());
-        mac.update(v.as_bytes());
-    }
-    let expected = base64::engine::general_purpose::STANDARD.encode(mac.finalize().into_bytes());
-    ct_eq(expected.as_bytes(), header_sig.trim().as_bytes())
+    let mut parts: Vec<&[u8]> = Vec::with_capacity(1 + sorted_params.len() * 2);
+    parts.push(full_url.as_bytes());
+    for (k, v) in sorted_params { parts.push(k.as_bytes()); parts.push(v.as_bytes()); }
+    ct_eq(hmac_sha1_b64(auth_token, &parts).as_bytes(), header_sig.trim().as_bytes())
 }
 
 pub fn verify_telegram_secret(expected: &str, provided: Option<&str>) -> bool {
-    provided.is_some_and(|actual| ct_eq(expected.as_bytes(), actual.as_bytes()))
+    provided.is_some_and(|actual| ct_eq_secret(expected.as_bytes(), actual.as_bytes()))
 }
 
 #[cfg(test)]
@@ -962,39 +964,24 @@ mod tests {
         );
         assert!(redeem_invite(&conn, &code).unwrap().is_none());
 
-        // Linq HMAC-SHA256 with ±5 min timestamp freshness window
+        // Known-answer vectors (FIPS 180-4 SHA-256 + RFC 4231 test case 2 HMAC-SHA256)
+        assert_eq!(sha256_hex("abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        assert_eq!(hmac_sha256_hex("Jefe", &[b"what do ya want for nothing?"]), "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843");
+
+        // Linq HMAC-SHA256 with ±5 min timestamp freshness window & overflow-proof negative/i64::MIN guard
         let fresh_ts = (now_ms() / 1000).to_string();
-        let mut mac = HmacSha256::new_from_slice(b"linq-sec").unwrap();
-        mac.update(format!("{fresh_ts}.{{\"hello\":1}}").as_bytes());
-        let sig = hex::encode(mac.finalize().into_bytes());
+        let sig = hmac_sha256_hex("linq-sec", &[fresh_ts.as_bytes(), b".", br#"{"hello":1}"#]);
         assert!(verify_linq_signature("linq-sec", &fresh_ts, br#"{"hello":1}"#, &sig));
         assert!(!verify_linq_signature("linq-sec", &fresh_ts, br#"{"hello":2}"#, &sig));
-        // Stale timestamp (>5m old) rejected even with valid HMAC
-        let mut stale_mac = HmacSha256::new_from_slice(b"linq-sec").unwrap();
-        stale_mac.update(b"1700000000.{\"hello\":1}");
-        let stale_sig = hex::encode(stale_mac.finalize().into_bytes());
+        assert!(!verify_linq_signature_at("linq-sec", &i64::MIN.to_string(), br#"{"hello":1}"#, &sig, 1_700_000_000));
+        let stale_sig = hmac_sha256_hex("linq-sec", &[b"1700000000.", br#"{"hello":1}"#]);
         assert!(!verify_linq_signature("linq-sec", "1700000000", br#"{"hello":1}"#, &stale_sig));
 
         // Twilio HMAC-SHA1
-        let params = vec![
-            ("Body".to_string(), "Hi".to_string()),
-            ("From".to_string(), "+1555".to_string()),
-        ];
-        let mut tmac = HmacSha1::new_from_slice(b"tw-auth").unwrap();
-        tmac.update(b"https://yori.example/hooks/twilio/smsBodyHiFrom+1555");
-        let tsig = base64::engine::general_purpose::STANDARD.encode(tmac.finalize().into_bytes());
-        assert!(verify_twilio_signature(
-            "tw-auth",
-            "https://yori.example/hooks/twilio/sms",
-            &params,
-            &tsig
-        ));
-        assert!(!verify_twilio_signature(
-            "tw-auth",
-            "https://yori.example/hooks/twilio/sms",
-            &params,
-            "bad"
-        ));
+        let params = vec![("Body".to_string(), "Hi".to_string()), ("From".to_string(), "+1555".to_string())];
+        let tsig = hmac_sha1_b64("tw-auth", &[b"https://yori.example/hooks/twilio/smsBodyHiFrom+1555"]);
+        assert!(verify_twilio_signature("tw-auth", "https://yori.example/hooks/twilio/sms", &params, &tsig));
+        assert!(!verify_twilio_signature("tw-auth", "https://yori.example/hooks/twilio/sms", &params, "bad"));
 
         // Telegram secret token
         assert!(verify_telegram_secret("tg-sec", Some("tg-sec")));

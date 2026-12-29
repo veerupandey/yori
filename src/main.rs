@@ -1065,6 +1065,7 @@ mod integration_tests {
         assert_eq!(push.status(), StatusCode::OK);
 
         let mut pulled_id = String::new();
+        let mut pulled_fence = 0i64;
         for _ in 0..30 {
             let out: Value = client
                 .get(format!("http://{addr}/api/hub/bridge/outbox"))
@@ -1074,6 +1075,7 @@ mod integration_tests {
                 assert_eq!(first["peer_id"], "+15551234567");
                 assert!(first["body"].as_str().unwrap().contains("Plan my weekend"));
                 pulled_id = first["id"].as_str().unwrap().to_string();
+                pulled_fence = first["fence"].as_i64().expect("bridge outbox must include fence");
                 break;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1083,10 +1085,18 @@ mod integration_tests {
             "Mac bridge outbox should receive reply"
         );
 
-        let ack = client
+        // Missing fence or missing receipt must be rejected with 400.
+        let bad_ack = client
             .post(format!("http://{addr}/api/hub/bridge/ack"))
             .bearer_auth(bridge_token)
             .json(&json!({ "id": pulled_id, "ok": true }))
+            .response().await;
+        assert_eq!(bad_ack.status(), StatusCode::BAD_REQUEST);
+
+        let ack = client
+            .post(format!("http://{addr}/api/hub/bridge/ack"))
+            .bearer_auth(bridge_token)
+            .json(&json!({ "id": pulled_id, "ok": true, "fence": pulled_fence, "receipt": "mac-msg-1" }))
             .response().await;
         assert_eq!(ack.status(), StatusCode::OK);
     }
@@ -1385,8 +1395,6 @@ mod integration_tests {
 
     #[tokio::test]
     async fn linq_live_config_pending_sender_and_public_integration_proxy() {
-        use hmac::{Hmac, Mac};
-        use sha2::Sha256;
 
         // Mock Kageha echoing callback query and webhook HMAC headers
         let mock_kageha = axum::Router::new()
@@ -1524,11 +1532,7 @@ mod integration_tests {
         }))
         .unwrap();
         let ts = (db::now_ms() / 1000).to_string();
-        let mut mac = Hmac::<Sha256>::new_from_slice(b"linq-wh-sec").unwrap();
-        mac.update(ts.as_bytes());
-        mac.update(b".");
-        mac.update(&body);
-        let sig = hex::encode(mac.finalize().into_bytes());
+        let sig = auth::hmac_sha256_hex("linq-wh-sec", &[ts.as_bytes(), b".", &body]);
 
         assert_eq!(
             client
@@ -2607,9 +2611,10 @@ mod integration_tests {
                 .into_iter()
                 .find(|r| r.result_ref.as_deref() == Some("notif-claimed-race"))
                 .expect("claimed race row");
-            // Re-queue notif-pref-1 so we also test revocation holding queued rows directly.
+            // Re-queue notif-pref-1 cleanly at next fence epoch so we also test revocation holding queued rows directly.
             conn.execute(
-                "UPDATE outbox SET delivery_state='queued', status='queued' WHERE result_ref='notif-pref-1'",
+                "UPDATE outbox SET delivery_state='queued', status='queued', fence=(((fence >> 4) + 1) << 4) + 1
+                 WHERE result_ref='notif-pref-1' AND delivery_state='sending'",
                 [],
             ).unwrap();
             let lid = db::get_preferred_link_id(&conn, "default").unwrap().unwrap();
@@ -2969,7 +2974,7 @@ mod integration_tests {
             .unwrap()
             .unwrap();
             conn.execute(
-                "UPDATE outbox SET delivery_state='sending', status='claimed', next_attempt_at=0 WHERE id=?1",
+                "UPDATE outbox SET delivery_state='sending', status='claimed', next_attempt_at=0, fence=((fence >> 4) << 4) + 2 WHERE id=?1",
                 [&row.id],
             )
             .unwrap();
@@ -3091,9 +3096,6 @@ mod integration_tests {
     #[tokio::test]
     async fn phase2_twilio_voice_telephony_dial_barge_in_hold_takeover_and_hangup() {
         use axum::routing::{get, post};
-        use base64::Engine as _;
-        use hmac::{Hmac, Mac};
-        use sha1::Sha1;
         use std::sync::Mutex;
 
         let twilio_actions = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -3288,9 +3290,7 @@ mod integration_tests {
                 payload.push_str(k);
                 payload.push_str(v);
             }
-            let mut mac = Hmac::<Sha1>::new_from_slice(b"tw-voice-secret").unwrap();
-            mac.update(payload.as_bytes());
-            base64::engine::general_purpose::STANDARD.encode(mac.finalize().into_bytes())
+            auth::hmac_sha1_b64("tw-voice-secret", &[payload.as_bytes()])
         };
 
         let desk_post = |path: &str| client.post(format!("{public_url}/api/desk/{path}"))
@@ -3426,8 +3426,6 @@ mod integration_tests {
         use axum::routing::{get, post};
         use base64::Engine as _;
         use futures_util::{SinkExt, StreamExt};
-        use hmac::{Hmac, Mac};
-        use sha1::Sha1;
         use std::sync::Mutex;
         use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message as WsMsg};
 
@@ -3501,9 +3499,7 @@ mod integration_tests {
             sorted.sort_by(|a, b| a.0.cmp(b.0));
             let mut p = full_url.to_string();
             for (k, v) in sorted { p.push_str(k); p.push_str(v); }
-            let mut mac = Hmac::<Sha1>::new_from_slice(b"ws-twilio-secret").unwrap();
-            mac.update(p.as_bytes());
-            base64::engine::general_purpose::STANDARD.encode(mac.finalize().into_bytes())
+            auth::hmac_sha1_b64("ws-twilio-secret", &[p.as_bytes()])
         };
         let client = reqwest::Client::new();
         let cookie = session_cookie(&client.post(format!("{public_url}/api/auth/local")).json(&json!({})).response().await);
@@ -3541,7 +3537,9 @@ mod integration_tests {
         assert!(api::voice_ws::emit_test_media("default", "vcall_ws_1", "fw=="));
         assert!(ws.next().await.unwrap().unwrap().into_text().unwrap().contains("\"event\":\"media\""));
         assert!(ws.next().await.unwrap().unwrap().into_text().unwrap().contains("\"event\":\"mark\""));
-        let loud = base64::engine::general_purpose::STANDARD.encode(vec![0x00u8; 32]);
+        let loud = base64::engine::general_purpose::STANDARD.encode(
+            (0..32).map(|i| if (i / 4) % 2 == 0 { 0x00u8 } else { 0x80u8 }).collect::<Vec<_>>(),
+        );
         ws.send(WsMsg::Text(json!({"event": "media", "sequenceNumber": "2", "media": {"payload": loud}}).to_string().into())).await.unwrap();
         let clr = ws.next().await.unwrap().unwrap().into_text().unwrap();
         assert!(clr.contains("\"event\":\"clear\"") && clr.contains("MZ_stream_1"));

@@ -313,7 +313,7 @@ fn coalesced_carrier_retry_keeps_siblings_suppressed_and_prefix_guard_blocks_reb
     assert_eq!(carrier.body, expected_bundle);
 
     // Transient failure on attempt 1 -> carrier requeues, siblings MUST stay suppressed!
-    outbound_gate::mark_retry_or_fail(&conn, &carrier.id, 1, "502 bad gateway").unwrap();
+    assert!(outbound_gate::mark_retry_or_fail_fenced(&conn, carrier, 1, "502 bad gateway").unwrap());
 
     let (c_state, c_reason, c_next): (String, Option<String>, i64) = conn
         .query_row(
@@ -417,7 +417,7 @@ fn coalesced_carrier_exhausted_retries_marks_carrier_and_all_siblings_failed() {
     assert_eq!(carrier_id, &ids[0]);
 
     // Exhaust retries (attempts=5) -> carrier AND all coalesced siblings must settle to failed!
-    outbound_gate::mark_retry_or_fail(&conn, carrier_id, 5, "permanent 403 forbidden").unwrap();
+    assert!(outbound_gate::mark_retry_or_fail_fenced(&conn, &claimed[0], 5, "permanent 403 forbidden").unwrap());
 
     for id in &ids {
         let (d_state, leg_status, sd_state, att_outcome): (String, String, String, String) = conn
@@ -490,6 +490,7 @@ fn reconcile_orphaned_sending_mirrors_unconfirmed_to_siblings_and_hold_unsuppres
     let reconciled = outbound_gate::reconcile_orphaned_sending(&conn, claim_ts + 600_000, claim_ts + 1_000).unwrap();
     assert_eq!(reconciled, 1);
 
+    let expected_sib_marker = format!("coalesced_into:{}", o1.id);
     for id in [&o1.id, &o2.id, &o3.id] {
         let (st, leg, reason): (String, String, Option<String>) = conn
             .query_row(
@@ -500,7 +501,15 @@ fn reconcile_orphaned_sending_mirrors_unconfirmed_to_siblings_and_hold_unsuppres
             .unwrap();
         assert_eq!(st, "unconfirmed", "row {id} must mirror unconfirmed");
         assert_eq!(leg, "unconfirmed", "row {id} legacy status");
-        assert_eq!(reason.as_deref(), Some("interrupted_during_send"), "row {id} reason");
+        let want_reason = if id == &o1.id { "interrupted_during_send" } else { expected_sib_marker.as_str() };
+        assert_eq!(reason.as_deref(), Some(want_reason), "row {id} reason");
+    }
+    // Late receipt reconciliation on carrier o1 settles o1 AND its unconfirmed siblings o2, o3!
+    let o1_claimed = claimed.iter().find(|r| r.id == o1.id).unwrap();
+    assert!(outbound_gate::mark_accepted(&conn, o1_claimed, Some("late_rcpt_1")).unwrap());
+    for id in [&o1.id, &o2.id, &o3.id] {
+        let st: String = conn.query_row("SELECT delivery_state FROM outbox WHERE id=?1", [id], |r| r.get(0)).unwrap();
+        assert_eq!(st, "accepted", "late receipt must settle {id}");
     }
 }
 
@@ -934,10 +943,10 @@ async fn held_undo_http_cancel_endpoint_covers_idempotency_conflicts_and_not_fou
         )
         .unwrap()
         .unwrap();
-        conn.execute("UPDATE outbox SET delivery_state='sending', status='claimed' WHERE id=?1", [&sending.id]).unwrap();
+        conn.execute("UPDATE outbox SET delivery_state='sending', status='claimed', fence=((fence >> 4) << 4) + 2 WHERE id=?1", [&sending.id]).unwrap();
 
         // 4. delivered row (desk mark_accepted -> delivered)
-        let delivered = outbound_gate::enqueue_gated(
+        let mut delivered = outbound_gate::enqueue_gated(
             &conn,
             &OutboundRequest {
                 tenant: &tenant,
@@ -955,10 +964,12 @@ async fn held_undo_http_cancel_endpoint_covers_idempotency_conflicts_and_not_fou
         )
         .unwrap()
         .unwrap();
-        outbound_gate::mark_accepted(&conn, &delivered, Some("desk_done_1")).unwrap();
+        delivered.fence = ((delivered.fence >> 4) << 4) | outbound_gate::FENCE_CLAIMED;
+        conn.execute("UPDATE outbox SET delivery_state='sending', status='claimed', fence=?2 WHERE id=?1", params![delivered.id, delivered.fence]).unwrap();
+        assert!(outbound_gate::mark_accepted(&conn, &delivered, Some("desk_done_1")).unwrap());
 
         // 5. accepted row (external channel mark_accepted -> accepted)
-        let accepted = outbound_gate::enqueue_gated(
+        let mut accepted = outbound_gate::enqueue_gated(
             &conn,
             &OutboundRequest {
                 tenant: &tenant,
@@ -976,7 +987,9 @@ async fn held_undo_http_cancel_endpoint_covers_idempotency_conflicts_and_not_fou
         )
         .unwrap()
         .unwrap();
-        outbound_gate::mark_accepted(&conn, &accepted, Some("tg_msg_99")).unwrap();
+        accepted.fence = ((accepted.fence >> 4) << 4) | outbound_gate::FENCE_CLAIMED;
+        conn.execute("UPDATE outbox SET delivery_state='sending', status='claimed', fence=?2 WHERE id=?1", params![accepted.id, accepted.fence]).unwrap();
+        assert!(outbound_gate::mark_accepted(&conn, &accepted, Some("tg_msg_99")).unwrap());
 
         // 6. permanent security hold (NOT held_undo -> must NOT be cancellable as undo)
         let perm_held = outbound_gate::enqueue_gated_with_meta(
@@ -1093,7 +1106,7 @@ async fn undo_control_returns_honest_nothing_waiting_and_never_false_already_sen
         let conn = db.lock().unwrap();
         let tenant = db::ensure_default_tenant(&conn, "http://127.0.0.1:1", "", "UTC", 0, 0).unwrap();
         // Seed historical delivered + queued rows while ZERO rows are in `held_undo`.
-        let sent_row = outbound_gate::enqueue_gated(
+        let mut sent_row = outbound_gate::enqueue_gated(
             &conn,
             &OutboundRequest {
                 tenant: &tenant,
@@ -1111,7 +1124,9 @@ async fn undo_control_returns_honest_nothing_waiting_and_never_false_already_sen
         )
         .unwrap()
         .unwrap();
-        outbound_gate::mark_accepted(&conn, &sent_row, Some("rcpt_hist")).unwrap();
+        sent_row.fence = ((sent_row.fence >> 4) << 4) | outbound_gate::FENCE_CLAIMED;
+        conn.execute("UPDATE outbox SET delivery_state='sending', status='claimed', fence=?2 WHERE id=?1", params![sent_row.id, sent_row.fence]).unwrap();
+        assert!(outbound_gate::mark_accepted(&conn, &sent_row, Some("rcpt_hist")).unwrap());
 
         outbound_gate::enqueue_gated(
             &conn,

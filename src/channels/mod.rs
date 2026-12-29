@@ -224,6 +224,17 @@ pub(crate) fn poller_http_client(timeout_secs: u64, label: &str) -> reqwest::Cli
     reqwest::Client::builder().timeout(Duration::from_secs(timeout_secs)).build().expect(label)
 }
 
+pub(crate) async fn read_capped_text(mut resp: reqwest::Response, max_bytes: usize) -> String {
+    let mut buf = Vec::with_capacity(max_bytes.min(4096));
+    while let Ok(Some(chunk)) = resp.chunk().await {
+        let take = chunk.len().min(max_bytes.saturating_sub(buf.len()));
+        if take == 0 { break; }
+        buf.extend_from_slice(&chunk[..take]);
+        if buf.len() >= max_bytes { break; }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
 pub(crate) async fn send_json_checked(
     req: reqwest::RequestBuilder,
     err_label: &str,
@@ -232,7 +243,7 @@ pub(crate) async fn send_json_checked(
     let res = req.send().await.map_err(|e| classify_reqwest_error(err_label, e))?;
     if !res.status().is_success() {
         let code = res.status().as_u16();
-        let txt = res.text().await.unwrap_or_default();
+        let txt = read_capped_text(res, 8192).await;
         return Err(classify_http_status(status_label, code, &txt));
     }
     Ok(res.json::<Value>().await.unwrap_or(Value::Null))
@@ -375,11 +386,11 @@ pub async fn dispatch_claimed_row(http: &reqwest::Client, db: &Db, cfg: &Config,
     let outcome = dispatch_one(http, db, cfg, row).await;
     let Ok(conn) = db.lock() else { return DispatchOutcome::Unconfirmed("Database unavailable".into()) };
     let saved = match &outcome {
-        DispatchOutcome::Accepted(receipt) => outbound_gate::mark_accepted(&conn, row, receipt.as_deref()),
-        DispatchOutcome::Held(reason) => outbound_gate::hold_outbox_row(&conn, &row.id, reason),
+        DispatchOutcome::Accepted(receipt) => outbound_gate::mark_accepted(&conn, row, receipt.as_deref()).map(|_| ()),
+        DispatchOutcome::Held(reason) => outbound_gate::hold_outbox_row_fenced(&conn, row, reason).map(|_| ()),
         DispatchOutcome::Unconfirmed(reason) => outbound_gate::mark_unconfirmed(&conn, row, reason),
-        DispatchOutcome::Retryable(reason) => outbound_gate::mark_retry_or_fail(&conn, &row.id, row.attempts, reason),
-        DispatchOutcome::Permanent(reason) => outbound_gate::mark_retry_or_fail(&conn, &row.id, 5, reason),
+        DispatchOutcome::Retryable(reason) => outbound_gate::mark_retry_or_fail_fenced(&conn, row, row.attempts, reason).map(|_| ()),
+        DispatchOutcome::Permanent(reason) => outbound_gate::mark_retry_or_fail_fenced(&conn, row, 5, reason).map(|_| ()),
     };
     match saved {
         Ok(()) => outcome,

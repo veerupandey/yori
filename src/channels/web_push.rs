@@ -63,27 +63,34 @@ pub fn validate_subscription_keys(p256dh: &str, auth_b64: &str) -> Result<([u8; 
 }
 
 fn is_disallowed_ipv4(ip: Ipv4Addr) -> bool {
-    let [a, b, c, d] = ip.octets();
-    ip.is_private() || ip.is_loopback() || ip.is_link_local() || ip.is_broadcast()
-        || ip.is_documentation() || ip.is_unspecified() || ip.is_multicast()
-        || (a == 100 && (64..=127).contains(&b)) // CGNAT 100.64.0.0/10
-        || (a == 192 && b == 0 && c == 0)        // IETF 192.0.0.0/24
-        || (a == 198 && (b == 18 || b == 19))    // Benchmarking 198.18.0.0/15
-        || a == 0 || a >= 240                    // 0.0.0.0/8, 240.0.0.0/4
-        || [a, b, c, d] == [169, 254, 169, 254]
+    const RULES: [(u32, u32); 13] = [
+        (0xFF00_0000, 0x0000_0000), (0xFF00_0000, 0x0A00_0000), (0xFFC0_0000, 0x6440_0000),
+        (0xFF00_0000, 0x7F00_0000), (0xFFFF_0000, 0xA9FE_0000), (0xFFF0_0000, 0xAC10_0000),
+        (0xFFFF_FF00, 0xC000_0000), (0xFFFF_FF00, 0xC000_0200), (0xFFFF_0000, 0xC0A8_0000),
+        (0xFFFE_0000, 0xC612_0000), (0xFFFF_FF00, 0xC633_6400), (0xFFFF_FF00, 0xCB00_7100),
+        (0xE000_0000, 0xE000_0000), // 224/4 multicast U 240/4 reserved U broadcast = 224/3
+    ];
+    let x = u32::from(ip);
+    RULES.iter().fold(0u32, |hit, &(m, n)| hit | u32::from((x & m) == n)) != 0
 }
 
 fn is_disallowed_ipv6(ip: Ipv6Addr) -> bool {
     if let Some(v4) = ip.to_ipv4_mapped() { return is_disallowed_ipv4(v4); }
-    let s = ip.segments();
-    ip.is_loopback() || ip.is_unspecified() || ip.is_multicast()
-        || s[..6] == [0, 0, 0, 0, 0, 0] || s[..6] == [0, 0, 0, 0, 0xffff, 0] // ::/96, ::ffff:0:0:0/96
-        || s[..6] == [0x0064, 0xff9b, 0, 0, 0, 0]                            // NAT64 64:ff9b::/96
-        || s[..3] == [0x0064, 0xff9b, 0x0001]                                // NAT64 64:ff9b:1::/48
-        || s[0] == 0x2002 || (s[0] == 0x2001 && s[1] == 0x0000)              // 6to4, Teredo
-        || s[..4] == [0x0100, 0, 0, 0] || s[..3] == [0x2001, 0x0002, 0]      // Discard, Benchmarking
-        || (s[0] == 0x2001 && s[1] == 0x0db8) || (s[0] == 0x3fff && (s[1] & 0xf000) == 0) // Doc
-        || (s[0] & 0xfe00) == 0xfc00 || (s[0] & 0xffc0) == 0xfe80 || (s[0] & 0xffc0) == 0xfec0 // ULA, LL, SL
+    let raw = u128::from(ip);
+    let (hi, lo_hi32) = ((raw >> 64) as u64, ((raw as u64) >> 32) as u32);
+    // ::/96 subsumes :: and ::1; fe80::/9 is the exact union of fe80::/10 (LL) and fec0::/10 (SL).
+    (hi == 0 && (lo_hi32 == 0 || lo_hi32 == 0xFFFF_0000))
+        || (hi == 0x0064_FF9B_0000_0000 && lo_hi32 == 0)
+        || (hi >> 16) == 0x0064_FF9B_0001
+        || (hi >> 48) == 0x2002
+        || (hi >> 32) == 0x2001_0000
+        || hi == 0x0100_0000_0000_0000
+        || (hi >> 16) == 0x2001_0002_0000
+        || (hi >> 32) == 0x2001_0DB8
+        || (hi >> 44) == 0x0003_FFF0
+        || (hi & 0xFE00_0000_0000_0000) == 0xFC00_0000_0000_0000
+        || (hi & 0xFF80_0000_0000_0000) == 0xFE80_0000_0000_0000
+        || (hi >> 56) == 0xFF
 }
 
 pub fn is_disallowed_ip(ip: IpAddr) -> bool {
@@ -275,9 +282,11 @@ pub fn cleanup_kv_for_revoked_link(conn: &Connection, tenant_id: &str, channel_i
 }
 
 pub fn build_vapid_auth_header(vapid: &VapidKeyPair, url: &reqwest::Url, subject: &str, now_secs: u64) -> Result<String, String> {
-    let pkcs8 = STANDARD.decode(vapid.pkcs8_b64.trim()).map_err(|e| format!("Invalid VAPID PKCS#8 base64: {e}"))?;
+    let mut pkcs8 = STANDARD.decode(vapid.pkcs8_b64.trim()).map_err(|e| format!("Invalid VAPID PKCS#8 base64: {e}"))?;
     let rng = SystemRandom::new();
-    let kp = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &pkcs8, &rng).map_err(|_| "Failed to load VAPID ES256 keypair")?;
+    let kp_res = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &pkcs8, &rng);
+    auth::zeroize_bytes(&mut pkcs8);
+    let kp = kp_res.map_err(|_| "Failed to load VAPID ES256 keypair")?;
     let host = url.host_str().ok_or("Push endpoint missing host")?;
     let aud = match url.port() { Some(p) => format!("{}://{host}:{p}", url.scheme()), None => format!("{}://{host}", url.scheme()) };
     let hdr = serde_json::to_vec(&json!({ "typ": "JWT", "alg": "ES256" })).map_err(|e| e.to_string())?;
@@ -298,13 +307,15 @@ pub fn encrypt_aes128gcm(ua_public: &[u8; 65], auth_secret: &[u8; 16], plaintext
     if plaintext.len() > MAX_PLAINTEXT_BYTES { return Err("Web Push payload exceeds maximum single-record size".into()); }
     let rng = SystemRandom::new();
     let as_priv = EphemeralPrivateKey::generate(&ECDH_P256, &rng).map_err(|_| "Failed to generate ephemeral P-256 ECDH key")?;
-    let as_pub: [u8; 65] = as_priv.compute_public_key().map_err(|_| "Failed to compute ephemeral P-256 public key")?
-        .as_ref().try_into().map_err(|_| "Unexpected ephemeral P-256 public key length")?;
-    let ecdh = agree_ephemeral(as_priv, &UnparsedPublicKey::new(&ECDH_P256, ua_public), |s| s.to_vec())
-        .map_err(|_| "ECDH P-256 key agreement failed (invalid subscriber p256dh point)")?;
     let mut salt = [0u8; 16];
     rng.fill(&mut salt).map_err(|_| "Failed to generate random salt")?;
-    encrypt_aes128gcm_with_materials(&ecdh, &as_pub, ua_public, auth_secret, &salt, plaintext)
+    let as_pub: [u8; 65] = as_priv.compute_public_key().map_err(|_| "Failed to compute ephemeral P-256 public key")?
+        .as_ref().try_into().map_err(|_| "Unexpected ephemeral P-256 public key length")?;
+    let mut ecdh = agree_ephemeral(as_priv, &UnparsedPublicKey::new(&ECDH_P256, ua_public), |s| s.to_vec())
+        .map_err(|_| "ECDH P-256 key agreement failed (invalid subscriber p256dh point)")?;
+    let res = encrypt_aes128gcm_with_materials(&ecdh, &as_pub, ua_public, auth_secret, &salt, plaintext);
+    auth::zeroize_bytes(&mut ecdh);
+    res
 }
 
 fn encrypt_aes128gcm_with_materials(
@@ -312,17 +323,19 @@ fn encrypt_aes128gcm_with_materials(
 ) -> Result<Vec<u8>, String> {
     if plaintext.len() > MAX_PLAINTEXT_BYTES { return Err("Web Push payload exceeds maximum single-record size".into()); }
     let prk_key = Salt::new(HKDF_SHA256, auth_secret).extract(ecdh);
-    let ikm: [u8; 32] = hkdf_expand(&prk_key, &[b"WebPush: info\0", ua_pub, as_pub], "Web Push IKM")?;
+    let mut ikm: [u8; 32] = hkdf_expand(&prk_key, &[b"WebPush: info\0", ua_pub, as_pub], "Web Push IKM")?;
     let prk = Salt::new(HKDF_SHA256, salt).extract(&ikm);
-    let cek: [u8; 16] = hkdf_expand(&prk, &[b"Content-Encoding: aes128gcm\0"], "CEK")?;
-    let nonce: [u8; 12] = hkdf_expand(&prk, &[b"Content-Encoding: nonce\0"], "nonce")?;
-
+    auth::zeroize_bytes(&mut ikm);
+    let mut cek: [u8; 16] = hkdf_expand(&prk, &[b"Content-Encoding: aes128gcm\0"], "CEK")?;
+    let mut nonce: [u8; 12] = hkdf_expand(&prk, &[b"Content-Encoding: nonce\0"], "nonce")?;
     let mut record = Vec::with_capacity(plaintext.len() + 1 + AES_128_GCM.tag_len());
     record.extend_from_slice(plaintext);
     record.push(0x02);
     let key = LessSafeKey::new(UnboundKey::new(&AES_128_GCM, &cek).map_err(|_| "Invalid AES-128-GCM key")?);
-    key.seal_in_place_append_tag(Nonce::assume_unique_for_key(nonce), Aad::empty(), &mut record)
-        .map_err(|_| "AES-128-GCM encryption failed")?;
+    auth::zeroize_bytes(&mut cek);
+    let seal = key.seal_in_place_append_tag(Nonce::assume_unique_for_key(nonce), Aad::empty(), &mut record);
+    auth::zeroize_bytes(&mut nonce);
+    seal.map_err(|_| "AES-128-GCM encryption failed")?;
 
     let mut out = Vec::with_capacity(86 + record.len());
     out.extend_from_slice(salt);
@@ -333,11 +346,16 @@ fn encrypt_aes128gcm_with_materials(
     Ok(out)
 }
 
-fn floor_char(s: &str, mut idx: usize) -> usize {
-    while idx > 0 && !s.is_char_boundary(idx) { idx -= 1; }
-    idx
+#[inline]
+pub(crate) fn json_char_cost(ch: char) -> usize {
+    match ch {
+        '"' | '\\' | '\n' | '\r' | '\t' | '\x08' | '\x0c' => 2,
+        c if (c as u32) < 0x20 => 6,
+        c => c.len_utf8(),
+    }
 }
 
+/// Single-pass exact JSON-escaped byte-budget payload builder (zero binary-search re-serializations).
 fn build_push_payload_bytes(row: &OutboxRow) -> Vec<u8> {
     let title = match row.category.as_str() {
         "approval" => "Yori — Approval needed", "question" => "Yori — Question",
@@ -347,26 +365,25 @@ fn build_push_payload_bytes(row: &OutboxRow) -> Vec<u8> {
     let (trimmed, tag) = (row.body.trim(), format!("yori-{}", row.id));
     let ser = |body: &str| serde_json::to_vec(&json!({ "title": title, "body": body, "url": "/desk/", "category": row.category, "tag": tag }))
         .unwrap_or_else(|_| fallback.clone());
-    let candidate_for = |n: usize| if n < trimmed.len() { format!("{}…", &trimmed[..n]) } else { trimmed[..n].to_string() };
-
-    let mut hi = floor_char(trimmed, trimmed.len().min(2400));
-    let initial = ser(&candidate_for(hi));
-    if initial.len() <= MAX_PLAINTEXT_BYTES { return initial; }
-    let mut best = ser("");
-    if best.len() > MAX_PLAINTEXT_BYTES { return fallback; }
-    let mut lo = 0usize;
-    while lo < hi {
-        let mut mid = floor_char(trimmed, lo + (hi - lo).div_ceil(2));
-        if mid == lo {
-            let step = trimmed[lo..].chars().next().map_or(0, char::len_utf8);
-            if step == 0 || lo + step > hi { break; }
-            mid = lo + step;
+    let empty_len = ser("").len();
+    if empty_len > MAX_PLAINTEXT_BYTES { return fallback; }
+    let json_budget = MAX_PLAINTEXT_BYTES - empty_len;
+    let (mut utf8_used, mut json_used, mut cut_with_ellipsis) = (0usize, 0usize, 0usize);
+    let mut fits_all = true;
+    for (idx, ch) in trimmed.char_indices() {
+        let (cu, cj) = (ch.len_utf8(), json_char_cost(ch));
+        if utf8_used + cu <= 2400 && json_used + cj <= json_budget {
+            utf8_used += cu;
+            json_used += cj;
+            if utf8_used + 3 <= 2400 && json_used + 3 <= json_budget { cut_with_ellipsis = idx + cu; }
+        } else {
+            fits_all = false;
+            break;
         }
-        let encoded = ser(&candidate_for(mid));
-        if encoded.len() <= MAX_PLAINTEXT_BYTES { best = encoded; lo = mid; }
-        else { hi = floor_char(trimmed, mid.saturating_sub(1)); }
     }
-    best
+    if fits_all { ser(trimmed) }
+    else if json_budget < 3 { ser("") }
+    else { ser(&format!("{}…", &trimmed[..cut_with_ellipsis])) }
 }
 
 fn is_valid_vapid_subject(raw: &str) -> bool {
@@ -423,7 +440,7 @@ pub async fn dispatch_outbox_row(db: &Db, cfg: &Config, row: &OutboxRow) -> Resu
     if (200..300).contains(&status) {
         return Ok(Some(loc.unwrap_or_else(|| format!("webpush:{status}:{}", row.peer_id))));
     }
-    let body = res.text().await.unwrap_or_default();
+    let body = crate::channels::read_capped_text(res, 8192).await;
     if matches!(status, 404 | 410) {
         let ok = db.lock().is_ok_and(|c| {
             revoke_subscription(&c, &row.tenant_id, Some(&row.peer_id)).is_ok()
@@ -899,6 +916,7 @@ mod tests {
             expires_at: None,
             destination_link_id: None,
             provider_account: String::new(),
+            fence: 2,
         };
 
         let rng = SystemRandom::new();

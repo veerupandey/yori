@@ -241,7 +241,7 @@ pub async fn bridge_outbox(State(st): State<AppState>, headers: HeaderMap) -> Re
         .into_iter()
         .map(|r| {
             let media: Value = serde_json::from_str(&r.media_json).unwrap_or_else(|_| json!([]));
-            json!({ "id": r.id, "peer_id": r.peer_id, "body": r.body, "media": media, "category": r.category })
+            json!({ "id": r.id, "peer_id": r.peer_id, "body": r.body, "media": media, "category": r.category, "fence": r.fence })
         })
         .collect();
     Json(json!({ "items": items })).into_response()
@@ -252,11 +252,17 @@ pub async fn bridge_ack(State(st): State<AppState>, headers: HeaderMap, Json(bod
     let id = body["id"].as_str().unwrap_or("");
     let ok = body["ok"].as_bool().unwrap_or(false);
     let err = body["error"].as_str().unwrap_or("Mac bridge delivery failed");
-    let receipt = body["receipt"].as_str().or_else(|| body["external_msg_id"].as_str());
+    let Some(req_fence) = body["fence"].as_i64() else {
+        return json_err(StatusCode::BAD_REQUEST, "Missing outbox fence");
+    };
+    let receipt = body["receipt"].as_str().or_else(|| body["external_msg_id"].as_str()).map(str::trim).filter(|s| !s.is_empty());
+    if ok && receipt.is_none() {
+        return json_err(StatusCode::BAD_REQUEST, "Missing delivery receipt");
+    }
     let conn = try_res!(lock_db(&st));
-    let Some(row) = conn
+    let Some(mut row) = conn
         .query_row(
-            &format!("SELECT {} FROM outbox WHERE id=?1 AND tenant_id=?2", db::OUTBOX_SELECT_COLS),
+            &format!("SELECT {} FROM outbox WHERE id=?1 AND tenant_id=?2 AND channel_id='mac_imessage'", db::OUTBOX_SELECT_COLS),
             params![id, tenant_id],
             db::map_outbox,
         )
@@ -264,12 +270,13 @@ pub async fn bridge_ack(State(st): State<AppState>, headers: HeaderMap, Json(bod
     else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    if ok {
-        try_res!(outbound_gate::mark_accepted(&conn, &row, receipt).map_err(err_500));
+    row.fence = req_fence;
+    let applied = if ok {
+        try_res!(outbound_gate::mark_accepted(&conn, &row, receipt).map_err(err_500))
     } else {
-        let _ = outbound_gate::mark_retry_or_fail(&conn, &row.id, row.attempts, err);
-    }
-    Json(json!({ "ok": true })).into_response()
+        try_res!(outbound_gate::mark_retry_or_fail_fenced(&conn, &row, row.attempts, err).map_err(err_500))
+    };
+    Json(json!({ "ok": true, "applied": applied })).into_response()
 }
 
 fn claim_provisioning(st: &AppState, code: &str, redeemer_id: &str) -> Result<db::ProvisioningOpRow, Response> {

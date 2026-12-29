@@ -211,9 +211,10 @@ pub async fn run_mac_bridge(hub_url: String, bridge_token: String, allowed_handl
                         let (id, peer) = (item["id"].as_str().unwrap_or(""), item["peer_id"].as_str().unwrap_or(""));
                         if id.is_empty() || peer.is_empty() { continue; }
                         let media = item["media"].as_array().cloned().unwrap_or_default();
+                        let fence = item["fence"].as_i64();
                         let ack = match send_local_applescript(peer, item["body"].as_str().unwrap_or(""), &media).await {
-                            Ok(()) => json!({ "id": id, "ok": true }),
-                            Err(err) => json!({ "id": id, "ok": false, "error": err }),
+                            Ok(()) => json!({ "id": id, "ok": true, "fence": fence, "receipt": format!("mac-bridge:{id}") }),
+                            Err(err) => json!({ "id": id, "ok": false, "error": err, "fence": fence }),
                         };
                         let _ = http.post(format!("{hub}/api/hub/bridge/ack")).bearer_auth(&bridge_token).json(&ack).send().await;
                     }

@@ -17,9 +17,15 @@ pub fn process_daily_digests(conn: &Connection, cfg: &Config, now_millis: i64) -
     let mut queued = 0;
     for tenant in db::list_tenants(conn)? {
         let Some(hour) = tenant.digest_hour else { continue };
-        let local = TimeZone::get(&tenant.timezone).unwrap_or(TimeZone::UTC).to_datetime(ts);
-        // 10-minute grace window so Kageha's Morning Brief routine (or SILENT_OK) lands first.
-        if local.hour() as u8 != hour || local.minute() < 10 { continue; }
+        let tz = TimeZone::get(&tenant.timezone).unwrap_or(TimeZone::UTC);
+        let local = tz.to_datetime(ts);
+        // DST-total daily digest boundary within a 3-hour morning window: fires when
+        // target_ms <= now < target_ms + 3h so spring-forward gaps never skip the day's brief
+        // while enabling a morning digest at night doesn't fire late that evening.
+        let target_dt = local.date().at(hour.min(23) as i8, 10, 0, 0);
+        let target_ms = tz.to_ambiguous_timestamp(target_dt).compatible().ok()
+            .map(|t| t.as_millisecond()).unwrap_or(now_millis + 1);
+        if now_millis < target_ms || now_millis >= target_ms.saturating_add(3 * 60 * 60 * 1000) { continue; }
         let today_local = format!("{:04}-{:02}-{:02}", local.year(), local.month(), local.day());
         if let Some(latest) = db::get_morning_brief_snapshot(conn, &tenant.id)? {
             if latest["date_local"].as_str() == Some(today_local.as_str()) {
@@ -356,12 +362,20 @@ fn ingest(
         format!("knotif:{}:{nid}", tenant.id)
     };
     let tx = conn.transaction()?;
-    let existing: Option<String> = tx.prepare_cached(
-        "SELECT delivery_state FROM outbox WHERE tenant_id=?1 AND dedupe_key=?2
-         UNION ALL SELECT delivery_state FROM schedule_deliveries WHERE tenant_id=?1 AND schedule_id=?3 AND due_at=?4 LIMIT 1",
-    )?.query_row(params![tenant.id, dedupe, nid, due_at], |r| r.get(0)).optional()?;
-    if let Some(state) = existing {
-        if held || state != "held" { return Ok(!held); }
+    let existing: Option<(String, Option<String>)> = tx.prepare_cached(
+        "SELECT delivery_state, suppression_reason FROM outbox WHERE tenant_id=?1 AND dedupe_key=?2
+         UNION ALL SELECT delivery_state, NULL FROM schedule_deliveries WHERE tenant_id=?1 AND schedule_id=?3 AND due_at=?4 LIMIT 1",
+    )?.query_row(params![tenant.id, dedupe, nid, due_at], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+    if let Some((state, reason)) = existing {
+        // Only allow re-ingestion when the prior row was held due to a revoked/missing destination
+        // link (and the owner now has a verified destination). Never bypass undo/quarantine/suspension holds.
+        let reingest_link_hold = state == "held" && matches!(
+            reason.as_deref(),
+            Some("preferred_link_revoked_or_expired" | "preferred_link_missing" | "verified_link_revoked_or_expired")
+        );
+        if held || !reingest_link_hold {
+            return Ok(!held);
+        }
         tx.prepare_cached("UPDATE outbox SET dedupe_key=NULL WHERE tenant_id=?1 AND dedupe_key=?2 AND delivery_state='held'")?
             .execute(params![tenant.id, dedupe])?;
     }
@@ -369,7 +383,7 @@ fn ingest(
         else if milestone || ["allowance_depleted", "web_diff", "monitor"].iter().any(|k| kind.eq_ignore_ascii_case(k)) { MessageCategory::Event }
         else { MessageCategory::Digest };
     let body = if milestone { summary.to_owned() }
-        else if category == MessageCategory::Reminder && now - due_at > STALE_REMINDER_MS {
+        else if category == MessageCategory::Reminder && now.saturating_sub(due_at) > STALE_REMINDER_MS {
             format!("Missed reminder (was due {}): {title}\n{summary}", format_local_time(due_at, &tenant.timezone))
         } else { format!("{title}:\n{summary}") };
     let row = enqueue_for_dest(&tx, cfg, tenant, &dest, now, ProactiveItem {

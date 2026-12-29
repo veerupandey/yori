@@ -1829,9 +1829,18 @@ pub async fn test_verified_link(State(st): State<AppState>, headers: HeaderMap, 
         }
         // Mark `sending` before synchronous receipt-backed dispatch so outbox dispatcher doesn't race.
         let mut row = row;
-        let _ = conn.execute("UPDATE outbox SET delivery_state='sending', status='claimed', attempts=attempts+1 WHERE id=?1", [&row.id]);
+        let next_fence = ((row.fence >> 4) << 4) | crate::outbound_gate::FENCE_CLAIMED;
+        let claimed = conn.execute(
+            "UPDATE outbox SET delivery_state='sending', status='claimed', attempts=attempts+1, fence=?2
+             WHERE id=?1 AND tenant_id=?3 AND delivery_state='queued' AND fence=?4",
+            params![row.id, next_fence, tenant.id, row.fence],
+        ).map_err(db_err)?;
+        if claimed != 1 {
+            return Err(err_json(StatusCode::CONFLICT, "Test ping could not be claimed for dispatch"));
+        }
         row.attempts += 1;
         row.delivery_state = "sending".into();
+        row.fence = next_fence;
         Ok((tenant.id, row, false))
     }));
     if !queued_for_bridge {

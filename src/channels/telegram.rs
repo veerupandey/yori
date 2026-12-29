@@ -189,7 +189,7 @@ fn callback_data(secret: &str, row: &OutboxRow, action: &str) -> Option<String> 
     let (id, rev) = crate::outbound_gate::approval_ref(row)?;
     let rev = rev?;
     let binding = json!([action, row.id, row.tenant_id, row.provider_account, row.peer_id, row.destination_link_id, id, rev]);
-    let mac = crate::auth::hmac_sha256_hex(secret, &[b"tg-approval:", binding.to_string().as_bytes()])?;
+    let mac = crate::auth::hmac_sha256_hex(secret, &[b"tg-approval:", binding.to_string().as_bytes()]);
     Some(format!("{action}:{}", &mac[..32]))
 }
 

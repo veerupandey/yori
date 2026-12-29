@@ -452,8 +452,8 @@ try {
      VALUES
        ('thr_app', 'default', 'linq', 'chat-uuid-linq-1', '${appSid}', 'Job Application — Senior Engineer', 'paused', NULL, 'turn_app_1', 12, ${nowMs}),
        ('thr_vid', 'default', 'linq', 'chat-uuid-linq-1', '${vidSid}', 'Product Video — Matcha Launch', 'working', NULL, 'turn_vid_1', 4, ${nowMs});
-     INSERT INTO outbox(id, tenant_id, channel_id, peer_id, thread_id, category, dedupe_key, body, media_json, status, delivery_state, attempts, next_attempt_at, created_at)
-     VALUES ('out_orphan_1', 'default', 'linq', 'chat-uuid-linq-1', 'thr_app', 'reply', 'orphan-e2e-1', 'Application submitted — confirming', '[]', 'sending', 'sending', 1, ${nowMs}, ${nowMs});`
+     INSERT INTO outbox(id, tenant_id, channel_id, peer_id, thread_id, category, dedupe_key, body, media_json, status, delivery_state, attempts, next_attempt_at, created_at, fence)
+     VALUES ('out_orphan_1', 'default', 'linq', 'chat-uuid-linq-1', 'thr_app', 'reply', 'orphan-e2e-1', 'Application submitted — confirming', '[]', 'sending', 'sending', 1, ${nowMs}, ${nowMs}, 2);`
   );
 
   const gwCountBeforeCrash = mockGw.sent.length;

@@ -130,52 +130,71 @@ pub fn restore_and_reconcile(backup_path: &Path, target_path: &Path) -> Result<R
     let staged = target_path.with_extension(format!("restore-stage.{}.sqlite", std::process::id()));
     snapshot_sqlite(&src_conn, &staged)?;
     drop(src_conn);
-    let _ = std::fs::remove_file(format!("{}-wal", target_path.display()));
-    let _ = std::fs::remove_file(format!("{}-shm", target_path.display()));
-    if let Err(e) = std::fs::rename(&staged, target_path) {
+    let cleanup_staged = || {
         let _ = std::fs::remove_file(&staged);
-        return Err(e.to_string());
-    }
-    #[cfg(unix)]
-    prepare_private_sqlite_files(target_path);
-
-    let conn = Connection::open(target_path).map_err(|e| e.to_string())?;
-    invalidate_channel_config_cache_for_conn(&conn);
-    init(&conn).map_err(|e| e.to_string())?;
-    // VACUUM INTO renumbers implicit rowids on TEXT PRIMARY KEY tables, so always rebuild FTS5 after restore.
-    conn.execute("INSERT INTO messages_fts(messages_fts) VALUES('rebuild')", [])
-        .map_err(|e| format!("Failed to rebuild messages_fts after restore: {e}"))?;
-    #[cfg(unix)]
-    prepare_private_sqlite_files(target_path);
-    let now = now_ms();
-    let reconciled_sending = crate::outbound_gate::reconcile_orphaned_sending(&conn, now, now)
-        .map_err(|e| e.to_string())?;
-    // Hold ALL pre-backup queued external sends so restoring a backup NEVER replays an
-    // external message that may already have been delivered after the backup was taken!
-    let held_queued_external = conn
-        .execute(
-            "UPDATE outbox
-             SET delivery_state='held', status='held',
-                 suppression_reason='restored_from_backup_requires_reconciliation'
-             WHERE delivery_state='queued' AND channel_id != 'desk'",
-            [],
-        )
-        .map_err(|e| e.to_string())?;
-    let reconciled_outbox = reconciled_sending + held_queued_external;
-    let released_leases = conn
-        .execute(
-            "UPDATE inbound_requests
-             SET lease_owner=NULL, lease_expires_at=0,
-                 admission_state=CASE WHEN admission_state='submitting' THEN 'uncertain' ELSE admission_state END,
-                 updated_at=?1
-             WHERE lease_owner IS NOT NULL OR admission_state='submitting'",
-            params![now],
-        )
-        .map_err(|e| e.to_string())?;
-    Ok(RestoreSummary {
-        reconciled_outbox,
-        released_leases,
-    })
+        let _ = std::fs::remove_file(format!("{}-wal", staged.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", staged.display()));
+    };
+    // Reconcile and quarantine on `staged` inside ONE transaction BEFORE live swap so a crash
+    // can never expose an unreconciled database or replay pre-backup `held_undo` external sends.
+    let res = (|| -> Result<RestoreSummary, String> {
+        let conn = Connection::open(&staged).map_err(|e| e.to_string())?;
+        init(&conn).map_err(|e| e.to_string())?;
+        conn.execute("INSERT INTO messages_fts(messages_fts) VALUES('rebuild')", [])
+            .map_err(|e| format!("Failed to rebuild messages_fts after restore: {e}"))?;
+        let now = now_ms();
+        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        let reconciled_sending = crate::outbound_gate::reconcile_orphaned_sending(&tx, now, now)
+            .map_err(|e| e.to_string())?;
+        // Quarantine ALL pre-backup queued AND held_undo external rows (fence rank 4 = quarantined)
+        // so restoring a backup NEVER replays an external send or allows undo timer to release it.
+        let held_external = tx
+            .execute(
+                "UPDATE outbox
+                 SET delivery_state='held', status='held',
+                     suppression_reason='restored_from_backup_requires_reconciliation',
+                     fence=((fence >> 4) << 4) + 4
+                 WHERE channel_id != 'desk'
+                   AND (delivery_state='queued' OR (delivery_state='held' AND suppression_reason='held_undo'))",
+                [],
+            )
+            .map_err(|e| e.to_string())?;
+        let released_leases = tx
+            .execute(
+                "UPDATE inbound_requests
+                 SET lease_owner=NULL, lease_expires_at=0, lease_generation=lease_generation+1,
+                     admission_state=CASE WHEN admission_state='submitting' THEN 'uncertain' ELSE admission_state END,
+                     updated_at=?1
+                 WHERE lease_owner IS NOT NULL OR admission_state='submitting'",
+                params![now],
+            )
+            .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        // Force a verified complete checkpoint and switch staged DB to rollback-journal mode so
+        // every committed quarantine row lives in the main file before swapping over target_path.
+        let (busy, log, ckpt): (i64, i64, i64) = conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .map_err(|e| format!("Restore checkpoint failed: {e}"))?;
+        if busy != 0 || log != ckpt {
+            return Err(format!("Restore checkpoint incomplete (busy={busy}, log={log}, ckpt={ckpt})"));
+        }
+        let jm: String = conn.query_row("PRAGMA journal_mode = DELETE", [], |r| r.get(0))
+            .map_err(|e| format!("Restore journal finalization failed: {e}"))?;
+        if !jm.eq_ignore_ascii_case("delete") {
+            return Err(format!("Restore journal finalization left unexpected mode: {jm}"));
+        }
+        drop(conn);
+        let _ = std::fs::remove_file(format!("{}-wal", target_path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", target_path.display()));
+        std::fs::rename(&staged, target_path).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        prepare_private_sqlite_files(target_path);
+        let live = Connection::open(target_path).map_err(|e| format!("Failed to reopen restored DB: {e}"))?;
+        invalidate_channel_config_cache_for_conn(&live);
+        Ok(RestoreSummary { reconciled_outbox: reconciled_sending + held_external, released_leases })
+    })();
+    if res.is_err() { cleanup_staged(); }
+    res
 }
 
 #[cfg(test)]
@@ -186,28 +205,23 @@ pub fn open_memory() -> rusqlite::Result<Db> {
 }
 
 fn init(conn: &Connection) -> rusqlite::Result<()> {
-    conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;")?;
+    conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;")?;
+    #[cfg(all(target_os = "macos", not(test)))]
+    let _ = conn.execute_batch("PRAGMA fullfsync = 1;");
     let user_version = conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?;
-    if user_version >= 4 {
-        return Ok(());
-    }
-    if user_version == 3 {
-        ensure_v4_columns_and_tables(conn)?;
-        return conn.execute_batch("PRAGMA user_version = 4;");
-    }
-    if user_version == 2 {
-        ensure_invite_quota_columns(conn)?;
-        ensure_v4_columns_and_tables(conn)?;
-        return conn.execute_batch("PRAGMA user_version = 4;");
-    }
-    if user_version == 1 {
-        ensure_delivery_columns(conn)?;
-        ensure_invite_quota_columns(conn)?;
-        ensure_v4_columns_and_tables(conn)?;
-        return conn.execute_batch("PRAGMA user_version = 4;");
+    if user_version >= 5 { return Ok(()); }
+    if user_version >= 1 {
+        let tx = conn.unchecked_transaction()?;
+        if user_version < 2 { ensure_delivery_columns(&tx)?; }
+        if user_version < 3 { ensure_invite_quota_columns(&tx)?; }
+        if user_version < 4 { ensure_v4_columns_and_tables(&tx)?; }
+        ensure_v5_fence_and_indexes(&tx)?;
+        tx.execute_batch("PRAGMA user_version = 5;")?;
+        return tx.commit();
     }
     invalidate_channel_config_cache_for_conn(conn);
-    conn.execute_batch(include_str!("schema.sql"))?;
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch(include_str!("schema.sql"))?;
     let migrations: &[(&str, &[(&str, &str)])] = &[
         ("tenant_provisioning_ops", &[("session_issued_at", "INTEGER")]),
         ("tenants", &[("public_url", "TEXT"), ("autonomy", "TEXT NOT NULL DEFAULT 'auto_review'"), ("status", "TEXT NOT NULL DEFAULT 'active'"), ("assigned_email", "TEXT")]),
@@ -216,36 +230,114 @@ fn init(conn: &Connection) -> rusqlite::Result<()> {
         ("schedule_deliveries", &[("outbox_id", "TEXT"), ("delivery_state", "TEXT NOT NULL DEFAULT 'ingested'")]),
     ];
     for &(table, cols) in migrations {
-        ensure_columns(conn, table, cols)?;
+        ensure_columns(&tx, table, cols)?;
     }
-    let outbox_cols = ensure_columns(conn, "outbox", &[
+    let outbox_cols = ensure_columns(&tx, "outbox", &[
         ("result_ref", "TEXT"), ("part_index", "INTEGER NOT NULL DEFAULT 0"), ("provider_request_key", "TEXT"),
         ("provider_receipt", "TEXT"), ("delivery_state", "TEXT NOT NULL DEFAULT 'queued'"), ("sent_at", "INTEGER"),
         ("confirmed_at", "INTEGER"), ("source_due_at", "INTEGER"), ("notification_created_at", "INTEGER"),
         ("destination_link_id", "TEXT"), ("provider_account", "TEXT NOT NULL DEFAULT ''"),
     ])?;
     if !outbox_cols.iter().any(|c| c == "delivery_state") {
-        conn.execute_batch(
+        tx.execute_batch(
             "UPDATE outbox SET delivery_state = CASE status
                 WHEN 'sent' THEN 'accepted' WHEN 'claimed' THEN 'unconfirmed'
                 WHEN 'suppressed' THEN 'suppressed' WHEN 'failed' THEN 'failed' ELSE 'queued' END;",
         )?;
     }
-    let thread_cols = ensure_columns(conn, "threads", &[("last_context_tokens", "INTEGER"), ("last_owner_at", "INTEGER NOT NULL DEFAULT 0")])?;
+    let thread_cols = ensure_columns(&tx, "threads", &[("last_context_tokens", "INTEGER"), ("last_owner_at", "INTEGER NOT NULL DEFAULT 0")])?;
     if !thread_cols.iter().any(|c| c == "last_owner_at") {
-        conn.execute_batch(
+        tx.execute_batch(
             "UPDATE threads SET last_owner_at = COALESCE(
                  (SELECT MAX(m.created_at) FROM messages m WHERE m.thread_id = threads.id AND m.tenant_id = threads.tenant_id AND m.direction = 'in'),
                  updated_at) WHERE last_owner_at = 0;",
         )?;
     }
-    ensure_delivery_columns(conn)?;
-    ensure_invite_quota_columns(conn)?;
-    ensure_v4_columns_and_tables(conn)?;
-    conn.execute_batch(
+    ensure_delivery_columns(&tx)?;
+    ensure_invite_quota_columns(&tx)?;
+    ensure_v4_columns_and_tables(&tx)?;
+    ensure_v5_fence_and_indexes(&tx)?;
+    tx.execute_batch(
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_tenants_assigned_email ON tenants(assigned_email) WHERE assigned_email IS NOT NULL;
          CREATE INDEX IF NOT EXISTS idx_threads_owner_focus ON threads(tenant_id, last_owner_at DESC, id DESC);
-         PRAGMA user_version = 4;",
+         PRAGMA user_version = 5;",
+    )?;
+    tx.commit()
+}
+
+/// v5: One-Integer 4-bit Bitmask Outbox Fence (`fence = 16*epoch + rank`), invertible `raw_body`,
+/// and covering partial B-tree indexes. Always invoked inside a migration transaction.
+fn ensure_v5_fence_and_indexes(conn: &Connection) -> rusqlite::Result<()> {
+    let cols = ensure_columns(conn, "outbox", &[
+        ("fence", "INTEGER NOT NULL DEFAULT 1"),
+        ("raw_body", "TEXT"),
+    ])?;
+    conn.execute_batch("DROP TRIGGER IF EXISTS outbox_fence;")?;
+    if !cols.iter().any(|c| c == "fence") {
+        conn.execute_batch(
+            "UPDATE outbox SET fence = CASE
+                WHEN delivery_state='held' AND suppression_reason='held_undo' THEN 0
+                WHEN delivery_state='queued' THEN 1
+                WHEN delivery_state='sending' THEN 2
+                WHEN delivery_state='suppressed' AND suppression_reason LIKE 'coalesced_into:%' THEN 2
+                WHEN delivery_state='held' AND suppression_reason='restored_from_backup_requires_reconciliation' THEN 4
+                WHEN delivery_state='held' THEN 3
+                WHEN delivery_state='unconfirmed' THEN 5
+                WHEN delivery_state='accepted' THEN 6
+                WHEN delivery_state='failed' THEN 7
+                WHEN delivery_state IN ('cancelled','suppressed') THEN 8
+                WHEN delivery_state='delivered' THEN 9
+                ELSE 1 END;",
+        )?;
+    }
+    conn.execute_batch(
+        "DROP TABLE IF EXISTS outbox_release;
+         CREATE TRIGGER outbox_fence BEFORE UPDATE OF fence, delivery_state, status ON outbox
+         WHEN NOT (NEW.fence = OLD.fence AND NEW.delivery_state = OLD.delivery_state AND NEW.status = OLD.status)
+          AND NOT COALESCE(
+           (typeof(NEW.fence) = 'integer' AND NEW.fence >= 0
+            AND (NEW.fence & 15) = (CASE
+              WHEN NEW.delivery_state='held' AND NEW.suppression_reason='held_undo' THEN 0
+              WHEN NEW.delivery_state='queued' THEN 1
+              WHEN NEW.delivery_state='sending'
+                OR (NEW.delivery_state='suppressed' AND NEW.suppression_reason LIKE 'coalesced_into:%') THEN 2
+              WHEN NEW.delivery_state='held' AND NEW.suppression_reason='restored_from_backup_requires_reconciliation' THEN 4
+              WHEN NEW.delivery_state='held' THEN 3
+              WHEN NEW.delivery_state='unconfirmed' THEN 5
+              WHEN NEW.delivery_state='accepted' THEN 6
+              WHEN NEW.delivery_state='failed' THEN 7
+              WHEN NEW.delivery_state IN ('cancelled','suppressed') THEN 8
+              WHEN NEW.delivery_state='delivered' THEN 9
+              ELSE -1 END)
+            AND (
+             ((NEW.fence >> 4) = (OLD.fence >> 4) AND
+              (((CASE OLD.fence & 15
+                   WHEN 0 THEN 282   -- held_undo -> queued, held_auth, quarantined, cancelled
+                   WHEN 1 THEN 284   -- queued -> claimed/coalesced, held_auth, quarantined, cancelled/suppressed
+                   WHEN 2 THEN 1016  -- claimed/coalesced -> held_auth, quarantined, unconfirmed, accepted, failed, cancelled, delivered
+                   WHEN 3 THEN 272   -- held_auth -> quarantined, cancelled
+                   WHEN 4 THEN 704   -- quarantined -> accepted, failed, delivered
+                   WHEN 5 THEN 704   -- unconfirmed -> accepted, failed, delivered (NEVER requeued!)
+                   WHEN 6 THEN 640   -- accepted -> failed (bounce), delivered
+                   ELSE 0 END) >> (NEW.fence & 15)) & 1) = 1)
+             OR ((NEW.fence >> 4) = (OLD.fence >> 4) + 1 AND (NEW.fence & 15) = 1 AND (OLD.fence & 15) = 2)
+           )), 0)
+         BEGIN SELECT RAISE(ABORT, 'illegal_outbox_fence_transition'); END;
+         CREATE INDEX IF NOT EXISTS idx_outbox_fifo_cover ON outbox(
+             tenant_id, channel_id, peer_id, delivery_state, category, next_attempt_at, created_at, suppression_reason
+         ) WHERE delivery_state IN ('queued', 'sending');
+         CREATE INDEX IF NOT EXISTS idx_outbox_proactive_active ON outbox(
+             tenant_id, channel_id, delivery_state, next_attempt_at
+         ) WHERE delivery_state IN ('sending', 'unconfirmed') AND category IN ('reminder','event','digest','voice_call');
+         CREATE INDEX IF NOT EXISTS idx_inbound_turn_cover ON inbound_requests(
+             tenant_id, thread_id, turn_id, created_at DESC, result_status, conversation_kind
+         ) WHERE turn_id IS NOT NULL AND turn_id != '';
+         CREATE INDEX IF NOT EXISTS idx_outbox_msg_cover ON outbox(
+             tenant_id, message_id, delivery_state, part_index DESC, created_at DESC, channel_id, provider_receipt
+         ) WHERE message_id IS NOT NULL;
+         CREATE INDEX IF NOT EXISTS idx_inbound_usage_window ON inbound_requests(
+             tenant_id, created_at DESC
+         ) WHERE turn_id IS NOT NULL AND turn_id != '';",
     )
 }
 
@@ -518,7 +610,11 @@ pub struct OutboxRow {
     pub destination_link_id: Option<String>,
     #[serde(default)]
     pub provider_account: String,
+    #[serde(default = "default_fence")]
+    pub fence: i64,
 }
+
+fn default_fence() -> i64 { 1 }
 
 fn default_delivery_state() -> String {
     "queued".into()
@@ -683,40 +779,23 @@ sql_row!(map_tenant, TENANT_COLS, Tenant, |r, i|
 );
 
 pub fn set_tenant_invite_quota(conn: &Connection, tenant_id: &str, quota: u32) -> rusqlite::Result<Option<Tenant>> {
-    let changed = conn.execute(
-        "UPDATE tenants SET invite_quota=?1 WHERE id=?2",
-        params![quota as i64, tenant_id],
-    )?;
-    if changed == 0 {
-        return Ok(None);
-    }
+    if conn.execute("UPDATE tenants SET invite_quota=?1 WHERE id=?2", params![quota as i64, tenant_id])? == 0 { return Ok(None); }
     get_tenant(conn, tenant_id)
 }
 
 pub fn reserve_invite_slot(conn: &Connection, inviter_tenant_id: &str) -> rusqlite::Result<bool> {
-    let changed = conn.execute(
-        "UPDATE tenants SET invites_used = invites_used + 1
-         WHERE id=?1 AND status='active' AND invites_used < invite_quota",
-        [inviter_tenant_id],
-    )?;
-    Ok(changed == 1)
+    Ok(conn.execute("UPDATE tenants SET invites_used = invites_used + 1 WHERE id=?1 AND status='active' AND invites_used < invite_quota", [inviter_tenant_id])? == 1)
 }
 
 pub fn release_invite_slot(conn: &Connection, inviter_tenant_id: &str) -> rusqlite::Result<()> {
-    conn.execute(
-        "UPDATE tenants SET invites_used = MAX(0, invites_used - 1) WHERE id=?1",
-        [inviter_tenant_id],
-    )?;
+    conn.execute("UPDATE tenants SET invites_used = MAX(0, invites_used - 1) WHERE id=?1", [inviter_tenant_id])?;
     Ok(())
 }
 
 pub fn list_invited_tenants(conn: &Connection, inviter_tenant_id: &str) -> rusqlite::Result<Vec<(String, String, String, i64)>> {
-    let mut stmt = conn.prepare_cached(
-        "SELECT id, slug, status, created_at FROM tenants
-         WHERE invited_by_tenant_id=?1 ORDER BY created_at DESC LIMIT 200",
-    )?;
-    let rows = stmt.query_map([inviter_tenant_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
-    rows.collect()
+    let mut stmt = conn.prepare_cached("SELECT id, slug, status, created_at FROM tenants WHERE invited_by_tenant_id=?1 ORDER BY created_at DESC LIMIT 200")?;
+    let rows = stmt.query_map([inviter_tenant_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect();
+    rows
 }
 
 pub fn get_tenant(conn: &Connection, id: &str) -> rusqlite::Result<Option<Tenant>> {
@@ -725,184 +804,86 @@ pub fn get_tenant(conn: &Connection, id: &str) -> rusqlite::Result<Option<Tenant
 
 pub fn get_tenant_by_slug(conn: &Connection, slug: &str) -> rusqlite::Result<Option<Tenant>> {
     let clean = slug.trim().to_ascii_lowercase();
-    if clean.is_empty() {
-        return Ok(None);
-    }
-    cached_sql!(conn, "SELECT {TENANT_COLS} FROM tenants WHERE LOWER(slug)=?1 LIMIT 1")?
-        .query_row([clean], map_tenant)
-        .optional()
+    if clean.is_empty() { return Ok(None); }
+    cached_sql!(conn, "SELECT {TENANT_COLS} FROM tenants WHERE LOWER(slug)=?1 LIMIT 1")?.query_row([clean], map_tenant).optional()
 }
 
 pub fn mark_tenant_claimed(conn: &Connection, tenant_id: &str) -> rusqlite::Result<()> {
-    conn.prepare_cached("UPDATE tenants SET claimed_at = COALESCE(claimed_at, ?1) WHERE id=?2")?
-        .execute(params![now_ms(), tenant_id])?;
+    conn.prepare_cached("UPDATE tenants SET claimed_at = COALESCE(claimed_at, ?1) WHERE id=?2")?.execute(params![now_ms(), tenant_id])?;
     Ok(())
 }
 
 pub fn is_tenant_claimed(conn: &Connection, tenant_id: &str) -> rusqlite::Result<bool> {
     conn.prepare_cached(
-        "SELECT
-             EXISTS(SELECT 1 FROM tenants WHERE id=?1 AND (claimed_at IS NOT NULL OR password_hash IS NOT NULL))
+        "SELECT EXISTS(SELECT 1 FROM tenants WHERE id=?1 AND (claimed_at IS NOT NULL OR password_hash IS NOT NULL))
              OR EXISTS(SELECT 1 FROM invites WHERE tenant_id=?1 AND used_at IS NOT NULL)
              OR EXISTS(SELECT 1 FROM auth_sessions WHERE tenant_id=?1)
              OR EXISTS(SELECT 1 FROM tenant_provisioning_ops WHERE tenant_id=?1 AND (state='active' OR session_issued_at IS NOT NULL))",
-    )?
-    .query_row([tenant_id], |r| r.get::<_, bool>(0))
+    )?.query_row([tenant_id], |r| r.get::<_, bool>(0))
 }
 
-pub fn update_tenant_password_hash_cas(
-    conn: &Connection,
-    tenant_id: &str,
-    expected_prev_hash: Option<&str>,
-    password_hash: &str,
-) -> rusqlite::Result<bool> {
-    let changed = conn
-        .prepare_cached(
-            "UPDATE tenants SET password_hash=?1, claimed_at=COALESCE(claimed_at, ?2)
-             WHERE id=?3 AND status='active' AND password_hash IS ?4",
-        )?
-        .execute(params![password_hash, now_ms(), tenant_id, expected_prev_hash])?;
-    Ok(changed == 1)
+pub fn update_tenant_password_hash_cas(conn: &Connection, tenant_id: &str, expected_prev_hash: Option<&str>, password_hash: &str) -> rusqlite::Result<bool> {
+    Ok(conn.prepare_cached("UPDATE tenants SET password_hash=?1, claimed_at=COALESCE(claimed_at, ?2) WHERE id=?3 AND status='active' AND password_hash IS ?4")?
+        .execute(params![password_hash, now_ms(), tenant_id, expected_prev_hash])? == 1)
 }
 
-pub fn list_tenant_sessions(
-    conn: &Connection,
-    tenant_id: &str,
-    now: i64,
-) -> rusqlite::Result<Vec<(String, i64, i64)>> {
-    let mut stmt = conn.prepare_cached(
-        "SELECT token_hash, last_seen_at, expires_at FROM auth_sessions
-         WHERE tenant_id=?1 AND expires_at > ?2
-         ORDER BY last_seen_at DESC",
-    )?;
-    let rows = stmt.query_map(params![tenant_id, now], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
-    rows.collect()
+pub fn list_tenant_sessions(conn: &Connection, tenant_id: &str, now: i64) -> rusqlite::Result<Vec<(String, i64, i64)>> {
+    let mut stmt = conn.prepare_cached("SELECT token_hash, last_seen_at, expires_at FROM auth_sessions WHERE tenant_id=?1 AND expires_at > ?2 ORDER BY last_seen_at DESC")?;
+    let rows = stmt.query_map(params![tenant_id, now], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect();
+    rows
 }
 
-pub fn revoke_other_sessions(
-    conn: &Connection,
-    tenant_id: &str,
-    keep_token_hash: Option<&str>,
-) -> rusqlite::Result<usize> {
-    // Also invalidate any pending device pair codes so a revoked session's pre-minted code cannot recreate access.
-    conn.prepare_cached("DELETE FROM pair_codes WHERE tenant_id=?1")?
-        .execute([tenant_id])?;
+pub fn revoke_other_sessions(conn: &Connection, tenant_id: &str, keep_token_hash: Option<&str>) -> rusqlite::Result<usize> {
+    conn.prepare_cached("DELETE FROM pair_codes WHERE tenant_id=?1")?.execute([tenant_id])?;
     match keep_token_hash {
-        Some(keep) => conn
-            .prepare_cached("DELETE FROM auth_sessions WHERE tenant_id=?1 AND token_hash!=?2")?
-            .execute(params![tenant_id, keep]),
-        None => conn
-            .prepare_cached("DELETE FROM auth_sessions WHERE tenant_id=?1")?
-            .execute([tenant_id]),
+        Some(keep) => conn.prepare_cached("DELETE FROM auth_sessions WHERE tenant_id=?1 AND token_hash!=?2")?.execute(params![tenant_id, keep]),
+        None => conn.prepare_cached("DELETE FROM auth_sessions WHERE tenant_id=?1")?.execute([tenant_id]),
     }
 }
 
-pub fn set_tenant_proxy_limits(
-    conn: &Connection,
-    tenant_id: &str,
-    llm_daily_limit: Option<u32>,
-    search_daily_limit: Option<u32>,
-) -> rusqlite::Result<Option<(u32, u32)>> {
-    let changed = conn
-        .prepare_cached(
-            "UPDATE tenants
-             SET llm_daily_limit = COALESCE(?1, llm_daily_limit),
-                 search_daily_limit = COALESCE(?2, search_daily_limit)
-             WHERE id=?3",
-        )?
-        .execute(params![
-            llm_daily_limit.map(i64::from),
-            search_daily_limit.map(i64::from),
-            tenant_id,
-        ])?;
-    if changed == 0 {
-        return Ok(None);
-    }
-    conn.prepare_cached("SELECT llm_daily_limit, search_daily_limit FROM tenants WHERE id=?1")?
-        .query_row([tenant_id], |r| {
-            let llm = u32::try_from(r.get::<_, i64>(0)?).unwrap_or(0);
-            let search = u32::try_from(r.get::<_, i64>(1)?).unwrap_or(0);
-            Ok((llm, search))
-        })
-        .optional()
+pub fn set_tenant_proxy_limits(conn: &Connection, tenant_id: &str, llm_daily_limit: Option<u32>, search_daily_limit: Option<u32>) -> rusqlite::Result<Option<(u32, u32)>> {
+    let changed = conn.prepare_cached("UPDATE tenants SET llm_daily_limit = COALESCE(?1, llm_daily_limit), search_daily_limit = COALESCE(?2, search_daily_limit) WHERE id=?3")?
+        .execute(params![llm_daily_limit.map(i64::from), search_daily_limit.map(i64::from), tenant_id])?;
+    if changed == 0 { return Ok(None); }
+    conn.prepare_cached("SELECT llm_daily_limit, search_daily_limit FROM tenants WHERE id=?1")?.query_row([tenant_id], |r| {
+        Ok((u32::try_from(r.get::<_, i64>(0)?).unwrap_or(0), u32::try_from(r.get::<_, i64>(1)?).unwrap_or(0)))
+    }).optional()
 }
 
-pub fn try_reserve_proxy_quota(
-    conn: &Connection,
-    tenant_id: &str,
-    day_utc: &str,
-    kind: &str,
-    limit: u32,
-) -> rusqlite::Result<(bool, u32)> {
+pub fn try_reserve_proxy_quota(conn: &Connection, tenant_id: &str, day_utc: &str, kind: &str, limit: u32) -> rusqlite::Result<(bool, u32)> {
     let current = || -> rusqlite::Result<u32> {
-        Ok(conn
-            .prepare_cached(
-                "SELECT req_count FROM hub_proxy_usage WHERE tenant_id=?1 AND day_utc=?2 AND kind=?3",
-            )?
-            .query_row(params![tenant_id, day_utc, kind], |r| r.get::<_, i64>(0))
-            .optional()?
-            .and_then(|v| u32::try_from(v).ok())
-            .unwrap_or(0))
+        Ok(conn.prepare_cached("SELECT req_count FROM hub_proxy_usage WHERE tenant_id=?1 AND day_utc=?2 AND kind=?3")?
+            .query_row(params![tenant_id, day_utc, kind], |r| r.get::<_, i64>(0)).optional()?.and_then(|v| u32::try_from(v).ok()).unwrap_or(0))
     };
-    if limit == 0 {
-        return Ok((false, current()?));
-    }
-    let reserved: Option<i64> = conn
-        .prepare_cached(
-            "INSERT INTO hub_proxy_usage(tenant_id, day_utc, kind, req_count)
-             VALUES (?1, ?2, ?3, 1)
-             ON CONFLICT(tenant_id, day_utc, kind) DO UPDATE
-             SET req_count = req_count + 1
-             WHERE hub_proxy_usage.req_count < ?4
-             RETURNING req_count",
-        )?
-        .query_row(params![tenant_id, day_utc, kind, i64::from(limit)], |r| r.get(0))
-        .optional()?;
-    match reserved {
-        Some(new_count) => Ok((true, u32::try_from(new_count).unwrap_or(limit))),
-        None => Ok((false, current()?)),
-    }
+    if limit == 0 { return Ok((false, current()?)); }
+    let reserved: Option<i64> = conn.prepare_cached(
+        "INSERT INTO hub_proxy_usage(tenant_id, day_utc, kind, req_count) VALUES (?1, ?2, ?3, 1)
+         ON CONFLICT(tenant_id, day_utc, kind) DO UPDATE SET req_count = req_count + 1 WHERE hub_proxy_usage.req_count < ?4
+         RETURNING req_count",
+    )?.query_row(params![tenant_id, day_utc, kind, i64::from(limit)], |r| r.get(0)).optional()?;
+    match reserved { Some(n) => Ok((true, u32::try_from(n).unwrap_or(limit))), None => Ok((false, current()?)) }
 }
 
-pub fn release_proxy_quota(
-    conn: &Connection,
-    tenant_id: &str,
-    day_utc: &str,
-    kind: &str,
-) -> rusqlite::Result<()> {
-    conn.prepare_cached(
-        "UPDATE hub_proxy_usage SET req_count = MAX(0, req_count - 1)
-         WHERE tenant_id=?1 AND day_utc=?2 AND kind=?3",
-    )?
-    .execute(params![tenant_id, day_utc, kind])?;
+pub fn release_proxy_quota(conn: &Connection, tenant_id: &str, day_utc: &str, kind: &str) -> rusqlite::Result<()> {
+    conn.prepare_cached("UPDATE hub_proxy_usage SET req_count = MAX(0, req_count - 1) WHERE tenant_id=?1 AND day_utc=?2 AND kind=?3")?
+        .execute(params![tenant_id, day_utc, kind])?;
     Ok(())
 }
 
 pub fn get_proxy_usage(conn: &Connection, tenant_id: &str, day_utc: &str) -> rusqlite::Result<(u32, u32)> {
-    let mut stmt = conn.prepare_cached(
-        "SELECT kind, req_count FROM hub_proxy_usage WHERE tenant_id=?1 AND day_utc=?2",
-    )?;
-    let mut llm = 0u32;
-    let mut search = 0u32;
-    let rows = stmt.query_map(params![tenant_id, day_utc], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
-    })?;
-    for row in rows {
+    let mut stmt = conn.prepare_cached("SELECT kind, req_count FROM hub_proxy_usage WHERE tenant_id=?1 AND day_utc=?2")?;
+    let (mut llm, mut search) = (0u32, 0u32);
+    for row in stmt.query_map(params![tenant_id, day_utc], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
         let (kind, count) = row?;
         let val = u32::try_from(count).unwrap_or(0);
-        match kind.as_str() {
-            "llm" => llm = val,
-            "search" => search = val,
-            _ => {}
-        }
+        if kind == "llm" { llm = val; } else if kind == "search" { search = val; }
     }
     Ok((llm, search))
 }
 
 pub fn get_tenant_by_email(conn: &Connection, email: &str) -> rusqlite::Result<Option<Tenant>> {
     cached_sql!(conn, "SELECT {TENANT_COLS} FROM tenants WHERE LOWER(assigned_email)=?1 LIMIT 1")?
-        .query_row([email.trim().to_ascii_lowercase()], map_tenant)
-        .optional()
+        .query_row([email.trim().to_ascii_lowercase()], map_tenant).optional()
 }
 
 pub fn list_tenants(conn: &Connection) -> rusqlite::Result<Vec<Tenant>> {
@@ -912,13 +893,11 @@ pub fn list_tenants(conn: &Connection) -> rusqlite::Result<Vec<Tenant>> {
 }
 
 pub fn set_tenant_status(conn: &Connection, tenant_id: &str, status: &str) -> rusqlite::Result<bool> {
-    let changed = conn.execute(
-        "UPDATE tenants SET status=?1 WHERE id=?2",
-        params![status, tenant_id],
-    )?;
+    let changed = conn.execute("UPDATE tenants SET status=?1 WHERE id=?2", params![status, tenant_id])?;
     if changed == 1 && status != "active" {
         let _ = conn.execute(
-            "UPDATE outbox SET delivery_state='held', status='held', suppression_reason='tenant_suspended'
+            "UPDATE outbox SET delivery_state='held', status='held', suppression_reason='tenant_suspended',
+                 fence=((fence >> 4) << 4) + 3
              WHERE tenant_id=?1 AND delivery_state='queued' AND channel_id != 'desk'",
             [tenant_id],
         );
@@ -927,49 +906,24 @@ pub fn set_tenant_status(conn: &Connection, tenant_id: &str, status: &str) -> ru
 }
 
 pub fn teardown_tenant_access(conn: &mut Connection, tenant_id: &str) -> rusqlite::Result<usize> {
-    let now = now_ms();
-    let tx = conn.transaction()?;
-    let changed = tx.execute(
-        "UPDATE tenants SET status='teardown', bridge_token_hash=NULL, password_hash=NULL WHERE id=?1",
-        [tenant_id],
-    )?;
-    if changed == 0 {
+    let (now, tx) = (now_ms(), conn.transaction()?);
+    if tx.execute("UPDATE tenants SET status='teardown', bridge_token_hash=NULL, password_hash=NULL WHERE id=?1", [tenant_id])? == 0 {
         return Ok(0);
     }
-    let _ = tx.execute(
+    for sql in [
         "DELETE FROM auth_sessions WHERE tenant_id=?1",
-        [tenant_id],
-    );
-    let _ = tx.execute(
         "DELETE FROM pair_codes WHERE tenant_id=?1",
-        [tenant_id],
-    );
-    let _ = tx.execute(
         "DELETE FROM invites WHERE tenant_id=?1 AND used_at IS NULL",
-        [tenant_id],
-    );
-    let _ = tx.execute(
-        "UPDATE tenant_provisioning_ops SET state='released', updated_at=?1
-         WHERE tenant_id=?2 AND state != 'released'",
-        params![now, tenant_id],
-    );
-    let _ = tx.execute(
-        "UPDATE verified_channel_links SET status='revoked', revoked_at=COALESCE(revoked_at, ?1), updated_at=?1
-         WHERE tenant_id=?2 AND status='active'",
-        params![now, tenant_id],
-    );
-    let _ = tx.execute(
-        "UPDATE channel_link_challenges SET revoked_at=COALESCE(revoked_at, ?1)
-         WHERE tenant_id=?2 AND used_at IS NULL",
-        params![now, tenant_id],
-    );
-    let _ = tx.execute(
-        "UPDATE managed_gateway_tokens SET revoked_at=COALESCE(revoked_at, ?1)
-         WHERE tenant_id=?2 AND revoked_at IS NULL",
-        params![now, tenant_id],
-    );
+    ] { let _ = tx.execute(sql, [tenant_id]); }
+    for sql in [
+        "UPDATE tenant_provisioning_ops SET state='released', updated_at=?1 WHERE tenant_id=?2 AND state != 'released'",
+        "UPDATE verified_channel_links SET status='revoked', revoked_at=COALESCE(revoked_at, ?1), updated_at=?1 WHERE tenant_id=?2 AND status='active'",
+        "UPDATE channel_link_challenges SET revoked_at=COALESCE(revoked_at, ?1) WHERE tenant_id=?2 AND used_at IS NULL",
+        "UPDATE managed_gateway_tokens SET revoked_at=COALESCE(revoked_at, ?1) WHERE tenant_id=?2 AND revoked_at IS NULL",
+    ] { let _ = tx.execute(sql, params![now, tenant_id]); }
     let held = tx.execute(
-        "UPDATE outbox SET delivery_state='held', status='held', suppression_reason='tenant_teardown'
+        "UPDATE outbox SET delivery_state='held', status='held', suppression_reason='tenant_teardown',
+             fence=((fence >> 4) << 4) + 3
          WHERE tenant_id=?1 AND delivery_state='queued'",
         [tenant_id],
     )?;
@@ -985,131 +939,64 @@ pub fn get_provisioning_op(conn: &Connection, op_id: &str) -> rusqlite::Result<O
     conn.query_row(&format!("SELECT {OP_COLS} FROM tenant_provisioning_ops WHERE id=?1"), [op_id], map_op).optional()
 }
 
-pub fn burn_kv_once(
-    conn: &Connection,
-    tenant_id: &str,
-    ns: &str,
-    raw_key: &str,
-    expires_at: i64,
-    now: i64,
-) -> rusqlite::Result<bool> {
+pub fn burn_kv_once(conn: &Connection, tenant_id: &str, ns: &str, raw_key: &str, expires_at: i64, now: i64) -> rusqlite::Result<bool> {
     let _ = conn.execute("DELETE FROM kv_state WHERE ns=?1 AND expires_at <= ?2", params![ns, now]);
-    let hash = crate::auth::sha256_hex(raw_key);
-    let inserted = conn.execute(
-        "INSERT OR IGNORE INTO kv_state(tenant_id, ns, k, expires_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![tenant_id, ns, hash, expires_at, now],
-    )?;
-    Ok(inserted == 1)
+    Ok(conn.execute("INSERT OR IGNORE INTO kv_state(tenant_id, ns, k, expires_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![tenant_id, ns, crate::auth::sha256_hex(raw_key), expires_at, now])? == 1)
 }
 
-pub fn burn_voice_stream_nonce(
-    conn: &Connection,
-    tenant_id: &str,
-    nonce: &str,
-    expires_at: i64,
-    now: i64,
-) -> rusqlite::Result<bool> {
+pub fn burn_voice_stream_nonce(conn: &Connection, tenant_id: &str, nonce: &str, expires_at: i64, now: i64) -> rusqlite::Result<bool> {
     burn_kv_once(conn, tenant_id, "voice_nonce", nonce, expires_at, now)
 }
 
 pub fn effective_public_url(tenant: &Tenant, fallback: &str) -> String {
-    tenant
-        .public_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(fallback)
-        .trim_end_matches('/')
-        .to_string()
+    tenant.public_url.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(fallback).trim_end_matches('/').to_string()
 }
 
-pub fn set_tenant_public_url(
-    conn: &Connection,
-    tenant_id: &str,
-    public_url: Option<&str>,
-) -> rusqlite::Result<()> {
-    let clean = public_url
-        .map(|s| s.trim().trim_end_matches('/').to_string())
-        .filter(|s| !s.is_empty());
-    conn.execute(
-        "UPDATE tenants SET public_url=?1 WHERE id=?2",
-        params![clean, tenant_id],
-    )?;
+pub fn set_tenant_public_url(conn: &Connection, tenant_id: &str, public_url: Option<&str>) -> rusqlite::Result<()> {
+    let clean = public_url.map(|s| s.trim().trim_end_matches('/').to_string()).filter(|s| !s.is_empty());
+    conn.execute("UPDATE tenants SET public_url=?1 WHERE id=?2", params![clean, tenant_id])?;
     Ok(())
 }
 
 type ChannelConfigKey = (String, String, String);
 type ChannelConfigCache = Mutex<HashMap<ChannelConfigKey, Option<Value>>>;
-
 fn channel_config_cache() -> &'static ChannelConfigCache {
     static CACHE: OnceLock<ChannelConfigCache> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
-
 fn cacheable_db_path(conn: &Connection) -> Option<String> {
-    conn.path()
-        .filter(|p| !p.is_empty() && *p != ":memory:")
-        .map(str::to_string)
+    conn.path().filter(|p| !p.is_empty() && *p != ":memory:").map(str::to_string)
 }
-
 fn invalidate_channel_config_cache_for_conn(conn: &Connection) {
     if let Some(db_path) = cacheable_db_path(conn) {
-        if let Ok(mut cache) = channel_config_cache().lock() {
-            cache.retain(|(p, _, _), _| p != &db_path);
-        }
+        if let Ok(mut cache) = channel_config_cache().lock() { cache.retain(|(p, _, _), _| p != &db_path); }
     }
 }
 
-pub fn get_channel_config(
-    conn: &Connection,
-    tenant_id: &str,
-    channel_id: &str,
-) -> rusqlite::Result<Option<Value>> {
-    let cache_key = cacheable_db_path(conn)
-        .map(|db_path| (db_path, tenant_id.to_string(), channel_id.to_string()));
+pub fn get_channel_config(conn: &Connection, tenant_id: &str, channel_id: &str) -> rusqlite::Result<Option<Value>> {
+    let cache_key = cacheable_db_path(conn).map(|p| (p, tenant_id.to_string(), channel_id.to_string()));
     if let Some(ref key) = cache_key {
-        if let Ok(cache) = channel_config_cache().lock() {
-            if let Some(cached) = cache.get(key) {
-                return Ok(cached.clone());
-            }
-        }
+        if let Some(cached) = channel_config_cache().lock().ok().and_then(|c| c.get(key).cloned()) { return Ok(cached); }
     }
-    let raw: Option<String> = conn
-        .query_row(
-            "SELECT config_json FROM channel_configs WHERE tenant_id=?1 AND channel_id=?2",
-            params![tenant_id, channel_id],
-            |r| r.get(0),
-        )
-        .optional()?;
+    let raw: Option<String> = conn.query_row("SELECT config_json FROM channel_configs WHERE tenant_id=?1 AND channel_id=?2", params![tenant_id, channel_id], |r| r.get(0)).optional()?;
     let val = raw.and_then(|s| serde_json::from_str(&s).ok());
     if let Some(key) = cache_key {
-        if let Ok(mut cache) = channel_config_cache().lock() {
-            cache.insert(key, val.clone());
-        }
+        if let Ok(mut cache) = channel_config_cache().lock() { cache.insert(key, val.clone()); }
     }
     Ok(val)
 }
 
-pub fn upsert_channel_config(
-    conn: &Connection,
-    tenant_id: &str,
-    channel_id: &str,
-    config: &Value,
-) -> rusqlite::Result<()> {
+pub fn upsert_channel_config(conn: &Connection, tenant_id: &str, channel_id: &str, config: &Value) -> rusqlite::Result<()> {
     let raw = serde_json::to_string(config).unwrap_or_else(|_| "{}".into());
     conn.execute(
-        "INSERT INTO channel_configs(tenant_id, channel_id, config_json, updated_at)
-         VALUES (?1, ?2, ?3, ?4)
+        "INSERT INTO channel_configs(tenant_id, channel_id, config_json, updated_at) VALUES (?1, ?2, ?3, ?4)
          ON CONFLICT(tenant_id, channel_id) DO UPDATE SET config_json=excluded.config_json, updated_at=excluded.updated_at",
         params![tenant_id, channel_id, raw, now_ms()],
     )?;
     if let Some(db_path) = cacheable_db_path(conn) {
         if let Ok(mut cache) = channel_config_cache().lock() {
-            cache.insert(
-                (db_path, tenant_id.to_string(), channel_id.to_string()),
-                serde_json::from_str(&raw).ok(),
-            );
+            cache.insert((db_path, tenant_id.to_string(), channel_id.to_string()), serde_json::from_str(&raw).ok());
         }
     }
     Ok(())
@@ -1541,6 +1428,7 @@ sql_row!(pub map_outbox, OUTBOX_SELECT_COLS, OutboxRow, |r, i|
     source_due_at => r.get(i).ok().flatten(), notification_created_at => r.get(i).ok().flatten(),
     destination_link_id => r.get(i).ok().flatten(), provider_account => r.get(i).unwrap_or_default(),
     responsibility_id, responsibility_revision, expires_at,
+    fence => r.get(i).unwrap_or(1),
 );
 
 sql_row!(map_inbound_request, INBOUND_REQUEST_COLS, InboundRequestRow, |r, i|
@@ -2225,12 +2113,26 @@ pub fn record_inbound_usage(
     Ok(())
 }
 
+fn compact_preview(raw: &str, max_chars: usize) -> String {
+    let mut out = String::with_capacity(max_chars);
+    let mut count = 0usize;
+    for word in raw.split_whitespace() {
+        if count > 0 {
+            if count >= max_chars { break; }
+            out.push(' ');
+            count += 1;
+        }
+        for ch in word.chars() {
+            if count >= max_chars { return out; }
+            out.push(ch);
+            count += 1;
+        }
+    }
+    out
+}
+
 pub fn query_usage_report(
-    conn: &Connection,
-    tenant_id: &str,
-    window: &str,
-    since_ms: Option<i64>,
-    limit: usize,
+    conn: &Connection, tenant_id: &str, window: &str, since_ms: Option<i64>, limit: usize,
 ) -> rusqlite::Result<Value> {
     let mut stmt = conn.prepare_cached(
         "SELECT id, thread_id, channel_id, raw_text, COALESCE(result_status, admission_state), usage_json, created_at
@@ -2242,46 +2144,36 @@ pub fn query_usage_report(
     let (mut inp, mut cached, mut out, mut cache_inp, mut cache_hit_sum) = (0i64, 0i64, 0i64, 0i64, 0i64);
     let (mut priced, mut unpriced, mut partial, mut reported) = (0i64, 0i64, 0i64, 0i64);
     let (mut wasted_in, mut wasted_out, mut uncached_in, mut cost_sum) = (0i64, 0i64, 0i64, 0.0f64);
-    let mut tasks = Vec::new();
+    let (max_tasks, mut tasks) = (limit.min(200), Vec::new());
 
     for row in stmt.query_map(params![tenant_id, since_ms], |r| {
-        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
+        Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?, r.get::<_, String>(4)?, r.get::<_, Option<String>>(5)?, r.get::<_, i64>(6)?))
     })? {
-        let (id, thread_id, channel_id, raw_text, status, u_raw, created_at): (
-            String, Option<String>, String, String, String, Option<String>, i64,
-        ) = row?;
+        let (id, thread_id, channel_id, raw_text, status, u_raw, created_at) = row?;
         let u: Value = u_raw.as_deref().and_then(|s| serde_json::from_str(s).ok()).unwrap_or(Value::Null);
-        let c = u["used_model_calls"].as_i64().unwrap_or(0);
-        let ti = u["reported_input_tokens"].as_i64().unwrap_or(0);
-        let tc = u["cached_tokens"].as_i64().unwrap_or(0);
-        let to = u["reported_output_tokens"].as_i64().unwrap_or(0);
-        let ic = u["input_usage_calls"].as_i64().unwrap_or(0);
-        let oc = u["output_usage_calls"].as_i64().unwrap_or(0);
-        let cc = u["cache_usage_calls"].as_i64().unwrap_or(0);
+        let gi = |k: &str| u[k].as_i64().unwrap_or(0);
+        let (c, ti, tc, to) = (gi("used_model_calls"), gi("reported_input_tokens"), gi("cached_tokens"), gi("reported_output_tokens"));
+        let (ic, oc, cc) = (gi("input_usage_calls"), gi("output_usage_calls"), gi("cache_usage_calls"));
         let cost = u["cost_usd"].as_f64().filter(|v| v.is_finite() && *v >= 0.0);
         let is_partial = c > 0 && (ic < c || oc < c);
-        let is_failed = matches!(status.as_str(), "failed" | "interrupted" | "cancelled" | "error");
         let cache_pct = (ti > 0 && cc > 0).then(|| ((tc as f64 / ti as f64) * 100.0).clamp(0.0, 100.0));
-
-        let reported_fresh = u["reported_fresh_input_tokens"].as_i64().unwrap_or(0);
-        let fresh_in = ti.saturating_sub(tc).max(reported_fresh).max(0);
+        let fresh_in = ti.saturating_sub(tc).max(gi("reported_fresh_input_tokens")).max(0);
 
         task_count += 1;
-        if status == "verified" { verified += 1; } else if is_failed { failed += 1; wasted_in += ti; wasted_out += to; }
+        if status == "verified" { verified += 1; }
+        else if matches!(status.as_str(), "failed" | "interrupted" | "cancelled" | "error") { failed += 1; wasted_in += ti; wasted_out += to; }
         calls += c; inp += ti; cached += tc; out += to; uncached_in += fresh_in;
         if ic > 0 { reported += 1; }
         if cc > 0 && ti > 0 { cache_inp += ti; cache_hit_sum += tc; }
         if is_partial { partial += 1; }
         if let Some(v) = cost { priced += 1; cost_sum += v; } else { unpriced += 1; }
-
-        let max_tasks = if limit == 0 { 0 } else { limit.min(200) };
         if tasks.len() < max_tasks {
-            let preview: String = raw_text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(80).collect();
             tasks.push(json!({
-                "id": id, "thread_id": thread_id, "channel_id": channel_id, "prompt_preview": preview,
-                "result_status": status, "model_used": u["model_used"].as_str(), "model_calls": c,
-                "input_tokens": ti, "cached_tokens": tc, "output_tokens": to,
-                "last_context_tokens": u["last_call_input_tokens"].as_i64(),
+                "id": id, "thread_id": thread_id, "channel_id": channel_id,
+                "prompt_preview": compact_preview(&raw_text, 80), "result_status": status,
+                "model_used": u["model_used"].as_str(), "model_calls": c, "input_tokens": ti, "cached_tokens": tc,
+                "output_tokens": to, "last_context_tokens": u["last_call_input_tokens"].as_i64(),
                 "cache_hit_pct": cache_pct, "usage_partial": is_partial, "cost_usd": cost, "created_at": created_at,
             }));
         }
@@ -2291,8 +2183,8 @@ pub fn query_usage_report(
         "summary": {
             "task_count": task_count, "verified_count": verified, "failed_count": failed,
             "total_model_calls": calls, "total_input_tokens": inp, "total_cached_tokens": cached,
-            "total_uncached_input_tokens": uncached_in,
-            "total_output_tokens": out, "cache_reported_input_tokens": cache_inp,
+            "total_uncached_input_tokens": uncached_in, "total_output_tokens": out,
+            "cache_reported_input_tokens": cache_inp,
             "cache_hit_rate_pct": (cache_inp > 0).then(|| ((cache_hit_sum as f64 / cache_inp as f64) * 100.0).clamp(0.0, 100.0)),
             "avg_input_tokens_per_task": (reported > 0).then_some(inp as f64 / reported as f64),
             "avg_output_tokens_per_task": (reported > 0).then_some(out as f64 / reported as f64),
@@ -2308,50 +2200,52 @@ pub fn query_usage_report(
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SearchMessageHit {
-    pub id: String,
-    pub thread_id: String,
-    pub thread_title: String,
-    pub channel_id: String,
-    pub direction: String,
-    pub snippet: String,
-    pub created_at: i64,
+    pub id: String, pub thread_id: String, pub thread_title: String,
+    pub channel_id: String, pub direction: String, pub snippet: String, pub created_at: i64,
 }
 
-/// Sanitizes arbitrary user search input into safe quoted FTS5 prefix tokens so punctuation
-/// or FTS5 operators (`"`, `:`, `*`, `-`, `OR`, `NOT`) can never cause SQLite syntax errors.
+/// Sanitizes search input into safe quoted FTS5 tokens; requires >=2 alphanumeric chars
+/// (or any non-ASCII character, e.g. CJK) before emitting `*` prefix wildcards, and caps at 12 tokens.
 pub fn sanitize_fts5_query(raw: &str) -> Option<String> {
     let mut out = String::new();
-    let (mut tokens, mut start, mut has_alnum) = (0usize, 0usize, false);
-    let flush = |out: &mut String, start: usize, has_alnum: &mut bool, tokens: &mut usize| {
-        if *has_alnum { out.push_str("\"*"); *tokens += 1; } else { out.truncate(start); }
-        *has_alnum = false;
+    let (mut tokens, mut start, mut alnum_len, mut has_non_ascii) = (0usize, 0usize, 0usize, false);
+    let flush = |out: &mut String, start: usize, alnum_len: &mut usize, has_non_ascii: &mut bool, tokens: &mut usize| {
+        if *alnum_len > 0 {
+            out.push('"');
+            if *alnum_len >= 2 || *has_non_ascii { out.push('*'); }
+            *tokens += 1;
+        } else { out.truncate(start); }
+        (*alnum_len, *has_non_ascii) = (0, false);
     };
     for c in raw.trim().chars().filter(|&c| !c.is_control()).take(256) {
         if c.is_whitespace() {
             if out.len() > start {
-                flush(&mut out, start, &mut has_alnum, &mut tokens);
+                flush(&mut out, start, &mut alnum_len, &mut has_non_ascii, &mut tokens);
                 if tokens == 12 { break; }
                 start = out.len();
             }
         } else {
-            if out.len() == start {
-                if !out.is_empty() { out.push(' '); }
-                out.push('"');
-            }
+            if out.len() == start { if !out.is_empty() { out.push(' '); } out.push('"'); }
             if c == '"' { out.push_str("\"\""); } else { out.push(c); }
-            has_alnum |= c.is_alphanumeric();
+            if c.is_alphanumeric() {
+                alnum_len += 1;
+                if !c.is_ascii() { has_non_ascii = true; }
+            }
         }
     }
     if out.len() > start && tokens < 12 {
-        flush(&mut out, start, &mut has_alnum, &mut tokens);
+        flush(&mut out, start, &mut alnum_len, &mut has_non_ascii, &mut tokens);
     }
     (!out.is_empty()).then_some(out)
 }
 
+/// Tenant-filtered FTS5 search with concave per-thread diversity reranking over the candidate pool.
 pub fn search_messages(
     conn: &Connection, tenant_id: &str, raw_query: &str, limit: usize,
 ) -> rusqlite::Result<Vec<SearchMessageHit>> {
     let Some(match_expr) = sanitize_fts5_query(raw_query) else { return Ok(Vec::new()) };
+    let k = limit.clamp(1, 50);
+    let fetch = (k * 4).clamp(k, 80) as i64;
     let mut stmt = conn.prepare_cached(
         "SELECT m.id, m.thread_id, COALESCE(t.title, ''), m.channel_id, m.direction,
                 snippet(messages_fts, 0, '', '', '…', 16), m.created_at
@@ -2362,13 +2256,24 @@ pub fn search_messages(
          ORDER BY messages_fts.rank, m.created_at DESC
          LIMIT ?3",
     )?;
-    let rows = stmt.query_map(params![match_expr, tenant_id, limit.clamp(1, 50) as i64], |r| {
+    let pool: Vec<SearchMessageHit> = stmt.query_map(params![match_expr, tenant_id, fetch], |r| {
         Ok(SearchMessageHit {
             id: r.get(0)?, thread_id: r.get(1)?, thread_title: r.get(2)?,
             channel_id: r.get(3)?, direction: r.get(4)?, snippet: r.get(5)?, created_at: r.get(6)?,
         })
-    })?;
-    rows.collect()
+    })?.collect::<rusqlite::Result<_>>()?;
+    if pool.len() <= k { return Ok(pool); }
+    // Concave per-thread diminishing factor gamma^(r-1) (gamma=0.6): exact-optimal greedy selection.
+    let mut per_thread: HashMap<String, usize> = HashMap::new();
+    let mut scored: Vec<(f64, usize, SearchMessageHit)> = pool.into_iter().enumerate().map(|(idx, hit)| {
+        let rank_in_thread = per_thread.entry(hit.thread_id.clone()).or_insert(0);
+        let base = 1.0 / (1.0 + idx as f64 * 0.15);
+        let score = base * 0.6f64.powi(*rank_in_thread as i32);
+        *rank_in_thread += 1;
+        (score, idx, hit)
+    }).collect();
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    Ok(scored.into_iter().take(k).map(|(_, _, h)| h).collect())
 }
 
 const UNDO_GRACE_NS: &str = "outbound_policy";
@@ -2583,7 +2488,7 @@ mod tests {
         {
             let conn = db.lock().unwrap();
             let ver: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-            assert_eq!(ver, 4);
+            assert_eq!(ver, 5);
             ensure_default_tenant(&conn, "http://127.0.0.1:8787", "tok", "UTC", 22, 8).unwrap();
 
             // Handoff burn lifecycle in kv_state
@@ -2825,13 +2730,13 @@ mod tests {
         {
             let db = open(&db_path).unwrap();
             let conn = db.lock().unwrap();
-            assert_eq!(conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 4);
-            // Downgrade user_version to 3 and drop new tables to verify idempotent upgrade from v3 -> v4.
+            assert_eq!(conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 5);
+            // Downgrade user_version to 3 and drop new tables to verify idempotent upgrade from v3 -> v5.
             conn.execute_batch("DROP TABLE pair_codes; DROP TABLE hub_proxy_usage; PRAGMA user_version = 3;").unwrap();
         }
         let db = open(&db_path).unwrap();
         let mut conn = db.lock().unwrap();
-        assert_eq!(conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 4);
+        assert_eq!(conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 5);
 
         ensure_default_tenant(&conn, "http://127.0.0.1:8787", "tok", "UTC", 22, 8).unwrap();
         let mk_tenant = |c: &Connection, id: &str, slug: &str| {
@@ -2930,5 +2835,53 @@ mod tests {
         assert!(get_tenant(&conn, "t_pw").unwrap().unwrap().password_hash.is_none());
         let pair_cnt: i64 = conn.query_row("SELECT COUNT(*) FROM pair_codes WHERE tenant_id='t_pw'", [], |r| r.get(0)).unwrap();
         assert_eq!(pair_cnt, 0);
+    }
+
+    #[test]
+    fn v4_to_v5_migration_backfills_coalesced_siblings_and_orphaned_desk_sending() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("legacy_v4.sqlite");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            init(&conn).unwrap();
+            // Simulate a real pre-v5 table layout: drop trigger & v5 columns, set user_version=4, seed live bundle + desk sending row.
+            conn.execute_batch(
+                "DROP TRIGGER IF EXISTS outbox_fence;
+                 ALTER TABLE outbox DROP COLUMN fence;
+                 ALTER TABLE outbox DROP COLUMN raw_body;
+                 PRAGMA user_version = 4;",
+            ).unwrap();
+            ensure_default_tenant(&conn, "http://127.0.0.1:1", "", "UTC", 0, 0).unwrap();
+            conn.execute(
+                "INSERT INTO outbox(id, tenant_id, channel_id, peer_id, category, body, status, delivery_state, attempts, next_attempt_at, created_at)
+                 VALUES ('car1', 'default', 'telegram', '42', 'event', 'Bundle', 'claimed', 'sending', 1, 100, 100)",
+                [],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO outbox(id, tenant_id, channel_id, peer_id, category, body, status, delivery_state, suppression_reason, attempts, next_attempt_at, created_at)
+                 VALUES ('sib1', 'default', 'telegram', '42', 'event', 'Alert 2', 'suppressed', 'suppressed', 'coalesced_into:car1', 0, 100, 101)",
+                [],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO outbox(id, tenant_id, channel_id, peer_id, category, body, status, delivery_state, attempts, next_attempt_at, created_at)
+                 VALUES ('desk1', 'default', 'desk', 'owner', 'reply', 'Hi', 'claimed', 'sending', 1, 100, 102)",
+                [],
+            ).unwrap();
+        }
+        let db = open(&db_path).unwrap();
+        let conn = db.lock().unwrap();
+        let (f_car, f_sib, f_desk): (i64, i64, i64) = (
+            conn.query_row("SELECT fence FROM outbox WHERE id='car1'", [], |r| r.get(0)).unwrap(),
+            conn.query_row("SELECT fence FROM outbox WHERE id='sib1'", [], |r| r.get(0)).unwrap(),
+            conn.query_row("SELECT fence FROM outbox WHERE id='desk1'", [], |r| r.get(0)).unwrap(),
+        );
+        assert_eq!((f_car, f_sib, f_desk), (2, 2, 2), "all live sending/coalesced rows must backfill to rank 2");
+        assert_eq!(crate::outbound_gate::reconcile_orphaned_sending(&conn, 10_000, 5_000).unwrap(), 2);
+        let (s_car, s_sib, s_desk): (String, String, String) = (
+            conn.query_row("SELECT delivery_state FROM outbox WHERE id='car1'", [], |r| r.get(0)).unwrap(),
+            conn.query_row("SELECT delivery_state FROM outbox WHERE id='sib1'", [], |r| r.get(0)).unwrap(),
+            conn.query_row("SELECT delivery_state FROM outbox WHERE id='desk1'", [], |r| r.get(0)).unwrap(),
+        );
+        assert_eq!((s_car.as_str(), s_sib.as_str(), s_desk.as_str()), ("unconfirmed", "unconfirmed", "queued"));
     }
 }

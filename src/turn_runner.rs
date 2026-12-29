@@ -1710,8 +1710,7 @@ pub(crate) async fn stage_turn_artifacts(
         let (filename, optional) = (artifact_filename(item, kpath), item["optional"] == true);
         let Ok((bytes, mime)) = kageha.download_session_file(session, kpath).await else { if !optional { missing.push(filename); } continue; };
         if bytes.is_empty() { if !optional { missing.push(filename); } continue; }
-        use sha2::{Digest, Sha256};
-        if !seen_hashes.insert((filename.to_ascii_lowercase(), hex::encode(Sha256::digest(&bytes)))) { continue; }
+        if !seen_hashes.insert((filename.to_ascii_lowercase(), hex::encode(auth::sha256_bytes(&bytes)))) { continue; }
         let (mime, token) = (infer_mime_for_filename(&filename, &mime), format!("fil_{}", auth::random_token(16)));
         let disk_path = media_dir.join(&token);
         if tokio::fs::write(&disk_path, &bytes).await.is_err() { if !optional { missing.push(filename); } continue; }

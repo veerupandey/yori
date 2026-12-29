@@ -51,7 +51,7 @@ fn legacy_user_version_1_migration_recreates_fts5_triggers_and_backfills_history
         let db = db::open(&db_path).unwrap();
         let conn = db.lock().unwrap();
         let ver: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(ver, 4);
+        assert_eq!(ver, 5);
         db::ensure_default_tenant(&conn, "http://127.0.0.1:1", "", "UTC", 0, 0).unwrap();
         let t = db::create_thread(&conn, DEFAULT_TENANT, "desk", "owner", "s_leg", "History").unwrap();
         tid = t.id.clone();
@@ -433,8 +433,8 @@ fn restore_over_existing_divergent_db_rebuilds_fts5_and_reconciles_inflight_stat
 
         // Orphaned `sending` external row (should reconcile -> unconfirmed) and `queued` external row (-> held).
         conn.execute(
-            "INSERT INTO outbox(id, tenant_id, channel_id, peer_id, thread_id, category, body, media_json, status, delivery_state, next_attempt_at, created_at)
-             VALUES ('ob_sending', 'default', 'telegram', '42', ?1, 'reply', 'inflight', '[]', 'claimed', 'sending', ?2, ?2)",
+            "INSERT INTO outbox(id, tenant_id, channel_id, peer_id, thread_id, category, body, media_json, status, delivery_state, next_attempt_at, created_at, fence)
+             VALUES ('ob_sending', 'default', 'telegram', '42', ?1, 'reply', 'inflight', '[]', 'claimed', 'sending', ?2, ?2, 2)",
             params![t.id, now - 60_000],
         )
         .unwrap();

@@ -355,16 +355,39 @@ fn held_undo_grace_window_holds_cancels_and_never_releases_permanent_holds() {
     let perm_state: String = conn.query_row("SELECT delivery_state FROM outbox WHERE id=?1", [&perm_hold.id], |r| r.get(0)).unwrap();
     assert_eq!(perm_state, "held");
 
-    // Put held_row back in held_undo and cancel it atomically.
-    conn.execute("UPDATE outbox SET delivery_state='held', status='held', suppression_reason='held_undo', next_attempt_at=?1 WHERE id=?2", params![now + 15_000, held_row.id]).unwrap();
+    // Enqueue a fresh held_undo row and cancel it atomically.
+    let cancel_row = outbound_gate::enqueue_gated_with_meta(
+        &conn,
+        &OutboundRequest {
+            tenant: &tenant,
+            channel_id: "telegram",
+            peer_id: "42",
+            thread_id: None,
+            category: MessageCategory::Reminder,
+            dedupe_key: Some("undo:cancel_me"),
+            body: "Cancel me during grace",
+            media: &[],
+            source_due_at: Some(now),
+            proactive_cap_per_hour: 3,
+        },
+        &DeliveryMeta { allow_undo_hold: true, ..Default::default() },
+        now,
+    )
+    .unwrap()
+    .unwrap();
     assert_eq!(
-        outbound_gate::cancel_held_outbox_row(&conn, DEFAULT_TENANT, Some(&held_row.id), None).unwrap(),
+        outbound_gate::cancel_held_outbox_row(&conn, DEFAULT_TENANT, Some(&cancel_row.id), None).unwrap(),
         CancelOutboxOutcome::Cancelled
     );
     // Already-sent row reports AlreadySent honestly.
-    conn.execute("UPDATE outbox SET delivery_state='delivered', status='sent' WHERE id=?1", [&held_row.id]).unwrap();
+    let mut sent_row = held_row;
+    let f_send = ((sent_row.fence >> 4) << 4) | outbound_gate::FENCE_CLAIMED;
+    conn.execute("UPDATE outbox SET delivery_state='sending', status='claimed', fence=?2 WHERE id=?1", params![sent_row.id, f_send]).unwrap();
+    sent_row.fence = f_send;
+    sent_row.channel_id = "desk".into();
+    outbound_gate::mark_accepted(&conn, &sent_row, Some("desk_rcpt")).unwrap();
     assert_eq!(
-        outbound_gate::cancel_held_outbox_row(&conn, DEFAULT_TENANT, Some(&held_row.id), None).unwrap(),
+        outbound_gate::cancel_held_outbox_row(&conn, DEFAULT_TENANT, Some(&sent_row.id), None).unwrap(),
         CancelOutboxOutcome::AlreadySent("delivered".into())
     );
 }
