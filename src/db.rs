@@ -128,13 +128,16 @@ pub fn restore_and_reconcile(backup_path: &Path, target_path: &Path) -> Result<R
         backup_database(target_path, &safety_copy)?;
     }
     let staged = target_path.with_extension(format!("restore-stage.{}.sqlite", std::process::id()));
-    snapshot_sqlite(&src_conn, &staged)?;
-    drop(src_conn);
     let cleanup_staged = || {
         let _ = std::fs::remove_file(&staged);
         let _ = std::fs::remove_file(format!("{}-wal", staged.display()));
         let _ = std::fs::remove_file(format!("{}-shm", staged.display()));
     };
+    if let Err(e) = snapshot_sqlite(&src_conn, &staged) {
+        cleanup_staged();
+        return Err(e);
+    }
+    drop(src_conn);
     // Reconcile and quarantine on `staged` inside ONE transaction BEFORE live swap so a crash
     // can never expose an unreconciled database or replay pre-backup `held_undo` external sends.
     let res = (|| -> Result<RestoreSummary, String> {
@@ -170,22 +173,38 @@ pub fn restore_and_reconcile(backup_path: &Path, target_path: &Path) -> Result<R
             )
             .map_err(|e| e.to_string())?;
         tx.commit().map_err(|e| e.to_string())?;
-        // Force a verified complete checkpoint and switch staged DB to rollback-journal mode so
-        // every committed quarantine row lives in the main file before swapping over target_path.
-        let (busy, log, ckpt): (i64, i64, i64) = conn
-            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-            .map_err(|e| format!("Restore checkpoint failed: {e}"))?;
-        if busy != 0 || log != ckpt {
-            return Err(format!("Restore checkpoint incomplete (busy={busy}, log={log}, ckpt={ckpt})"));
-        }
-        let jm: String = conn.query_row("PRAGMA journal_mode = DELETE", [], |r| r.get(0))
-            .map_err(|e| format!("Restore journal finalization failed: {e}"))?;
-        if !jm.eq_ignore_ascii_case("delete") {
-            return Err(format!("Restore journal finalization left unexpected mode: {jm}"));
-        }
+        let finalize_rollback = |c: &Connection, label: &str| -> Result<(), String> {
+            let (busy, log, ckpt): (i64, i64, i64) = c
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .map_err(|e| format!("{label} checkpoint failed: {e}"))?;
+            if busy != 0 || log != ckpt {
+                return Err(format!("{label} checkpoint incomplete (busy={busy}, log={log}, ckpt={ckpt})"));
+            }
+            let jm: String = c.query_row("PRAGMA journal_mode = DELETE", [], |r| r.get(0))
+                .map_err(|e| format!("{label} journal finalization failed: {e}"))?;
+            if !jm.eq_ignore_ascii_case("delete") {
+                return Err(format!("{label} journal finalization left unexpected mode: {jm}"));
+            }
+            Ok(())
+        };
+        finalize_rollback(&conn, "Restore staged")?;
         drop(conn);
-        let _ = std::fs::remove_file(format!("{}-wal", target_path.display()));
-        let _ = std::fs::remove_file(format!("{}-shm", target_path.display()));
+        // Checkpoint and finalize the existing target DB cleanly via SQLite before replacing it,
+        // so we never unlink a live WAL with uncommitted frames if replacement fails.
+        if target_path.exists() && std::fs::metadata(target_path).map(|m| m.len() > 0).unwrap_or(false) {
+            let existing = Connection::open(target_path).map_err(|e| format!("Failed to open target DB for restore: {e}"))?;
+            let _ = existing.busy_timeout(std::time::Duration::from_secs(5));
+            finalize_rollback(&existing, "Restore target")?;
+            drop(existing);
+        }
+        for suffix in ["-wal", "-shm"] {
+            let sidecar = format!("{}{suffix}", target_path.display());
+            if let Err(e) = std::fs::remove_file(&sidecar) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    return Err(format!("Failed to clear stale sidecar {sidecar}: {e}"));
+                }
+            }
+        }
         std::fs::rename(&staged, target_path).map_err(|e| e.to_string())?;
         #[cfg(unix)]
         prepare_private_sqlite_files(target_path);
@@ -291,10 +310,8 @@ fn ensure_v5_fence_and_indexes(conn: &Connection) -> rusqlite::Result<()> {
         )?;
     }
     conn.execute_batch(
-        "DROP TABLE IF EXISTS outbox_release;
-         CREATE TRIGGER outbox_fence BEFORE UPDATE OF fence, delivery_state, status ON outbox
-         WHEN NOT (NEW.fence = OLD.fence AND NEW.delivery_state = OLD.delivery_state AND NEW.status = OLD.status)
-          AND NOT COALESCE(
+        "CREATE TRIGGER outbox_fence BEFORE UPDATE OF fence, delivery_state, status, suppression_reason ON outbox
+         WHEN NOT COALESCE(
            (typeof(NEW.fence) = 'integer' AND NEW.fence >= 0
             AND (NEW.fence & 15) = (CASE
               WHEN NEW.delivery_state='held' AND NEW.suppression_reason='held_undo' THEN 0
@@ -310,7 +327,8 @@ fn ensure_v5_fence_and_indexes(conn: &Connection) -> rusqlite::Result<()> {
               WHEN NEW.delivery_state='delivered' THEN 9
               ELSE -1 END)
             AND (
-             ((NEW.fence >> 4) = (OLD.fence >> 4) AND
+             (NEW.fence = OLD.fence AND NEW.delivery_state = OLD.delivery_state AND NEW.status = OLD.status)
+             OR ((NEW.fence >> 4) = (OLD.fence >> 4) AND
               (((CASE OLD.fence & 15
                    WHEN 0 THEN 282   -- held_undo -> queued, held_auth, quarantined, cancelled
                    WHEN 1 THEN 284   -- queued -> claimed/coalesced, held_auth, quarantined, cancelled/suppressed

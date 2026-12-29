@@ -149,13 +149,12 @@ fn mulaw_has_voice_energy(payload_b64: &str, floor_d2: &mut i64) -> bool {
     bytes.chunks(256).any(|chunk| {
         let n = chunk.len();
         if n < 4 { return false; }
-        let (mut pcm, mut sum_x, mut sum_x2, mut clipped) = ([0i32; 256], 0i64, 0i64, 0usize);
+        let (mut pcm, mut sum_x, mut sum_x2) = ([0i32; 256], 0i64, 0i64);
         for (i, &b) in chunk.iter().enumerate() {
             let x = ulaw_to_pcm14(b);
             pcm[i] = x;
             sum_x += x as i64;
             sum_x2 += (x as i64) * (x as i64);
-            clipped += usize::from(x.abs() >= 4096);
         }
         let mut sum_d2 = 0i64;
         for i in 1..(n - 1) {
@@ -164,7 +163,6 @@ fn mulaw_has_voice_energy(payload_b64: &str, floor_d2: &mut i64) -> bool {
         }
         let m = (n - 2) as i64;
         let min_e = m * 25_000;
-        if clipped * 4 >= n && sum_d2 > min_e { return true; }
         let sum_x2_ac = (n as i64) * sum_x2 - sum_x * sum_x;
         let spectral_ok = 8 * (n as i64) * sum_d2 >= sum_x2_ac;
         let energy_ok = sum_d2 > min_e || (*floor_d2 > 0 && sum_d2 >= 4 * *floor_d2 && sum_d2 > m * 4_000);
@@ -274,14 +272,21 @@ async fn handle_twilio_media_socket(st: AppState, call_id: String, mut socket: W
                             })),
                         ).await;
                         if !matches!(connected, Ok(Ok((200..=299, _, _)))) { let _ = socket.send(Message::Close(None)).await; break; }
+                        // Register BEFORE final tenant active recheck so concurrent teardown cannot miss this stream.
+                        if let Some((_, old)) = streams_map().lock().ok().and_then(|mut m| m.insert((tok_tid.clone(), call_id.clone()), (conn_id, sig.clone()))) {
+                            old.publish_close();
+                        }
                         let still_active = st.db.lock().ok()
                             .and_then(|c| db::get_tenant(&c, &tok_tid).ok().flatten())
                             .is_some_and(|t| t.status == "active");
-                        if !still_active { let _ = socket.send(Message::Close(None)).await; break; }
-                        (stream_sid, tenant_id, kageha, authed) = (s_sid.into(), tok_tid, Some(kc), true);
-                        if let Some((_, old)) = streams_map().lock().ok().and_then(|mut m| m.insert((tenant_id.clone(), call_id.clone()), (conn_id, sig.clone()))) {
-                            old.publish_close();
+                        if !still_active {
+                            if let Ok(mut map) = streams_map().lock() {
+                                let key = (tok_tid, call_id.clone());
+                                if map.get(&key).is_some_and(|(id, _)| *id == conn_id) { map.remove(&key); }
+                            }
+                            let _ = socket.send(Message::Close(None)).await; break;
                         }
+                        (stream_sid, tenant_id, kageha, authed) = (s_sid.into(), tok_tid, Some(kc), true);
                         st.notify(&tenant_id, "update");
                     }
                     "media" if authed => if playback_active && mulaw_has_voice_energy(frame["media"]["payload"].as_str().unwrap_or(""), &mut floor_d2) {
@@ -330,8 +335,8 @@ mod tests {
             base64::engine::general_purpose::STANDARD.encode(raw)
         };
         let mut floor = 0i64;
-        // Amplitude 3000 places 60 Hz hum well above min_e so the spectral ratio guard is actually exercised.
-        let hum60 = encode(|i| (3000.0 * (2.0 * std::f64::consts::PI * 60.0 * i as f64 / 8000.0).sin()) as i32);
+        // Amplitude 5500 clips >25% of samples at 60 Hz, proving both the energy and clipping paths obey spectral_ok.
+        let hum60 = encode(|i| (5500.0 * (2.0 * std::f64::consts::PI * 60.0 * i as f64 / 8000.0).sin()) as i32);
         let dc_rail = base64::engine::general_purpose::STANDARD.encode([0x00u8; 160]);
         let quiet = encode(|i| (350.0 * (2.0 * std::f64::consts::PI * 700.0 * i as f64 / 8000.0).sin()) as i32);
         assert!(!mulaw_has_voice_energy(&hum60, &mut floor), "loud 60 Hz hum must not false-trigger");

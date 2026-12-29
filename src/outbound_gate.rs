@@ -495,61 +495,67 @@ pub fn record_proactive_dispatch(
 /// Local `desk` rows are idempotent and re-queued; external channel sends become `unconfirmed`
 /// so Yori never blindly duplicates an outbound message whose provider acceptance is unknown.
 pub fn reconcile_orphaned_sending(conn: &Connection, now: i64, stale_before: i64) -> rusqlite::Result<usize> {
-    let local_requeued = conn
-        .prepare_cached(
-            "UPDATE outbox SET delivery_state='queued', status='queued', next_attempt_at=?1,
-                 fence=(((fence >> 4) + 1) << 4) + 1
-             WHERE delivery_state='sending' AND channel_id='desk' AND next_attempt_at <= ?2 AND attempts < 5",
-        )?
-        .execute(params![now, stale_before])?;
-    let local_failed = conn
-        .prepare_cached(
-            "UPDATE outbox SET delivery_state='failed', status='failed', suppression_reason='interrupted_during_send',
-                 fence=((fence >> 4) << 4) + 7
-             WHERE delivery_state='sending' AND channel_id='desk' AND next_attempt_at <= ?1 AND attempts >= 5",
-        )?
-        .execute(params![stale_before])?;
-    if local_failed > 0 {
-        conn.execute(
-            "UPDATE delivery_attempts SET outcome='failed', error_detail='interrupted_during_send', finished_at=?1
-             WHERE outcome='sending' AND outbox_id IN (SELECT id FROM outbox WHERE delivery_state='failed' AND suppression_reason='interrupted_during_send')",
-            params![now],
-        )?;
-        conn.execute(
-            "UPDATE schedule_deliveries SET delivery_state='failed'
-             WHERE outbox_id IN (SELECT id FROM outbox WHERE delivery_state='failed' AND suppression_reason='interrupted_during_send')",
-            [],
-        )?;
-    }
-    let external_unconfirmed = conn
-        .prepare_cached(
-            "UPDATE outbox SET delivery_state='unconfirmed', status='unconfirmed', suppression_reason='interrupted_during_send',
-                 fence=((fence >> 4) << 4) + 5
-             WHERE delivery_state='sending' AND channel_id != 'desk' AND next_attempt_at <= ?1",
-        )?
-        .execute(params![stale_before])?;
-    if external_unconfirmed > 0 {
-        // Preserve `coalesced_into:<carrier_id>` so late acceptance still settles siblings, and set
-        // `next_attempt_at=0` on siblings so `count_recent_proactive` counts the physical carrier once.
-        conn.execute(
-            "UPDATE outbox SET delivery_state='unconfirmed', status='unconfirmed', next_attempt_at=0,
-                 fence=((fence >> 4) << 4) + 5
-             WHERE delivery_state='suppressed' AND suppression_reason LIKE 'coalesced_into:%'
-               AND SUBSTR(suppression_reason, 16) IN (SELECT id FROM outbox WHERE delivery_state='unconfirmed')",
-            [],
-        )?;
-        conn.execute(
-            "UPDATE delivery_attempts SET outcome='unconfirmed', error_detail='interrupted_during_send', finished_at=?1
-             WHERE outcome='sending' AND outbox_id IN (SELECT id FROM outbox WHERE delivery_state='unconfirmed')",
-            params![now],
-        )?;
-        conn.execute(
-            "UPDATE schedule_deliveries SET delivery_state='unconfirmed'
-             WHERE outbox_id IN (SELECT id FROM outbox WHERE delivery_state='unconfirmed')",
-            [],
-        )?;
-    }
-    Ok(local_requeued + local_failed + external_unconfirmed)
+    conn.execute_batch("SAVEPOINT reconcile_orphans")?;
+    let res = (|| -> rusqlite::Result<usize> {
+        let local_requeued = conn
+            .prepare_cached(
+                "UPDATE outbox SET delivery_state='queued', status='queued', next_attempt_at=?1,
+                     fence=(((fence >> 4) + 1) << 4) + 1
+                 WHERE delivery_state='sending' AND channel_id='desk' AND next_attempt_at <= ?2 AND attempts < 5",
+            )?
+            .execute(params![now, stale_before])?;
+        let local_failed = conn
+            .prepare_cached(
+                "UPDATE outbox SET delivery_state='failed', status='failed', suppression_reason='interrupted_during_send',
+                     fence=((fence >> 4) << 4) + 7
+                 WHERE delivery_state='sending' AND channel_id='desk' AND next_attempt_at <= ?1 AND attempts >= 5",
+            )?
+            .execute(params![stale_before])?;
+        if local_failed > 0 {
+            conn.execute(
+                "UPDATE delivery_attempts SET outcome='failed', error_detail='interrupted_during_send', finished_at=?1
+                 WHERE outcome='sending' AND outbox_id IN (SELECT id FROM outbox WHERE delivery_state='failed' AND suppression_reason='interrupted_during_send')",
+                params![now],
+            )?;
+            conn.execute(
+                "UPDATE schedule_deliveries SET delivery_state='failed'
+                 WHERE outbox_id IN (SELECT id FROM outbox WHERE delivery_state='failed' AND suppression_reason='interrupted_during_send')",
+                [],
+            )?;
+        }
+        let external_unconfirmed = conn
+            .prepare_cached(
+                "UPDATE outbox SET delivery_state='unconfirmed', status='unconfirmed', suppression_reason='interrupted_during_send',
+                     fence=((fence >> 4) << 4) + 5
+                 WHERE delivery_state='sending' AND channel_id != 'desk' AND next_attempt_at <= ?1",
+            )?
+            .execute(params![stale_before])?;
+        if external_unconfirmed > 0 {
+            // Preserve `coalesced_into:<carrier_id>` so late acceptance still settles siblings, and set
+            // `next_attempt_at=0` on siblings so `count_recent_proactive` counts the physical carrier once.
+            conn.execute(
+                "UPDATE outbox SET delivery_state='unconfirmed', status='unconfirmed', next_attempt_at=0,
+                     fence=((fence >> 4) << 4) + 5
+                 WHERE delivery_state='suppressed' AND suppression_reason LIKE 'coalesced_into:%'
+                   AND SUBSTR(suppression_reason, 16) IN (SELECT id FROM outbox WHERE delivery_state='unconfirmed')",
+                [],
+            )?;
+            conn.execute(
+                "UPDATE delivery_attempts SET outcome='unconfirmed', error_detail='interrupted_during_send', finished_at=?1
+                 WHERE outcome='sending' AND outbox_id IN (SELECT id FROM outbox WHERE delivery_state='unconfirmed')",
+                params![now],
+            )?;
+            conn.execute(
+                "UPDATE schedule_deliveries SET delivery_state='unconfirmed'
+                 WHERE outbox_id IN (SELECT id FROM outbox WHERE delivery_state='unconfirmed')",
+                [],
+            )?;
+        }
+        Ok(local_requeued + local_failed + external_unconfirmed)
+    })();
+    if res.is_ok() { conn.execute_batch("RELEASE reconcile_orphans")?; }
+    else { let _ = conn.execute_batch("ROLLBACK TO reconcile_orphans; RELEASE reconcile_orphans"); }
+    res
 }
 
 /// Fail-closed authorization check executed both at claim time and immediately prior to
@@ -723,6 +729,8 @@ fn settle_coalesced(
         let mut stmt = conn.prepare_cached(
             "UPDATE outbox
              SET delivery_state=?1, status=?2,
+                 suppression_reason=CASE WHEN ?1 IN ('suppressed','cancelled') THEN 'carrier_suppressed' ELSE suppression_reason END,
+                 next_attempt_at=CASE WHEN ?1='unconfirmed' THEN 0 ELSE next_attempt_at END,
                  provider_receipt=COALESCE(?3, provider_receipt),
                  sent_at=COALESCE(sent_at, ?4),
                  confirmed_at=COALESCE(confirmed_at, ?5),
@@ -1115,6 +1123,9 @@ fn claim(
 }
 
 pub fn mark_accepted(conn: &Connection, row: &OutboxRow, provider_receipt: Option<&str>) -> rusqlite::Result<bool> {
+    if row.fence < 0 || !matches!(row.fence & 15, FENCE_CLAIMED | FENCE_UNCONFIRMED) {
+        return Ok(false);
+    }
     let now = now_ms();
     let tx = conn.unchecked_transaction()?;
     let conn = &tx;
@@ -1165,6 +1176,9 @@ pub fn mark_unconfirmed(conn: &Connection, row: &OutboxRow, reason: &str) -> rus
 }
 
 pub fn mark_retry_or_fail_fenced(conn: &Connection, row: &OutboxRow, attempts: i64, reason: &str) -> rusqlite::Result<bool> {
+    if row.fence < 0 || (row.fence & 15) != FENCE_CLAIMED {
+        return Ok(false);
+    }
     let now = now_ms();
     let clamped = attempts.clamp(0, 10);
     if clamped >= 5 {
@@ -1646,11 +1660,41 @@ mod tests {
         assert!(!mark_retry_or_fail_fenced(&conn, &claimed[0], 1, "late 429").unwrap());
         let st: String = conn.query_row("SELECT delivery_state FROM outbox WHERE id=?1", [&claimed[0].id], |r| r.get(0)).unwrap();
         assert_eq!(st, "unconfirmed", "stale worker must never resurrect unconfirmed");
-        // Direct illegal SQL regressions (both fence and delivery_state-only bypass) are aborted by the trigger
+        // Direct illegal SQL regressions (fence, delivery_state-only, and suppression_reason-only bypasses) are aborted
         assert!(conn.execute("UPDATE outbox SET fence = (((fence >> 4) + 1) << 4) + 1 WHERE id=?1", [&claimed[0].id]).is_err());
         assert!(conn.execute("UPDATE outbox SET delivery_state='queued', status='queued' WHERE id=?1", [&claimed[0].id]).is_err());
+        // Invalid-rank fences (e.g. rank 1 queued or rank 6 accepted) must not settle unconfirmed or accepted rows
+        let mut bad_q = claimed[0].clone();
+        bad_q.fence = 1;
+        assert!(!mark_accepted(&conn, &bad_q, Some("forged")).unwrap());
+        assert!(mark_accepted(&conn, &claimed[0], Some("late_ok")).unwrap());
+        let mut bad_acc = claimed[0].clone();
+        bad_acc.fence = 6;
+        assert!(!mark_retry_or_fail_fenced(&conn, &bad_acc, 5, "forged_fail").unwrap());
 
-        // 2. Receipt-Preserving Web Push Bundle: 8x140 4-byte emoji (4553B) only bundles FIFO prefix fitting <= 2360B!
+        // 2. Suppressing a retried bundled carrier after >24h settles carrier & siblings to rank 8 without wedging claim!
+        let (db2, _) = gate_fixture("UTC", 0, 24);
+        let conn2 = db2.lock().unwrap();
+        let qt = db::get_tenant(&conn2, "default").unwrap().unwrap();
+        let old = now - EXPIRED_PROACTIVE_MS - 60_000;
+        let b1 = enqueue_gated(&conn2, &test_request(&qt, ("telegram", "88"), MessageCategory::Event, "expb:1", "E1", Some(now - 10_000)), now - 10_000).unwrap().unwrap();
+        let b2 = enqueue_gated(&conn2, &test_request(&qt, ("telegram", "88"), MessageCategory::Event, "expb:2", "E2", Some(now - 9_000)), now - 9_000).unwrap().unwrap();
+        conn2.execute("UPDATE tenants SET quiet_start=0, quiet_end=0 WHERE id='default'", []).unwrap();
+        conn2.execute("UPDATE outbox SET next_attempt_at=0", []).unwrap();
+        let bc = claim_due_outbox_with_cap(&conn2, Some("telegram"), Some("default"), 5, 3).unwrap();
+        assert_eq!(bc.len(), 1);
+        assert!(mark_retry_or_fail_fenced(&conn2, &bc[0], 1, "502").unwrap());
+        conn2.execute("UPDATE outbox SET source_due_at=?1, next_attempt_at=0 WHERE id=?2", params![old, b1.id]).unwrap();
+        let live_ok = enqueue_gated(&conn2, &test_request(&db::get_tenant(&conn2, "default").unwrap().unwrap(), ("telegram", "77"), MessageCategory::Reply, "expb:ok", "Alive", None), now).unwrap().unwrap();
+        let after = claim_due_outbox_with_cap(&conn2, Some("telegram"), Some("default"), 5, 3).unwrap();
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].id, live_ok.id, "unrelated queued row must still claim after carrier suppression");
+        for id in [&b1.id, &b2.id] {
+            let (ds, f): (String, i64) = conn2.query_row("SELECT delivery_state, fence FROM outbox WHERE id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+            assert_eq!((ds.as_str(), f & 15), ("suppressed", FENCE_CANCELLED));
+        }
+
+        // 3. Receipt-Preserving Web Push Bundle: 8x140 4-byte emoji (4553B) only bundles FIFO prefix fitting <= 2360B!
         let mut carrier = claimed[0].clone();
         carrier.channel_id = "web_push".into();
         carrier.body = "🚀".repeat(140);

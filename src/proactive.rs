@@ -371,7 +371,7 @@ fn ingest(
         // link (and the owner now has a verified destination). Never bypass undo/quarantine/suspension holds.
         let reingest_link_hold = state == "held" && matches!(
             reason.as_deref(),
-            Some("preferred_link_revoked_or_expired" | "preferred_link_missing" | "verified_link_revoked_or_expired")
+            Some("link_revoked_or_expired" | "preferred_link_revoked_or_expired" | "preferred_link_missing" | "verified_link_revoked_or_expired")
         );
         if held || !reingest_link_hold {
             return Ok(!held);

@@ -250,10 +250,12 @@ pub async fn bridge_outbox(State(st): State<AppState>, headers: HeaderMap) -> Re
 pub async fn bridge_ack(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
     let tenant_id = try_res!(require_bridge(&st, &headers));
     let id = body["id"].as_str().unwrap_or("");
-    let ok = body["ok"].as_bool().unwrap_or(false);
+    let Some(ok) = body["ok"].as_bool() else {
+        return json_err(StatusCode::BAD_REQUEST, "Missing ok boolean");
+    };
     let err = body["error"].as_str().unwrap_or("Mac bridge delivery failed");
-    let Some(req_fence) = body["fence"].as_i64() else {
-        return json_err(StatusCode::BAD_REQUEST, "Missing outbox fence");
+    let Some(req_fence) = body["fence"].as_i64().filter(|&f| f >= 0 && (f & 15) == outbound_gate::FENCE_CLAIMED) else {
+        return json_err(StatusCode::BAD_REQUEST, "Missing or invalid claimed outbox fence");
     };
     let receipt = body["receipt"].as_str().or_else(|| body["external_msg_id"].as_str()).map(str::trim).filter(|s| !s.is_empty());
     if ok && receipt.is_none() {
