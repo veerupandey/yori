@@ -86,33 +86,21 @@ impl AppState {
 }
 
 pub fn build_router(state: AppState) -> Router {
+    use axum::extract::DefaultBodyLimit;
     Router::new()
-        // Health & public auth
         .route("/health", get(health))
         .route("/api/auth/magic", post(auth_magic_exchange))
         .route("/api/auth/invite", post(auth_invite_redeem))
-        .route(
-            "/api/auth/login",
-            post(auth_desk::auth_password_login).layer(axum::extract::DefaultBodyLimit::max(16 * 1024)),
-        )
-        .route(
-            "/api/auth/pair",
-            post(auth_desk::auth_pair_redeem).layer(axum::extract::DefaultBodyLimit::max(16 * 1024)),
-        )
+        .route("/api/auth/login", post(auth_desk::auth_password_login).layer(DefaultBodyLimit::max(16 * 1024)))
+        .route("/api/auth/pair", post(auth_desk::auth_pair_redeem).layer(DefaultBodyLimit::max(16 * 1024)))
         .route("/api/auth/local", post(auth_local_login))
         .route("/api/auth/me", get(auth_me))
-        // Owner account security, password & self-serve device pairing
         .route("/api/desk/auth/security", get(auth_desk::desk_auth_security))
-        .route(
-            "/api/desk/auth/password",
-            post(auth_desk::desk_set_password).layer(axum::extract::DefaultBodyLimit::max(16 * 1024)),
-        )
+        .route("/api/desk/auth/password", post(auth_desk::desk_set_password).layer(DefaultBodyLimit::max(16 * 1024)))
         .route("/api/desk/auth/pair-code", post(auth_desk::desk_create_pair_code))
         .route("/api/desk/auth/sessions/revoke-others", post(auth_desk::desk_revoke_other_sessions))
         .route("/api/desk/managed-proxy", get(hub_proxy::desk_managed_proxy_status))
-        // Cookie-free handoffs use separate HMAC domains for browser and secret access.
-        .route("/handoff/secret/{token}", get(handoff::secret).post(handoff::secret)
-            .layer(axum::extract::DefaultBodyLimit::max(64 * 1024)))
+        .route("/handoff/secret/{token}", get(handoff::secret).post(handoff::secret).layer(DefaultBodyLimit::max(64 * 1024)))
         .route("/handoff/{token}", get(handoff::page))
         .route("/handoff/{token}/state", get(handoff::state))
         .route("/handoff/{token}/frame", get(handoff::frame))
@@ -120,7 +108,6 @@ pub fn build_router(state: AppState) -> Router {
         .route("/handoff/{token}/done", post(handoff::done))
         .route("/handoff/{token}/live-ws", get(handoff::live_ws))
         .route("/handoff/{token}/ws", get(handoff::input_ws))
-        // Owner Desk API
         .route("/api/desk/overview", get(desk::overview))
         .route("/api/desk/messages", get(desk::list_messages))
         .route("/api/desk/search", get(desk::search_messages))
@@ -142,10 +129,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/desk/staff/{agent_id}", put(desk::upsert_staff).delete(desk::delete_staff))
         .route("/api/desk/profile", get(desk::get_profile).put(desk::put_profile).delete(desk::delete_profile))
         .route("/api/desk/schedules", get(desk::list_schedules).post(desk::create_schedule))
-        .route(
-            "/api/desk/schedules/{id}",
-            get(desk::get_schedule).patch(desk::update_schedule).delete(desk::delete_schedule),
-        )
+        .route("/api/desk/schedules/{id}", get(desk::get_schedule).patch(desk::update_schedule).delete(desk::delete_schedule))
         .route("/api/desk/schedules/{id}/pause", post(desk::pause_schedule))
         .route("/api/desk/schedules/{id}/resume", post(desk::resume_schedule))
         .route("/api/desk/schedules/{id}/run", post(desk::run_schedule))
@@ -176,42 +160,23 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/desk/integrations", get(desk::list_integrations))
         .route("/api/desk/integrations/{provider}/apply-defaults", post(desk::apply_oauth_defaults))
         .route("/api/desk/kageha/{*path}", any(desk::proxy_kageha))
-        // Public OAuth callbacks & signed provider webhooks proxied strictly to Kageha
         .route("/api/mcp/oauth/callback", get(desk::public_mcp_oauth_callback))
         .route("/t/{tenant}/api/mcp/oauth/callback", get(desk::public_tenant_mcp_oauth_callback))
         .route("/api/integrations/{*path}", any(desk::public_integration_proxy))
         .route("/t/{tenant}/api/integrations/{*path}", any(desk::public_tenant_integration_proxy))
-        // Authenticated PWA Web Share Target & single-use draft consumer
-        .route(
-            "/api/desk/share-target",
-            post(desk::share_target).layer(axum::extract::DefaultBodyLimit::max(66 * 1024 * 1024)),
-        )
+        .route("/api/desk/share-target", post(desk::share_target).layer(DefaultBodyLimit::max(66 * 1024 * 1024)))
         .route("/api/desk/share-draft/{draft_id}", get(desk::get_share_draft))
-        // Authenticated Capture Kit (iOS Shortcuts, Action Button, CLI quick capture)
-        .route(
-            "/api/desk/capture/token",
-            get(desk::capture_token_status)
-                .post(desk::capture_token_mint)
-                .delete(desk::capture_token_revoke),
-        )
-        .route(
-            "/api/desk/capture",
-            post(desk::capture).layer(axum::extract::DefaultBodyLimit::max(18 * 1024 * 1024)),
-        )
-        // Authenticated VAPID Web Push endpoints
+        .route("/api/desk/capture/token", get(desk::capture_token_status).post(desk::capture_token_mint).delete(desk::capture_token_revoke))
+        .route("/api/desk/capture", post(desk::capture).layer(DefaultBodyLimit::max(18 * 1024 * 1024)))
         .route("/api/desk/push/vapid-key", get(desk::push_vapid_key))
         .route("/api/desk/push/subscribe", post(desk::push_subscribe).delete(desk::push_unsubscribe))
         .route("/api/desk/push/subscribe/{id}", delete(desk::push_unsubscribe_by_id))
         .route("/api/desk/push/test", post(desk::push_test))
-        .route("/api/desk/files", get(desk::list_files))
-        .route("/api/desk/files", post(desk::upload_file).layer(axum::extract::DefaultBodyLimit::max(18 * 1024 * 1024)))
+        .route("/api/desk/files", get(desk::list_files).post(desk::upload_file).layer(DefaultBodyLimit::max(18 * 1024 * 1024)))
         .route("/api/desk/files/{token}", get(desk::download_file).delete(desk::delete_file))
-        // Hub self-serve per-user invite quotas (enabled only in Hub mode when user has quota)
         .route("/api/desk/invites", get(hub::desk_list_invites).post(hub::desk_create_invite))
         .route("/api/desk/invites/{id}/reissue", post(hub::desk_reissue_invite))
-        // Signed public media URLs for channel attachments (Linq iMessage, Twilio, Telegram)
         .route("/api/media/{token}/{sig}/{filename}", get(serve_signed_media))
-        // Hub & Mac Bridge API
         .route("/api/hub/tenants", get(hub::list_tenants).post(hub::create_tenant))
         .route("/api/hub/tenants/{id}/suspend", post(hub::suspend_tenant))
         .route("/api/hub/tenants/{id}/resume", post(hub::resume_tenant))
@@ -219,43 +184,23 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/hub/tenants/{id}/gateway-token", post(hub::issue_tenant_gateway_token))
         .route("/api/hub/tenants/{id}/allowance", post(hub::configure_tenant_allowance))
         .route("/api/hub/tenants/{id}/invite-quota", put(hub::set_tenant_invite_quota))
-        .route(
-            "/api/hub/tenants/{id}/proxy-token",
-            post(hub_proxy::issue_tenant_proxy_token).layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
-        )
-        .route(
-            "/api/hub/tenants/{id}/proxy-limits",
-            put(hub_proxy::set_tenant_proxy_limits).layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
-        )
-        // Hub-Managed AI & Search proxy (per-tenant virtual keys; upstream master keys never enter tenant containers)
+        .route("/api/hub/tenants/{id}/proxy-token", post(hub_proxy::issue_tenant_proxy_token).layer(DefaultBodyLimit::max(64 * 1024)))
+        .route("/api/hub/tenants/{id}/proxy-limits", put(hub_proxy::set_tenant_proxy_limits).layer(DefaultBodyLimit::max(64 * 1024)))
         .route("/api/managed/v1/models", get(hub_proxy::managed_llm_models))
-        .route(
-            "/api/managed/v1/chat/completions",
-            post(hub_proxy::managed_llm_chat).layer(axum::extract::DefaultBodyLimit::max(8 * 1024 * 1024)),
-        )
-        .route(
-            "/api/managed/v1/responses",
-            post(hub_proxy::managed_llm_responses).layer(axum::extract::DefaultBodyLimit::max(8 * 1024 * 1024)),
-        )
-        .route(
-            "/api/managed/search",
-            post(hub_proxy::managed_search).layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
-        )
+        .route("/api/managed/v1/chat/completions", post(hub_proxy::managed_llm_chat).layer(DefaultBodyLimit::max(8 * 1024 * 1024)))
+        .route("/api/managed/v1/responses", post(hub_proxy::managed_llm_responses).layer(DefaultBodyLimit::max(8 * 1024 * 1024)))
+        .route("/api/managed/search", post(hub_proxy::managed_search).layer(DefaultBodyLimit::max(64 * 1024)))
         .route("/api/hub/workers", get(hub::list_workers))
         .route("/api/hub/invites", post(hub::create_invite))
         .route("/api/hub/provision/redeem", post(hub::provision_redeem))
         .route("/api/hub/provision/{id}/retry", post(hub::provision_retry))
         .route("/api/hub/provision/reap", post(hub::provision_reap))
         .route("/api/hub/gateway/deliver", post(hub::gateway_deliver))
-        .route(
-            "/api/hub/email/inbound",
-            post(hub::shared_email_inbound).layer(axum::extract::DefaultBodyLimit::max(EMAIL_WEBHOOK_BODY_LIMIT)),
-        )
+        .route("/api/hub/email/inbound", post(hub::shared_email_inbound).layer(DefaultBodyLimit::max(EMAIL_WEBHOOK_BODY_LIMIT)))
         .route("/api/hub/bridge/token", post(hub::issue_bridge_token))
         .route("/api/hub/bridge/inbound", post(hub::bridge_inbound))
         .route("/api/hub/bridge/outbox", get(hub::bridge_outbox))
         .route("/api/hub/bridge/ack", post(hub::bridge_ack))
-        // Channel Webhooks
         .route("/hooks/telegram", post(hook_telegram))
         .route("/hooks/linq", post(hook_linq))
         .route("/hooks/twilio/sms", post(hook_twilio_sms))
@@ -266,11 +211,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/hooks/twilio/voice/owner-leg/{call_id}", post(hook_twilio_voice_owner_leg))
         .route("/ws/twilio/media/{call_id}", get(voice_ws::twilio_media_ws))
         .route("/hooks/whatsapp-qr", post(hook_whatsapp_qr))
-        .route(
-            "/hooks/email",
-            post(hook_email).layer(axum::extract::DefaultBodyLimit::max(EMAIL_WEBHOOK_BODY_LIMIT)),
-        )
-        // Embedded Owner Desk PWA
+        .route("/hooks/email", post(hook_email).layer(DefaultBodyLimit::max(EMAIL_WEBHOOK_BODY_LIMIT)))
         .route("/", get(serve_desk_index))
         .route("/desk", get(serve_desk_index))
         .route("/desk/", get(serve_desk_index))
@@ -928,41 +869,25 @@ fn hook_twilio_messaging(
     xml_ok("<Response></Response>")
 }
 
-async fn hook_twilio_sms(
-    State(st): State<AppState>, headers: HeaderMap, uri: Uri, Query(q): Query<HashMap<String, String>>, body: Bytes,
-) -> Response {
+async fn hook_twilio_sms(State(st): State<AppState>, headers: HeaderMap, uri: Uri, Query(q): Query<HashMap<String, String>>, body: Bytes) -> Response {
     hook_twilio_messaging(&st, &headers, &uri, &q, &body, false)
 }
-
-async fn hook_twilio_whatsapp(
-    State(st): State<AppState>, headers: HeaderMap, uri: Uri, Query(q): Query<HashMap<String, String>>, body: Bytes,
-) -> Response {
+async fn hook_twilio_whatsapp(State(st): State<AppState>, headers: HeaderMap, uri: Uri, Query(q): Query<HashMap<String, String>>, body: Bytes) -> Response {
     hook_twilio_messaging(&st, &headers, &uri, &q, &body, true)
 }
-
-async fn hook_twilio_voice(
-    State(st): State<AppState>,
-    headers: HeaderMap,
-    uri: Uri,
-    Query(q): Query<HashMap<String, String>>,
-    body: Bytes,
-) -> Response {
+async fn hook_twilio_voice(State(st): State<AppState>, headers: HeaderMap, uri: Uri, Query(q): Query<HashMap<String, String>>, body: Bytes) -> Response {
     let (form, tenant_id) = try_res!(verified_twilio_form(&st, &headers, &uri, &q, &body));
     let gather_action = uri.path_and_query().map(|pq| pq.as_str()).unwrap_or("/hooks/twilio/voice");
     let twiml = if let Some(mut msg) = twilio::parse_inbound_form(&form, tenant_id, false) {
         msg.channel_id = "twilio_voice".into();
         let call_sid = form.get("CallSid").map(String::as_str).unwrap_or("call");
-        let turn_digest = auth::sha256_hex(&format!(
-            "{}:{}:{}:{}", call_sid, twilio_seq(&form), form.get("Digits").map(String::as_str).unwrap_or(""), msg.text
-        ));
+        let turn_digest = auth::sha256_hex(&format!("{}:{}:{}:{}", call_sid, twilio_seq(&form), form.get("Digits").map(String::as_str).unwrap_or(""), msg.text));
         msg.external_msg_id = Some(format!("voice:{call_sid}:{}", &turn_digest[..16]));
         match persist_webhook_inbound(&st, msg, "") {
             Ok(()) => twilio::voice_twiml("I received your request. Check Owner Desk for updates.", Some(gather_action)),
             Err(_) => twilio::voice_twiml("Sorry, I ran into an issue. Please try again.", None),
         }
-    } else {
-        twilio::voice_twiml("Hi, this is Yori. How can I help?", Some(gather_action))
-    };
+    } else { twilio::voice_twiml("Hi, this is Yori. How can I help?", Some(gather_action)) };
     xml_ok(twiml)
 }
 

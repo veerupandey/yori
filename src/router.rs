@@ -635,6 +635,7 @@ pub(crate) async fn handle_durable_inbound_leased(
 
         let (thread, prompt_text, quote, answer_question_id) = {
             let conn = lock_db(&db)?;
+            let is_new_topic = existing_thread.is_none();
             let mut thread = match existing_thread {
                 Some(t) => t,
                 None => {
@@ -654,13 +655,24 @@ pub(crate) async fn handle_durable_inbound_leased(
                     .map(str::to_string)
             };
 
+            let bind_now = db::now_ms();
             let quote = quote.filter(|m| m.thread_id == thread.id);
             // Keep numeric verification replies free of snippet headers.
-            let prompt_text = match quote.as_ref().map(|m| m.snippet.trim()) {
+            let mut prompt_text = match quote.as_ref().map(|m| m.snippet.trim()) {
                 Some(s) if !s.is_empty() && !turn_runner::is_otp_like(&raw_prompt_text) =>
                     format!("[Replying to: \"{s}\"]\n{raw_prompt_text}"),
                 _ => raw_prompt_text.clone(),
             };
+            // On fresh non-forwarded topics, append a compact V_auth-only cross-board corroborated
+            // context capsule (Theorem 2.3 non-interference + Theorem 4.5 submodular packing).
+            if is_new_topic && !owner_forwarded && !turn_runner::is_otp_like(&raw_prompt_text) {
+                if let Some(capsule) = crate::corroborate::build_corroborated_capsule(
+                    &conn, &tenant.id, &thread.id, &raw_prompt_text, bind_now, 700,
+                ) {
+                    prompt_text.push_str("\n\n");
+                    prompt_text.push_str(&capsule);
+                }
+            }
 
             let local_msg_id = match req.local_message_id.as_deref().filter(|s| !s.is_empty()) {
                 Some(existing) => existing.to_string(),
@@ -670,7 +682,6 @@ pub(crate) async fn handle_durable_inbound_leased(
                 )
                 .map_err(|e| e.to_string())?,
             };
-            let bind_now = db::now_ms();
             if conn.execute(
                 "UPDATE inbound_requests
                  SET local_message_id=?1, thread_id=?2, kageha_session_id=?3, admission_state='routing', updated_at=?4
@@ -1527,7 +1538,8 @@ async fn choose_thread(
 
     const ACTIVE_BURST_MS: i64 = 10 * 60 * 1000;
     const WARM_CONTEXT_LIMIT: i64 = 120_000;
-    let topic_rows: Vec<Value> = {
+    const IPW_AUDIT_PROB: f64 = 0.10;
+    let (topic_rows, ipw_ctx) = {
         let conn = lock_db(db)?;
         // Warm-cache burst window: stay in recent same-channel active/working thread when no
         //    competing in-flight/waiting sibling exists; freshly opened empty "New topic" binds immediately.
@@ -1560,8 +1572,9 @@ async fn choose_thread(
             return Ok(RouteChoice::Existing(Box::new(head.clone())));
         }
 
-        // Model-assisted `/api/decide` topic previews (head+tail context).
-        candidates
+        // Model-assisted `/api/decide` topic previews (head+tail context) + RaBitQ/IPW-ACI features.
+        let mut score_previews = Vec::with_capacity(4);
+        let rows: Vec<Value> = candidates
             .iter()
             .take(4)
             .enumerate()
@@ -1587,10 +1600,21 @@ async fn choose_thread(
                 )
                 .filter(|u| last_msg.as_deref() != Some(u.as_str()));
                 let idle_secs = (msg.received_at - t.last_owner_at).max(0) / 1000;
+                let title_disp = display_title(t);
+                let mut combined = title_disp.to_string();
+                if let Some(m) = last_msg.as_deref() {
+                    combined.push(' ');
+                    combined.push_str(m);
+                }
+                if let Some(u) = last_user_msg.as_deref() {
+                    combined.push(' ');
+                    combined.push_str(u);
+                }
+                score_previews.push((combined, idle_secs, idx == 0));
                 let mut row = json!({
                     "id": t.id,
                     "is_current_focus": idx == 0,
-                    "title": display_title(t),
+                    "title": title_disp,
                     "state": t.state,
                     "waiting_for": t.waiting_for,
                     "idle_secs": idle_secs,
@@ -1603,7 +1627,39 @@ async fn choose_thread(
                 }
                 row
             })
-            .collect()
+            .collect();
+
+        // Covariate-stratified unconditional IPW-ACI conformal fast path (Theorem 3.3):
+        // when calibrated (`n >= 16`) and singleton, flip Bernoulli(pi_min=0.10) audit coin:
+        // - unaudited (90%): dispatch locally in <50 us AND apply unconditional alpha_t update;
+        // - audited (10%): verify via `/api/decide` with propensity pi_t = 0.10;
+        // - non-singleton / warm-up: call `/api/decide` with propensity pi_t = 1.0.
+        let ipw_ctx = if !handoff_cue && msg.media.is_empty() && !score_previews.is_empty() {
+            let cal = crate::corroborate::load_router_cal(&conn, &tenant.id, &msg.channel_id);
+            let q_thr = cal.quantile_threshold();
+            let probs = crate::corroborate::score_thread_candidates(&msg.text, &score_previews);
+            let singleton = crate::corroborate::conformal_singleton_choice(&cal, &probs).filter(|&idx| {
+                idx == score_previews.len() || candidates.get(idx).is_some_and(|c| c.state == "active")
+            });
+            if let Some(choice_idx) = singleton {
+                if rand::random::<f64>() >= IPW_AUDIT_PROB {
+                    crate::corroborate::update_router_cal_atomic(
+                        &conn, &tenant.id, &msg.channel_id, 0.05, 0.05, IPW_AUDIT_PROB, false, false, None, msg.received_at,
+                    );
+                    return Ok(if choice_idx == score_previews.len() {
+                        new_topic(&msg.text)
+                    } else {
+                        RouteChoice::Existing(Box::new(candidates[choice_idx].clone()))
+                    });
+                }
+                Some((IPW_AUDIT_PROB, q_thr, probs))
+            } else {
+                Some((1.0, q_thr, probs))
+            }
+        } else {
+            None
+        };
+        (rows, ipw_ctx)
     };
 
     let schema = json!({
@@ -1624,6 +1680,24 @@ async fn choose_thread(
         "topics": topic_rows,
     });
 
+    let record_audit_outcome = |chosen_idx: Option<usize>| {
+        if let Some((pi_t, q_thr, ref probs)) = ipw_ctx {
+            let (err, observed) = match chosen_idx.and_then(|idx| probs.get(idx).copied()) {
+                Some(p) => {
+                    let nonconf = (1.0 - p).clamp(0.0, 1.0);
+                    (nonconf > q_thr, Some(nonconf))
+                }
+                // Fail-closed on classifier error, handoff, or unknown thread_id: tighten alpha_t.
+                None => (true, None),
+            };
+            if let Ok(conn) = lock_db(db) {
+                crate::corroborate::update_router_cal_atomic(
+                    &conn, &tenant.id, &msg.channel_id, 0.05, 0.05, pi_t, true, err, observed, msg.received_at,
+                );
+            }
+        }
+    };
+
     if let Some(val) = kageha
         .decide("route", instructions, input, schema, &[], 5000)
         .await
@@ -1633,6 +1707,7 @@ async fn choose_thread(
     {
         match val["action"].as_str() {
             Some("browser_handoff") => {
+                record_audit_outcome(None);
                 let tid = val["thread_id"]
                     .as_str()
                     .filter(|id| candidates.iter().any(|t| t.id == *id))
@@ -1640,6 +1715,7 @@ async fn choose_thread(
                 return Ok(RouteChoice::BrowserHandoff { thread_id: tid });
             }
             Some("new") => {
+                record_audit_outcome(Some(topic_rows.len()));
                 let title = val["title"]
                     .as_str()
                     .filter(|s| !s.trim().is_empty())
@@ -1649,7 +1725,8 @@ async fn choose_thread(
             }
             Some("continue") => {
                 if let Some(tid) = val["thread_id"].as_str() {
-                    if let Some(found) = candidates.iter().find(|t| t.id == tid) {
+                    if let Some((pos, found)) = candidates.iter().enumerate().find(|(_, t)| t.id == tid) {
+                        record_audit_outcome((pos < topic_rows.len()).then_some(pos));
                         return Ok(RouteChoice::Existing(Box::new((*found).clone())));
                     }
                 }
@@ -1657,6 +1734,7 @@ async fn choose_thread(
             _ => {}
         }
     }
+    record_audit_outcome(None);
 
     // Safe fallback if classifier is unavailable: never hijack paused threads or pending approval/handoff waits.
     let waiting_non_question = candidates[0].state == "waiting"

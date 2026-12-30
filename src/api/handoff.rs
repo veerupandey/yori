@@ -256,55 +256,44 @@ pub async fn secret(
 
 fn raw_resp(status: u16, ct: Option<String>, bytes: Vec<u8>) -> Response {
     let mut r = (StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY), bytes).into_response();
-    if let Some(v) = ct.and_then(|s| HeaderValue::from_str(&s).ok()) {
-        r.headers_mut().insert(header::CONTENT_TYPE, v);
-    }
+    if let Some(v) = ct.and_then(|s| HeaderValue::from_str(&s).ok()) { r.headers_mut().insert(header::CONTENT_TYPE, v); }
     r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     r
 }
 
-pub async fn page(State(st): State<AppState>, Path(token): Path<String>) -> Response {
-    if let Err(r) = resolve(&st, &token) {
-        return r;
-    }
-    Html(HANDOFF_HTML.replace("__TOKEN__", &token)).into_response()
-}
-
-pub async fn state(State(st): State<AppState>, Path(token): Path<String>) -> Response {
-    let ctx = try_res!(resolve(&st, &token));
-    match ctx.kageha.proxy_raw(reqwest::Method::GET, &format!("sessions/{}/browser", ctx.session_id), None, Vec::new(), None).await {
+async fn proxy_handoff(st: &AppState, token: &str, suffix: &str, qs: Option<&str>, post_body: Option<Vec<u8>>, json_err: bool) -> Response {
+    let ctx = try_res!(resolve(st, token));
+    let path = if suffix.is_empty() { format!("sessions/{}/browser", ctx.session_id) } else { format!("sessions/{}/browser/{suffix}", ctx.session_id) };
+    let (method, body, ct) = match post_body {
+        Some(b) => (reqwest::Method::POST, b, Some("application/json")),
+        None => (reqwest::Method::GET, Vec::new(), None),
+    };
+    match ctx.kageha.proxy_raw(method, &path, qs, body, ct).await {
         Ok((s, ct, _, b)) => raw_resp(s, ct, b),
-        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({"error": e}))).into_response(),
-    }
-}
-
-pub async fn frame(
-    State(st): State<AppState>,
-    Path(token): Path<String>,
-    Query(q): Query<HashMap<String, String>>,
-) -> Response {
-    let ctx = try_res!(resolve(&st, &token));
-    let qs = q.get("binding").map(|b| format!("binding={b}"));
-    match ctx.kageha.proxy_raw(reqwest::Method::GET, &format!("sessions/{}/browser/frame", ctx.session_id), qs.as_deref(), Vec::new(), None).await {
-        Ok((s, ct, _, b)) => raw_resp(s, ct, b),
+        Err(e) if json_err => (StatusCode::BAD_GATEWAY, Json(json!({"error": e}))).into_response(),
         Err(e) => (StatusCode::BAD_GATEWAY, e).into_response(),
     }
 }
 
-pub async fn op(
-    State(st): State<AppState>,
-    Path((token, op)): Path<(String, String)>,
-    Json(body): Json<Value>,
-) -> Response {
+pub async fn page(State(st): State<AppState>, Path(token): Path<String>) -> Response {
+    try_res!(resolve(&st, &token));
+    Html(HANDOFF_HTML.replace("__TOKEN__", &token)).into_response()
+}
+
+pub async fn state(State(st): State<AppState>, Path(token): Path<String>) -> Response {
+    proxy_handoff(&st, &token, "", None, None, true).await
+}
+
+pub async fn frame(State(st): State<AppState>, Path(token): Path<String>, Query(q): Query<HashMap<String, String>>) -> Response {
+    let qs = q.get("binding").map(|b| format!("binding={b}"));
+    proxy_handoff(&st, &token, "frame", qs.as_deref(), None, false).await
+}
+
+pub async fn op(State(st): State<AppState>, Path((token, op)): Path<(String, String)>, Json(body): Json<Value>) -> Response {
     if !matches!(op.as_str(), "lease" | "action" | "layout" | "connect") {
         return (StatusCode::BAD_REQUEST, Json(json!({"error": "Unsupported browser op"}))).into_response();
     }
-    let ctx = try_res!(resolve(&st, &token));
-    let payload = serde_json::to_vec(&body).unwrap_or_default();
-    match ctx.kageha.proxy_raw(reqwest::Method::POST, &format!("sessions/{}/browser/{op}", ctx.session_id), None, payload, Some("application/json")).await {
-        Ok((s, ct, _, b)) => raw_resp(s, ct, b),
-        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({"error": e}))).into_response(),
-    }
+    proxy_handoff(&st, &token, &op, None, Some(serde_json::to_vec(&body).unwrap_or_default()), true).await
 }
 
 pub async fn done(State(st): State<AppState>, Path(token): Path<String>, Json(body): Json<Value>) -> Response {

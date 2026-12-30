@@ -175,87 +175,57 @@ impl Config {
             proactive_cap_per_hour: env::var("YORI_PROACTIVE_CAP_PER_HOUR").ok().and_then(|v| v.parse().ok()).unwrap_or(3),
             kageha_url: non_empty_env("KAGEHA_URL").map(|s| s.trim_end_matches('/').to_string()),
             kageha_token: non_empty_env("KAGEHA_TOKEN"),
-            kageha_bin,
-            kageha_workspace,
-            kageha_resource_dir,
+            kageha_bin, kageha_workspace, kageha_resource_dir,
             mac_messages_local: env_bool("YORI_MAC_MESSAGES"),
             mac_allowed_handle: non_empty_env("YORI_MAC_ALLOWED_HANDLE"),
             channel_models: env_csv("YORI_CHANNEL_MODELS"),
             media_model: non_empty_env("YORI_MEDIA_MODEL"),
-            autonomy,
-            auth_secret,
+            autonomy, auth_secret,
             admin_token: non_empty_env("YORI_ADMIN_TOKEN"),
             hub_provisioner_sock: env_path("YORI_HUB_PROVISIONER_SOCK"),
-            hub_default_invite_quota: env::var("YORI_HUB_DEFAULT_INVITE_QUOTA")
-                .ok()
-                .and_then(|v| v.trim().parse::<u32>().ok())
-                .unwrap_or(0)
-                .min(1000),
-            hub_llm_upstream_url,
-            hub_llm_api_key: non_empty_env("YORI_HUB_LLM_API_KEY"),
-            hub_llm_models,
+            hub_default_invite_quota: env_u32_clamped("YORI_HUB_DEFAULT_INVITE_QUOTA", 0, 1000),
+            hub_llm_upstream_url, hub_llm_api_key: non_empty_env("YORI_HUB_LLM_API_KEY"), hub_llm_models,
             hub_llm_daily_limit: env_u32_clamped("YORI_HUB_LLM_DAILY_LIMIT", 200, 50_000),
-            hub_search_backend,
-            hub_search_api_key: non_empty_env("YORI_HUB_SEARCH_API_KEY"),
+            hub_search_backend, hub_search_api_key: non_empty_env("YORI_HUB_SEARCH_API_KEY"),
             hub_search_daily_limit: env_u32_clamped("YORI_HUB_SEARCH_DAILY_LIMIT", 100, 10_000),
             linq: LinqConfig {
                 api_base: env_url("LINQ_API_BASE", "https://api.linqapp.com/api/partner/v3"),
-                api_token: non_empty_env("LINQ_API_TOKEN"),
-                webhook_secret: non_empty_env("LINQ_WEBHOOK_SECRET"),
-                from_number: non_empty_env("LINQ_FROM_NUMBER"),
-                allowed_senders: env_csv("LINQ_ALLOWED_SENDERS"),
+                api_token: non_empty_env("LINQ_API_TOKEN"), webhook_secret: non_empty_env("LINQ_WEBHOOK_SECRET"),
+                from_number: non_empty_env("LINQ_FROM_NUMBER"), allowed_senders: env_csv("LINQ_ALLOWED_SENDERS"),
             },
             telegram: TelegramConfig {
-                bot_token: non_empty_env("TELEGRAM_BOT_TOKEN"),
-                webhook_secret: non_empty_env("TELEGRAM_WEBHOOK_SECRET"),
-                allowed_chat_ids: env_csv("TELEGRAM_ALLOWED_CHAT_IDS"),
-                poll: env_bool("TELEGRAM_POLL"),
+                bot_token: non_empty_env("TELEGRAM_BOT_TOKEN"), webhook_secret: non_empty_env("TELEGRAM_WEBHOOK_SECRET"),
+                allowed_chat_ids: env_csv("TELEGRAM_ALLOWED_CHAT_IDS"), poll: env_bool("TELEGRAM_POLL"),
             },
             twilio: TwilioConfig {
-                account_sid: non_empty_env("TWILIO_ACCOUNT_SID"),
-                auth_token: non_empty_env("TWILIO_AUTH_TOKEN"),
-                sms_from: non_empty_env("TWILIO_SMS_FROM"),
-                whatsapp_from: non_empty_env("TWILIO_WHATSAPP_FROM"),
-                voice_from: non_empty_env("TWILIO_VOICE_FROM"),
-                api_base: env_url("TWILIO_API_BASE", "https://api.twilio.com"),
+                account_sid: non_empty_env("TWILIO_ACCOUNT_SID"), auth_token: non_empty_env("TWILIO_AUTH_TOKEN"),
+                sms_from: non_empty_env("TWILIO_SMS_FROM"), whatsapp_from: non_empty_env("TWILIO_WHATSAPP_FROM"),
+                voice_from: non_empty_env("TWILIO_VOICE_FROM"), api_base: env_url("TWILIO_API_BASE", "https://api.twilio.com"),
             },
             whatsapp_qr: WhatsappQrConfig {
                 enabled: env_bool("YORI_WHATSAPP_QR_ENABLED"),
                 sidecar_url: env_url("YORI_WHATSAPP_QR_URL", "http://127.0.0.1:4143"),
                 shared_secret: non_empty_env("YORI_WHATSAPP_QR_SECRET"),
             },
-            oauth_defaults: load_oauth_defaults(),
-            data_dir,
+            oauth_defaults: load_oauth_defaults(), data_dir,
         }
     }
 
-    pub fn db_path(&self) -> PathBuf {
-        self.data_dir.join("yori.sqlite")
-    }
-
-    pub fn media_dir(&self) -> PathBuf {
-        self.data_dir.join("media")
-    }
+    pub fn db_path(&self) -> PathBuf { self.data_dir.join("yori.sqlite") }
+    pub fn media_dir(&self) -> PathBuf { self.data_dir.join("media") }
 }
 
 pub(crate) fn local_authority(bind: &str) -> String {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
     match bind.parse::<SocketAddr>() {
         Ok(mut addr) if addr.ip().is_unspecified() => {
-            addr.set_ip(match addr.ip() {
-                IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::LOCALHOST),
-                IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::LOCALHOST),
-            });
+            addr.set_ip(match addr.ip() { IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::LOCALHOST) });
             addr.to_string()
         }
         _ => bind.to_owned(),
     }
 }
-
-pub(crate) fn non_empty_env(name: &str) -> Option<String> {
-    env::var(name).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
-}
-
+pub(crate) fn non_empty_env(name: &str) -> Option<String> { env::var(name).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) }
 pub(crate) fn expand_tilde(raw: &str) -> PathBuf {
     if raw == "~" || raw.starts_with("~/") {
         if let Some(home) = non_empty_env("HOME") {
@@ -264,10 +234,7 @@ pub(crate) fn expand_tilde(raw: &str) -> PathBuf {
     }
     PathBuf::from(raw)
 }
-
-pub(crate) fn env_path(name: &str) -> Option<PathBuf> {
-    non_empty_env(name).map(|s| expand_tilde(&s))
-}
+pub(crate) fn env_path(name: &str) -> Option<PathBuf> { non_empty_env(name).map(|s| expand_tilde(&s)) }
 
 pub(crate) fn is_valid_http_url(raw: &str) -> bool {
     let has_authority = raw

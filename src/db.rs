@@ -228,14 +228,15 @@ fn init(conn: &Connection) -> rusqlite::Result<()> {
     #[cfg(all(target_os = "macos", not(test)))]
     let _ = conn.execute_batch("PRAGMA fullfsync = 1;");
     let user_version = conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?;
-    if user_version >= 5 { return Ok(()); }
+    if user_version >= 6 { return Ok(()); }
     if user_version >= 1 {
         let tx = conn.unchecked_transaction()?;
         if user_version < 2 { ensure_delivery_columns(&tx)?; }
         if user_version < 3 { ensure_invite_quota_columns(&tx)?; }
         if user_version < 4 { ensure_v4_columns_and_tables(&tx)?; }
-        ensure_v5_fence_and_indexes(&tx)?;
-        tx.execute_batch("PRAGMA user_version = 5;")?;
+        if user_version < 5 { ensure_v5_fence_and_indexes(&tx)?; }
+        ensure_v6_autonomy_tables(&tx)?;
+        tx.execute_batch("PRAGMA user_version = 6;")?;
         return tx.commit();
     }
     invalidate_channel_config_cache_for_conn(conn);
@@ -276,12 +277,67 @@ fn init(conn: &Connection) -> rusqlite::Result<()> {
     ensure_invite_quota_columns(&tx)?;
     ensure_v4_columns_and_tables(&tx)?;
     ensure_v5_fence_and_indexes(&tx)?;
+    ensure_v6_autonomy_tables(&tx)?;
     tx.execute_batch(
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_tenants_assigned_email ON tenants(assigned_email) WHERE assigned_email IS NOT NULL;
          CREATE INDEX IF NOT EXISTS idx_threads_owner_focus ON threads(tenant_id, last_owner_at DESC, id DESC);
-         PRAGMA user_version = 5;",
+         PRAGMA user_version = 6;",
     )?;
     tx.commit()
+}
+
+/// v6: Multi-tenant provenance, calibrated capability (CRC-SCL / Page-CUSUM), and IPW-ACI router state.
+fn ensure_v6_autonomy_tables(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS claim_provenance(
+             tenant_id TEXT NOT NULL DEFAULT 'default', claim_id TEXT NOT NULL, thread_id TEXT NOT NULL,
+             board_id TEXT NOT NULL, ctrl_level INTEGER NOT NULL, root_id TEXT NOT NULL,
+             entity_key TEXT NOT NULL DEFAULT '', attr_key TEXT NOT NULL DEFAULT '',
+             observed_at INTEGER NOT NULL, superseded_by TEXT, PRIMARY KEY(tenant_id, claim_id));
+         CREATE INDEX IF NOT EXISTS idx_claim_prov_entity ON claim_provenance(tenant_id, entity_key, attr_key, observed_at DESC);
+         CREATE TABLE IF NOT EXISTS capability_calibration(
+             tenant_id TEXT NOT NULL DEFAULT 'default', standing_key TEXT NOT NULL, n_obs INTEGER NOT NULL DEFAULT 0,
+             alpha REAL NOT NULL DEFAULT 0.05, rho REAL NOT NULL DEFAULT 0.96, lambda_hat REAL NOT NULL DEFAULT 0.0,
+             cusum_r REAL NOT NULL DEFAULT 1.0, losses_json TEXT NOT NULL DEFAULT '[]',
+             revoked INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL, PRIMARY KEY(tenant_id, standing_key));
+         CREATE TABLE IF NOT EXISTS router_cal_state(
+             tenant_id TEXT NOT NULL DEFAULT 'default', stratum TEXT NOT NULL, alpha_t REAL NOT NULL DEFAULT 0.05,
+             scores_json TEXT NOT NULL DEFAULT '[]', updated_at INTEGER NOT NULL, PRIMARY KEY(tenant_id, stratum));",
+    )
+}
+
+/// Per-item `SAVEPOINT` group-commit isolation inside one `BEGIN IMMEDIATE` transaction (Theorem 5.2).
+/// Aborts immediately if SQLite triggers a transaction-wide rollback (preventing partial standalone commits).
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn exec_savepoint_batch<F, T>(conn: &Connection, count: usize, mut op: F) -> rusqlite::Result<Vec<rusqlite::Result<T>>>
+where F: FnMut(&Connection, usize) -> rusqlite::Result<T> {
+    struct RollbackGuard<'a>(&'a Connection, bool);
+    impl Drop for RollbackGuard<'_> {
+        fn drop(&mut self) { if !self.1 && !self.0.is_autocommit() { let _ = self.0.execute_batch("ROLLBACK"); } }
+    }
+    conn.execute_batch("BEGIN IMMEDIATE")?;
+    let mut guard = RollbackGuard(conn, false);
+    let mut results = Vec::with_capacity(count);
+    for i in 0..count {
+        let sp = format!("sp_{i}");
+        conn.execute_batch(&format!("SAVEPOINT {sp}"))?;
+        match op(conn, i) {
+            Ok(v) => {
+                if conn.is_autocommit() { return Err(rusqlite::Error::ExecuteReturnedResults); }
+                conn.execute_batch(&format!("RELEASE SAVEPOINT {sp}"))?;
+                results.push(Ok(v));
+            }
+            Err(err) => {
+                if conn.is_autocommit() { return Err(err); }
+                conn.execute_batch(&format!("ROLLBACK TO SAVEPOINT {sp}; RELEASE SAVEPOINT {sp}"))?;
+                if conn.is_autocommit() { return Err(err); }
+                results.push(Err(err));
+            }
+        }
+    }
+    conn.execute_batch("COMMIT")?;
+    guard.1 = true;
+    Ok(results)
 }
 
 /// v5: One-Integer 4-bit Bitmask Outbox Fence (`fence = 16*epoch + rank`), invertible `raw_body`,
@@ -505,65 +561,30 @@ macro_rules! sql_row {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Tenant {
-    pub id: String,
-    pub slug: String,
-    pub kageha_url: String,
-    pub kageha_token: String,
-    #[serde(default = "default_kageha_source")]
-    pub kageha_source: String,
-    pub timezone: String,
-    pub quiet_start: u8,
-    pub quiet_end: u8,
-    pub digest_hour: Option<u8>,
-    pub public_url: Option<String>,
-    pub autonomy: String,
-    pub created_at: i64,
-    #[serde(default = "default_active_status")]
-    pub status: String,
+    pub id: String, pub slug: String, pub kageha_url: String, pub kageha_token: String,
+    #[serde(default = "default_kageha_source")] pub kageha_source: String,
+    pub timezone: String, pub quiet_start: u8, pub quiet_end: u8, pub digest_hour: Option<u8>,
+    pub public_url: Option<String>, pub autonomy: String, pub created_at: i64,
+    #[serde(default = "default_active_status")] pub status: String,
     pub assigned_email: Option<String>,
-    #[serde(default)]
-    pub invite_quota: u32,
-    #[serde(default)]
-    pub invites_used: u32,
+    #[serde(default)] pub invite_quota: u32,
+    #[serde(default)] pub invites_used: u32,
     pub invited_by_tenant_id: Option<String>,
-    #[serde(skip_serializing, default)]
-    pub password_hash: Option<String>,
-    #[serde(default)]
-    pub claimed_at: Option<i64>,
-    #[serde(default = "default_llm_daily_limit")]
-    pub llm_daily_limit: u32,
-    #[serde(default = "default_search_daily_limit")]
-    pub search_daily_limit: u32,
+    #[serde(skip_serializing, default)] pub password_hash: Option<String>,
+    #[serde(default)] pub claimed_at: Option<i64>,
+    #[serde(default = "default_llm_daily_limit")] pub llm_daily_limit: u32,
+    #[serde(default = "default_search_daily_limit")] pub search_daily_limit: u32,
 }
-
-fn default_llm_daily_limit() -> u32 {
-    200
-}
-
-fn default_search_daily_limit() -> u32 {
-    100
-}
-
-fn default_active_status() -> String {
-    "active".into()
-}
-
-fn default_kageha_source() -> String {
-    "managed".into()
-}
+fn default_llm_daily_limit() -> u32 { 200 }
+fn default_search_daily_limit() -> u32 { 100 }
+fn default_active_status() -> String { "active".into() }
+fn default_kageha_source() -> String { "managed".into() }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProvisioningOpRow {
-    pub id: String,
-    pub tenant_id: String,
-    pub invite_code_hash: String,
-    pub redeemer_id: String,
-    pub state: String,
-    pub runtime_version: String,
-    pub worker_data_dir: String,
-    pub assigned_email: Option<String>,
-    pub attempts: i64,
-    pub last_error: Option<String>,
+    pub id: String, pub tenant_id: String, pub invite_code_hash: String, pub redeemer_id: String,
+    pub state: String, pub runtime_version: String, pub worker_data_dir: String,
+    pub assigned_email: Option<String>, pub attempts: i64, pub last_error: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -1061,25 +1082,14 @@ pub(crate) fn tenant_has_own_linq_token(conn: &Connection, tenant_id: &str) -> b
             .is_some()
 }
 
-pub fn resolve_linq_config(
-    conn: &Connection,
-    tenant_id: &str,
-    fallback: &LinqConfig,
-) -> (LinqConfig, Vec<PendingSender>) {
-    let mut cfg = fallback.clone();
-    let mut pending = Vec::new();
+pub fn resolve_linq_config(conn: &Connection, tenant_id: &str, fallback: &LinqConfig) -> (LinqConfig, Vec<PendingSender>) {
+    let (mut cfg, mut pending) = (fallback.clone(), Vec::new());
     if let Ok(Some(saved)) = get_channel_config(conn, tenant_id, "linq") {
-        let tenant_own_token = opt_trimmed_str(&saved, "api_token").is_some();
-        if tenant_id == DEFAULT_TENANT {
-            if let Some(v) = opt_trimmed_url(&saved, "api_base") { cfg.api_base = v; }
-        }
+        let own = opt_trimmed_str(&saved, "api_token").is_some();
+        if tenant_id == DEFAULT_TENANT { if let Some(v) = opt_trimmed_url(&saved, "api_base") { cfg.api_base = v; } }
         set_opt_str(&mut cfg.api_token, &saved, "api_token");
-        // Non-default tenants cannot mix operator secrets/numbers with tenant-owned tokens or vice versa.
-        if tenant_id != DEFAULT_TENANT && tenant_own_token {
-            cfg.webhook_secret = None;
-            cfg.from_number = None;
-        }
-        if tenant_id == DEFAULT_TENANT || tenant_own_token {
+        if tenant_id != DEFAULT_TENANT && own { cfg.webhook_secret = None; cfg.from_number = None; }
+        if tenant_id == DEFAULT_TENANT || own {
             set_opt_str(&mut cfg.webhook_secret, &saved, "webhook_secret");
             if saved["from_number"].is_string() { cfg.from_number = opt_trimmed_str(&saved, "from_number"); }
         }
@@ -1089,20 +1099,12 @@ pub fn resolve_linq_config(
     (cfg, pending)
 }
 
-pub fn resolve_telegram_config(
-    conn: &Connection,
-    tenant_id: &str,
-    fallback: &crate::config::TelegramConfig,
-) -> (crate::config::TelegramConfig, Option<String>) {
-    let mut cfg = fallback.clone();
-    let mut bot_username = None;
+pub fn resolve_telegram_config(conn: &Connection, tenant_id: &str, fallback: &crate::config::TelegramConfig) -> (crate::config::TelegramConfig, Option<String>) {
+    let (mut cfg, mut bot_username) = (fallback.clone(), None);
     if let Ok(Some(saved)) = get_channel_config(conn, tenant_id, "telegram") {
-        let tenant_own_bot = opt_trimmed_str(&saved, "bot_token").is_some();
+        let own = opt_trimmed_str(&saved, "bot_token").is_some();
         set_opt_str(&mut cfg.bot_token, &saved, "bot_token");
-        // Non-default tenants cannot override webhook_secret while inheriting the shared operator bot.
-        if tenant_id == DEFAULT_TENANT || tenant_own_bot {
-            set_opt_str(&mut cfg.webhook_secret, &saved, "webhook_secret");
-        }
+        if tenant_id == DEFAULT_TENANT || own { set_opt_str(&mut cfg.webhook_secret, &saved, "webhook_secret"); }
         if let Some(v) = opt_str_array(&saved, "allowed_chat_ids") { cfg.allowed_chat_ids = v; }
         cfg.poll = saved["poll"].as_bool().unwrap_or(cfg.poll || cfg.bot_token.is_some());
         bot_username = opt_trimmed_str(&saved, "bot_username");
@@ -1110,13 +1112,8 @@ pub fn resolve_telegram_config(
     (cfg, bot_username)
 }
 
-pub fn resolve_whatsapp_qr_config(
-    conn: &Connection,
-    tenant_id: &str,
-    fallback: &crate::config::WhatsappQrConfig,
-) -> (crate::config::WhatsappQrConfig, bool) {
-    let mut cfg = fallback.clone();
-    let mut allow_self = true;
+pub fn resolve_whatsapp_qr_config(conn: &Connection, tenant_id: &str, fallback: &crate::config::WhatsappQrConfig) -> (crate::config::WhatsappQrConfig, bool) {
+    let (mut cfg, mut allow_self) = (fallback.clone(), true);
     if let Ok(Some(saved)) = get_channel_config(conn, tenant_id, "whatsapp_qr") {
         if let Some(v) = saved["enabled"].as_bool() { cfg.enabled = v; }
         if tenant_id == DEFAULT_TENANT {
@@ -1128,10 +1125,7 @@ pub fn resolve_whatsapp_qr_config(
     (cfg, allow_self)
 }
 
-pub fn resolve_email_config(
-    conn: &Connection,
-    tenant_id: &str,
-) -> crate::channels::email::EmailConfig {
+pub fn resolve_email_config(conn: &Connection, tenant_id: &str) -> crate::channels::email::EmailConfig {
     let mut cfg = crate::channels::email::EmailConfig::default();
     if let Ok(Some(saved)) = get_channel_config(conn, tenant_id, "email") {
         cfg.enabled = saved["enabled"].as_bool().unwrap_or(false);
@@ -1146,46 +1140,24 @@ pub fn resolve_email_config(
     cfg
 }
 
-pub fn record_pending_linq_sender(
-    conn: &Connection,
-    tenant_id: &str,
-    sender: &str,
-    chat_id: Option<&str>,
-    preview: &str,
-) -> rusqlite::Result<()> {
+pub fn record_pending_linq_sender(conn: &Connection, tenant_id: &str, sender: &str, chat_id: Option<&str>, preview: &str) -> rusqlite::Result<()> {
     let mut saved = load_channel_config_obj(conn, tenant_id, "linq")?;
     let mut list = parse_pending_senders(&saved);
     let key = sender.trim().to_ascii_lowercase();
     list.retain(|p| p.sender.trim().to_ascii_lowercase() != key);
-    list.insert(
-        0,
-        PendingSender {
-            sender: sender.trim().to_string(),
-            chat_id: chat_id.map(str::to_string),
-            preview: preview.to_string(),
-            seen_at: now_ms(),
-        },
-    );
+    list.insert(0, PendingSender { sender: sender.trim().into(), chat_id: chat_id.map(str::to_string), preview: preview.into(), seen_at: now_ms() });
     list.truncate(10);
     saved["pending_senders"] = json!(list);
     upsert_channel_config(conn, tenant_id, "linq", &saved)
 }
 
-pub fn resolve_pending_linq_sender(
-    conn: &Connection,
-    tenant_id: &str,
-    fallback: &LinqConfig,
-    sender: &str,
-    approve: bool,
-) -> rusqlite::Result<Vec<String>> {
+pub fn resolve_pending_linq_sender(conn: &Connection, tenant_id: &str, fallback: &LinqConfig, sender: &str, approve: bool) -> rusqlite::Result<Vec<String>> {
     let (resolved, mut pending) = resolve_linq_config(conn, tenant_id, fallback);
     let mut saved = load_channel_config_obj(conn, tenant_id, "linq")?;
     let trimmed = sender.trim();
     pending.retain(|p| !p.sender.trim().eq_ignore_ascii_case(trimmed));
     let mut allowed = resolved.allowed_senders;
-    if approve && !trimmed.is_empty() && !allowed.iter().any(|a| a.trim().eq_ignore_ascii_case(trimmed)) {
-        allowed.push(trimmed.to_string());
-    }
+    if approve && !trimmed.is_empty() && !allowed.iter().any(|a| a.trim().eq_ignore_ascii_case(trimmed)) { allowed.push(trimmed.into()); }
     saved["allowed_senders"] = json!(allowed);
     saved["pending_senders"] = json!(pending);
     upsert_channel_config(conn, tenant_id, "linq", &saved)?;
@@ -1496,99 +1468,48 @@ pub enum IntakeOutcome {
 
 #[allow(clippy::too_many_arguments)]
 pub fn record_inbound_request(
-    conn: &Connection,
-    tenant_id: &str,
-    channel_id: &str,
-    provider_account: &str,
-    peer_id: &str,
-    provider_event_id: Option<&str>,
-    raw_text: &str,
-    media: &[Value],
-    reply_to_external_id: Option<&str>,
-    received_at: i64,
+    conn: &Connection, tenant_id: &str, channel_id: &str, provider_account: &str, peer_id: &str,
+    provider_event_id: Option<&str>, raw_text: &str, media: &[Value], reply_to_external_id: Option<&str>, received_at: i64,
 ) -> rusqlite::Result<IntakeOutcome> {
-    record_inbound_request_with_meta(
-        conn, tenant_id, channel_id, provider_account, peer_id, "", "private",
-        provider_event_id, None, raw_text, media, reply_to_external_id, received_at,
-    )
+    record_inbound_request_with_thread(conn, tenant_id, channel_id, provider_account, peer_id, "", "private", provider_event_id, None, raw_text, media, reply_to_external_id, received_at, None, None)
 }
 
 pub(crate) fn find_inbound_by_event(
-    conn: &Connection,
-    tenant_id: &str,
-    channel_id: &str,
-    provider_account: &str,
-    peer_id: &str,
-    provider_event_id: &str,
+    conn: &Connection, tenant_id: &str, channel_id: &str, provider_account: &str, peer_id: &str, provider_event_id: &str,
 ) -> rusqlite::Result<Option<InboundRequestRow>> {
-    conn.query_row(
-        &format!(
-            "SELECT {INBOUND_REQUEST_COLS} FROM inbound_requests
-             WHERE tenant_id=?1 AND channel_id=?2 AND provider_account=?3 AND peer_id=?4 AND provider_event_id=?5"
-        ),
-        params![tenant_id, channel_id, provider_account, peer_id, provider_event_id],
-        map_inbound_request,
-    )
-    .optional()
+    cached_sql!(conn, "SELECT {INBOUND_REQUEST_COLS} FROM inbound_requests WHERE tenant_id=?1 AND channel_id=?2 AND provider_account=?3 AND peer_id=?4 AND provider_event_id=?5")?
+        .query_row(params![tenant_id, channel_id, provider_account, peer_id, provider_event_id], map_inbound_request).optional()
 }
 
 #[allow(clippy::too_many_arguments)]
 pub fn record_inbound_request_with_meta(
-    conn: &Connection,
-    tenant_id: &str,
-    channel_id: &str,
-    provider_account: &str,
-    peer_id: &str,
-    sender_id: &str,
-    conversation_kind: &str,
-    provider_event_id: Option<&str>,
-    provider_message_id: Option<&str>,
-    raw_text: &str,
-    media: &[Value],
-    reply_to_external_id: Option<&str>,
-    received_at: i64,
+    conn: &Connection, tenant_id: &str, channel_id: &str, provider_account: &str, peer_id: &str,
+    sender_id: &str, conversation_kind: &str, provider_event_id: Option<&str>, provider_message_id: Option<&str>,
+    raw_text: &str, media: &[Value], reply_to_external_id: Option<&str>, received_at: i64,
 ) -> rusqlite::Result<IntakeOutcome> {
-    record_inbound_request_with_thread(
-        conn, tenant_id, channel_id, provider_account, peer_id, sender_id, conversation_kind,
-        provider_event_id, provider_message_id, raw_text, media, reply_to_external_id, received_at, None, None,
-    )
+    record_inbound_request_with_thread(conn, tenant_id, channel_id, provider_account, peer_id, sender_id, conversation_kind, provider_event_id, provider_message_id, raw_text, media, reply_to_external_id, received_at, None, None)
 }
 
 #[allow(clippy::too_many_arguments)]
 pub fn record_inbound_request_with_thread(
-    conn: &Connection,
-    tenant_id: &str,
-    channel_id: &str,
-    provider_account: &str,
-    peer_id: &str,
-    sender_id: &str,
-    conversation_kind: &str,
-    provider_event_id: Option<&str>,
-    provider_message_id: Option<&str>,
-    raw_text: &str,
-    media: &[Value],
-    reply_to_external_id: Option<&str>,
-    received_at: i64,
-    thread_binding: Option<(&str, &str)>,
-    reasoning_effort: Option<&str>,
+    conn: &Connection, tenant_id: &str, channel_id: &str, provider_account: &str, peer_id: &str,
+    sender_id: &str, conversation_kind: &str, provider_event_id: Option<&str>, provider_message_id: Option<&str>,
+    raw_text: &str, media: &[Value], reply_to_external_id: Option<&str>, received_at: i64,
+    thread_binding: Option<(&str, &str)>, reasoning_effort: Option<&str>,
 ) -> rusqlite::Result<IntakeOutcome> {
     let clean_event = provider_event_id.map(str::trim).filter(|s| !s.is_empty());
     let conv_kind = if conversation_kind.trim().is_empty() { "private" } else { conversation_kind.trim() };
     let clean_effort = reasoning_effort.map(str::trim).filter(|s| !s.is_empty());
-    if let Some(ev_id) = clean_event {
-        if let Some(row) = find_inbound_by_event(conn, tenant_id, channel_id, provider_account, peer_id, ev_id)? {
-            return Ok(IntakeOutcome::Duplicate(row));
+    let lookup_dup = || -> rusqlite::Result<Option<InboundRequestRow>> {
+        match clean_event {
+            Some(ev) => find_inbound_by_event(conn, tenant_id, channel_id, provider_account, peer_id, ev),
+            None => Ok(None),
         }
-    }
-
-    let id = format!("req_{}", uuid::Uuid::new_v4().simple());
-    let client_request_id = format!("personal-{}", uuid::Uuid::new_v4().simple());
-    let stored_text = redact_otp_for_storage(raw_text);
-    let media_json = serde_json::to_string(media).unwrap_or_else(|_| "[]".into());
-    let (bound_tid, bound_sid) = match thread_binding {
-        Some((tid, sid)) => (Some(tid), Some(sid)),
-        None => (None, None),
     };
+    if let Some(row) = lookup_dup()? { return Ok(IntakeOutcome::Duplicate(row)); }
+    let (id, client_request_id, stored_text) = (format!("req_{}", uuid::Uuid::new_v4().simple()), format!("personal-{}", uuid::Uuid::new_v4().simple()), redact_otp_for_storage(raw_text));
+    let media_json = serde_json::to_string(media).unwrap_or_else(|_| "[]".into());
+    let (bound_tid, bound_sid) = thread_binding.unzip();
     let now = now_ms();
     let inserted = conn.execute(
         "INSERT OR IGNORE INTO inbound_requests(
@@ -1596,18 +1517,11 @@ pub fn record_inbound_request_with_thread(
             client_request_id, thread_id, kageha_session_id, raw_text, media_json, reply_to_external_id,
             admission_state, next_check_at, received_at, created_at, updated_at,
             sender_id, conversation_kind, provider_message_id, reasoning_effort
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'received', ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
+         ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,'received',?13,?14,?15,?16,?17,?18,?19,?20)",
         params![id, tenant_id, channel_id, provider_account, peer_id, clean_event, client_request_id, bound_tid, bound_sid, stored_text, media_json, reply_to_external_id, now, received_at, now, now, sender_id, conv_kind, provider_message_id, clean_effort],
     )?;
-    if inserted == 0 {
-        if let Some(ev_id) = clean_event {
-            if let Some(row) = find_inbound_by_event(conn, tenant_id, channel_id, provider_account, peer_id, ev_id)? {
-                return Ok(IntakeOutcome::Duplicate(row));
-            }
-        }
-    }
-    let row = get_inbound_request(conn, &id)?.expect("inserted inbound_request");
-    Ok(IntakeOutcome::Created(row))
+    if inserted == 0 { if let Some(row) = lookup_dup()? { return Ok(IntakeOutcome::Duplicate(row)); } }
+    Ok(IntakeOutcome::Created(get_inbound_request(conn, &id)?.expect("inserted inbound_request")))
 }
 
 pub fn get_inbound_request(conn: &Connection, id: &str) -> rusqlite::Result<Option<InboundRequestRow>> {
@@ -2506,7 +2420,7 @@ mod tests {
         {
             let conn = db.lock().unwrap();
             let ver: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-            assert_eq!(ver, 5);
+            assert_eq!(ver, 6);
             ensure_default_tenant(&conn, "http://127.0.0.1:8787", "tok", "UTC", 22, 8).unwrap();
 
             // Handoff burn lifecycle in kv_state
@@ -2748,13 +2662,13 @@ mod tests {
         {
             let db = open(&db_path).unwrap();
             let conn = db.lock().unwrap();
-            assert_eq!(conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 5);
-            // Downgrade user_version to 3 and drop new tables to verify idempotent upgrade from v3 -> v5.
+            assert_eq!(conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 6);
+            // Downgrade user_version to 3 and drop new tables to verify idempotent upgrade from v3 -> v6.
             conn.execute_batch("DROP TABLE pair_codes; DROP TABLE hub_proxy_usage; PRAGMA user_version = 3;").unwrap();
         }
         let db = open(&db_path).unwrap();
         let mut conn = db.lock().unwrap();
-        assert_eq!(conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 5);
+        assert_eq!(conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 6);
 
         ensure_default_tenant(&conn, "http://127.0.0.1:8787", "tok", "UTC", 22, 8).unwrap();
         let mk_tenant = |c: &Connection, id: &str, slug: &str| {

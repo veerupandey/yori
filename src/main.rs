@@ -3,6 +3,7 @@ mod auth;
 mod channels;
 mod cli;
 mod config;
+mod corroborate;
 mod db;
 mod kageha;
 pub mod manifest {

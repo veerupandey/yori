@@ -26,7 +26,6 @@ const COALESCE_LINE_CHARS: usize = 140;
 /// Maps the authoritative `delivery_state` to the legacy `outbox.status` column via one helper.
 pub fn legacy_status_for(delivery_state: &str) -> &'static str {
     match delivery_state {
-        "queued" => "queued",
         "sending" => "claimed",
         "accepted" | "delivered" => "sent",
         "unconfirmed" => "unconfirmed",
@@ -39,10 +38,7 @@ pub fn legacy_status_for(delivery_state: &str) -> &'static str {
 }
 
 pub(crate) fn approval_dedupe_key(tenant_id: &str, approval_id: &str, revision: Option<i64>) -> String {
-    match revision {
-        Some(rev) => format!("approval_r:{tenant_id}:{rev}:{approval_id}"),
-        None => format!("approval:{tenant_id}:{approval_id}"),
-    }
+    match revision { Some(rev) => format!("approval_r:{tenant_id}:{rev}:{approval_id}"), None => format!("approval:{tenant_id}:{approval_id}") }
 }
 
 fn strip_scoped<'a>(s: &'a str, tag: &str, scope: &str) -> Option<&'a str> {
@@ -379,11 +375,16 @@ pub fn enqueue_gated_with_meta(
     let (delivery_state, suppression_reason, next_attempt_at) = match decision {
         GateDecision::Allow => {
             let undo_eligible = req.category.is_proactive() || meta.allow_undo_hold;
-            let grace_ms = if undo_eligible {
+            let mut grace_ms = if undo_eligible {
                 db::get_undo_grace_ms(conn, &req.tenant.id).unwrap_or(0)
             } else {
                 0
             };
+            // Page-CUSUM revocation enforcement (Theorem 3.2): if sustained undo cancellations tripped
+            // revocation on `proactive_undo`, enforce a mandatory 60s undo safety window on proactive sends.
+            if req.category.is_proactive() && crate::corroborate::is_capability_revoked(conn, &req.tenant.id, "proactive_undo")? {
+                grace_ms = grace_ms.max(60_000);
+            }
             if grace_ms > 0 {
                 ("held", Some("held_undo"), now_millis + grace_ms)
             } else {
@@ -447,6 +448,8 @@ pub fn cancel_held_outbox_row(
         .execute(params![tenant_id, id])?;
     if changed == 1 {
         let _ = conn.execute("UPDATE schedule_deliveries SET delivery_state='cancelled' WHERE outbox_id=?1", params![id]);
+        // Feed owner undo cancellation (loss=1.0) into weighted CRC-SCL & Page-CUSUM drift revocation (Theorem 3.2).
+        crate::corroborate::record_capability_outcome(conn, tenant_id, "proactive_undo", 0.5, 1.0, db::now_ms())?;
         return Ok(CancelOutboxOutcome::Cancelled);
     }
     let state: Option<String> = conn
@@ -459,6 +462,26 @@ pub fn cancel_held_outbox_row(
         Some("accepted" | "delivered") => CancelOutboxOutcome::AlreadySent(state.unwrap_or_default()),
         _ => CancelOutboxOutcome::NotFound,
     })
+}
+
+/// Evaluates Theorem 4's sharp `(3 - 1/K_max)` capacitated + hard-deadline decision-packet flush
+/// condition over a tenant's pending approvals and questions (`pending_decisions`).
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn should_flush_pending_decision_packet(
+    conn: &Connection, tenant_id: &str, now_ms: i64, kappa0: f64, k_max: usize,
+) -> rusqlite::Result<bool> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT created_at, expires_at FROM pending_decisions
+         WHERE tenant_id=?1 AND status='pending' ORDER BY created_at ASC",
+    )?;
+    let items: Vec<crate::corroborate::DecisionPacketItem> = stmt
+        .query_map(params![tenant_id], |r| {
+            let exp: Option<i64> = r.get(1)?;
+            let deadline_ms = exp.map(|e| crate::proactive::normalize_epoch_ms(e, None)).filter(|&ms| ms > 0);
+            Ok(crate::corroborate::DecisionPacketItem { arrived_ms: r.get(0)?, weight_per_sec: 1.0, deadline_ms })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(crate::corroborate::should_flush_decision_packet(&items, now_ms, kappa0, k_max))
 }
 
 /// Authorizes a proactive or delegated outbound voice call through Yori's single safety gate
@@ -1041,7 +1064,17 @@ fn claim(
                 _ => policy,
             };
             match decision {
-                GateDecision::Allow => {}
+                GateDecision::Allow => {
+                    // Page-CUSUM revocation enforcement on deferred proactive rows (quiet_hours / hourly_cap):
+                    // hold legally at rank 3 (`capability_revoked`) so deferred sends cannot bypass revocation.
+                    if category.is_proactive()
+                        && matches!(row.suppression_reason.as_deref(), Some("quiet_hours" | "proactive_hourly_cap" | "validation_pending"))
+                        && crate::corroborate::is_capability_revoked(conn, &row.tenant_id, "proactive_undo")?
+                    {
+                        let _ = set_row_terminal_state(conn, &row.id, "held", "capability_revoked", Some(row.fence), now)?;
+                        continue;
+                    }
+                }
                 GateDecision::Suppress { reason } => {
                     let _ = set_row_terminal_state(conn, &row.id, "suppressed", reason, None, now)?;
                     continue;
@@ -1165,6 +1198,9 @@ pub fn mark_accepted(conn: &Connection, row: &OutboxRow, provider_receipt: Optio
     conn.prepare_cached("UPDATE schedule_deliveries SET delivery_state=?1, delivered_at=COALESCE(?3, 0) WHERE outbox_id=?2")?
         .execute(params![state, row.id, confirmed_at])?;
     record_proactive_dispatch(conn, &row.tenant_id, &row.channel_id, &row.category, now)?;
+    if MessageCategory::from_db(&row.category)?.is_proactive() {
+        crate::corroborate::record_capability_outcome(conn, &row.tenant_id, "proactive_undo", 0.5, 0.0, now)?;
+    }
     settle_coalesced(conn, &row.id, state, provider_receipt, now)?;
     tx.commit()?;
     Ok(true)

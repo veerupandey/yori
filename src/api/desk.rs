@@ -272,18 +272,6 @@ fn parse_expected_revision(body: &Value, q: Option<&HashMap<String, String>>) ->
     }
 }
 
-async fn kageha_delete<F, Fut>(st: &AppState, headers: &HeaderMap, f: F) -> Response
-where
-    F: FnOnce(KagehaClient) -> Fut,
-    Fut: Future<Output = Result<(), String>>,
-{
-    let tenant = try_res!(authed_tenant(st, headers));
-    match f(kageha_for(&tenant)).await {
-        Ok(()) => json_res!({ "deleted": true }),
-        Err(e) => bad_gw(e),
-    }
-}
-
 pub(super) async fn kageha_proxy_json(kageha: &KagehaClient, method: reqwest::Method, path: &str, body: &Value) -> Result<(u16, Option<String>, Vec<u8>), String> {
     kageha
         .proxy_raw(method, path, None, serde_json::to_vec(body).unwrap_or_default(), Some("application/json"))
@@ -451,47 +439,22 @@ pub async fn overview(State(st): State<AppState>, headers: HeaderMap, Query(q): 
     })
 }
 
-pub async fn search_messages(
-    State(st): State<AppState>,
-    headers: HeaderMap,
-    Query(q): Query<HashMap<String, String>>,
-) -> Response {
+pub async fn search_messages(State(st): State<AppState>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Response {
     with_authed_tenant(&st, &headers, |conn, tenant| {
         let raw_q = q.get("q").map(|s| s.trim()).unwrap_or("");
-        if raw_q.is_empty() {
-            return json_res!({ "query": "", "results": [] });
-        }
+        if raw_q.is_empty() { return json_res!({ "query": "", "results": [] }); }
         let limit = q.get("limit").and_then(|s| s.parse::<usize>().ok()).unwrap_or(20).clamp(1, 50);
-        match db::search_messages(conn, &tenant.id, raw_q, limit) {
-            Ok(results) => json_res!({ "query": raw_q, "results": results }),
-            Err(e) => db_err(e),
-        }
+        match db::search_messages(conn, &tenant.id, raw_q, limit) { Ok(results) => json_res!({ "query": raw_q, "results": results }), Err(e) => db_err(e) }
     })
 }
 
-pub async fn cancel_outbox(
-    State(st): State<AppState>,
-    headers: HeaderMap,
-    Path(outbox_id): Path<String>,
-) -> Response {
+pub async fn cancel_outbox(State(st): State<AppState>, headers: HeaderMap, Path(outbox_id): Path<String>) -> Response {
     with_authed_tenant(&st, &headers, |conn, tenant| {
         match outbound_gate::cancel_held_outbox_row(conn, &tenant.id, Some(outbox_id.trim()), None) {
-            Ok(outbound_gate::CancelOutboxOutcome::Cancelled) => {
-                st.notify(&tenant.id, "update");
-                json_res!({ "ok": true, "delivery_state": "cancelled", "message": "Cancelled before send." })
-            }
-            Ok(outbound_gate::CancelOutboxOutcome::InFlight(state)) => json_status(
-                StatusCode::CONFLICT,
-                json!({ "ok": false, "delivery_state": state, "error": "Too late to cancel — dispatch is already in flight." }),
-            ),
-            Ok(outbound_gate::CancelOutboxOutcome::AlreadySent(state)) => json_status(
-                StatusCode::CONFLICT,
-                json!({ "ok": false, "delivery_state": state, "error": "Nothing cancellable — already sent." }),
-            ),
-            Ok(outbound_gate::CancelOutboxOutcome::NotFound) => err_json(
-                StatusCode::NOT_FOUND,
-                "No cancellable held message matched that ID.",
-            ),
+            Ok(outbound_gate::CancelOutboxOutcome::Cancelled) => { st.notify(&tenant.id, "update"); json_res!({ "ok": true, "delivery_state": "cancelled", "message": "Cancelled before send." }) }
+            Ok(outbound_gate::CancelOutboxOutcome::InFlight(s)) => json_status(StatusCode::CONFLICT, json!({ "ok": false, "delivery_state": s, "error": "Too late to cancel — dispatch is already in flight." })),
+            Ok(outbound_gate::CancelOutboxOutcome::AlreadySent(s)) => json_status(StatusCode::CONFLICT, json!({ "ok": false, "delivery_state": s, "error": "Nothing cancellable — already sent." })),
+            Ok(outbound_gate::CancelOutboxOutcome::NotFound) => err_json(StatusCode::NOT_FOUND, "No cancellable held message matched that ID."),
             Err(e) => db_err(e),
         }
     })
@@ -775,9 +738,7 @@ pub async fn thread_control(State(st): State<AppState>, headers: HeaderMap, Path
     json_res!({ "ok": true, "state": next_state })
 }
 
-pub async fn get_profile(State(st): State<AppState>, headers: HeaderMap) -> Response {
-    kageha_json(&st, &headers, StatusCode::BAD_GATEWAY, false, |k| async move { k.get_owner_profile().await }).await
-}
+pub async fn get_profile(State(st): State<AppState>, headers: HeaderMap) -> Response { kageha_json(&st, &headers, StatusCode::BAD_GATEWAY, false, |k| async move { k.get_owner_profile().await }).await }
 
 pub async fn put_profile(State(st): State<AppState>, headers: HeaderMap, Json(mut body): Json<Value>) -> Response {
     let tenant = require_tenant!(st, headers);
@@ -811,20 +772,12 @@ pub async fn put_profile(State(st): State<AppState>, headers: HeaderMap, Json(mu
 }
 
 pub async fn delete_profile(State(st): State<AppState>, headers: HeaderMap) -> Response {
-    kageha_delete(&st, &headers, |k| async move { k.delete_owner_profile().await }).await
+    let tenant = require_tenant!(st, headers);
+    match kageha_for(&tenant).delete_owner_profile().await { Ok(()) => json_res!({ "deleted": true }), Err(e) => bad_gw(e) }
 }
-
-pub async fn list_schedules(State(st): State<AppState>, headers: HeaderMap) -> Response {
-    kageha_json(&st, &headers, StatusCode::BAD_GATEWAY, false, |k| async move { k.list_schedules().await }).await
-}
-
-pub async fn get_schedule(State(st): State<AppState>, headers: HeaderMap, Path(id): Path<String>) -> Response {
-    kageha_status_json(&st, &headers, false, |k| async move { k.get_schedule_status(&id).await }).await
-}
-
-pub async fn create_schedule(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
-    kageha_status_json(&st, &headers, true, |k| async move { k.create_schedule_checked(&body).await }).await
-}
+pub async fn list_schedules(State(st): State<AppState>, headers: HeaderMap) -> Response { kageha_json(&st, &headers, StatusCode::BAD_GATEWAY, false, |k| async move { k.list_schedules().await }).await }
+pub async fn get_schedule(State(st): State<AppState>, headers: HeaderMap, Path(id): Path<String>) -> Response { kageha_status_json(&st, &headers, false, |k| async move { k.get_schedule_status(&id).await }).await }
+pub async fn create_schedule(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response { kageha_status_json(&st, &headers, true, |k| async move { k.create_schedule_checked(&body).await }).await }
 
 async fn schedule_action_res(
     st: &AppState, headers: &HeaderMap, op: &'static str, id: String, body: &Value,
@@ -853,27 +806,14 @@ pub async fn update_schedule(State(st): State<AppState>, headers: HeaderMap, Pat
     schedule_action_res(&st, &headers, "update", id, &body, None, Some(job)).await
 }
 
-pub async fn pause_schedule(State(st): State<AppState>, headers: HeaderMap, Path(id): Path<String>, body: Bytes) -> Response {
+async fn schedule_bytes_action(st: &AppState, headers: &HeaderMap, op: &'static str, id: String, body: Bytes, q: Option<&HashMap<String, String>>) -> Response {
     let parsed = try_res!(parse_optional_json_body(&body));
-    schedule_action_res(&st, &headers, "pause", id, &parsed, None, None).await
+    schedule_action_res(st, headers, op, id, &parsed, q, None).await
 }
-
-pub async fn resume_schedule(State(st): State<AppState>, headers: HeaderMap, Path(id): Path<String>, body: Bytes) -> Response {
-    let parsed = try_res!(parse_optional_json_body(&body));
-    schedule_action_res(&st, &headers, "resume", id, &parsed, None, None).await
-}
-
-pub async fn run_schedule(State(st): State<AppState>, headers: HeaderMap, Path(id): Path<String>, body: Bytes) -> Response {
-    let parsed = try_res!(parse_optional_json_body(&body));
-    schedule_action_res(&st, &headers, "run_existing", id, &parsed, None, None).await
-}
-
-pub async fn delete_schedule(
-    State(st): State<AppState>, headers: HeaderMap, Path(id): Path<String>, Query(q): Query<HashMap<String, String>>, body: Bytes,
-) -> Response {
-    let parsed = try_res!(parse_optional_json_body(&body));
-    schedule_action_res(&st, &headers, "delete", id, &parsed, Some(&q), None).await
-}
+pub async fn pause_schedule(State(st): State<AppState>, headers: HeaderMap, Path(id): Path<String>, body: Bytes) -> Response { schedule_bytes_action(&st, &headers, "pause", id, body, None).await }
+pub async fn resume_schedule(State(st): State<AppState>, headers: HeaderMap, Path(id): Path<String>, body: Bytes) -> Response { schedule_bytes_action(&st, &headers, "resume", id, body, None).await }
+pub async fn run_schedule(State(st): State<AppState>, headers: HeaderMap, Path(id): Path<String>, body: Bytes) -> Response { schedule_bytes_action(&st, &headers, "run_existing", id, body, None).await }
+pub async fn delete_schedule(State(st): State<AppState>, headers: HeaderMap, Path(id): Path<String>, Query(q): Query<HashMap<String, String>>, body: Bytes) -> Response { schedule_bytes_action(&st, &headers, "delete", id, body, Some(&q)).await }
 
 pub async fn channels_status(State(st): State<AppState>, headers: HeaderMap) -> Response {
     let tenant = require_tenant!(st, headers);
@@ -1176,26 +1116,23 @@ pub async fn resolve_linq_pending(State(st): State<AppState>, headers: HeaderMap
     })
 }
 
+fn require_local_mode(st: &AppState, msg: &str) -> Result<(), Response> {
+    if st.cfg.mode != crate::config::Mode::Local { Err(err_json(StatusCode::FORBIDDEN, msg)) } else { Ok(()) }
+}
+
 pub async fn tunnel_status(State(st): State<AppState>, headers: HeaderMap) -> Response {
     let _ = require_tenant!(st, headers);
-    if st.cfg.mode != crate::config::Mode::Local {
-        return err_json(StatusCode::FORBIDDEN, "Built-in local tunnels are only available in local mode.");
-    }
+    try_res!(require_local_mode(&st, "Built-in local tunnels are only available in local mode."));
     ok_json(st.tunnel.status().await)
 }
 
 pub async fn tunnel_start(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
     let tenant = require_tenant!(st, headers);
-    if st.cfg.mode != crate::config::Mode::Local {
-        return err_json(StatusCode::FORBIDDEN, "Built-in local tunnels are only available in local mode.");
-    }
+    try_res!(require_local_mode(&st, "Built-in local tunnels are only available in local mode."));
     let res = match body["provider"].as_str().unwrap_or("cloudflared_quick") {
         "cloudflared_quick" => st.tunnel.start_cloudflared_quick(&st.cfg.bind).await,
         "cloudflared_token" => st.tunnel.start_cloudflared_token(body["token"].as_str().unwrap_or(""), body["public_url"].as_str().unwrap_or("")).await,
-        "tailscale_funnel" => {
-            let port = st.cfg.bind.rsplit_once(':').and_then(|(_, p)| p.parse::<u16>().ok()).unwrap_or(4141);
-            st.tunnel.start_tailscale_funnel(port).await
-        }
+        "tailscale_funnel" => st.tunnel.start_tailscale_funnel(st.cfg.bind.rsplit_once(':').and_then(|(_, p)| p.parse::<u16>().ok()).unwrap_or(4141)).await,
         _ => Err("Unsupported tunnel provider (use cloudflared_quick, cloudflared_token, or tailscale_funnel)".into()),
     };
     match res {
@@ -1210,9 +1147,7 @@ pub async fn tunnel_start(State(st): State<AppState>, headers: HeaderMap, Json(b
 
 pub async fn tunnel_stop(State(st): State<AppState>, headers: HeaderMap) -> Response {
     let tenant = require_tenant!(st, headers);
-    if st.cfg.mode != crate::config::Mode::Local {
-        return err_json(StatusCode::FORBIDDEN, "Built-in local tunnels are only available in local mode.");
-    }
+    try_res!(require_local_mode(&st, "Built-in local tunnels are only available in local mode."));
     st.tunnel.stop().await;
     if let Ok(conn) = st.db.lock() { let _ = db::set_tenant_public_url(&conn, &tenant.id, None); }
     st.notify(&tenant.id, "update");
@@ -1358,29 +1293,17 @@ pub async fn update_kageha_connection(State(st): State<AppState>, headers: Heade
 pub async fn get_allowance(State(st): State<AppState>, headers: HeaderMap) -> Response {
     kageha_json(&st, &headers, StatusCode::BAD_GATEWAY, false, |k| async move { k.allowance_status().await }).await
 }
-
 pub async fn set_allowance_consent(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
-    let Some(consent) = body.get("personal_fallback_consent").and_then(Value::as_bool) else {
-        return bad_req("personal_fallback_consent boolean is required");
-    };
+    let Some(consent) = body.get("personal_fallback_consent").and_then(Value::as_bool) else { return bad_req("personal_fallback_consent boolean is required"); };
     kageha_json(&st, &headers, StatusCode::BAD_GATEWAY, true, |k| async move { k.set_allowance_consent(consent).await }).await
 }
-
 fn file_entry_json(token: &str, filename: &str, mime_type: &str, size_bytes: i64, expires_at: i64) -> Value {
-    json!({
-        "token": token, "url": format!("/api/desk/files/{token}"),
-        "filename": filename, "mime_type": mime_type, "size_bytes": size_bytes, "expires_at": expires_at,
-    })
+    json!({ "token": token, "url": format!("/api/desk/files/{token}"), "filename": filename, "mime_type": mime_type, "size_bytes": size_bytes, "expires_at": expires_at })
 }
-
 pub async fn list_files(State(st): State<AppState>, headers: HeaderMap) -> Response {
     with_authed_tenant(&st, &headers, |conn, tenant| {
-        let files = query_json_rows(
-            conn,
-            "SELECT token, filename, mime_type, size_bytes, expires_at FROM media_blobs WHERE tenant_id=?1 ORDER BY expires_at DESC LIMIT 50",
-            &tenant.id,
-            |r| Ok(file_entry_json(&r.get::<_, String>(0)?, &r.get::<_, String>(1)?, &r.get::<_, String>(2)?, r.get(3)?, r.get(4)?)),
-        );
+        let files = query_json_rows(conn, "SELECT token, filename, mime_type, size_bytes, expires_at FROM media_blobs WHERE tenant_id=?1 ORDER BY expires_at DESC LIMIT 50", &tenant.id,
+            |r| Ok(file_entry_json(&r.get::<_, String>(0)?, &r.get::<_, String>(1)?, &r.get::<_, String>(2)?, r.get(3)?, r.get(4)?)));
         json_res!({ "files": files })
     })
 }
@@ -1431,13 +1354,6 @@ async fn stage_multipart_file_with_ttl(
     }
     let entry = file_entry_json(&token, &filename, &mime_type, size_bytes, expires_at);
     Ok(Some((token, disk_path, entry)))
-}
-
-async fn stage_multipart_file(
-    st: &AppState, tenant_id: &str, media_dir: &std::path::Path, field: axum::extract::multipart::Field<'_>,
-    fallback_name: &str, too_large_msg: &str,
-) -> Result<Option<(String, std::path::PathBuf, Value)>, Response> {
-    stage_multipart_file_with_ttl(st, tenant_id, media_dir, field, fallback_name, too_large_msg, MEDIA_TTL_MS).await
 }
 
 pub async fn upload_file(
@@ -2142,49 +2058,67 @@ async fn cleanup_staged_blobs(st: &AppState, tenant_id: &str, staged: &[(String,
     for (_, path) in staged { let _ = tokio::fs::remove_file(path).await; }
 }
 
+struct ParsedMultipartPayload {
+    title: String, text: String, url: String, remember: bool, client_id: Option<String>,
+    files: Vec<Value>, staged: Vec<(String, std::path::PathBuf)>,
+}
+
+async fn parse_staged_multipart(st: &AppState, tenant_id: &str, mut multipart: Multipart, is_capture: bool) -> Result<ParsedMultipartPayload, Response> {
+    let mut out = ParsedMultipartPayload { title: String::new(), text: String::new(), url: String::new(), remember: false, client_id: None, files: Vec::new(), staged: Vec::new() };
+    let media_dir = st.cfg.media_dir();
+    let _ = std::fs::create_dir_all(&media_dir);
+    let (prov, file_cap_err, file_sz_err, txt_sz_err, fail_err) = if is_capture {
+        ("owner_forwarded", "At most 4 files may be captured at once", "Captured file exceeds 16 MB limit", "Capture text field exceeds 64 KB limit", "Capture upload failed or exceeded size limit")
+    } else {
+        ("share_target", "At most 4 files may be shared at once", "Shared file exceeds 16 MB limit", "Shared text field is too large", "Shared upload failed or exceeded size limit")
+    };
+    loop {
+        let field = match multipart.next_field().await {
+            Ok(Some(f)) => f, Ok(None) => return Ok(out),
+            Err(_) => { cleanup_staged_blobs(st, tenant_id, &out.staged).await; return Err(bad_req(fail_err)); }
+        };
+        let fname = field.name().unwrap_or("").to_string();
+        if field.file_name().is_some() || matches!(fname.as_str(), "files" | "file") || (is_capture && fname == "audio") {
+            if out.files.len() >= MAX_SHARE_FILES { cleanup_staged_blobs(st, tenant_id, &out.staged).await; return Err(bad_req(file_cap_err)); }
+            let fallback = if !is_capture { "shared.bin" } else if fname == "audio" { "capture-audio.m4a" } else { "capture.bin" };
+            match stage_multipart_file_with_ttl(st, tenant_id, &media_dir, field, fallback, file_sz_err, MEDIA_TTL_MS).await {
+                Ok(Some((tok, path, mut entry))) => {
+                    if is_capture && (fname == "audio" || entry["mime_type"].as_str().is_some_and(|m| m.starts_with("audio/"))) { entry["kind"] = json!("audio"); }
+                    entry["provenance"] = json!(prov);
+                    out.staged.push((tok, path));
+                    out.files.push(entry);
+                }
+                Ok(None) => {}
+                Err(resp) => { cleanup_staged_blobs(st, tenant_id, &out.staged).await; return Err(resp); }
+            }
+        } else if matches!(fname.as_str(), "title" | "text" | "url") || (is_capture && matches!(fname.as_str(), "remember" | "client_capture_id")) {
+            let bytes = match field.bytes().await {
+                Ok(b) if b.len() <= MAX_SHARE_TEXT_BYTES => b,
+                Ok(_) => { cleanup_staged_blobs(st, tenant_id, &out.staged).await; return Err(err_json(StatusCode::PAYLOAD_TOO_LARGE, txt_sz_err)); }
+                Err(e) => { cleanup_staged_blobs(st, tenant_id, &out.staged).await; return Err(bad_req(e.to_string())); }
+            };
+            let val = String::from_utf8_lossy(&bytes).trim().to_string();
+            match fname.as_str() {
+                "title" => out.title = val, "text" => out.text = val, "url" => out.url = val,
+                "remember" => out.remember = matches!(val.to_ascii_lowercase().as_str(), "1" | "true" | "yes"),
+                "client_capture_id" if !val.is_empty() => out.client_id = Some(val),
+                _ => {}
+            }
+        }
+    }
+}
+
 pub async fn share_target(State(st): State<AppState>, headers: HeaderMap, req: axum::extract::Request) -> Response {
     let Ok(tenant) = authed_tenant(&st, &headers) else {
         return (StatusCode::SEE_OTHER, [(header::LOCATION, "/desk/"), (header::CACHE_CONTROL, "no-store")]).into_response();
     };
-    let mut multipart = match Multipart::from_request(req, &st).await {
+    let multipart = match Multipart::from_request(req, &st).await {
         Ok(mp) => mp, Err(e) => return bad_req(format!("Invalid share payload: {e}")),
     };
-    let (mut title, mut text, mut url, mut files, mut staged) = (String::new(), String::new(), String::new(), Vec::new(), Vec::new());
-    let media_dir = st.cfg.media_dir();
-    let _ = std::fs::create_dir_all(&media_dir);
-    loop {
-        let field = match multipart.next_field().await {
-            Ok(Some(f)) => f, Ok(None) => break,
-            Err(_) => { cleanup_staged_blobs(&st, &tenant.id, &staged).await; return bad_req("Shared upload failed or exceeded size limit"); }
-        };
-        let fname = field.name().unwrap_or("").to_string();
-        if field.file_name().is_some() || matches!(fname.as_str(), "files" | "file") {
-            if files.len() >= MAX_SHARE_FILES {
-                cleanup_staged_blobs(&st, &tenant.id, &staged).await;
-                return bad_req("At most 4 files may be shared at once");
-            }
-            match stage_multipart_file(&st, &tenant.id, &media_dir, field, "shared.bin", "Shared file exceeds 16 MB limit").await {
-                Ok(Some((tok, path, mut entry))) => {
-                    entry["provenance"] = json!("share_target");
-                    staged.push((tok, path));
-                    files.push(entry);
-                }
-                Ok(None) => {}
-                Err(resp) => { cleanup_staged_blobs(&st, &tenant.id, &staged).await; return resp; }
-            }
-        } else if matches!(fname.as_str(), "title" | "text" | "url") {
-            let bytes = match field.bytes().await {
-                Ok(b) if b.len() <= MAX_SHARE_TEXT_BYTES => b,
-                Ok(_) => { cleanup_staged_blobs(&st, &tenant.id, &staged).await; return err_json(StatusCode::PAYLOAD_TOO_LARGE, "Shared text field is too large"); }
-                Err(e) => { cleanup_staged_blobs(&st, &tenant.id, &staged).await; return bad_req(e.to_string()); }
-            };
-            let val = String::from_utf8_lossy(&bytes).trim().to_string();
-            match fname.as_str() { "title" => title = val, "text" => text = val, "url" => url = val, _ => {} }
-        }
-    }
+    let parsed = try_res!(parse_staged_multipart(&st, &tenant.id, multipart, false).await);
     let (draft_id, now) = (auth::random_token(16), db::now_ms());
     let expires_at = now + SHARE_DRAFT_TTL_MS;
-    let draft_json = json!({ "text": compose_shared_text(&title, &text, &url), "files": files, "expires_at": expires_at }).to_string();
+    let draft_json = json!({ "text": compose_shared_text(&parsed.title, &parsed.text, &parsed.url), "files": parsed.files, "expires_at": expires_at }).to_string();
     let save_err = st.db.lock().map_err(|_| "Database lock failed".to_string()).and_then(|conn| {
         let _ = conn.execute("DELETE FROM kv_state WHERE ns=?1 AND expires_at > 0 AND expires_at <= ?2", params![SHARE_DRAFT_KV_NS, now]);
         conn.execute(
@@ -2193,7 +2127,7 @@ pub async fn share_target(State(st): State<AppState>, headers: HeaderMap, req: a
             params![tenant.id, SHARE_DRAFT_KV_NS, format!("share_draft:{}:{draft_id}", tenant.id), draft_json, expires_at, now],
         ).map_err(|e| e.to_string())
     }).err();
-    if let Some(e) = save_err { cleanup_staged_blobs(&st, &tenant.id, &staged).await; return db_err(e); }
+    if let Some(e) = save_err { cleanup_staged_blobs(&st, &tenant.id, &parsed.staged).await; return db_err(e); }
     (StatusCode::SEE_OTHER, [(header::LOCATION, format!("/desk/#desk?share_draft={draft_id}")), (header::CACHE_CONTROL, "no-store".into())]).into_response()
 }
 
@@ -2209,22 +2143,14 @@ pub async fn capture_token_status(State(st): State<AppState>, headers: HeaderMap
         json_res!({ "ok": true, "active": created_at.is_some(), "created_at": created_at, "capture_url": capture_url, "public_url_is_https": is_https })
     })
 }
-
 pub async fn capture_token_mint(State(st): State<AppState>, headers: HeaderMap) -> Response {
     with_authed_tenant(&st, &headers, |conn, tenant| match auth::rotate_capture_token(conn, &tenant.id) {
-        Ok((token, created_at)) => {
-            let (capture_url, is_https) = capture_url_for(tenant, &st.cfg);
-            json_res!({ "ok": true, "active": true, "token": token, "created_at": created_at, "capture_url": capture_url, "public_url_is_https": is_https })
-        }
+        Ok((token, created_at)) => { let (u, s) = capture_url_for(tenant, &st.cfg); json_res!({ "ok": true, "active": true, "token": token, "created_at": created_at, "capture_url": u, "public_url_is_https": s }) }
         Err(e) => db_err(e),
     })
 }
-
 pub async fn capture_token_revoke(State(st): State<AppState>, headers: HeaderMap) -> Response {
-    with_authed_tenant(&st, &headers, |conn, tenant| match auth::revoke_capture_tokens(conn, &tenant.id) {
-        Ok(revoked) => json_res!({ "ok": true, "revoked": revoked }),
-        Err(e) => db_err(e),
-    })
+    with_authed_tenant(&st, &headers, |conn, tenant| match auth::revoke_capture_tokens(conn, &tenant.id) { Ok(revoked) => json_res!({ "ok": true, "revoked": revoked }), Err(e) => db_err(e) })
 }
 
 /// Token-authenticated quick capture endpoint for iOS Shortcuts, Action Button, Safari Share Sheet,
@@ -2277,59 +2203,16 @@ pub async fn capture(State(st): State<AppState>, headers: HeaderMap, req: axum::
 
     let hdr_idem = headers.get("idempotency-key").and_then(|v| v.to_str().ok()).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
     let is_multipart = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|s| s.to_ascii_lowercase().starts_with("multipart/form-data"));
-    let (mut title, mut text, mut url, mut remember, mut body_idem, mut media, mut staged) =
-        (String::new(), String::new(), String::new(), false, None::<String>, Vec::<Value>::new(), Vec::new());
+    let (mut title, mut text, mut url, remember, body_idem, mut media, staged);
 
     if is_multipart {
-        let mut multipart = match Multipart::from_request(req, &st).await {
-            Ok(mp) => mp,
-            Err(e) => return bad_req(format!("Invalid multipart capture payload: {e}")),
+        let multipart = match Multipart::from_request(req, &st).await {
+            Ok(mp) => mp, Err(e) => return bad_req(format!("Invalid multipart capture payload: {e}")),
         };
-        let media_dir = st.cfg.media_dir();
-        let _ = std::fs::create_dir_all(&media_dir);
-        loop {
-            let field = match multipart.next_field().await {
-                Ok(Some(f)) => f,
-                Ok(None) => break,
-                Err(_) => { cleanup_staged_blobs(&st, &tenant.id, &staged).await; return bad_req("Capture upload failed or exceeded size limit"); }
-            };
-            let fname = field.name().unwrap_or("").to_string();
-            if field.file_name().is_some() || matches!(fname.as_str(), "file" | "files" | "audio") {
-                if media.len() >= MAX_SHARE_FILES {
-                    cleanup_staged_blobs(&st, &tenant.id, &staged).await;
-                    return bad_req("At most 4 files may be captured at once");
-                }
-                let fallback = if fname == "audio" { "capture-audio.m4a" } else { "capture.bin" };
-                match stage_multipart_file(&st, &tenant.id, &media_dir, field, fallback, "Captured file exceeds 16 MB limit").await {
-                    Ok(Some((tok, path, mut entry))) => {
-                        if fname == "audio" || entry["mime_type"].as_str().is_some_and(|m| m.starts_with("audio/")) {
-                            entry["kind"] = json!("audio");
-                        }
-                        entry["provenance"] = json!("owner_forwarded");
-                        staged.push((tok, path));
-                        media.push(entry);
-                    }
-                    Ok(None) => {}
-                    Err(resp) => { cleanup_staged_blobs(&st, &tenant.id, &staged).await; return resp; }
-                }
-            } else if matches!(fname.as_str(), "title" | "text" | "url" | "remember" | "client_capture_id") {
-                let bytes = match field.bytes().await {
-                    Ok(b) if b.len() <= MAX_SHARE_TEXT_BYTES => b,
-                    Ok(_) => { cleanup_staged_blobs(&st, &tenant.id, &staged).await; return err_json(StatusCode::PAYLOAD_TOO_LARGE, "Capture text field exceeds 64 KB limit"); }
-                    Err(e) => { cleanup_staged_blobs(&st, &tenant.id, &staged).await; return bad_req(e.to_string()); }
-                };
-                let val = String::from_utf8_lossy(&bytes).trim().to_string();
-                match fname.as_str() {
-                    "title" => title = val,
-                    "text" => text = val,
-                    "url" => url = val,
-                    "remember" => remember = matches!(val.to_ascii_lowercase().as_str(), "1" | "true" | "yes"),
-                    "client_capture_id" if !val.is_empty() => body_idem = Some(val),
-                    _ => {}
-                }
-            }
-        }
+        let p = try_res!(parse_staged_multipart(&st, &tenant.id, multipart, true).await);
+        (title, text, url, remember, body_idem, media, staged) = (p.title, p.text, p.url, p.remember, p.client_id, p.files, p.staged);
     } else {
+        (title, text, url, media, staged) = (String::new(), String::new(), String::new(), Vec::new(), Vec::new());
         let bytes = match axum::body::to_bytes(req.into_body(), 256 * 1024).await {
             Ok(b) => b,
             Err(_) => return err_json(StatusCode::PAYLOAD_TOO_LARGE, "Capture JSON payload too large"),

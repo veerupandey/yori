@@ -58,104 +58,69 @@ impl LoginRateLimiter {
         }
     }
 
+    fn exceeded(st: &mut RateState, slug: &str, ip: &str, cutoff: i64) -> bool {
+        let over = |m: &mut HashMap<String, Vec<i64>>, k: &str, lim: usize| {
+            m.get_mut(k).is_some_and(|t| { t.retain(|&ts| ts > cutoff); t.len() >= lim })
+        };
+        over(&mut st.slugs, slug, SLUG_FAIL_LIMIT) || over(&mut st.ips, ip, IP_FAIL_LIMIT)
+    }
+
+    fn prune_ts(map: &mut HashMap<String, Vec<i64>>, key: &str, ts: i64) {
+        if let Some(times) = map.get_mut(key) {
+            if let Some(pos) = times.iter().rposition(|&t| t == ts) { times.remove(pos); }
+            if times.is_empty() { map.remove(key); }
+        }
+    }
+
     /// Atomically checks rate limits and reserves an attempt slot before PBKDF2 runs,
     /// preventing concurrent burst bypasses.
     fn try_reserve_attempt(&self, slug: &str, ip: &str, now: i64) -> bool {
         let cutoff = now - LOGIN_WINDOW_MS;
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let slug_exceeded = st.slugs.get_mut(slug).is_some_and(|times| {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let st = &mut *guard;
+        if Self::exceeded(st, slug, ip, cutoff) { return false; }
+        for (map, key, lim) in [(&mut st.slugs, slug, SLUG_FAIL_LIMIT), (&mut st.ips, ip, IP_FAIL_LIMIT)] {
+            let times = map.entry(key.to_string()).or_default();
             times.retain(|&ts| ts > cutoff);
-            times.len() >= SLUG_FAIL_LIMIT
-        });
-        let ip_exceeded = st.ips.get_mut(ip).is_some_and(|times| {
-            times.retain(|&ts| ts > cutoff);
-            times.len() >= IP_FAIL_LIMIT
-        });
-        if slug_exceeded || ip_exceeded {
-            return false;
+            times.push(now);
+            Self::evict_bucket(map, lim, cutoff);
         }
-        let stimes = st.slugs.entry(slug.to_string()).or_default();
-        stimes.retain(|&ts| ts > cutoff);
-        stimes.push(now);
-        let itimes = st.ips.entry(ip.to_string()).or_default();
-        itimes.retain(|&ts| ts > cutoff);
-        itimes.push(now);
-        Self::evict_bucket(&mut st.slugs, SLUG_FAIL_LIMIT, cutoff);
-        Self::evict_bucket(&mut st.ips, IP_FAIL_LIMIT, cutoff);
         true
     }
 
     fn refund_attempt(&self, slug: &str, ip: &str, ts: i64) {
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let st = &mut *guard;
-        for (map, key) in [(&mut st.slugs, slug), (&mut st.ips, ip)] {
-            if let Some(times) = map.get_mut(key) {
-                if let Some(pos) = times.iter().rposition(|&t| t == ts) {
-                    times.remove(pos);
-                }
-                if times.is_empty() {
-                    map.remove(key);
-                }
-            }
-        }
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        Self::prune_ts(&mut st.slugs, slug, ts);
+        Self::prune_ts(&mut st.ips, ip, ts);
     }
 
     fn on_login_success(&self, slug: &str, ip: &str, ts: i64) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.slugs.remove(slug);
-        if let Some(times) = st.ips.get_mut(ip) {
-            if let Some(pos) = times.iter().rposition(|&t| t == ts) {
-                times.remove(pos);
-            }
-            if times.is_empty() {
-                st.ips.remove(ip);
-            }
-        }
+        Self::prune_ts(&mut st.ips, ip, ts);
     }
 
     #[cfg(test)]
     fn is_limited(&self, slug: &str, ip: &str, now: i64) -> bool {
-        let cutoff = now - LOGIN_WINDOW_MS;
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let slug_exceeded = st.slugs.get_mut(slug).is_some_and(|times| {
-            times.retain(|&ts| ts > cutoff);
-            times.len() >= SLUG_FAIL_LIMIT
-        });
-        let ip_exceeded = st.ips.get_mut(ip).is_some_and(|times| {
-            times.retain(|&ts| ts > cutoff);
-            times.len() >= IP_FAIL_LIMIT
-        });
-        slug_exceeded || ip_exceeded
+        Self::exceeded(&mut self.state.lock().unwrap_or_else(|e| e.into_inner()), slug, ip, now - LOGIN_WINDOW_MS)
     }
 }
 
 static LOGIN_RATE_LIMITER: OnceLock<LoginRateLimiter> = OnceLock::new();
 static PBKDF2_SEM: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
-
-fn login_limiter() -> &'static LoginRateLimiter {
-    LOGIN_RATE_LIMITER.get_or_init(LoginRateLimiter::new)
-}
-
+fn login_limiter() -> &'static LoginRateLimiter { LOGIN_RATE_LIMITER.get_or_init(LoginRateLimiter::new) }
 fn pbkdf2_sem() -> &'static Arc<tokio::sync::Semaphore> {
     PBKDF2_SEM.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(PBKDF2_MAX_CONCURRENCY)))
 }
-
-fn no_store_json(status: StatusCode, payload: Value) -> Response {
-    (status, [(header::CACHE_CONTROL, "no-store")], Json(payload)).into_response()
+async fn run_pbkdf2<T: Send + 'static>(busy_msg: &str, f: impl FnOnce() -> T + Send + 'static) -> Result<T, Response> {
+    let _permit = pbkdf2_sem().clone().try_acquire_owned().map_err(|_| no_store_err(StatusCode::TOO_MANY_REQUESTS, busy_msg))?;
+    tokio::task::spawn_blocking(f).await.map_err(|_| no_store_err(StatusCode::INTERNAL_SERVER_ERROR, "Password hashing failed"))
 }
-
-fn no_store_err(status: StatusCode, msg: impl Into<String>) -> Response {
-    no_store_json(status, json!({ "ok": false, "error": msg.into() }))
-}
-
-fn err_500(e: impl ToString) -> Response {
-    no_store_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
-}
-
+fn no_store_json(status: StatusCode, payload: Value) -> Response { (status, [(header::CACHE_CONTROL, "no-store")], Json(payload)).into_response() }
+fn no_store_err(status: StatusCode, msg: impl Into<String>) -> Response { no_store_json(status, json!({ "ok": false, "error": msg.into() })) }
+fn err_500(e: impl ToString) -> Response { no_store_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()) }
 fn lock_db(st: &AppState) -> Result<std::sync::MutexGuard<'_, rusqlite::Connection>, Response> {
-    st.db
-        .lock()
-        .map_err(|_| no_store_err(StatusCode::INTERNAL_SERVER_ERROR, "Database unavailable"))
+    st.db.lock().map_err(|_| no_store_err(StatusCode::INTERNAL_SERVER_ERROR, "Database unavailable"))
 }
 
 fn require_session(st: &AppState, headers: &HeaderMap) -> Result<auth::SessionAuth, Response> {
@@ -372,40 +337,13 @@ pub async fn desk_set_password(
         let Some(cur) = current_password.filter(|s| !s.is_empty()) else {
             return no_store_err(StatusCode::UNAUTHORIZED, "Current password is incorrect");
         };
-        let permit = match pbkdf2_sem().clone().try_acquire_owned() {
-            Ok(p) => p,
-            Err(_) => {
-                return no_store_err(
-                    StatusCode::TOO_MANY_REQUESTS,
-                    "Too many concurrent password operations; please retry shortly",
-                );
-            }
-        };
-        let ok = tokio::task::spawn_blocking(move || auth::verify_password(&cur, &existing))
-            .await
-            .unwrap_or(false);
-        drop(permit);
-        if !ok {
-            return no_store_err(StatusCode::UNAUTHORIZED, "Current password is incorrect");
-        }
+        let ok = try_res!(run_pbkdf2("Too many concurrent password operations; please retry shortly", move || auth::verify_password(&cur, &existing)).await);
+        if !ok { return no_store_err(StatusCode::UNAUTHORIZED, "Current password is incorrect"); }
     }
-
-    let permit = match pbkdf2_sem().clone().try_acquire_owned() {
-        Ok(p) => p,
-        Err(_) => {
-            return no_store_err(
-                StatusCode::TOO_MANY_REQUESTS,
-                "Too many concurrent password operations; please retry shortly",
-            );
-        }
-    };
     let pw_owned = new_password.to_string();
-    let hashed = tokio::task::spawn_blocking(move || auth::hash_password(&pw_owned)).await;
-    drop(permit);
-    let new_hash = match hashed {
-        Ok(Ok(h)) => h,
-        Ok(Err(msg)) => return no_store_err(StatusCode::BAD_REQUEST, msg),
-        Err(_) => return no_store_err(StatusCode::INTERNAL_SERVER_ERROR, "Password hashing failed"),
+    let new_hash = match try_res!(run_pbkdf2("Too many concurrent password operations; please retry shortly", move || auth::hash_password(&pw_owned)).await) {
+        Ok(h) => h,
+        Err(msg) => return no_store_err(StatusCode::BAD_REQUEST, msg),
     };
 
     let revoked = {

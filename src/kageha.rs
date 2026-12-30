@@ -18,7 +18,6 @@ pub struct KagehaClient {
     base_url: String,
     token: String,
     http: reqwest::Client,
-    no_redirect_http: reqwest::Client,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -56,32 +55,19 @@ impl KagehaCapabilities {
 
     fn has_capability(&self, name: &str) -> bool {
         match name {
-            "request_lookup" => self.request_lookup,
-            "replay_protection" => self.replay_protection,
-            "saved_turns" => self.saved_turns,
-            "chat_resume" => self.chat_resume,
-            "structured_conflicts" => self.structured_conflicts,
-            "approval_cas" => self.approval_cas,
-            "responsibilities" => self.responsibilities,
-            "monitoring" => self.monitoring,
-            "standing_grants" => self.standing_grants,
-            "disclosure_scoping" => self.disclosure_scoping,
-            "skill_learning" => self.skill_learning,
-            "managed_allowance" => self.managed_allowance,
-            "provider_boundary_allowance" => self.provider_boundary_allowance,
-            "allowance_resume" => self.allowance_resume,
-            "voice_delegation" => self.voice_delegation,
-            "voice_media_streams" => self.voice_media_streams,
-            "carrier_verified_takeover" => self.carrier_verified_takeover,
-            "task_plan_live" => self.task_plan_live,
-            "continuity_etag" => self.continuity_etag,
-            "monitoring_honest_status" => self.monitoring_honest_status,
-            "schedule_run_existing" => self.schedule_run_existing,
-            "web_diff_monitoring" => self.web_diff_monitoring,
-            "scoped_approvals" => self.scoped_approvals,
-            "reasoning_effort" => self.reasoning_effort,
-            "mcp_oauth_paste_back" => self.mcp_oauth_paste_back,
-            "calendar_write_opt_in" => self.calendar_write_opt_in,
+            "request_lookup" => self.request_lookup, "replay_protection" => self.replay_protection,
+            "saved_turns" => self.saved_turns, "chat_resume" => self.chat_resume,
+            "structured_conflicts" => self.structured_conflicts, "approval_cas" => self.approval_cas,
+            "responsibilities" => self.responsibilities, "monitoring" => self.monitoring,
+            "standing_grants" => self.standing_grants, "disclosure_scoping" => self.disclosure_scoping,
+            "skill_learning" => self.skill_learning, "managed_allowance" => self.managed_allowance,
+            "provider_boundary_allowance" => self.provider_boundary_allowance, "allowance_resume" => self.allowance_resume,
+            "voice_delegation" => self.voice_delegation, "voice_media_streams" => self.voice_media_streams,
+            "carrier_verified_takeover" => self.carrier_verified_takeover, "task_plan_live" => self.task_plan_live,
+            "continuity_etag" => self.continuity_etag, "monitoring_honest_status" => self.monitoring_honest_status,
+            "schedule_run_existing" => self.schedule_run_existing, "web_diff_monitoring" => self.web_diff_monitoring,
+            "scoped_approvals" => self.scoped_approvals, "reasoning_effort" => self.reasoning_effort,
+            "mcp_oauth_paste_back" => self.mcp_oauth_paste_back, "calendar_write_opt_in" => self.calendar_write_opt_in,
             "activity_ledger" => self.activity_ledger,
             _ => false,
         }
@@ -165,18 +151,7 @@ impl DecideResponse { pub fn is_ok(&self) -> bool { self.ok || self.status == "o
 
 fn shared_http() -> &'static reqwest::Client {
     static POOL: OnceLock<reqwest::Client> = OnceLock::new();
-    POOL.get_or_init(|| {
-        reqwest::Client::builder()
-            .timeout(Duration::from_secs(45))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .expect("reqwest client")
-    })
-}
-
-fn shared_no_redirect_http() -> &'static reqwest::Client {
-    static POOL: OnceLock<reqwest::Client> = OnceLock::new();
-    POOL.get_or_init(|| reqwest::Client::builder().timeout(Duration::from_secs(50)).redirect(reqwest::redirect::Policy::none()).build().expect("reqwest client"))
+    POOL.get_or_init(|| reqwest::Client::builder().timeout(Duration::from_secs(45)).redirect(reqwest::redirect::Policy::none()).build().expect("reqwest client"))
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -217,12 +192,7 @@ impl KagehaClient {
     }
 
     pub fn new(base_url: impl Into<String>, token: impl Into<String>) -> Self {
-        Self {
-            base_url: base_url.into().trim_end_matches('/').to_string(),
-            token: token.into(),
-            http: shared_http().clone(),
-            no_redirect_http: shared_no_redirect_http().clone(),
-        }
+        Self { base_url: base_url.into().trim_end_matches('/').to_string(), token: token.into(), http: shared_http().clone() }
     }
 
     pub(crate) fn ws_base(url: &str) -> String {
@@ -774,7 +744,7 @@ impl KagehaClient {
     pub async fn validate_notifications(&self, items: &[Value]) -> Vec<NotificationDisposition> {
         use NotificationDisposition::*;
         let url = format!("{}/api/notifications/validate", self.base_url);
-        let res = self.auth(self.no_redirect_http.post(url)).timeout(Duration::from_secs(5))
+        let res = self.auth(self.http.post(url)).timeout(Duration::from_secs(5))
             .json(&json!({"items": items})).send().await;
         let response = match res {
             Ok(r) if matches!(r.status().as_u16(), 404 | 405 | 501) => return vec![Valid; items.len()],
@@ -806,8 +776,8 @@ impl KagehaClient {
     pub async fn secret_handoff(&self, id: &str, payload: Option<Vec<u8>>) -> Option<Value> {
         let url = format!("{}/api/secret-handoffs/{id}", self.base_url);
         let req = match payload {
-            Some(bytes) => self.no_redirect_http.post(format!("{url}/redeem")).header(header::CONTENT_TYPE, "application/json").body(bytes),
-            None => self.no_redirect_http.get(url),
+            Some(bytes) => self.http.post(format!("{url}/redeem")).header(header::CONTENT_TYPE, "application/json").body(bytes),
+            None => self.http.get(url),
         };
         let res = self.auth(req).timeout(Duration::from_secs(15)).send().await.ok()?;
         if !res.status().is_success() { return None; }
@@ -847,123 +817,49 @@ impl KagehaClient {
 
     // ── Chief of Staff & Specialist Staff (strictly typed, scoped HTTP boundary) ──
 
-    pub async fn list_agents(&self) -> Result<Value, String> {
-        self.get_json("/api/agents", 10).await
-    }
-
+    pub async fn list_agents(&self) -> Result<Value, String> { self.get_json("/api/agents", 10).await }
     pub async fn draft_agent(&self, description: &str) -> Result<(u16, Value), String> {
-        self.checked_json(
-            self.req(Method::POST, "/api/agents/draft", Some(30)).json(&json!({ "prompt": description, "request": description })),
-            "draft_agent",
-            "Failed to draft specialist instructions",
-        )
-        .await
+        self.checked_json(self.req(Method::POST, "/api/agents/draft", Some(30)).json(&json!({ "prompt": description, "request": description })), "draft_agent", "Failed to draft specialist instructions").await
     }
-
     pub async fn upsert_agent(&self, id: &str, body: &Value, update: bool) -> Result<(u16, Value), String> {
-        let (method, path) = if update {
-            (Method::PUT, format!("/api/agents/{id}"))
-        } else {
-            (Method::POST, "/api/agents".to_string())
-        };
-        self.checked_json(
-            self.req(method, &path, Some(15)).json(body),
-            "upsert_agent",
-            "Failed to save staff member",
-        )
-        .await
+        let (method, path) = if update { (Method::PUT, format!("/api/agents/{id}")) } else { (Method::POST, "/api/agents".into()) };
+        self.checked_json(self.req(method, &path, Some(15)).json(body), "upsert_agent", "Failed to save staff member").await
     }
-
     pub async fn delete_agent(&self, id: &str, expected_revision: Option<i64>) -> Result<(u16, Value), String> {
         let mut req = self.req(Method::DELETE, &format!("/api/agents/{id}"), Some(15));
-        if let Some(rev) = expected_revision {
-            req = req.json(&json!({ "expected_revision": rev }));
-        }
+        if let Some(rev) = expected_revision { req = req.json(&json!({ "expected_revision": rev })); }
         self.checked_json(req, "delete_agent", "Failed to remove staff member").await
     }
-
     /// Always requires a non-empty `session_id` so Yori never enumerates unscoped runtime jobs.
     pub async fn list_session_jobs(&self, session_id: &str) -> Result<Value, String> {
         let sid = session_id.trim();
-        if sid.is_empty() {
-            return Err("session_id is required for scoped staff lookup".into());
-        }
-        let (status, text, val) = self
-            .exec_json(self.req(Method::GET, "/api/jobs", Some(8)).query(&[("session_id", sid)]), "list_session_jobs")
-            .await?;
-        if !status.is_success() {
-            return Err(http_error_message("list_session_jobs", status, &val, &text));
-        }
+        if sid.is_empty() { return Err("session_id is required for scoped staff lookup".into()); }
+        let (status, text, val) = self.exec_json(self.req(Method::GET, "/api/jobs", Some(8)).query(&[("session_id", sid)]), "list_session_jobs").await?;
+        if !status.is_success() { return Err(http_error_message("list_session_jobs", status, &val, &text)); }
         Ok(val)
     }
-
-    pub async fn cancel_job(
-        &self,
-        job_id: &str,
-        root_session_id: &str,
-        expected_revision: Option<i64>,
-        expected_turn_id: Option<&str>,
-    ) -> Result<(u16, Value), String> {
+    pub async fn cancel_job(&self, job_id: &str, root_session_id: &str, expected_revision: Option<i64>, expected_turn_id: Option<&str>) -> Result<(u16, Value), String> {
         let jid = job_id.trim();
-        if jid.is_empty() || jid.contains(['/', '\\', '?', '#']) {
-            return Err("Invalid staff job id".into());
-        }
+        if jid.is_empty() || jid.contains(['/', '\\', '?', '#']) { return Err("Invalid staff job id".into()); }
         let mut body = json!({ "expected_root_session_id": root_session_id });
-        if let Some(rev) = expected_revision {
-            body["expected_revision"] = json!(rev);
-        }
-        if let Some(tid) = expected_turn_id.filter(|s| !s.trim().is_empty()) {
-            body["expected_turn_id"] = json!(tid);
-        }
-        self.checked_json(
-            self.req(Method::POST, &format!("/api/jobs/{jid}/cancel"), Some(15)).json(&body),
-            "cancel_job",
-            "Failed to stop staff worker",
-        )
-        .await
+        if let Some(rev) = expected_revision { body["expected_revision"] = json!(rev); }
+        if let Some(tid) = expected_turn_id.filter(|s| !s.trim().is_empty()) { body["expected_turn_id"] = json!(tid); }
+        self.checked_json(self.req(Method::POST, &format!("/api/jobs/{jid}/cancel"), Some(15)).json(&body), "cancel_job", "Failed to stop staff worker").await
     }
-
-    pub async fn proxy_raw(
-        &self,
-        method: Method,
-        subpath: &str,
-        query: Option<&str>,
-        body: Vec<u8>,
-        content_type: Option<&str>,
-    ) -> Result<(u16, Option<String>, Option<String>, Vec<u8>), String> {
+    pub async fn proxy_raw(&self, method: Method, subpath: &str, query: Option<&str>, body: Vec<u8>, content_type: Option<&str>) -> Result<(u16, Option<String>, Option<String>, Vec<u8>), String> {
         self.proxy_raw_with_headers(method, subpath, query, body, content_type, &[]).await
     }
-
-    pub async fn proxy_raw_with_headers(
-        &self,
-        method: Method,
-        subpath: &str,
-        query: Option<&str>,
-        body: Vec<u8>,
-        content_type: Option<&str>,
-        extra_headers: &[(String, String)],
-    ) -> Result<(u16, Option<String>, Option<String>, Vec<u8>), String> {
+    pub async fn proxy_raw_with_headers(&self, method: Method, subpath: &str, query: Option<&str>, body: Vec<u8>, content_type: Option<&str>, extra_headers: &[(String, String)]) -> Result<(u16, Option<String>, Option<String>, Vec<u8>), String> {
         let mut url = format!("{}/api/{}", self.base_url, subpath.trim_start_matches('/'));
-        if let Some(q) = query.filter(|s| !s.is_empty()) {
-            url.push('?');
-            url.push_str(q);
-        }
-        let mut req = self.auth(self.no_redirect_http.request(method, url));
-        if let Some(ct) = content_type {
-            req = req.header(header::CONTENT_TYPE, ct);
-        }
-        for (k, v) in extra_headers {
-            req = req.header(k.as_str(), v.as_str());
-        }
-        if !body.is_empty() {
-            req = req.body(body);
-        }
+        if let Some(q) = query.filter(|s| !s.is_empty()) { url.push('?'); url.push_str(q); }
+        let mut req = self.auth(self.http.request(method, url)).timeout(Duration::from_secs(50));
+        if let Some(ct) = content_type { req = req.header(header::CONTENT_TYPE, ct); }
+        for (k, v) in extra_headers { req = req.header(k.as_str(), v.as_str()); }
+        if !body.is_empty() { req = req.body(body); }
         let res = req.send().await.map_err(|e| format!("Kageha proxy failed: {e}"))?;
         let status = res.status().as_u16();
         let hdr = |name| res.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_string);
-        let ct = hdr(header::CONTENT_TYPE);
-        let location = hdr(header::LOCATION);
-        Ok((status, ct, location, res.bytes().await.map_err(|e| e.to_string())?.to_vec()))
+        Ok((status, hdr(header::CONTENT_TYPE), hdr(header::LOCATION), res.bytes().await.map_err(|e| e.to_string())?.to_vec()))
     }
 }
 
@@ -1370,78 +1266,38 @@ pub struct WorkerPool {
 
 impl WorkerPool {
     pub fn new() -> Self { Self::default() }
-
     async fn lock_from(map: &LockMap, id: &str) -> Arc<Mutex<()>> {
         map.lock().await.entry(id.to_string()).or_insert_with(|| Arc::new(Mutex::new(()))).clone()
     }
-
     pub async fn lifecycle_lock(&self, tenant_id: &str) -> Arc<Mutex<()>> { Self::lock_from(&self.lifecycle_locks, tenant_id).await }
-
-    pub async fn ensure_worker(
-        &self,
-        tenant_id: &str,
-        worker_data_dir: &Path,
-        cfg: &crate::config::Config,
-        gateway_token: Option<&str>,
-    ) -> Result<(String, String), String> {
+    pub async fn ensure_worker(&self, tenant_id: &str, worker_data_dir: &Path, cfg: &crate::config::Config, gateway_token: Option<&str>) -> Result<(String, String), String> {
         let tlock = Self::lock_from(&self.start_locks, tenant_id).await;
         let _serial = tlock.lock().await;
         let dead = {
             let mut guard = self.inner.lock().await;
             if let Some(sup) = guard.get_mut(tenant_id) {
-                if sup.is_running() {
-                    return Ok((sup.url.clone(), sup.token.clone()));
-                }
+                if sup.is_running() { return Ok((sup.url.clone(), sup.token.clone())); }
                 guard.remove(tenant_id)
-            } else {
-                None
-            }
+            } else { None }
         };
-        if let Some(sup) = dead {
-            sup.shutdown().await;
-        }
+        if let Some(sup) = dead { sup.shutdown().await; }
         let bin = cfg.kageha_bin.clone().ok_or_else(|| "KAGEHA_BIN is not configured for managed worker spawning".to_string())?;
-        let sup = KagehaSupervisor::spawn_managed(
-            bin,
-            worker_data_dir.join("workspace"),
-            worker_data_dir.to_path_buf(),
-            cfg.kageha_resource_dir.clone(),
-            Some(cfg.public_url.clone()),
-            gateway_token.map(str::to_string),
-        )
-        .await?;
+        let sup = KagehaSupervisor::spawn_managed(bin, worker_data_dir.join("workspace"), worker_data_dir.to_path_buf(), cfg.kageha_resource_dir.clone(), Some(cfg.public_url.clone()), gateway_token.map(str::to_string)).await?;
         let pair = (sup.url.clone(), sup.token.clone());
-        if let Some(prev) = self.inner.lock().await.insert(tenant_id.to_string(), sup) {
-            prev.shutdown().await;
-        }
+        if let Some(prev) = self.inner.lock().await.insert(tenant_id.to_string(), sup) { prev.shutdown().await; }
         Ok(pair)
     }
-
     pub async fn stop_worker(&self, tenant_id: &str) -> bool {
         let tlock = Self::lock_from(&self.start_locks, tenant_id).await;
         let _serial = tlock.lock().await;
-        if let Some(sup) = self.inner.lock().await.remove(tenant_id) {
-            sup.shutdown().await;
-            true
-        } else {
-            false
-        }
+        if let Some(sup) = self.inner.lock().await.remove(tenant_id) { sup.shutdown().await; true } else { false }
     }
-
     pub async fn list_workers(&self) -> Vec<Value> {
-        self.inner
-            .lock()
-            .await
-            .iter_mut()
-            .map(|(tenant_id, sup)| json!({ "tenant_id": tenant_id, "url": sup.url, "running": sup.is_running() }))
-            .collect()
+        self.inner.lock().await.iter_mut().map(|(tid, sup)| json!({ "tenant_id": tid, "url": sup.url, "running": sup.is_running() })).collect()
     }
-
     pub async fn shutdown_all(&self) {
-        let drained: Vec<_> = self.inner.lock().await.drain().map(|(_, v)| v).collect();
-        for sup in drained {
-            sup.shutdown().await;
-        }
+        let drained: Vec<_> = self.inner.lock().await.drain().collect();
+        for (_, sup) in drained { sup.shutdown().await; }
     }
 }
 

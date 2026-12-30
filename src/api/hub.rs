@@ -12,58 +12,33 @@ use axum::Json;
 use rusqlite::params;
 use serde_json::{json, Value};
 
-fn err_500(e: impl ToString) -> Response {
-    json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
-}
-
-fn lock_db(st: &AppState) -> Result<std::sync::MutexGuard<'_, rusqlite::Connection>, Response> {
+pub(super) fn err_500(e: impl ToString) -> Response { json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()) }
+pub(super) fn lock_db(st: &AppState) -> Result<std::sync::MutexGuard<'_, rusqlite::Connection>, Response> {
     st.db.lock().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
-
-fn req_str<'a>(body: &'a Value, key: &str) -> &'a str {
-    body[key].as_str().unwrap_or("").trim()
-}
-
-fn opt_str<'a>(body: &'a Value, key: &str) -> Option<&'a str> {
-    body[key].as_str().map(str::trim).filter(|s| !s.is_empty())
-}
+fn req_str<'a>(body: &'a Value, key: &str) -> &'a str { body[key].as_str().unwrap_or("").trim() }
+fn opt_str<'a>(body: &'a Value, key: &str) -> Option<&'a str> { body[key].as_str().map(str::trim).filter(|s| !s.is_empty()) }
 
 fn set_op_state(conn: &rusqlite::Connection, op_id: &str, state: &str, last_error: Option<&str>) -> usize {
-    conn.execute(
-        "UPDATE tenant_provisioning_ops SET state=?1, last_error=?2, updated_at=?3 WHERE id=?4 AND state != 'released'",
-        params![state, last_error, db::now_ms(), op_id],
-    )
-    .unwrap_or(0)
+    conn.execute("UPDATE tenant_provisioning_ops SET state=?1, last_error=?2, updated_at=?3 WHERE id=?4 AND state != 'released'", params![state, last_error, db::now_ms(), op_id]).unwrap_or(0)
 }
-
 fn set_op_state_db(db: &db::Db, op_id: &str, state: &str, last_error: Option<&str>) {
-    if let Ok(conn) = db.lock() {
-        set_op_state(&conn, op_id, state, last_error);
-    }
+    if let Ok(conn) = db.lock() { set_op_state(&conn, op_id, state, last_error); }
 }
 
-fn require_admin(st: &AppState, headers: &HeaderMap) -> Result<(), Response> {
+pub(super) fn require_admin(st: &AppState, headers: &HeaderMap) -> Result<(), Response> {
     if let Some(admin) = st.cfg.admin_token.as_deref() {
         let provided = bearer_token(headers).unwrap_or("");
-        return if auth::ct_eq(admin.as_bytes(), provided.as_bytes()) {
-            Ok(())
-        } else {
-            Err(StatusCode::UNAUTHORIZED.into_response())
-        };
+        return if auth::ct_eq_secret(admin.as_bytes(), provided.as_bytes()) { Ok(()) } else { Err(StatusCode::UNAUTHORIZED.into_response()) };
     }
-    // In local mode without explicit admin token, an authenticated owner session is allowed.
-    if st.cfg.mode == crate::config::Mode::Local && extract_session(st, headers).is_ok() {
-        return Ok(());
-    }
+    if st.cfg.mode == crate::config::Mode::Local && extract_session(st, headers).is_ok() { return Ok(()); }
     Err(StatusCode::FORBIDDEN.into_response())
 }
 
 fn require_bridge(st: &AppState, headers: &HeaderMap) -> Result<String, Response> {
     let bearer = bearer_token(headers).ok_or_else(|| StatusCode::UNAUTHORIZED.into_response())?;
     let conn = lock_db(st)?;
-    auth::verify_bridge_token(&conn, bearer)
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?
-        .ok_or_else(|| StatusCode::UNAUTHORIZED.into_response())
+    auth::verify_bridge_token(&conn, bearer).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?.ok_or_else(|| StatusCode::UNAUTHORIZED.into_response())
 }
 
 pub async fn list_tenants(State(st): State<AppState>, headers: HeaderMap) -> Response {
@@ -484,64 +459,48 @@ pub async fn provision_reap(State(st): State<AppState>, headers: HeaderMap, Json
     Json(json!({"ok": true, "released": stop_tenants.len(), "stopped_workers": stopped_workers})).into_response()
 }
 
+async fn stop_tenant_runtime(st: &AppState, tenant_id: &str) -> bool {
+    crate::api::handoff::revoke_tenant_relays(tenant_id);
+    crate::api::voice_ws::close_tenant_streams(tenant_id);
+    st.queues.clear_live_plans_for_tenant(tenant_id);
+    st.workers.stop_worker(tenant_id).await
+}
+
 pub async fn suspend_tenant(State(st): State<AppState>, headers: HeaderMap, Path(tenant_id): Path<String>) -> Response {
     try_res!(require_admin(&st, &headers));
     let lifecycle = st.workers.lifecycle_lock(&tenant_id).await;
-    let _lifecycle_guard = lifecycle.lock().await;
+    let _guard = lifecycle.lock().await;
     {
         let conn = try_res!(lock_db(&st));
-        let Some(t) = try_res!(db::get_tenant(&conn, &tenant_id).map_err(err_500)) else {
-            return StatusCode::NOT_FOUND.into_response();
-        };
-        match t.status.as_str() {
-            "active" | "suspended" => {}
-            other => return json_err(StatusCode::CONFLICT, format!("Tenant in '{other}' state cannot be suspended")),
-        }
+        let Some(t) = try_res!(db::get_tenant(&conn, &tenant_id).map_err(err_500)) else { return StatusCode::NOT_FOUND.into_response(); };
+        if !matches!(t.status.as_str(), "active" | "suspended") { return json_err(StatusCode::CONFLICT, format!("Tenant in '{}' state cannot be suspended", t.status)); }
         try_res!(db::set_tenant_status(&conn, &tenant_id, "suspended").map_err(err_500));
     }
-    crate::api::handoff::revoke_tenant_relays(&tenant_id);
-    crate::api::voice_ws::close_tenant_streams(&tenant_id);
-    st.queues.clear_live_plans_for_tenant(&tenant_id);
-    let worker_stopped = st.workers.stop_worker(&tenant_id).await;
+    let worker_stopped = stop_tenant_runtime(&st, &tenant_id).await;
     Json(json!({ "ok": true, "tenant_id": tenant_id, "status": "suspended", "worker_stopped": worker_stopped })).into_response()
 }
 
 pub async fn resume_tenant(State(st): State<AppState>, headers: HeaderMap, Path(tenant_id): Path<String>) -> Response {
     try_res!(require_admin(&st, &headers));
     let lifecycle = st.workers.lifecycle_lock(&tenant_id).await;
-    let _lifecycle_guard = lifecycle.lock().await;
+    let _guard = lifecycle.lock().await;
     let conn = try_res!(lock_db(&st));
-    let Some(t) = try_res!(db::get_tenant(&conn, &tenant_id).map_err(err_500)) else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
+    let Some(t) = try_res!(db::get_tenant(&conn, &tenant_id).map_err(err_500)) else { return StatusCode::NOT_FOUND.into_response(); };
     match t.status.as_str() {
         "active" => return Json(json!({ "ok": true, "tenant_id": tenant_id, "status": "active" })).into_response(),
-        "suspended" => {}
+        "suspended" => { try_res!(db::set_tenant_status(&conn, &tenant_id, "active").map_err(err_500)); }
         other => return json_err(StatusCode::CONFLICT, format!("Tenant in '{other}' state cannot be resumed")),
     }
-    try_res!(db::set_tenant_status(&conn, &tenant_id, "active").map_err(err_500));
     Json(json!({ "ok": true, "tenant_id": tenant_id, "status": "active" })).into_response()
 }
 
 pub async fn teardown_tenant(State(st): State<AppState>, headers: HeaderMap, Path(tenant_id): Path<String>) -> Response {
     try_res!(require_admin(&st, &headers));
     let lifecycle = st.workers.lifecycle_lock(&tenant_id).await;
-    let _lifecycle_guard = lifecycle.lock().await;
-    crate::api::handoff::revoke_tenant_relays(&tenant_id);
-    crate::api::voice_ws::close_tenant_streams(&tenant_id);
-    st.queues.clear_live_plans_for_tenant(&tenant_id);
-    let worker_stopped = st.workers.stop_worker(&tenant_id).await;
-    let held_rows = {
-        let mut conn = try_res!(lock_db(&st));
-        try_res!(db::teardown_tenant_access(&mut conn, &tenant_id).map_err(err_500))
-    };
-    Json(json!({
-        "ok": true,
-        "tenant_id": tenant_id,
-        "status": "teardown",
-        "worker_stopped": worker_stopped,
-        "held_outbox_rows": held_rows,
-    })).into_response()
+    let _guard = lifecycle.lock().await;
+    let worker_stopped = stop_tenant_runtime(&st, &tenant_id).await;
+    let held_rows = try_res!(db::teardown_tenant_access(&mut *try_res!(lock_db(&st)), &tenant_id).map_err(err_500));
+    Json(json!({ "ok": true, "tenant_id": tenant_id, "status": "teardown", "worker_stopped": worker_stopped, "held_outbox_rows": held_rows })).into_response()
 }
 
 /// Authenticated, tenant-bound gateway delivery endpoint for isolated workers after their outbound gate.

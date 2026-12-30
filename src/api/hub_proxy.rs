@@ -1,3 +1,4 @@
+use crate::api::hub::{err_500, lock_db, require_admin};
 use crate::api::{bearer_token, err_json as json_err, extract_session, AppState};
 use crate::auth;
 use crate::channels::read_capped_text;
@@ -22,25 +23,6 @@ const MAX_SEARCH_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_UPSTREAM_ERR_BYTES: usize = 8192;
 const MAX_LLM_DAILY_LIMIT: u32 = 50_000;
 const MAX_SEARCH_DAILY_LIMIT: u32 = 10_000;
-
-fn err_500(e: impl ToString) -> Response { json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()) }
-
-fn lock_db(st: &AppState) -> Result<std::sync::MutexGuard<'_, rusqlite::Connection>, Response> {
-    st.db.lock().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
-}
-
-fn require_admin(st: &AppState, headers: &HeaderMap) -> Result<(), Response> {
-    if let Some(admin) = st.cfg.admin_token.as_deref() {
-        let provided = bearer_token(headers).unwrap_or("");
-        return if auth::ct_eq_secret(admin.as_bytes(), provided.as_bytes()) {
-            Ok(())
-        } else {
-            Err(StatusCode::UNAUTHORIZED.into_response())
-        };
-    }
-    if st.cfg.mode == Mode::Local && extract_session(st, headers).is_ok() { return Ok(()); }
-    Err(StatusCode::FORBIDDEN.into_response())
-}
 
 fn openai_err(status: StatusCode, msg: impl Into<String>) -> Response {
     (status, [(header::CACHE_CONTROL, "no-store")], Json(json!({ "error": { "message": msg.into() } }))).into_response()
