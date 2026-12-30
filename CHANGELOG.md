@@ -2,6 +2,16 @@
 
 All notable changes to **Yori** are documented in this file.
 
+## [0.5.2] - 2026-12-29
+
+Core runtime hardening release: provenance-safe cross-board corroboration, workspace file-manifest awareness, monotonic outbox fencing, and multi-user Hub authentication & isolation improvements.
+
+### Highlights
+- **Provenance-Safe Cross-Board Corroboration & Thread Digests:** Adds private-owner cross-thread corroboration capsules and bounded recent-request digests with strict provenance gating (excluding email, forwarded, group, unverified, superseded, OTP, redacted, and credential-bearing notes), camelCase/separator credential filtering, and IPW-ACI calibrated thread routing.
+- **Workspace File-Manifest Injection:** Parses Kageha `/api/project/files` entries (including structured objects), enforces unique per-request delimiter boundaries bound in `personal_context`, and gates manifest injection through the same canonical owner-provenance check.
+- **Fenced Outbox & Coalesced Bundle Hardening:** Enforces monotonic one-integer outbox fences in SQLite triggers, Page-CUSUM proactive undo-hold escalation, per-sibling revalidation on retried coalesced bundles (`expires_at`, 24h expiry, `superseded`, `unknown`, link authorization), fail-closed handling for legacy `NULL raw_body` carriers, and live-sibling requeueing when a carrier is suppressed.
+- **Core Runtime & Hub Reliability:** Adds Ky Fan admission budgeting, UTF-8-safe markdown rendering, lag-2 voice-activity gating, `ring`-backed crypto, Hub owner password & device pairing flows, per-user invite quotas, and BuildKit/Docker hardening.
+
 ## [0.5.1] - 2026-12-25
 
 Patch release adding 1-tap Personal Desk sign-in links from verified private chats and Rust 1.101 Clippy compatibility.
