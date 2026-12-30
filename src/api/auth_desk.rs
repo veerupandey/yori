@@ -113,8 +113,10 @@ fn pbkdf2_sem() -> &'static Arc<tokio::sync::Semaphore> {
     PBKDF2_SEM.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(PBKDF2_MAX_CONCURRENCY)))
 }
 async fn run_pbkdf2<T: Send + 'static>(busy_msg: &str, f: impl FnOnce() -> T + Send + 'static) -> Result<T, Response> {
-    let _permit = pbkdf2_sem().clone().try_acquire_owned().map_err(|_| no_store_err(StatusCode::TOO_MANY_REQUESTS, busy_msg))?;
-    tokio::task::spawn_blocking(f).await.map_err(|_| no_store_err(StatusCode::INTERNAL_SERVER_ERROR, "Password hashing failed"))
+    let permit = pbkdf2_sem().clone().try_acquire_owned().map_err(|_| no_store_err(StatusCode::TOO_MANY_REQUESTS, busy_msg))?;
+    tokio::task::spawn_blocking(move || { let _guard = permit; f() })
+        .await
+        .map_err(|_| no_store_err(StatusCode::INTERNAL_SERVER_ERROR, "Password hashing failed"))
 }
 fn no_store_json(status: StatusCode, payload: Value) -> Response { (status, [(header::CACHE_CONTROL, "no-store")], Json(payload)).into_response() }
 fn no_store_err(status: StatusCode, msg: impl Into<String>) -> Response { no_store_json(status, json!({ "ok": false, "error": msg.into() })) }

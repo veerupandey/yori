@@ -228,15 +228,16 @@ fn init(conn: &Connection) -> rusqlite::Result<()> {
     #[cfg(all(target_os = "macos", not(test)))]
     let _ = conn.execute_batch("PRAGMA fullfsync = 1;");
     let user_version = conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?;
-    if user_version >= 6 { return Ok(()); }
+    if user_version >= 7 { return Ok(()); }
     if user_version >= 1 {
         let tx = conn.unchecked_transaction()?;
         if user_version < 2 { ensure_delivery_columns(&tx)?; }
         if user_version < 3 { ensure_invite_quota_columns(&tx)?; }
         if user_version < 4 { ensure_v4_columns_and_tables(&tx)?; }
         if user_version < 5 { ensure_v5_fence_and_indexes(&tx)?; }
-        ensure_v6_autonomy_tables(&tx)?;
-        tx.execute_batch("PRAGMA user_version = 6;")?;
+        if user_version < 6 { ensure_v6_autonomy_tables(&tx)?; }
+        ensure_v7_revocation_grace(&tx)?;
+        tx.execute_batch("PRAGMA user_version = 7;")?;
         return tx.commit();
     }
     invalidate_channel_config_cache_for_conn(conn);
@@ -278,15 +279,32 @@ fn init(conn: &Connection) -> rusqlite::Result<()> {
     ensure_v4_columns_and_tables(&tx)?;
     ensure_v5_fence_and_indexes(&tx)?;
     ensure_v6_autonomy_tables(&tx)?;
+    ensure_v7_revocation_grace(&tx)?;
     tx.execute_batch(
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_tenants_assigned_email ON tenants(assigned_email) WHERE assigned_email IS NOT NULL;
          CREATE INDEX IF NOT EXISTS idx_threads_owner_focus ON threads(tenant_id, last_owner_at DESC, id DESC);
-         PRAGMA user_version = 6;",
+         PRAGMA user_version = 7;",
     )?;
     tx.commit()
 }
 
-/// v6: Multi-tenant provenance, calibrated capability (CRC-SCL / Page-CUSUM), and IPW-ACI router state.
+/// v7: Persisted undo grace tracking (`undo_served_ms`), CUSUM recovery streak (`clean_streak`),
+/// and monotonic `queued (e, 1) -> held_undo (e+1, 0)` fence support for revoked deferred rows.
+fn ensure_v7_revocation_grace(conn: &Connection) -> rusqlite::Result<()> {
+    ensure_columns(conn, "outbox", &[("undo_served_ms", "INTEGER NOT NULL DEFAULT 0")])?;
+    ensure_columns(conn, "capability_calibration", &[("clean_streak", "INTEGER NOT NULL DEFAULT 0")])?;
+    conn.execute_batch("DROP TRIGGER IF EXISTS outbox_fence;")?;
+    let due = now_ms() + 60_000;
+    conn.execute(
+        "UPDATE outbox SET suppression_reason='held_undo', undo_served_ms=-60000,
+             next_attempt_at=MAX(next_attempt_at, ?1), fence=(((fence >> 4) + 1) << 4)
+         WHERE delivery_state='held' AND suppression_reason='capability_revoked'",
+        params![due],
+    )?;
+    ensure_v5_fence_and_indexes(conn)
+}
+
+/// v6: Multi-tenant provenance, calibrated capability (Page-CUSUM), and IPW-ACI router state.
 fn ensure_v6_autonomy_tables(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS claim_provenance(
@@ -299,45 +317,12 @@ fn ensure_v6_autonomy_tables(conn: &Connection) -> rusqlite::Result<()> {
              tenant_id TEXT NOT NULL DEFAULT 'default', standing_key TEXT NOT NULL, n_obs INTEGER NOT NULL DEFAULT 0,
              alpha REAL NOT NULL DEFAULT 0.05, rho REAL NOT NULL DEFAULT 0.96, lambda_hat REAL NOT NULL DEFAULT 0.0,
              cusum_r REAL NOT NULL DEFAULT 1.0, losses_json TEXT NOT NULL DEFAULT '[]',
-             revoked INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL, PRIMARY KEY(tenant_id, standing_key));
+             revoked INTEGER NOT NULL DEFAULT 0, clean_streak INTEGER NOT NULL DEFAULT 0,
+             updated_at INTEGER NOT NULL, PRIMARY KEY(tenant_id, standing_key));
          CREATE TABLE IF NOT EXISTS router_cal_state(
              tenant_id TEXT NOT NULL DEFAULT 'default', stratum TEXT NOT NULL, alpha_t REAL NOT NULL DEFAULT 0.05,
              scores_json TEXT NOT NULL DEFAULT '[]', updated_at INTEGER NOT NULL, PRIMARY KEY(tenant_id, stratum));",
     )
-}
-
-/// Per-item `SAVEPOINT` group-commit isolation inside one `BEGIN IMMEDIATE` transaction (Theorem 5.2).
-/// Aborts immediately if SQLite triggers a transaction-wide rollback (preventing partial standalone commits).
-#[cfg_attr(not(test), allow(dead_code))]
-pub fn exec_savepoint_batch<F, T>(conn: &Connection, count: usize, mut op: F) -> rusqlite::Result<Vec<rusqlite::Result<T>>>
-where F: FnMut(&Connection, usize) -> rusqlite::Result<T> {
-    struct RollbackGuard<'a>(&'a Connection, bool);
-    impl Drop for RollbackGuard<'_> {
-        fn drop(&mut self) { if !self.1 && !self.0.is_autocommit() { let _ = self.0.execute_batch("ROLLBACK"); } }
-    }
-    conn.execute_batch("BEGIN IMMEDIATE")?;
-    let mut guard = RollbackGuard(conn, false);
-    let mut results = Vec::with_capacity(count);
-    for i in 0..count {
-        let sp = format!("sp_{i}");
-        conn.execute_batch(&format!("SAVEPOINT {sp}"))?;
-        match op(conn, i) {
-            Ok(v) => {
-                if conn.is_autocommit() { return Err(rusqlite::Error::ExecuteReturnedResults); }
-                conn.execute_batch(&format!("RELEASE SAVEPOINT {sp}"))?;
-                results.push(Ok(v));
-            }
-            Err(err) => {
-                if conn.is_autocommit() { return Err(err); }
-                conn.execute_batch(&format!("ROLLBACK TO SAVEPOINT {sp}; RELEASE SAVEPOINT {sp}"))?;
-                if conn.is_autocommit() { return Err(err); }
-                results.push(Err(err));
-            }
-        }
-    }
-    conn.execute_batch("COMMIT")?;
-    guard.1 = true;
-    Ok(results)
 }
 
 /// v5: One-Integer 4-bit Bitmask Outbox Fence (`fence = 16*epoch + rank`), invertible `raw_body`,
@@ -395,6 +380,7 @@ fn ensure_v5_fence_and_indexes(conn: &Connection) -> rusqlite::Result<()> {
                    WHEN 6 THEN 640   -- accepted -> failed (bounce), delivered
                    ELSE 0 END) >> (NEW.fence & 15)) & 1) = 1)
              OR ((NEW.fence >> 4) = (OLD.fence >> 4) + 1 AND (NEW.fence & 15) = 1 AND (OLD.fence & 15) = 2)
+             OR ((NEW.fence >> 4) = (OLD.fence >> 4) + 1 AND (NEW.fence & 15) = 0 AND (OLD.fence & 15) = 1)
            )), 0)
          BEGIN SELECT RAISE(ABORT, 'illegal_outbox_fence_transition'); END;
          CREATE INDEX IF NOT EXISTS idx_outbox_fifo_cover ON outbox(
@@ -651,6 +637,8 @@ pub struct OutboxRow {
     pub provider_account: String,
     #[serde(default = "default_fence")]
     pub fence: i64,
+    #[serde(default)]
+    pub undo_served_ms: i64,
 }
 
 fn default_fence() -> i64 { 1 }
@@ -1419,6 +1407,7 @@ sql_row!(pub map_outbox, OUTBOX_SELECT_COLS, OutboxRow, |r, i|
     destination_link_id => r.get(i).ok().flatten(), provider_account => r.get(i).unwrap_or_default(),
     responsibility_id, responsibility_revision, expires_at,
     fence => r.get(i).unwrap_or(1),
+    undo_served_ms => r.get(i).unwrap_or(0),
 );
 
 sql_row!(map_inbound_request, INBOUND_REQUEST_COLS, InboundRequestRow, |r, i|
@@ -2420,7 +2409,7 @@ mod tests {
         {
             let conn = db.lock().unwrap();
             let ver: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-            assert_eq!(ver, 6);
+            assert_eq!(ver, 7);
             ensure_default_tenant(&conn, "http://127.0.0.1:8787", "tok", "UTC", 22, 8).unwrap();
 
             // Handoff burn lifecycle in kv_state
@@ -2662,13 +2651,13 @@ mod tests {
         {
             let db = open(&db_path).unwrap();
             let conn = db.lock().unwrap();
-            assert_eq!(conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 6);
-            // Downgrade user_version to 3 and drop new tables to verify idempotent upgrade from v3 -> v6.
+            assert_eq!(conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 7);
+            // Downgrade user_version to 3 and drop new tables to verify idempotent upgrade from v3 -> v7.
             conn.execute_batch("DROP TABLE pair_codes; DROP TABLE hub_proxy_usage; PRAGMA user_version = 3;").unwrap();
         }
         let db = open(&db_path).unwrap();
         let mut conn = db.lock().unwrap();
-        assert_eq!(conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 6);
+        assert_eq!(conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 7);
 
         ensure_default_tenant(&conn, "http://127.0.0.1:8787", "tok", "UTC", 22, 8).unwrap();
         let mk_tenant = |c: &Connection, id: &str, slug: &str| {

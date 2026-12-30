@@ -131,6 +131,31 @@ fn strip_artifact_hash_prefixes(s: &str) -> String {
     out
 }
 
+fn strip_download_prefix(label: &str) -> &str {
+    let t = label.trim();
+    match (t.get(..9), t.get(9..)) {
+        (Some(p), Some(rest)) if p.eq_ignore_ascii_case("download ") => rest.trim(),
+        _ => t,
+    }
+}
+
+fn safe_artifact_filename(target: &str) -> Option<String> {
+    if target.starts_with('#') { return None; }
+    let path_part = target.split(['?', '#']).next().unwrap_or("").trim();
+    if path_part.is_empty() || path_part.ends_with('/') || path_part.contains(':') { return None; }
+    let fname = path_part.rsplit('/').next().unwrap_or("");
+    if fname.is_empty() || fname == "." || fname == ".." { return None; }
+    let clean: String = strip_artifact_hash_prefixes(fname)
+        .chars()
+        .filter(|&c| {
+            c != '`'
+                && !c.is_control()
+                && !matches!(c, '\u{061C}' | '\u{200E}'..='\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+        })
+        .collect();
+    (!clean.is_empty()).then_some(clean)
+}
+
 /// Strictly O(n) monotonic-cursor markdown link rewriter (immune to `"[".repeat(n-1)+"]"` O(n^2) DoS).
 fn rewrite_markdown_links(s: &str, keep_http_md: bool) -> String {
     let bytes = s.as_bytes();
@@ -156,6 +181,21 @@ fn rewrite_markdown_links(s: &str, keep_http_md: bool) -> String {
                             if keep_http_md { out.push_str(&s[i..=close_p]); }
                             else if label.is_empty() || label == target { out.push_str(target); }
                             else { out.push_str(&format!("{label} ({target})")); }
+                        } else if keep_http_md {
+                            let clean_fname = safe_artifact_filename(target);
+                            let shown_label = strip_download_prefix(label);
+                            let already_named = clean_fname.as_deref().is_some_and(|f| {
+                                let lf = f.to_ascii_lowercase();
+                                shown_label.to_ascii_lowercase()
+                                    .split(|c: char| !c.is_ascii_alphanumeric() && c != '.' && c != '_' && c != '-')
+                                    .any(|w| w == lf)
+                            });
+                            match (shown_label.is_empty(), clean_fname.as_deref(), already_named) {
+                                (false, Some(f), false) => out.push_str(&format!("{shown_label} (`{f}`)")),
+                                (false, _, _) => out.push_str(shown_label),
+                                (true, Some(f), _) => out.push_str(&format!("`{f}`")),
+                                (true, None, _) => {}
+                            }
                         } else if !label.is_empty() && !label.to_ascii_lowercase().starts_with("download ") {
                             out.push_str(label);
                         }
@@ -421,6 +461,26 @@ mod tests {
         // Linear-time regression guard: `"[".repeat(20_000) + "]"` must complete instantaneously.
         let adv = format!("{}]", "[".repeat(20_000));
         assert_eq!(rewrite_markdown_links(&adv, false).len(), 20_001);
+        let desk = clean_internal_links(
+            "- [DOWNLOAD the Monday script](outputs/monday_churn.py?next=/private/secret)\n\
+             - [Open report](outputs/3c5c1381ff80594d65a8b65049755cbf-brief.md#section)\n\
+             - [Email support](mailto:help@example.com)\n\
+             - [Jump](#summary)\n\
+             - [Folder](outputs/)\n\
+             - [Bad `tick`](outputs/a`b.md)\n\
+             - [summary.md](outputs/summary.md)"
+        );
+        assert!(desk.contains("the Monday script (`monday_churn.py`)") && !desk.contains("secret"));
+        assert!(desk.contains("Open report (`brief.md`)") && !desk.contains("3c5c1381") && !desk.contains("#section"));
+        assert!(desk.contains("- Email support\n") && !desk.contains("mailto:"));
+        assert!(desk.contains("- Jump\n") && !desk.contains("#summary"));
+        assert!(desk.contains("- Folder\n") && desk.contains("(`ab.md`)"));
+        assert!(desk.contains("- summary.md") && !desk.contains("summary.md (`summary.md`)"));
+        // Multibyte UTF-8 characters straddling byte 9 MUST NOT panic in strip_download_prefix.
+        let utf8_links = clean_internal_links(
+            "[Report – Q4](outputs/q4.md) | [Rapport été](outputs/r.pdf) | [Open the📄](outputs/report.pdf)"
+        );
+        assert!(utf8_links.contains("Report – Q4 (`q4.md`)") && utf8_links.contains("Rapport été (`r.pdf`)") && utf8_links.contains("Open the📄 (`report.pdf`)"));
     }
 
     #[test]

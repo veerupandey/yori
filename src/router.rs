@@ -479,7 +479,7 @@ fn admit_verified_inbound(
             return reject("Verified channel binding does not belong to this workspace.");
         }
         if !link.sender_id.is_empty()
-            && effective_sender(req, msg).is_some_and(|s| !s.eq_ignore_ascii_case(&link.sender_id))
+            && !effective_sender(req, msg).is_some_and(|s| s.eq_ignore_ascii_case(&link.sender_id))
         {
             return reject("Sender identity does not match the verified owner for this conversation.");
         }
@@ -540,6 +540,17 @@ pub(crate) async fn handle_durable_inbound_leased(
                 Ok(admitted) => admitted,
                 Err(rejected) => return Ok(rejected),
             };
+            // Persist any restrictive live provenance downgrade BEFORE fallible routing/session creation
+            // so retries/reconciliation never resurrect a private classification after a transient failure.
+            if req.conversation_kind == "private" && msg.conversation_kind != "private" {
+                if conn.execute(
+                    "UPDATE inbound_requests SET conversation_kind=?1, updated_at=?2 WHERE id=?3 AND lease_generation=?4",
+                    rusqlite::params![msg.conversation_kind, db::now_ms(), req.id, initial_gen],
+                ).map_err(|e| e.to_string())? != 1 {
+                    return Ok(String::new());
+                }
+                req.conversation_kind = msg.conversation_kind.clone();
+            }
             if let Some(bound_tid) = req.thread_id.as_deref() {
                 if let Some(pos) = threads.iter().position(|t| t.id == bound_tid) {
                     let bound = threads.remove(pos);
@@ -633,7 +644,7 @@ pub(crate) async fn handle_durable_inbound_leased(
             }
         };
 
-        let (thread, prompt_text, quote, answer_question_id) = {
+        let (thread, mut prompt_text, quote, answer_question_id, corrob_cands, recent_reqs, bind_now) = {
             let conn = lock_db(&db)?;
             let is_new_topic = existing_thread.is_none();
             let mut thread = match existing_thread {
@@ -658,21 +669,27 @@ pub(crate) async fn handle_durable_inbound_leased(
             let bind_now = db::now_ms();
             let quote = quote.filter(|m| m.thread_id == thread.id);
             // Keep numeric verification replies free of snippet headers.
-            let mut prompt_text = match quote.as_ref().map(|m| m.snippet.trim()) {
+            let prompt_text = match quote.as_ref().map(|m| m.snippet.trim()) {
                 Some(s) if !s.is_empty() && !turn_runner::is_otp_like(&raw_prompt_text) =>
                     format!("[Replying to: \"{s}\"]\n{raw_prompt_text}"),
                 _ => raw_prompt_text.clone(),
             };
-            // On fresh non-forwarded topics, append a compact V_auth-only cross-board corroborated
-            // context capsule (Theorem 2.3 non-interference + Theorem 4.5 submodular packing).
-            if is_new_topic && !owner_forwarded && !turn_runner::is_otp_like(&raw_prompt_text) {
-                if let Some(capsule) = crate::corroborate::build_corroborated_capsule(
-                    &conn, &tenant.id, &thread.id, &raw_prompt_text, bind_now, 700,
-                ) {
-                    prompt_text.push_str("\n\n");
-                    prompt_text.push_str(&capsule);
-                }
-            }
+            let enrich_trusted = is_new_topic
+                && answer_question_id.is_none()
+                && crate::corroborate::is_owner_enrichment_allowed(
+                    &req.conversation_kind, &msg.conversation_kind, owner_forwarded, &raw_prompt_text,
+                )
+                && crate::corroborate::is_owner_enrichment_allowed(
+                    &req.conversation_kind, &msg.conversation_kind, owner_forwarded, &req.raw_text,
+                );
+            let (corrob_cands, recent_reqs) = if enrich_trusted {
+                (
+                    crate::corroborate::snapshot_auth_candidates(&conn, &tenant.id, &thread.id),
+                    crate::corroborate::snapshot_recent_owner_requests(&conn, &tenant.id, &thread.id),
+                )
+            } else {
+                (Vec::new(), Vec::new())
+            };
 
             let local_msg_id = match req.local_message_id.as_deref().filter(|s| !s.is_empty()) {
                 Some(existing) => existing.to_string(),
@@ -682,14 +699,20 @@ pub(crate) async fn handle_durable_inbound_leased(
                 )
                 .map_err(|e| e.to_string())?,
             };
+            let effective_kind = if req.conversation_kind == "private" && msg.conversation_kind != "private" {
+                msg.conversation_kind.clone()
+            } else {
+                req.conversation_kind.clone()
+            };
             if conn.execute(
                 "UPDATE inbound_requests
-                 SET local_message_id=?1, thread_id=?2, kageha_session_id=?3, admission_state='routing', updated_at=?4
+                 SET local_message_id=?1, thread_id=?2, kageha_session_id=?3, admission_state='routing', updated_at=?4, conversation_kind=?7
                  WHERE id=?5 AND lease_generation=?6",
-                rusqlite::params![local_msg_id, thread.id, thread.kageha_session_id, bind_now, req.id, initial_gen],
+                rusqlite::params![local_msg_id, thread.id, thread.kageha_session_id, bind_now, req.id, initial_gen, effective_kind],
             ).map_err(|e| e.to_string())? != 1 {
                 return Ok(String::new());
             }
+            req.conversation_kind = effective_kind;
             req.local_message_id = Some(local_msg_id);
             let _ = db::touch_thread_owner(&conn, &tenant.id, &thread.id, msg.received_at.max(bind_now));
 
@@ -715,8 +738,22 @@ pub(crate) async fn handle_durable_inbound_leased(
                 db::update_thread_state(&conn, &thread.id, "working", None, thread.last_turn_id.as_deref())
                     .map_err(|e| e.to_string())?;
             }
-            (thread, prompt_text, quote, answer_question_id)
+            (thread, prompt_text, quote, answer_question_id, corrob_cands, recent_reqs, bind_now)
         };
+        if !corrob_cands.is_empty() {
+            if let Some(capsule) = crate::corroborate::build_corroborated_capsule_from_candidates(
+                &corrob_cands, &raw_prompt_text, bind_now, 700,
+            ) {
+                prompt_text.push_str("\n\n");
+                prompt_text.push_str(&capsule);
+            }
+        }
+        if !recent_reqs.is_empty() {
+            if let Some(digest) = crate::corroborate::select_and_build_recent_requests_digest(&raw_prompt_text, &recent_reqs, 600) {
+                prompt_text.push_str("\n\n");
+                prompt_text.push_str(&digest);
+            }
+        }
 
         (tenant, kageha, thread, prompt_text, quote, answer_question_id, active_link_id)
     };
@@ -732,7 +769,7 @@ pub(crate) async fn handle_durable_inbound_leased(
         };
         turn_runner::run_durable_turn(
             db, cfg, tenant, kageha, thread,
-            req, prompt_text, quote, msg.media, Some(preclaimed_lease), Some(queues),
+            req, &msg.conversation_kind, prompt_text, quote, msg.media, Some(preclaimed_lease), Some(queues),
         )
         .await
     }
@@ -1572,11 +1609,13 @@ async fn choose_thread(
             return Ok(RouteChoice::Existing(Box::new(head.clone())));
         }
 
-        // Model-assisted `/api/decide` topic previews (head+tail context) + RaBitQ/IPW-ACI features.
-        let mut score_previews = Vec::with_capacity(4);
-        let rows: Vec<Value> = candidates
+        // Model-assisted `/api/decide` topic previews (exact 4-candidate domain) + RaBitQ/IPW-ACI features.
+        let presented: Vec<&ThreadRow> = candidates.iter().take(4).copied().collect();
+        let any_waiting = presented.iter().any(|c| c.state == "waiting");
+        let mut score_previews = Vec::with_capacity(presented.len());
+        let mut tainted_flags = Vec::with_capacity(presented.len());
+        let rows: Vec<Value> = presented
             .iter()
-            .take(4)
             .enumerate()
             .map(|(idx, t)| {
                 let query_preview = |sql: &str, h: usize, tail: usize| -> Option<String> {
@@ -1590,6 +1629,12 @@ async fn choose_thread(
                             }
                         })
                 };
+                let is_tainted: bool = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM inbound_requests WHERE tenant_id=?1 AND thread_id=?2 AND conversation_kind IN ('owner_forwarded','unverified'))",
+                    rusqlite::params![tenant.id, t.id],
+                    |r| r.get(0),
+                ).unwrap_or(true);
+                tainted_flags.push(is_tainted);
                 let last_msg = query_preview(
                     "SELECT body FROM messages WHERE tenant_id=?1 AND thread_id=?2 ORDER BY created_at DESC LIMIT 1",
                     80, 240,
@@ -1601,14 +1646,12 @@ async fn choose_thread(
                 .filter(|u| last_msg.as_deref() != Some(u.as_str()));
                 let idle_secs = (msg.received_at - t.last_owner_at).max(0) / 1000;
                 let title_disp = display_title(t);
-                let mut combined = title_disp.to_string();
-                if let Some(m) = last_msg.as_deref() {
-                    combined.push(' ');
-                    combined.push_str(m);
-                }
-                if let Some(u) = last_user_msg.as_deref() {
-                    combined.push(' ');
-                    combined.push_str(u);
+                // Never feed untrusted/forwarded thread text into local fast-path scoring.
+                let mut combined = String::new();
+                if !is_tainted {
+                    combined.push_str(title_disp);
+                    if let Some(m) = last_msg.as_deref() { combined.push(' '); combined.push_str(m); }
+                    if let Some(u) = last_user_msg.as_deref() { combined.push(' '); combined.push_str(u); }
                 }
                 score_previews.push((combined, idle_secs, idx == 0));
                 let mut row = json!({
@@ -1629,38 +1672,44 @@ async fn choose_thread(
             })
             .collect();
 
-        // Covariate-stratified unconditional IPW-ACI conformal fast path (Theorem 3.3):
-        // when calibrated (`n >= 16`) and singleton, flip Bernoulli(pi_min=0.10) audit coin:
-        // - unaudited (90%): dispatch locally in <50 us AND apply unconditional alpha_t update;
-        // - audited (10%): verify via `/api/decide` with propensity pi_t = 0.10;
-        // - non-singleton / warm-up: call `/api/decide` with propensity pi_t = 1.0.
-        let ipw_ctx = if !handoff_cue && msg.media.is_empty() && !score_previews.is_empty() {
-            let cal = crate::corroborate::load_router_cal(&conn, &tenant.id, &msg.channel_id);
-            let q_thr = cal.quantile_threshold();
-            let probs = crate::corroborate::score_thread_candidates(&msg.text, &score_previews);
-            let singleton = crate::corroborate::conformal_singleton_choice(&cal, &probs).filter(|&idx| {
-                idx == score_previews.len() || candidates.get(idx).is_some_and(|c| c.state == "active")
-            });
-            if let Some(choice_idx) = singleton {
-                if rand::random::<f64>() >= IPW_AUDIT_PROB {
-                    crate::corroborate::update_router_cal_atomic(
-                        &conn, &tenant.id, &msg.channel_id, 0.05, 0.05, IPW_AUDIT_PROB, false, false, None, msg.received_at,
-                    );
-                    return Ok(if choice_idx == score_previews.len() {
-                        new_topic(&msg.text)
+        // Covariate-stratified unconditional IPW-ACI conformal fast path:
+        // disabled whenever any presented candidate is `waiting` or tainted (prevents hijacking
+        // pending-question or forwarded-thread follow-ups to "new"), or if persistence fails.
+        let any_tainted = tainted_flags.iter().any(|&t| t);
+        let ipw_ctx = if !handoff_cue && !any_waiting && !any_tainted && msg.media.is_empty() && !score_previews.is_empty() {
+            if let Ok(cal) = crate::corroborate::load_router_cal(&conn, &tenant.id, &msg.channel_id) {
+                let q_thr = cal.quantile_threshold();
+                let probs = crate::corroborate::score_thread_candidates(&msg.text, &score_previews);
+                let singleton = crate::corroborate::conformal_singleton_choice(&cal, &probs).filter(|&idx| {
+                    idx == presented.len() || presented[idx].state == "active"
+                });
+                if let Some(choice_idx) = singleton {
+                    if rand::random::<f64>() >= IPW_AUDIT_PROB {
+                        if crate::corroborate::update_router_cal_atomic(
+                            &conn, &tenant.id, &msg.channel_id, 0.05, 0.05, IPW_AUDIT_PROB, false, false, None, msg.received_at,
+                        ).is_ok() {
+                            return Ok(if choice_idx == presented.len() {
+                                new_topic(&msg.text)
+                            } else {
+                                RouteChoice::Existing(Box::new(presented[choice_idx].clone()))
+                            });
+                        }
+                        None // Persistence error: fall through to /api/decide without distorted IPW weight.
                     } else {
-                        RouteChoice::Existing(Box::new(candidates[choice_idx].clone()))
-                    });
+                        Some((IPW_AUDIT_PROB, q_thr, probs))
+                    }
+                } else {
+                    Some((1.0, q_thr, probs))
                 }
-                Some((IPW_AUDIT_PROB, q_thr, probs))
             } else {
-                Some((1.0, q_thr, probs))
+                None
             }
         } else {
             None
         };
         (rows, ipw_ctx)
     };
+    let presented: Vec<&ThreadRow> = candidates.iter().take(4).copied().collect();
 
     let schema = json!({
         "type": "object",
@@ -1687,11 +1736,10 @@ async fn choose_thread(
                     let nonconf = (1.0 - p).clamp(0.0, 1.0);
                     (nonconf > q_thr, Some(nonconf))
                 }
-                // Fail-closed on classifier error, handoff, or unknown thread_id: tighten alpha_t.
                 None => (true, None),
             };
             if let Ok(conn) = lock_db(db) {
-                crate::corroborate::update_router_cal_atomic(
+                let _ = crate::corroborate::update_router_cal_atomic(
                     &conn, &tenant.id, &msg.channel_id, 0.05, 0.05, pi_t, true, err, observed, msg.received_at,
                 );
             }
@@ -1710,12 +1758,12 @@ async fn choose_thread(
                 record_audit_outcome(None);
                 let tid = val["thread_id"]
                     .as_str()
-                    .filter(|id| candidates.iter().any(|t| t.id == *id))
+                    .filter(|id| presented.iter().any(|t| t.id == *id))
                     .map(str::to_string);
                 return Ok(RouteChoice::BrowserHandoff { thread_id: tid });
             }
             Some("new") => {
-                record_audit_outcome(Some(topic_rows.len()));
+                record_audit_outcome(Some(presented.len()));
                 let title = val["title"]
                     .as_str()
                     .filter(|s| !s.trim().is_empty())
@@ -1725,16 +1773,20 @@ async fn choose_thread(
             }
             Some("continue") => {
                 if let Some(tid) = val["thread_id"].as_str() {
-                    if let Some((pos, found)) = candidates.iter().enumerate().find(|(_, t)| t.id == tid) {
-                        record_audit_outcome((pos < topic_rows.len()).then_some(pos));
+                    if let Some((pos, found)) = presented.iter().enumerate().find(|(_, t)| t.id == tid) {
+                        record_audit_outcome(Some(pos));
                         return Ok(RouteChoice::Existing(Box::new((*found).clone())));
                     }
                 }
+                record_audit_outcome(None);
             }
-            _ => {}
+            _ => {
+                record_audit_outcome(None);
+            }
         }
+    } else {
+        record_audit_outcome(None);
     }
-    record_audit_outcome(None);
 
     // Safe fallback if classifier is unavailable: never hijack paused threads or pending approval/handoff waits.
     let waiting_non_question = candidates[0].state == "waiting"
@@ -2358,5 +2410,111 @@ mod tests {
         assert!(map.contains_key("peer:default:telegram:active_peer"));
         drop(map);
         drop(active_holder);
+    }
+
+    #[tokio::test]
+    async fn calibrated_router_never_hijacks_waiting_question_to_new_topic() {
+        use axum::{routing::post, Json, Router};
+        let db = db::open_memory().unwrap();
+        let (tenant, mut thr) = {
+            let conn = db.lock().unwrap();
+            db::ensure_default_tenant(&conn, "http://127.0.0.1:1", "", "UTC", 0, 0).unwrap();
+            let thr = db::create_thread(&conn, "default", "desk", "owner", "s_w", "Book flight").unwrap();
+            db::update_thread_state(&conn, &thr.id, "waiting", Some("question:q_1"), None).unwrap();
+            let cal = crate::corroborate::IpwAciState { alpha_t: 0.05, scores: vec![0.02; 20] };
+            crate::corroborate::save_router_cal(&conn, "default", "desk", &cal, 1000).unwrap();
+            (db::get_tenant(&conn, "default").unwrap().unwrap(), thr)
+        };
+        thr.state = "waiting".into();
+        thr.waiting_for = Some("question:q_1".into());
+        let tid_resp = thr.id.clone();
+        let app = Router::new().route("/api/decide", post(move || {
+            let tid = tid_resp.clone();
+            async move { Json(json!({ "ok": true, "value": { "action": "continue", "thread_id": tid } })) }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+        let kageha = KagehaClient::new(format!("http://{addr}"), String::new());
+        let msg = InboundMessage::new("default", "desk", "owner", "yes");
+        for _ in 0..8 {
+            match choose_thread(&db, &tenant, &kageha, &msg, std::slice::from_ref(&thr)).await.unwrap() {
+                RouteChoice::Existing(t) => assert_eq!(t.id, thr.id),
+                other => panic!("waiting question answer was hijacked: {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn live_provenance_downgrade_persists_and_stays_excluded_from_future_history() {
+        use axum::{routing::post, Json, Router};
+        let app = Router::new()
+            .route("/api/sessions", post(|| async { Json(json!({"session_id": "sess_fwd"})) }))
+            .route("/api/permissions", post(|| async { Json(json!({"ok": true})) }))
+            .route("/api/chat", post(|| async { (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "stop") }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+
+        let db = db::open_memory().unwrap();
+        let kageha_url = format!("http://{addr}");
+        let mut cfg = Config::from_env();
+        cfg.kageha_url = Some(kageha_url.clone());
+        let req = {
+            let conn = db.lock().unwrap();
+            db::ensure_default_tenant(&conn, &kageha_url, "", "UTC", 0, 0).unwrap();
+            let db::IntakeOutcome::Created(inserted) = db::record_inbound_request(
+                &conn, "default", "desk", "", "owner", None, "DOWNGRADED_FWD_PAYLOAD_777", &[], None, 1000,
+            ).unwrap() else { panic!("expected new inbound request") };
+            claim_inline(&conn, &inserted.id).unwrap().unwrap()
+        };
+        assert_eq!(req.conversation_kind, "private");
+        let mut msg = InboundMessage::new("default", "desk", "owner", "DOWNGRADED_FWD_PAYLOAD_777");
+        msg.conversation_kind = "owner_forwarded".into();
+        let _ = handle_durable_inbound_leased(
+            db.clone(), Arc::new(cfg), Arc::new(ChannelQueues::default()), req.clone(), msg,
+        ).await;
+
+        {
+            let conn = db.lock().unwrap();
+            let persisted: String = conn.query_row(
+                "SELECT conversation_kind FROM inbound_requests WHERE id=?1",
+                rusqlite::params![req.id], |r| r.get(0),
+            ).unwrap();
+            assert_eq!(persisted, "owner_forwarded");
+            let auth = crate::corroborate::snapshot_auth_candidates(&conn, "default", "other_thread");
+            let recent = crate::corroborate::snapshot_recent_owner_requests(&conn, "default", "other_thread");
+            assert!(!auth.iter().any(|c| c.body.contains("DOWNGRADED_FWD_PAYLOAD_777")));
+            assert!(!recent.iter().any(|r| r.body.contains("DOWNGRADED_FWD_PAYLOAD_777")));
+        }
+
+        // Also verify downgrade persists BEFORE fallible session creation (HTTP 500 on /api/sessions).
+        let app_fail = Router::new()
+            .route("/api/sessions", post(|| async { (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "fail_sess") }));
+        let l2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = l2.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l2, app_fail).await.unwrap(); });
+        let url2 = format!("http://{addr2}");
+        let mut cfg2 = Config::from_env();
+        cfg2.kageha_url = Some(url2.clone());
+        let req2 = {
+            let conn = db.lock().unwrap();
+            conn.execute("UPDATE tenants SET kageha_url=?1 WHERE id='default'", rusqlite::params![url2]).unwrap();
+            let db::IntakeOutcome::Created(inserted) = db::record_inbound_request(
+                &conn, "default", "desk", "", "owner", None, "FAILED_SESS_FWD_888", &[], None, 1001,
+            ).unwrap() else { panic!("expected new inbound request") };
+            claim_inline(&conn, &inserted.id).unwrap().unwrap()
+        };
+        let mut msg2 = InboundMessage::new("default", "desk", "owner", "FAILED_SESS_FWD_888");
+        msg2.conversation_kind = "owner_forwarded".into();
+        let _ = handle_durable_inbound_leased(
+            db.clone(), Arc::new(cfg2), Arc::new(ChannelQueues::default()), req2.clone(), msg2,
+        ).await;
+        let conn = db.lock().unwrap();
+        let persisted2: String = conn.query_row(
+            "SELECT conversation_kind FROM inbound_requests WHERE id=?1",
+            rusqlite::params![req2.id], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(persisted2, "owner_forwarded", "downgrade must persist even when session creation fails");
     }
 }

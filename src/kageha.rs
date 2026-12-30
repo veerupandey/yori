@@ -803,6 +803,9 @@ impl KagehaClient {
         Ok(BrowserSessionState { connected: v["connected"].as_bool().unwrap_or(false), tabs, has_manual_handoff, handoff_reason })
     }
     pub async fn list_models(&self) -> Result<Value, String> { self.get_json("/api/models", 8).await }
+    pub async fn list_project_files(&self, limit: usize) -> Result<Value, String> {
+        self.get_json(&format!("/api/project/files?limit={}", limit.clamp(1, 200)), 3).await
+    }
     pub async fn list_mcp(&self) -> Result<Value, String> { self.get_json("/api/mcp", 8).await }
     pub async fn integration_status(&self, provider: &str) -> Result<Value, String> {
         self.get_json(&format!("/api/integrations/{provider}"), 8).await

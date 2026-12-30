@@ -82,14 +82,10 @@ fn initial_fence(delivery_state: &str, suppression_reason: Option<&str>) -> i64 
 
 /// Shared dedupe + insert helper for both held and gated outbox rows.
 fn insert_outbox_row(
-    conn: &Connection,
-    req: &OutboundRequest<'_>,
-    meta: &DeliveryMeta<'_>,
-    delivery_state: &str,
-    suppression_reason: Option<&str>,
-    next_attempt_at: i64,
-    now_millis: i64,
+    conn: &Connection, req: &OutboundRequest<'_>, meta: &DeliveryMeta<'_>,
+    state: (&str, Option<&str>, i64, i64), now_millis: i64,
 ) -> rusqlite::Result<Option<OutboxRow>> {
+    let (delivery_state, suppression_reason, next_attempt_at, undo_served_ms) = state;
     let id = format!("out_{}", uuid::Uuid::new_v4().simple());
     let provider_request_key = format!("yori-{id}");
     let media_json = serde_json::to_string(req.media).unwrap_or_else(|_| "[]".into());
@@ -100,8 +96,8 @@ fn insert_outbox_row(
             id, tenant_id, channel_id, peer_id, thread_id, category, dedupe_key, body, media_json,
             status, suppression_reason, attempts, next_attempt_at, created_at,
             result_ref, part_index, provider_request_key, delivery_state, source_due_at, notification_created_at,
-            destination_link_id, provider_account, message_id, responsibility_id, responsibility_revision, expires_at, fence
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)
+            destination_link_id, provider_account, message_id, responsibility_id, responsibility_revision, expires_at, fence, undo_served_ms
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)
          ON CONFLICT(tenant_id, dedupe_key) WHERE dedupe_key IS NOT NULL DO NOTHING RETURNING {OUTBOX_SELECT_COLS}"
     )?;
     stmt.query_row(
@@ -110,7 +106,7 @@ fn insert_outbox_row(
             req.dedupe_key, req.body, media_json, legacy_status_for(delivery_state), suppression_reason, next_attempt_at,
             now_millis, meta.result_ref, meta.part_index, provider_request_key, delivery_state,
             req.source_due_at, meta.notification_created_at, meta.destination_link_id, meta.provider_account, meta.message_id,
-            meta.responsibility_id, meta.responsibility_revision, meta.expires_at, fence,
+            meta.responsibility_id, meta.responsibility_revision, meta.expires_at, fence, undo_served_ms,
         ],
         map_outbox,
     ).optional()
@@ -363,7 +359,7 @@ pub fn enqueue_gated_with_meta(
     now_millis: i64,
 ) -> rusqlite::Result<Option<OutboxRow>> {
     if let Some(reason) = meta.hold_reason {
-        return insert_outbox_row(conn, req, meta, "held", Some(reason), now_millis, now_millis);
+        return insert_outbox_row(conn, req, meta, ("held", Some(reason), now_millis, 0), now_millis);
     }
     let decision = if req.category.is_decision() {
         decision_policy(conn, req.tenant, req.channel_id, req.thread_id, now_millis)?
@@ -372,34 +368,28 @@ pub fn enqueue_gated_with_meta(
             conn, req.tenant, req.channel_id, req.category, req.source_due_at, req.proactive_cap_per_hour, now_millis,
         )?
     };
-    let (delivery_state, suppression_reason, next_attempt_at) = match decision {
+    let state = match decision {
         GateDecision::Allow => {
-            let undo_eligible = req.category.is_proactive() || meta.allow_undo_hold;
-            let mut grace_ms = if undo_eligible {
+            let mut grace_ms = if req.category.is_proactive() || meta.allow_undo_hold {
                 db::get_undo_grace_ms(conn, &req.tenant.id).unwrap_or(0)
-            } else {
-                0
-            };
-            // Page-CUSUM revocation enforcement (Theorem 3.2): if sustained undo cancellations tripped
-            // revocation on `proactive_undo`, enforce a mandatory 60s undo safety window on proactive sends.
+            } else { 0 };
             if req.category.is_proactive() && crate::corroborate::is_capability_revoked(conn, &req.tenant.id, "proactive_undo")? {
                 grace_ms = grace_ms.max(60_000);
             }
-            if grace_ms > 0 {
-                ("held", Some("held_undo"), now_millis + grace_ms)
-            } else {
-                ("queued", None, now_millis)
-            }
+            if grace_ms > 0 { ("held", Some("held_undo"), now_millis + grace_ms, -grace_ms) }
+            else { ("queued", None, now_millis, 0) }
         }
-        GateDecision::Defer { next_attempt_at, reason } => ("queued", Some(reason), next_attempt_at),
-        GateDecision::Suppress { reason } => ("suppressed", Some(reason), now_millis),
+        GateDecision::Defer { next_attempt_at, reason } => ("queued", Some(reason), next_attempt_at, 0),
+        GateDecision::Suppress { reason } => ("suppressed", Some(reason), now_millis, 0),
     };
-    insert_outbox_row(conn, req, meta, delivery_state, suppression_reason, next_attempt_at, now_millis)
+    insert_outbox_row(conn, req, meta, state, now_millis)
 }
 
 pub fn release_due_undo_holds(conn: &Connection, now_millis: i64) -> rusqlite::Result<usize> {
     conn.prepare_cached(
         "UPDATE outbox SET delivery_state='queued', status='queued', suppression_reason=NULL,
+             undo_served_ms = CASE WHEN undo_served_ms < 0 THEN -undo_served_ms
+                                   ELSE MAX(undo_served_ms, MAX(1, next_attempt_at - created_at)) END,
              fence=((fence >> 4) << 4) + 1
          WHERE delivery_state='held' AND suppression_reason='held_undo' AND next_attempt_at <= ?1",
     )?
@@ -439,18 +429,39 @@ pub fn cancel_held_outbox_row(
     let Some(id) = outbox_id.or(lookup_id.as_deref()) else {
         return Ok(CancelOutboxOutcome::NotFound);
     };
-    let changed = conn
-        .prepare_cached(
-            "UPDATE outbox SET delivery_state='cancelled', status='cancelled', suppression_reason='owner_undo',
-                 fence=((fence >> 4) << 4) + 8
-             WHERE tenant_id=?1 AND id=?2 AND delivery_state='held' AND suppression_reason='held_undo'",
-        )?
-        .execute(params![tenant_id, id])?;
-    if changed == 1 {
-        let _ = conn.execute("UPDATE schedule_deliveries SET delivery_state='cancelled' WHERE outbox_id=?1", params![id]);
-        // Feed owner undo cancellation (loss=1.0) into weighted CRC-SCL & Page-CUSUM drift revocation (Theorem 3.2).
-        crate::corroborate::record_capability_outcome(conn, tenant_id, "proactive_undo", 0.5, 1.0, db::now_ms())?;
-        return Ok(CancelOutboxOutcome::Cancelled);
+    conn.execute_batch("SAVEPOINT cancel_undo")?;
+    let tx_res = (|| -> rusqlite::Result<bool> {
+        let cat: Option<String> = conn
+            .prepare_cached(
+                "UPDATE outbox SET delivery_state='cancelled', status='cancelled', suppression_reason='owner_undo',
+                     fence=((fence >> 4) << 4) + 8
+                 WHERE tenant_id=?1 AND id=?2 AND delivery_state='held' AND suppression_reason='held_undo'
+                 RETURNING category",
+            )?
+            .query_row(params![tenant_id, id], |r| r.get(0))
+            .optional()?;
+        if let Some(category) = cat {
+            conn.execute("UPDATE schedule_deliveries SET delivery_state='cancelled' WHERE outbox_id=?1", params![id])?;
+            settle_coalesced(conn, id, "cancelled", None, now_ms())?;
+            if MessageCategory::from_db(&category)?.is_proactive() {
+                crate::corroborate::record_capability_outcome(conn, tenant_id, "proactive_undo", 1.0, db::now_ms())?;
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    })();
+    match tx_res {
+        Ok(cancelled) => {
+            if let Err(e) = conn.execute_batch("RELEASE SAVEPOINT cancel_undo") {
+                let _ = conn.execute_batch("ROLLBACK TO SAVEPOINT cancel_undo; RELEASE SAVEPOINT cancel_undo");
+                return Err(e);
+            }
+            if cancelled { return Ok(CancelOutboxOutcome::Cancelled); }
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK TO SAVEPOINT cancel_undo; RELEASE SAVEPOINT cancel_undo");
+            return Err(e);
+        }
     }
     let state: Option<String> = conn
         .prepare_cached("SELECT delivery_state FROM outbox WHERE id=?1 AND tenant_id=?2")?
@@ -464,28 +475,8 @@ pub fn cancel_held_outbox_row(
     })
 }
 
-/// Evaluates Theorem 4's sharp `(3 - 1/K_max)` capacitated + hard-deadline decision-packet flush
-/// condition over a tenant's pending approvals and questions (`pending_decisions`).
-#[cfg_attr(not(test), allow(dead_code))]
-pub fn should_flush_pending_decision_packet(
-    conn: &Connection, tenant_id: &str, now_ms: i64, kappa0: f64, k_max: usize,
-) -> rusqlite::Result<bool> {
-    let mut stmt = conn.prepare_cached(
-        "SELECT created_at, expires_at FROM pending_decisions
-         WHERE tenant_id=?1 AND status='pending' ORDER BY created_at ASC",
-    )?;
-    let items: Vec<crate::corroborate::DecisionPacketItem> = stmt
-        .query_map(params![tenant_id], |r| {
-            let exp: Option<i64> = r.get(1)?;
-            let deadline_ms = exp.map(|e| crate::proactive::normalize_epoch_ms(e, None)).filter(|&ms| ms > 0);
-            Ok(crate::corroborate::DecisionPacketItem { arrived_ms: r.get(0)?, weight_per_sec: 1.0, deadline_ms })
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(crate::corroborate::should_flush_decision_packet(&items, now_ms, kappa0, k_max))
-}
-
 /// Authorizes a proactive or delegated outbound voice call through Yori's single safety gate
-/// (`outbound_gate.rs`: quiet hours, rolling hourly cap, active tenant, and verified owner link).
+/// (`outbound_gate.rs`: quiet hours, rolling hourly cap, active tenant, revocation, and verified owner link).
 pub fn authorize_proactive_voice_call(
     conn: &Connection,
     tenant: &Tenant,
@@ -494,6 +485,9 @@ pub fn authorize_proactive_voice_call(
 ) -> rusqlite::Result<GateDecision> {
     if tenant.status != "active" {
         return Ok(GateDecision::Suppress { reason: "tenant_not_active" });
+    }
+    if crate::corroborate::is_capability_revoked(conn, &tenant.id, "proactive_undo")? {
+        return Ok(GateDecision::Suppress { reason: "capability_revoked" });
     }
     let decision = evaluate_policy(
         conn, tenant, "twilio_voice", MessageCategory::VoiceCall, Some(now_millis), proactive_cap_per_hour, now_millis,
@@ -636,6 +630,9 @@ fn coalesce_siblings(conn: &Connection, carrier: &OutboxRow, now: i64) -> rusqli
            AND delivery_state='queued' AND category='event' AND next_attempt_at <= ?4 AND id != ?5
            AND suppression_reason IN ('quiet_hours','proactive_hourly_cap')
            AND media_json='[]'
+           AND body NOT LIKE 'While you were quiet%'
+           AND NOT EXISTS (SELECT 1 FROM outbox c WHERE c.tenant_id = outbox.tenant_id
+                           AND c.delivery_state='suppressed' AND c.suppression_reason = 'coalesced_into:' || outbox.id)
            AND provider_account=?6 AND COALESCE(destination_link_id,'')=?7
            AND COALESCE(source_due_at, created_at) > ?4 - ?8
            AND (expires_at IS NULL OR expires_at > ?4)
@@ -722,6 +719,16 @@ fn fence_rank_for(state: &str) -> i64 {
         "delivered" => FENCE_DELIVERED,
         _ => FENCE_CANCELLED,
     }
+}
+
+fn requeue_suppressed_sibling(conn: &Connection, id: &str, next_attempt_at: i64) -> rusqlite::Result<()> {
+    conn.prepare_cached(
+        "UPDATE outbox SET delivery_state='queued', status='queued', suppression_reason='quiet_hours',
+             next_attempt_at=?1, fence=(((fence >> 4) + 1) << 4) + 1
+         WHERE id=?2 AND delivery_state='suppressed'",
+    )?
+    .execute(params![next_attempt_at, id])?;
+    Ok(())
 }
 
 fn settle_coalesced(
@@ -898,7 +905,25 @@ pub(crate) async fn claim_validated(
                     groups.entry(row.tenant_id.clone()).or_default().push((row.id.clone(), item));
                 }
             }
-            if row.category == "event"
+            let marker = format!("coalesced_into:{}", row.id);
+            let rep_sibs: Vec<OutboxRow> = {
+                let mut stmt = cached_sql!(
+                    conn,
+                    "SELECT {OUTBOX_SELECT_COLS} FROM outbox WHERE tenant_id=?1 AND delivery_state='suppressed' AND suppression_reason=?2 ORDER BY created_at, rowid"
+                )?;
+                let rows = stmt.query_map(params![row.tenant_id, marker], map_outbox)?;
+                rows.collect::<rusqlite::Result<_>>()?
+            };
+            if !rep_sibs.is_empty() {
+                for sib in rep_sibs {
+                    let sib_ok = sib.destination_link_id == row.destination_link_id || is_link_authorized(&conn, &sib, now)?;
+                    if sib_ok && seen_ids.insert(sib.id.clone()) {
+                        if let Some(item) = notification(&sib).filter(|_| sib.expires_at.is_none_or(|exp| exp > now)) {
+                            groups.entry(sib.tenant_id.clone()).or_default().push((sib.id, item));
+                        }
+                    }
+                }
+            } else if row.category == "event"
                 && row.media_json == "[]"
                 && matches!(row.suppression_reason.as_deref(), Some("quiet_hours" | "proactive_hourly_cap"))
             {
@@ -1063,19 +1088,137 @@ fn claim(
                 }
                 _ => policy,
             };
+            let revoked = category.is_proactive()
+                && crate::corroborate::is_capability_revoked(conn, &row.tenant_id, "proactive_undo")?;
             match decision {
                 GateDecision::Allow => {
-                    // Page-CUSUM revocation enforcement on deferred proactive rows (quiet_hours / hourly_cap):
-                    // hold legally at rank 3 (`capability_revoked`) so deferred sends cannot bypass revocation.
-                    if category.is_proactive()
-                        && matches!(row.suppression_reason.as_deref(), Some("quiet_hours" | "proactive_hourly_cap" | "validation_pending"))
-                        && crate::corroborate::is_capability_revoked(conn, &row.tenant_id, "proactive_undo")?
-                    {
-                        let _ = set_row_terminal_state(conn, &row.id, "held", "capability_revoked", Some(row.fence), now)?;
+                    // Revalidate EVERY represented sibling inside a previously coalesced carrier before
+                    // redispatch so expired, superseded, revoked-link, unknown, or unserved siblings
+                    // can never ride along inside a retried bundle or inherit its receipt.
+                    let reason_key = format!("coalesced_into:{}", row.id);
+                    let rep_sibs: Vec<OutboxRow> = {
+                        let mut stmt = cached_sql!(
+                            conn,
+                            "SELECT {OUTBOX_SELECT_COLS} FROM outbox WHERE tenant_id=?1 AND delivery_state='suppressed' AND suppression_reason=?2 ORDER BY created_at, rowid"
+                        )?;
+                        let rows = stmt.query_map(params![row.tenant_id, reason_key], map_outbox)?;
+                        rows.collect::<rusqlite::Result<_>>()?
+                    };
+                    if !rep_sibs.is_empty() {
+                        let mut needs_rebuild = false;
+                        let mut valid_sibs = Vec::new();
+                        let mut terminal_sibs: Vec<(String, &'static str)> = Vec::new();
+                        let mut requeue_sibs: Vec<String> = Vec::new();
+                        for s in rep_sibs {
+                            let sib_due = s.source_due_at.unwrap_or(s.created_at);
+                            if s.expires_at.is_some_and(|exp| exp <= now) {
+                                needs_rebuild = true;
+                                terminal_sibs.push((s.id, "expired"));
+                            } else if now.saturating_sub(sib_due) > EXPIRED_PROACTIVE_MS {
+                                needs_rebuild = true;
+                                terminal_sibs.push((s.id, "expired_over_24h"));
+                            } else {
+                                let v = notification(&s).map_or(Valid, |it| check(tenant, &s.id, &it));
+                                match v {
+                                    Expired => { needs_rebuild = true; terminal_sibs.push((s.id, "expired")); }
+                                    Superseded => { needs_rebuild = true; terminal_sibs.push((s.id, "superseded")); }
+                                    Unknown => { needs_rebuild = true; requeue_sibs.push(s.id); }
+                                    Valid if revoked && s.undo_served_ms < 60_000 => {
+                                        needs_rebuild = true;
+                                        requeue_sibs.push(s.id);
+                                    }
+                                    Valid if !is_link_authorized(conn, &s, now)? => {
+                                        needs_rebuild = true;
+                                        requeue_sibs.push(s.id);
+                                    }
+                                    Valid => valid_sibs.push(s),
+                                }
+                            }
+                        }
+                        if needs_rebuild {
+                            // Settle expired/superseded siblings terminally and requeue unknown/unserved siblings.
+                            for (sid, reason) in terminal_sibs {
+                                conn.prepare_cached(
+                                    "UPDATE outbox SET suppression_reason=?1, fence=((fence >> 4) << 4) + ?3
+                                     WHERE id=?2 AND delivery_state='suppressed'",
+                                )?.execute(params![reason, sid, FENCE_CANCELLED])?;
+                                conn.prepare_cached("UPDATE schedule_deliveries SET delivery_state='suppressed' WHERE outbox_id=?1")?
+                                    .execute(params![sid])?;
+                            }
+                            for sid in requeue_sibs {
+                                requeue_suppressed_sibling(conn, &sid, now + 15_000)?;
+                            }
+                            let orig_raw_body: Option<String> = conn.query_row(
+                                "SELECT raw_body FROM outbox WHERE id=?1",
+                                params![row.id],
+                                |r| r.get(0),
+                            )?;
+                            let Some(orig_body) = orig_raw_body else {
+                                // Fail closed on legacy carriers with NULL raw_body: never redispatch
+                                // a stale bundled body containing a dropped sibling's text; preserve
+                                // remaining valid siblings individually instead.
+                                for s in &valid_sibs {
+                                    requeue_suppressed_sibling(conn, &s.id, now + 15_000)?;
+                                }
+                                let _ = set_row_terminal_state(conn, &row.id, "suppressed", "bundle_unreconstructible", None, now)?;
+                                continue;
+                            };
+                            conn.prepare_cached(
+                                "UPDATE outbox SET body=?1, raw_body=NULL WHERE id=?2",
+                            )?.execute(params![orig_body, row.id])?;
+                            row.body = orig_body;
+                            let carrier_must_hold = revoked && row.undo_served_ms < 60_000;
+                            let mut requeue_valid = carrier_must_hold || valid_sibs.is_empty();
+                            if !requeue_valid {
+                                let (bundled, included) = build_receipt_preserving_bundle(&row, &valid_sibs);
+                                if !included.is_empty() {
+                                    conn.execute(
+                                        "UPDATE outbox SET raw_body=COALESCE(raw_body, body), body=?1 WHERE id=?2",
+                                        params![bundled, row.id],
+                                    )?;
+                                    row.body = bundled;
+                                    let included_ids: HashSet<&str> = included.iter().map(|s| s.id.as_str()).collect();
+                                    for s in &valid_sibs {
+                                        if !included_ids.contains(s.id.as_str()) {
+                                            requeue_suppressed_sibling(conn, &s.id, now + 15_000)?;
+                                        }
+                                    }
+                                } else {
+                                    requeue_valid = true;
+                                }
+                            }
+                            if requeue_valid {
+                                for s in &valid_sibs {
+                                    requeue_suppressed_sibling(conn, &s.id, now + 15_000)?;
+                                }
+                            }
+                        }
+                    }
+                    // Unified recoverable Page-CUSUM revocation enforcement across ALL proactive rows
+                    // (queued, deferred, retried, or short-hold <60s): require one 60s `held_undo` window.
+                    if revoked && row.undo_served_ms < 60_000 {
+                        conn.prepare_cached(
+                            "UPDATE outbox SET delivery_state='held', status='held', suppression_reason='held_undo',
+                                 next_attempt_at=?1, undo_served_ms=-60000, fence=(((fence >> 4) + 1) << 4)
+                             WHERE id=?2 AND delivery_state='queued' AND fence=?3",
+                        )?
+                        .execute(params![now + 60_000, row.id, row.fence])?;
                         continue;
                     }
                 }
                 GateDecision::Suppress { reason } => {
+                    // Before suppressing a retried bundled carrier, restore its raw_body and requeue
+                    // any coalesced siblings individually so live events are never silently dropped
+                    // when their carrier expires or is superseded.
+                    conn.prepare_cached(
+                        "UPDATE outbox SET body=COALESCE(raw_body, body), raw_body=NULL WHERE id=?1 AND raw_body IS NOT NULL",
+                    )?.execute(params![row.id])?;
+                    let reason_key = format!("coalesced_into:{}", row.id);
+                    conn.prepare_cached(
+                        "UPDATE outbox SET delivery_state='queued', status='queued', suppression_reason='quiet_hours',
+                             next_attempt_at=?1, fence=(((fence >> 4) + 1) << 4) + 1
+                         WHERE tenant_id=?2 AND delivery_state='suppressed' AND suppression_reason=?3",
+                    )?.execute(params![now + 15_000, row.tenant_id, reason_key])?;
                     let _ = set_row_terminal_state(conn, &row.id, "suppressed", reason, None, now)?;
                     continue;
                 }
@@ -1093,7 +1236,8 @@ fn claim(
                 let sibs: Vec<OutboxRow> = coalesce_siblings(conn, &row, now)?
                     .into_iter()
                     .filter(|s| {
-                        (s.destination_link_id == row.destination_link_id || is_link_authorized(conn, s, now).unwrap_or(false))
+                        (!revoked || s.undo_served_ms >= 60_000)
+                            && (s.destination_link_id == row.destination_link_id || is_link_authorized(conn, s, now).unwrap_or(false))
                             && matches!(notification(s).map_or(Valid, |it| check(tenant, &s.id, &it)), Valid)
                     })
                     .collect();
@@ -1198,8 +1342,8 @@ pub fn mark_accepted(conn: &Connection, row: &OutboxRow, provider_receipt: Optio
     conn.prepare_cached("UPDATE schedule_deliveries SET delivery_state=?1, delivered_at=COALESCE(?3, 0) WHERE outbox_id=?2")?
         .execute(params![state, row.id, confirmed_at])?;
     record_proactive_dispatch(conn, &row.tenant_id, &row.channel_id, &row.category, now)?;
-    if MessageCategory::from_db(&row.category)?.is_proactive() {
-        crate::corroborate::record_capability_outcome(conn, &row.tenant_id, "proactive_undo", 0.5, 0.0, now)?;
+    if MessageCategory::from_db(&row.category)?.is_proactive() && row.undo_served_ms > 0 {
+        crate::corroborate::record_capability_outcome(conn, &row.tenant_id, "proactive_undo", 0.0, now)?;
     }
     settle_coalesced(conn, &row.id, state, provider_receipt, now)?;
     tx.commit()?;
@@ -1708,7 +1852,8 @@ mod tests {
         bad_acc.fence = 6;
         assert!(!mark_retry_or_fail_fenced(&conn, &bad_acc, 5, "forged_fail").unwrap());
 
-        // 2. Suppressing a retried bundled carrier after >24h settles carrier & siblings to rank 8 without wedging claim!
+        // 2. Suppressing a retried bundled carrier after >24h restores carrier raw_body, suppresses
+        //    only the expired carrier to rank 8, and requeues live siblings so they are never silently dropped!
         let (db2, _) = gate_fixture("UTC", 0, 24);
         let conn2 = db2.lock().unwrap();
         let qt = db::get_tenant(&conn2, "default").unwrap().unwrap();
@@ -1725,10 +1870,23 @@ mod tests {
         let after = claim_due_outbox_with_cap(&conn2, Some("telegram"), Some("default"), 5, 3).unwrap();
         assert_eq!(after.len(), 1);
         assert_eq!(after[0].id, live_ok.id, "unrelated queued row must still claim after carrier suppression");
-        for id in [&b1.id, &b2.id] {
-            let (ds, f): (String, i64) = conn2.query_row("SELECT delivery_state, fence FROM outbox WHERE id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
-            assert_eq!((ds.as_str(), f & 15), ("suppressed", FENCE_CANCELLED));
-        }
+        let (b1_ds, b1_f, b1_body, b1_raw): (String, i64, String, Option<String>) = conn2.query_row(
+            "SELECT delivery_state, fence, body, raw_body FROM outbox WHERE id=?1",
+            [&b1.id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        ).unwrap();
+        assert_eq!((b1_ds.as_str(), b1_f & 15, b1_body.as_str(), b1_raw), ("suppressed", FENCE_CANCELLED, "E1", None));
+        let (b2_ds, b2_f): (String, i64) = conn2.query_row(
+            "SELECT delivery_state, fence FROM outbox WHERE id=?1",
+            [&b2.id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        ).unwrap();
+        assert_eq!((b2_ds.as_str(), b2_f & 15), ("queued", 1), "live sibling must be requeued rather than silently dropped");
+        assert!(b2_f >= 17, "requeued sibling must advance epoch");
+        conn2.execute("UPDATE outbox SET next_attempt_at=0 WHERE id=?1", [&b2.id]).unwrap();
+        let sib_claim = claim_due_outbox_with_cap(&conn2, Some("telegram"), Some("default"), 5, 3).unwrap();
+        assert_eq!(sib_claim.len(), 1);
+        assert_eq!((sib_claim[0].id.as_str(), sib_claim[0].body.as_str()), (b2.id.as_str(), "E2"));
 
         // 3. Receipt-Preserving Web Push Bundle: 8x140 4-byte emoji (4553B) only bundles FIFO prefix fitting <= 2360B!
         let mut carrier = claimed[0].clone();
@@ -1737,5 +1895,166 @@ mod tests {
         let sibs: Vec<OutboxRow> = (0..7).map(|_| carrier.clone()).collect();
         let (bundled, included) = build_receipt_preserving_bundle(&carrier, &sibs);
         assert!(bundled.len() <= 2400 && included.len() < 7 && !included.is_empty());
+
+        // 4. Retried bundle strips expired (>24h stale AND explicit expires_at), superseded, and unknown siblings before redispatch!
+        let (db3, _) = gate_fixture("UTC", 0, 24);
+        let conn3 = db3.lock().unwrap();
+        let qt3 = db::get_tenant(&conn3, "default").unwrap().unwrap();
+        let s1 = enqueue_gated(&conn3, &test_request(&qt3, ("telegram", "99"), MessageCategory::Event, "rb:1", "Keep-1", Some(now - 3_000)), now - 3_000).unwrap().unwrap();
+        let s2 = enqueue_gated(&conn3, &test_request(&qt3, ("telegram", "99"), MessageCategory::Event, "rb:2", "Expire-2", Some(now - 2_000)), now - 2_000).unwrap().unwrap();
+        let s2b = enqueue_gated(&conn3, &test_request(&qt3, ("telegram", "99"), MessageCategory::Event, "rb:2b", "Stale24h-2b", Some(now - 1_500)), now - 1_500).unwrap().unwrap();
+        let s3 = enqueue_gated(&conn3, &test_request(&qt3, ("telegram", "99"), MessageCategory::Event, "rb:3", "Keep-3", Some(now - 1_000)), now - 1_000).unwrap().unwrap();
+        conn3.execute("UPDATE tenants SET quiet_start=0, quiet_end=0 WHERE id='default'", []).unwrap();
+        conn3.execute("UPDATE outbox SET next_attempt_at=0", []).unwrap();
+        let first = claim_due_outbox_with_cap(&conn3, Some("telegram"), Some("default"), 5, 3).unwrap();
+        assert_eq!(first.len(), 1);
+        assert!(first[0].body.contains("Expire-2") && first[0].body.contains("Stale24h-2b") && first[0].body.contains("Keep-3"));
+        assert!(mark_retry_or_fail_fenced(&conn3, &first[0], 1, "502").unwrap());
+        // Before retry: s2 hits expires_at, s2b crosses 24h EXPIRED_PROACTIVE_MS!
+        conn3.execute("UPDATE outbox SET expires_at=?1 WHERE id=?2", params![now - 1000, s2.id]).unwrap();
+        conn3.execute("UPDATE outbox SET source_due_at=?1 WHERE id=?2", params![now - EXPIRED_PROACTIVE_MS - 60_000, s2b.id]).unwrap();
+        conn3.execute("UPDATE outbox SET next_attempt_at=0 WHERE id=?1", params![s1.id]).unwrap();
+        let retried = claim_due_outbox_with_cap(&conn3, Some("telegram"), Some("default"), 5, 3).unwrap();
+        assert_eq!(retried.len(), 1);
+        assert!(retried[0].body.contains("Keep-1") && retried[0].body.contains("Keep-3") && !retried[0].body.contains("Expire-2") && !retried[0].body.contains("Stale24h-2b"), "stale sibling leaked: {}", retried[0].body);
+        assert!(mark_accepted(&conn3, &retried[0], Some("rcpt_retry")).unwrap());
+        let (s2_state, s2_reason, s2_rcpt): (String, Option<String>, Option<String>) = conn3.query_row(
+            "SELECT delivery_state, suppression_reason, provider_receipt FROM outbox WHERE id=?1",
+            [&s2.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        ).unwrap();
+        assert_eq!((s2_state.as_str(), s2_reason.as_deref(), s2_rcpt.as_deref()), ("suppressed", Some("expired"), None));
+        let (s2b_state, s2b_reason, s2b_rcpt): (String, Option<String>, Option<String>) = conn3.query_row(
+            "SELECT delivery_state, suppression_reason, provider_receipt FROM outbox WHERE id=?1",
+            [&s2b.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        ).unwrap();
+        assert_eq!((s2b_state.as_str(), s2b_reason.as_deref(), s2b_rcpt.as_deref()), ("suppressed", Some("expired_over_24h"), None));
+        let (s3_state, s3_rcpt): (String, Option<String>) = conn3.query_row(
+            "SELECT delivery_state, provider_receipt FROM outbox WHERE id=?1",
+            [&s3.id], |r| Ok((r.get(0)?, r.get(1)?)),
+        ).unwrap();
+        assert_eq!((s3_state.as_str(), s3_rcpt.as_deref()), ("accepted", Some("rcpt_retry")));
+
+        // 5. Legacy retried carrier with raw_body=NULL fails closed when any sibling is dropped,
+        //    never redispatching the stale bundled body while preserving still-valid siblings!
+        let (db4, _) = gate_fixture("UTC", 0, 24);
+        let conn4 = db4.lock().unwrap();
+        let qt4 = db::get_tenant(&conn4, "default").unwrap().unwrap();
+        let la = enqueue_gated(&conn4, &test_request(&qt4, ("telegram", "66"), MessageCategory::Event, "leg:a", "Keep-A", Some(now - 3_000)), now - 3_000).unwrap().unwrap();
+        let lb = enqueue_gated(&conn4, &test_request(&qt4, ("telegram", "66"), MessageCategory::Event, "leg:b", "Drop-B", Some(now - 2_000)), now - 2_000).unwrap().unwrap();
+        let lc = enqueue_gated(&conn4, &test_request(&qt4, ("telegram", "66"), MessageCategory::Event, "leg:c", "Live-C", Some(now - 1_000)), now - 1_000).unwrap().unwrap();
+        conn4.execute("UPDATE tenants SET quiet_start=0, quiet_end=0 WHERE id='default'", []).unwrap();
+        conn4.execute("UPDATE outbox SET next_attempt_at=0", []).unwrap();
+        let leg_first = claim_due_outbox_with_cap(&conn4, Some("telegram"), Some("default"), 5, 3).unwrap();
+        assert_eq!(leg_first.len(), 1);
+        assert!(mark_retry_or_fail_fenced(&conn4, &leg_first[0], 1, "502").unwrap());
+        // Simulate pre-migration legacy row with raw_body IS NULL while sibling B expires.
+        conn4.execute("UPDATE outbox SET raw_body=NULL, next_attempt_at=0 WHERE id=?1", params![la.id]).unwrap();
+        conn4.execute("UPDATE outbox SET expires_at=?1 WHERE id=?2", params![now - 1_000, lb.id]).unwrap();
+        let leg_retry = claim_due_outbox_with_cap(&conn4, Some("telegram"), Some("default"), 5, 3).unwrap();
+        assert!(leg_retry.is_empty(), "legacy NULL raw_body carrier must fail closed instead of redispatching Drop-B");
+        let (la_ds, la_rsn): (String, Option<String>) = conn4.query_row("SELECT delivery_state, suppression_reason FROM outbox WHERE id=?1", [&la.id], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!((la_ds.as_str(), la_rsn.as_deref()), ("suppressed", Some("bundle_unreconstructible")));
+        let (lb_ds, lb_rsn): (String, Option<String>) = conn4.query_row("SELECT delivery_state, suppression_reason FROM outbox WHERE id=?1", [&lb.id], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!((lb_ds.as_str(), lb_rsn.as_deref()), ("suppressed", Some("expired")));
+        let lc_ds: String = conn4.query_row("SELECT delivery_state FROM outbox WHERE id=?1", [&lc.id], |r| r.get(0)).unwrap();
+        assert_eq!(lc_ds, "queued", "still-valid sibling must be requeued when legacy carrier fails closed");
+        conn4.execute("UPDATE outbox SET next_attempt_at=0 WHERE id=?1", [&lc.id]).unwrap();
+        let lc_claim = claim_due_outbox_with_cap(&conn4, Some("telegram"), Some("default"), 5, 3).unwrap();
+        assert_eq!(lc_claim.len(), 1);
+        assert_eq!((lc_claim[0].id.as_str(), lc_claim[0].body.as_str()), (lc.id.as_str(), "Live-C"));
+    }
+
+    #[tokio::test]
+    async fn claim_validated_retried_bundle_handles_superseded_and_unknown_siblings() {
+        use axum::{routing::post, Json, Router};
+        let app = Router::new().route("/api/notifications/validate", post(|Json(body): Json<Value>| async move {
+            let items = body["items"].as_array().cloned().unwrap_or_default();
+            let out: Vec<Value> = items.iter().map(|it| {
+                let id = it["id"].as_str().unwrap_or("");
+                let disp = match id {
+                    "n_sup" | "n_car_sup" => "superseded",
+                    "n_unk" => "unknown",
+                    _ => "valid",
+                };
+                serde_json::json!({"id": id, "disposition": disp})
+            }).collect();
+            Json(serde_json::json!({"items": out}))
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+
+        let (db, _) = gate_fixture("UTC", 0, 24);
+        let now = now_ms();
+        let (id1, id_sup, id_unk) = {
+            let conn = db.lock().unwrap();
+            conn.execute("UPDATE tenants SET kageha_url=?1 WHERE id='default'", params![format!("http://{addr}")]).unwrap();
+            let qt = db::get_tenant(&conn, "default").unwrap().unwrap();
+            let e1 = enqueue_gated(&conn, &test_request(&qt, ("telegram", "55"), MessageCategory::Event, "knotif:1", "Keep-Main", Some(now - 3000)), now - 3000).unwrap().unwrap();
+            let e2 = enqueue_gated(&conn, &test_request(&qt, ("telegram", "55"), MessageCategory::Event, "knotif:2", "Drop-Sup", Some(now - 2000)), now - 2000).unwrap().unwrap();
+            let e3 = enqueue_gated(&conn, &test_request(&qt, ("telegram", "55"), MessageCategory::Event, "knotif:3", "Requeue-Unk", Some(now - 1000)), now - 1000).unwrap().unwrap();
+            conn.execute("UPDATE outbox SET result_ref='n_ok' WHERE id=?1", params![e1.id]).unwrap();
+            conn.execute("UPDATE outbox SET result_ref='n_sup' WHERE id=?1", params![e2.id]).unwrap();
+            conn.execute("UPDATE outbox SET result_ref='n_unk' WHERE id=?1", params![e3.id]).unwrap();
+            conn.execute("UPDATE tenants SET quiet_start=0, quiet_end=0 WHERE id='default'", []).unwrap();
+            conn.execute("UPDATE outbox SET next_attempt_at=0", []).unwrap();
+            // First claim bundles all 3, then fails transiently.
+            let c1 = claim_due_outbox_with_cap(&conn, Some("telegram"), Some("default"), 5, 3).unwrap();
+            assert_eq!(c1.len(), 1);
+            assert!(c1[0].body.contains("Drop-Sup") && c1[0].body.contains("Requeue-Unk"));
+            assert!(mark_retry_or_fail_fenced(&conn, &c1[0], 1, "502").unwrap());
+            conn.execute("UPDATE outbox SET next_attempt_at=0 WHERE id=?1", params![e1.id]).unwrap();
+            (e1.id, e2.id, e3.id)
+        };
+        let claimed = claim_validated(&db, 5, 3, false, None).await.unwrap();
+        assert_eq!(claimed.len(), 1);
+        assert_eq!(claimed[0].id, id1);
+        assert_eq!(claimed[0].body, "Keep-Main", "superseded & unknown siblings must be stripped on retry");
+        {
+            let conn = db.lock().unwrap();
+            let (sup_st, sup_rsn): (String, Option<String>) = conn.query_row("SELECT delivery_state, suppression_reason FROM outbox WHERE id=?1", [&id_sup], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+            assert_eq!((sup_st.as_str(), sup_rsn.as_deref()), ("suppressed", Some("superseded")));
+            let unk_st: String = conn.query_row("SELECT delivery_state FROM outbox WHERE id=?1", [&id_unk], |r| r.get(0)).unwrap();
+            assert_eq!(unk_st, "queued");
+            assert!(mark_accepted(&conn, &claimed[0], Some("rcpt_main")).unwrap());
+            conn.execute("DELETE FROM outbox", []).unwrap();
+        }
+
+        // Case B: Superseded carrier with a still-valid sibling must suppress ONLY the carrier and
+        // requeue the valid sibling so it is validated and claimed cleanly on the next pass.
+        let (car_id, live_sib_id) = {
+            let conn = db.lock().unwrap();
+            conn.execute("UPDATE tenants SET quiet_start=0, quiet_end=24 WHERE id='default'", []).unwrap();
+            let qt = db::get_tenant(&conn, "default").unwrap().unwrap();
+            let c = enqueue_gated(&conn, &test_request(&qt, ("telegram", "56"), MessageCategory::Event, "knotif:car1", "Superseded-Carrier", Some(now - 2000)), now - 2000).unwrap().unwrap();
+            let s = enqueue_gated(&conn, &test_request(&qt, ("telegram", "56"), MessageCategory::Event, "knotif:car2", "Valid-Sibling", Some(now - 1000)), now - 1000).unwrap().unwrap();
+            conn.execute("UPDATE outbox SET result_ref='n_car_sup' WHERE id=?1", params![c.id]).unwrap();
+            conn.execute("UPDATE outbox SET result_ref='n_sib_ok' WHERE id=?1", params![s.id]).unwrap();
+            conn.execute("UPDATE tenants SET quiet_start=0, quiet_end=0 WHERE id='default'", []).unwrap();
+            conn.execute("UPDATE outbox SET next_attempt_at=0", []).unwrap();
+            let first = claim_due_outbox_with_cap(&conn, Some("telegram"), Some("default"), 5, 3).unwrap();
+            assert_eq!(first.len(), 1);
+            assert!(first[0].body.contains("Valid-Sibling"));
+            assert!(mark_retry_or_fail_fenced(&conn, &first[0], 1, "502").unwrap());
+            conn.execute("UPDATE outbox SET next_attempt_at=0 WHERE id=?1", params![c.id]).unwrap();
+            (c.id, s.id)
+        };
+        let pass1 = claim_validated(&db, 5, 3, false, None).await.unwrap();
+        assert!(pass1.is_empty(), "superseded carrier must not be claimed");
+        {
+            let conn = db.lock().unwrap();
+            let (c_st, c_rsn, c_body, c_raw): (String, Option<String>, String, Option<String>) = conn.query_row(
+                "SELECT delivery_state, suppression_reason, body, raw_body FROM outbox WHERE id=?1",
+                [&car_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            ).unwrap();
+            assert_eq!((c_st.as_str(), c_rsn.as_deref(), c_body.as_str(), c_raw), ("suppressed", Some("superseded"), "Superseded-Carrier", None));
+            let s_st: String = conn.query_row("SELECT delivery_state FROM outbox WHERE id=?1", [&live_sib_id], |r| r.get(0)).unwrap();
+            assert_eq!(s_st, "queued", "valid sibling must be requeued when carrier is superseded");
+            conn.execute("UPDATE outbox SET next_attempt_at=0 WHERE id=?1", [&live_sib_id]).unwrap();
+        }
+        let pass2 = claim_validated(&db, 5, 3, false, None).await.unwrap();
+        assert_eq!(pass2.len(), 1);
+        assert_eq!((pass2[0].id.as_str(), pass2[0].body.as_str()), (live_sib_id.as_str(), "Valid-Sibling"));
     }
 }

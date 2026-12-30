@@ -917,6 +917,7 @@ mod tests {
             destination_link_id: None,
             provider_account: String::new(),
             fence: 2,
+            undo_served_ms: 0,
         };
 
         let rng = SystemRandom::new();
