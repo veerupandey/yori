@@ -1,11 +1,14 @@
 import React, { useEffect, useRef, useState } from "react";
 import { AlertTriangle, Download, ExternalLink, Paperclip, X } from "lucide-react";
+import { formatBytes } from "../api";
 import { MarkdownText } from "./MarkdownText";
 
 const FOCUSABLE = 'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
 const MAX_PREVIEW_BYTES = 256 * 1024, MAX_CSV_ROWS = 200, MAX_CSV_COLS = 30;
 
 function useModalKeys(active: boolean, onClose: () => void, panelRef?: React.RefObject<HTMLDivElement | null>) {
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
   useEffect(() => {
     if (!active) return;
     const prev = document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -13,7 +16,7 @@ function useModalKeys(active: boolean, onClose: () => void, panelRef?: React.Ref
     const focusables = () => Array.from(panel?.querySelectorAll<HTMLElement>(FOCUSABLE) || []);
     if (panel) requestAnimationFrame(() => (focusables()[0] || panel).focus());
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") { e.preventDefault(); onClose(); }
+      if (e.key === "Escape") { e.preventDefault(); onCloseRef.current(); }
       else if (e.key === "Tab" && panel) {
         const items = focusables();
         if (!items.length) return;
@@ -24,7 +27,7 @@ function useModalKeys(active: boolean, onClose: () => void, panelRef?: React.Ref
     };
     window.addEventListener("keydown", onKey);
     return () => { window.removeEventListener("keydown", onKey); prev?.focus(); };
-  }, [active, onClose, panelRef]);
+  }, [active, panelRef]);
 }
 
 export function Drawer({ open, title, subtitle, wide, onClose, children }: {
@@ -92,7 +95,6 @@ function parseDelimitedRfc4180(input: string, delimiter: "," | "\t", maxRows: nu
 }
 
 const withParam = (url: string, k: string, v: string) => `${url}${url.includes("?") ? "&" : "?"}${encodeURIComponent(k)}=${encodeURIComponent(v)}`;
-const fmtBytes = (b?: number) => b == null || !Number.isFinite(b) ? "" : b < 1024 ? `${b} B` : b < 1048576 ? `${(b / 1024).toFixed(1)} KB` : `${(b / 1048576).toFixed(1)} MB`;
 
 async function readBoundedBytes(res: Response, limit: number): Promise<{ bytes: Uint8Array; truncated: boolean }> {
   if (!res.body?.getReader) {
@@ -155,7 +157,7 @@ export function FilePreviewDrawer({ file, onClose, onAttachToDesk }: { file: Pre
   const parsedCsv = (kind === "csv" || kind === "tsv") && state.text !== null ? parseDelimitedRfc4180(state.text, kind === "tsv" ? "\t" : ",", MAX_CSV_ROWS + 1, MAX_CSV_COLS) : null;
   const formattedJson = (() => { if (kind !== "json" || state.text === null || state.truncated) return state.text; try { return JSON.stringify(JSON.parse(state.text), null, 2); } catch { return state.text; } })();
   const notes = [state.truncated && "first 256 KiB shown", parsedCsv?.rowsTruncated && `first ${MAX_CSV_ROWS} rows shown`, parsedCsv?.colsTruncated && `first ${MAX_CSV_COLS} columns shown`].filter(Boolean) as string[];
-  const subtitle = file ? [file.mime_type || kind.toUpperCase(), fmtBytes(file.size_bytes)].filter(Boolean).join(" · ") : undefined;
+  const subtitle = file ? [file.mime_type || kind.toUpperCase(), formatBytes(file.size_bytes)].filter(Boolean).join(" · ") : undefined;
 
   return (
     <Drawer open={Boolean(file)} wide title={file?.filename || "File Preview"} subtitle={subtitle} onClose={onClose}>

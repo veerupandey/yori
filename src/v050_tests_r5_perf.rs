@@ -1,7 +1,7 @@
 use crate::channels;
 use crate::config::Config;
 use crate::db::{self, DEFAULT_TENANT};
-use crate::outbound_gate::{self, MessageCategory, OutboundRequest};
+use crate::outbound_gate;
 use crate::router::{self, ChannelQueues, LivePlan, LivePlanStep};
 use rusqlite::params;
 use std::sync::Arc;
@@ -50,14 +50,14 @@ fn perf_outbox_claim_and_coalesce_across_500_rows_stays_fast() {
     let db = db::open_memory().unwrap();
     let conn = db.lock().unwrap();
     let now = db::now_ms();
-    let tenant = db::ensure_default_tenant(&conn, "http://127.0.0.1:1", "", "UTC", 0, 0).unwrap();
+    let _ = db::ensure_default_tenant(&conn, "http://127.0.0.1:1", "", "UTC", 0, 0).unwrap();
     // Seed 450 historical delivered rows + 50 deferred quiet-hour events.
     {
         let tx = conn.unchecked_transaction().unwrap();
         let mut stmt = tx
             .prepare(
-                "INSERT INTO outbox(id, tenant_id, channel_id, peer_id, category, body, media_json, status, delivery_state, suppression_reason, next_attempt_at, created_at)
-                 VALUES (?1, 'default', 'desk', 'owner', 'event', ?2, '[]', ?3, ?4, ?5, ?6, ?7)",
+                "INSERT INTO outbox(id, tenant_id, channel_id, peer_id, category, body, media_json, status, delivery_state, suppression_reason, fence, next_attempt_at, created_at)
+                 VALUES (?1, 'default', 'desk', 'owner', 'event', ?2, '[]', ?3, ?4, ?5, ?6, ?7, ?8)",
             )
             .unwrap();
         for i in 0..450 {
@@ -67,6 +67,7 @@ fn perf_outbox_claim_and_coalesce_across_500_rows_stays_fast() {
                 "sent",
                 "delivered",
                 Option::<&str>::None,
+                9_i64,
                 now - 10_000,
                 now - 100_000 + i
             ])
@@ -79,6 +80,7 @@ fn perf_outbox_claim_and_coalesce_across_500_rows_stays_fast() {
                 "queued",
                 "queued",
                 Some("quiet_hours"),
+                1_i64,
                 0_i64,
                 now - 60_000 + i
             ])
@@ -87,19 +89,6 @@ fn perf_outbox_claim_and_coalesce_across_500_rows_stays_fast() {
         drop(stmt);
         tx.commit().unwrap();
     }
-    let _ = OutboundRequest {
-        tenant: &tenant,
-        channel_id: "desk",
-        peer_id: "owner",
-        thread_id: None,
-        category: MessageCategory::Event,
-        dedupe_key: None,
-        body: "",
-        media: &[],
-        source_due_at: None,
-        proactive_cap_per_hour: 3,
-    };
-
     let t0 = Instant::now();
     let claimed = outbound_gate::claim_due_outbox_with_cap(&conn, Some("desk"), Some(DEFAULT_TENANT), 1, 3).unwrap();
     let elapsed_ms = t0.elapsed().as_millis();

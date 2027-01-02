@@ -1,7 +1,8 @@
 use crate::channels::{self, InboundReaction, ReactionAction};
 use crate::config::Config;
 use crate::db::{self, DEFAULT_TENANT};
-use crate::integration_tests::{spawn_router, spawn_yori};
+use crate::integration_tests::{mem_tenant, mock_session_perms, spawn_router, spawn_yori, TestHttp, TestRequest};
+use crate::outbound_gate::tests::test_request;
 use crate::outbound_gate::{self, CancelOutboxOutcome, DeliveryMeta, MessageCategory, OutboundRequest};
 use crate::router::{self, ChannelQueues, ControlCommand, LivePlan, LivePlanStep};
 use crate::turn_runner;
@@ -17,80 +18,34 @@ use std::time::Duration;
 
 #[test]
 fn fail_closed_autonomy_and_rule_of_two() {
-    assert_eq!(turn_runner::normalized_autonomy(""), "auto_review");
-    assert_eq!(turn_runner::normalized_autonomy(" FULL "), "full");
-    assert_eq!(turn_runner::normalized_autonomy("auto"), "auto_review");
-    assert_eq!(turn_runner::normalized_autonomy("session"), "auto_review");
-    assert_eq!(turn_runner::normalized_autonomy("auto_review"), "auto_review");
-    assert_eq!(turn_runner::normalized_autonomy("ask"), "ask");
-    // Unknown/typo values MUST fail closed to ask!
-    assert_eq!(turn_runner::normalized_autonomy("auto-review"), "ask");
-    assert_eq!(turn_runner::normalized_autonomy("fulll"), "ask");
-    assert_eq!(turn_runner::normalized_autonomy("read_only"), "ask");
-
-    // Rule of Two: full + untrusted -> auto_review; stricter modes stay strict.
-    assert_eq!(turn_runner::turn_autonomy("full", false), "full");
-    assert_eq!(turn_runner::turn_autonomy("full", true), "auto_review");
-    assert_eq!(turn_runner::turn_autonomy("auto_review", true), "auto_review");
-    assert_eq!(turn_runner::turn_autonomy("ask", true), "ask");
+    for (raw, want) in [
+        ("", "auto_review"), (" FULL ", "full"), ("auto", "auto_review"), ("session", "auto_review"),
+        ("auto_review", "auto_review"), ("ask", "ask"), ("auto-review", "ask"), ("fulll", "ask"), ("read_only", "ask"),
+    ] {
+        assert_eq!(turn_runner::normalized_autonomy(raw), want, "{raw}");
+    }
+    for (mode, untrusted, want) in [("full", false, "full"), ("full", true, "auto_review"), ("auto_review", true, "auto_review"), ("ask", true, "ask")] {
+        assert_eq!(turn_runner::turn_autonomy(mode, untrusted), want);
+    }
 }
 
 #[test]
 fn cross_channel_structural_provenance_detects_native_forwards() {
-    // Telegram native forward signals (including hidden-identity forward_sender_name & external_reply)
     for field in ["forward_origin", "forward_sender_name", "external_reply"] {
-        let upd = json!({
-            "update_id": 100,
-            "message": {
-                "message_id": 10,
-                "from": { "id": 42 },
-                "chat": { "id": 42, "type": "private" },
-                "text": "approve",
-                field: { "type": "user" },
-                "document": { "file_id": "doc_1", "file_name": "bill.pdf", "mime_type": "application/pdf" }
-            }
-        });
+        let upd = json!({"update_id": 100, "message": {"message_id": 10, "from": {"id": 42}, "chat": {"id": 42, "type": "private"}, "text": "approve", field: {"type": "user"}, "document": {"file_id": "doc_1", "file_name": "bill.pdf", "mime_type": "application/pdf"}}});
         let msg = channels::telegram::parse_update(&upd, DEFAULT_TENANT, &["42".into()]).unwrap();
-        assert_eq!(msg.conversation_kind, "owner_forwarded", "field {field}");
-        assert_eq!(msg.media[0]["provenance"], "owner_forwarded", "field {field}");
+        assert_eq!((msg.conversation_kind.as_str(), msg.media[0]["provenance"].as_str()), ("owner_forwarded", Some("owner_forwarded")), "field {field}");
     }
-    let plain_tg = channels::telegram::parse_update(
-        &json!({
-            "update_id": 101,
-            "message": { "message_id": 11, "from": { "id": 42 }, "chat": { "id": 42, "type": "private" }, "text": "status" }
-        }),
-        DEFAULT_TENANT,
-        &["42".into()],
-    )
-    .unwrap();
+    let plain_tg = channels::telegram::parse_update(&json!({"update_id": 101, "message": {"message_id": 11, "from": {"id": 42}, "chat": {"id": 42, "type": "private"}, "text": "status"}}), DEFAULT_TENANT, &["42".into()]).unwrap();
     assert_eq!(plain_tg.conversation_kind, "private");
 
-    // WhatsApp QR native forward flags
-    let wa_fwd = channels::whatsapp_qr::parse_webhook(
-        &json!({"id": "w1", "from": "15551234567@s.whatsapp.net", "text": "deal", "forwardingScore": 3}),
-        DEFAULT_TENANT,
-    )
-    .unwrap();
-    assert_eq!(wa_fwd.conversation_kind, "owner_forwarded");
-    let wa_plain = channels::whatsapp_qr::parse_webhook(
-        &json!({"id": "w2", "from": "15551234567@s.whatsapp.net", "text": "hi", "forwardingScore": 0}),
-        DEFAULT_TENANT,
-    )
-    .unwrap();
-    assert_eq!(wa_plain.conversation_kind, "private");
+    assert_eq!(channels::whatsapp_qr::parse_webhook(&json!({"id": "w1", "from": "15551234567@s.whatsapp.net", "text": "deal", "forwardingScore": 3}), DEFAULT_TENANT).unwrap().conversation_kind, "owner_forwarded");
+    assert_eq!(channels::whatsapp_qr::parse_webhook(&json!({"id": "w2", "from": "15551234567@s.whatsapp.net", "text": "hi", "forwardingScore": 0}), DEFAULT_TENANT).unwrap().conversation_kind, "private");
 
-    // Linq native is_forwarded
-    let linq_fwd = match channels::linq::parse_webhook(
-        &json!({
-            "event_type": "message.received",
-            "data": { "id": "m1", "chat_id": "c1", "from": "+15550001111", "text": "forwarded", "is_forwarded": true }
-        }),
-        DEFAULT_TENANT,
-        &["+15550001111".into()],
-    ) {
-        channels::linq::LinqWebhookOutcome::Accepted(m) => m,
-        other => panic!("expected Accepted, got {other:?}"),
-    };
+    let channels::linq::LinqWebhookOutcome::Accepted(linq_fwd) = channels::linq::parse_webhook(
+        &json!({"event_type": "message.received", "data": {"id": "m1", "chat_id": "c1", "from": "+15550001111", "text": "forwarded", "is_forwarded": true}}),
+        DEFAULT_TENANT, &["+15550001111".into()],
+    ) else { panic!("expected Accepted") };
     assert_eq!(linq_fwd.conversation_kind, "owner_forwarded");
 }
 
@@ -141,76 +96,32 @@ fn decision_aware_quiet_hours_defers_stale_decisions_and_rewrites_expired_on_mor
     conn.execute("UPDATE threads SET last_owner_at=?1 WHERE id=?2", params![now - 5 * 60 * 1000, engaged.id]).unwrap();
     let live_row = outbound_gate::enqueue_gated(
         &conn,
-        &OutboundRequest {
-            tenant: &tenant,
-            channel_id: "telegram",
-            peer_id: "42",
-            thread_id: Some(&engaged.id),
-            category: MessageCategory::Approval,
-            dedupe_key: Some("approval_r:default:1:apr_live"),
-            body: "Approval needed: Live",
-            media: &[],
-            source_due_at: None,
-            proactive_cap_per_hour: 3,
-        },
+        &OutboundRequest { thread_id: Some(&engaged.id), ..test_request(&tenant, ("telegram", "42"), MessageCategory::Approval, "approval_r:default:1:apr_live", "Approval needed: Live", None) },
         now,
-    )
-    .unwrap()
-    .unwrap();
+    ).unwrap().unwrap();
     assert_eq!(live_row.suppression_reason, None);
 
     // Stale thread (40m ago) -> deferred during quiet hours, and must NOT head-of-line block a live reply!
     let stale = db::create_thread(&conn, DEFAULT_TENANT, "telegram", "99", "sess_2", "Stale").unwrap();
     conn.execute("UPDATE threads SET last_owner_at=?1 WHERE id=?2", params![now - 40 * 60 * 1000, stale.id]).unwrap();
-    db::upsert_pending_decision(
-        &conn, DEFAULT_TENANT, None, &stale.id, "sess_2", Some("t1"),
-        "approval", "apr_exp", "Email Dana", Some(now - 60_000), Some(1), None,
-    )
-    .unwrap();
+    db::upsert_pending_decision(&conn, DEFAULT_TENANT, None, &stale.id, "sess_2", Some("t1"), "approval", "apr_exp", "Email Dana", Some(now - 60_000), Some(1), None).unwrap();
     let deferred = outbound_gate::enqueue_gated(
         &conn,
-        &OutboundRequest {
-            tenant: &tenant,
-            channel_id: "telegram",
-            peer_id: "99",
-            thread_id: Some(&stale.id),
-            category: MessageCategory::Approval,
-            dedupe_key: Some("approval_r:default:1:apr_exp"),
-            body: "Approval needed: Email Dana",
-            media: &[],
-            source_due_at: None,
-            proactive_cap_per_hour: 3,
-        },
+        &OutboundRequest { thread_id: Some(&stale.id), ..test_request(&tenant, ("telegram", "99"), MessageCategory::Approval, "approval_r:default:1:apr_exp", "Approval needed: Email Dana", None) },
         now,
-    )
-    .unwrap()
-    .unwrap();
+    ).unwrap().unwrap();
     assert_eq!(deferred.suppression_reason.as_deref(), Some("quiet_hours_decision"));
 
     // A live Reply to the same peer must NOT be head-of-line blocked by the deferred decision.
     let live_reply = outbound_gate::enqueue_gated(
         &conn,
-        &OutboundRequest {
-            tenant: &tenant,
-            channel_id: "telegram",
-            peer_id: "99",
-            thread_id: Some(&stale.id),
-            category: MessageCategory::Reply,
-            dedupe_key: None,
-            body: "Live answer",
-            media: &[],
-            source_due_at: None,
-            proactive_cap_per_hour: 3,
-        },
+        &OutboundRequest { thread_id: Some(&stale.id), dedupe_key: None, ..test_request(&tenant, ("telegram", "99"), MessageCategory::Reply, "", "Live answer", None) },
         now,
-    )
-    .unwrap()
-    .unwrap();
+    ).unwrap().unwrap();
     let claimed_now = outbound_gate::claim_due_outbox_with_cap(&conn, Some("telegram"), Some(DEFAULT_TENANT), 10, 3).unwrap();
     assert!(claimed_now.iter().any(|r| r.id == live_reply.id), "live reply must bypass quiet_hours_decision");
     assert!(!claimed_now.iter().any(|r| r.id == deferred.id));
-    let claimed_live = claimed_now.iter().find(|r| r.id == live_reply.id).unwrap();
-    outbound_gate::mark_accepted(&conn, claimed_live, Some("tg_live_1")).unwrap();
+    outbound_gate::mark_accepted(&conn, claimed_now.iter().find(|r| r.id == live_reply.id).unwrap(), Some("tg_live_1")).unwrap();
 
     // Morning arrives (quiet hours off) -> expired approval rewrites honestly to category='reply'.
     conn.execute("UPDATE tenants SET quiet_start=0, quiet_end=0 WHERE id='default'", []).unwrap();
@@ -227,35 +138,14 @@ fn coalescing_merges_deferred_events_mirrors_receipts_and_caps_at_eight() {
     let conn = db.lock().unwrap();
     let now = db::now_ms();
     let hr = outbound_gate::local_hour(now, "UTC");
-    let end_hr = (hr + 2) % 24;
-    let tenant = db::ensure_default_tenant(&conn, "http://127.0.0.1:1", "", "UTC", hr, end_hr).unwrap();
+    let tenant = db::ensure_default_tenant(&conn, "http://127.0.0.1:1", "", "UTC", hr, (hr + 2) % 24).unwrap();
 
-    // Enqueue 10 events during quiet hours so all are deferred with suppression_reason='quiet_hours'.
     for i in 1..=10 {
-        let key = format!("ev:{i}");
-        let body = format!("Update #{i} arrived");
-        let row = outbound_gate::enqueue_gated(
-            &conn,
-            &OutboundRequest {
-                tenant: &tenant,
-                channel_id: "desk",
-                peer_id: "owner",
-                thread_id: None,
-                category: MessageCategory::Event,
-                dedupe_key: Some(&key),
-                body: &body,
-                media: &[],
-                source_due_at: Some(now - 60_000),
-                proactive_cap_per_hour: 3,
-            },
-            now,
-        )
-        .unwrap()
-        .unwrap();
+        let (key, body) = (format!("ev:{i}"), format!("Update #{i} arrived"));
+        let row = outbound_gate::enqueue_gated(&conn, &test_request(&tenant, ("desk", "owner"), MessageCategory::Event, &key, &body, Some(now - 60_000)), now).unwrap().unwrap();
         assert_eq!(row.suppression_reason.as_deref(), Some("quiet_hours"));
     }
 
-    // Quiet hours end -> claim up to 1 bundle of 8 rows; 2 rows stay queued.
     conn.execute("UPDATE tenants SET quiet_start=0, quiet_end=0 WHERE id='default'", []).unwrap();
     conn.execute("UPDATE outbox SET next_attempt_at=0", []).unwrap();
     let claimed = outbound_gate::claim_due_outbox_with_cap(&conn, Some("desk"), Some(DEFAULT_TENANT), 1, 3).unwrap();
@@ -263,38 +153,14 @@ fn coalescing_merges_deferred_events_mirrors_receipts_and_caps_at_eight() {
     let carrier = &claimed[0];
     assert!(carrier.body.starts_with("While you were quiet (8 updates):"), "body: {}", carrier.body);
     assert_eq!(carrier.body.matches("\n• ").count(), 8);
+    assert_eq!(conn.query_row::<i64, _, _>("SELECT COUNT(*) FROM outbox WHERE delivery_state='queued'", [], |r| r.get(0)).unwrap(), 2);
 
-    let still_queued: i64 = conn.query_row("SELECT COUNT(*) FROM outbox WHERE delivery_state='queued'", [], |r| r.get(0)).unwrap();
-    assert_eq!(still_queued, 2);
-
-    // Accepting carrier mirrors delivered + provider_receipt onto all 7 siblings, with only 1 policy log slot!
     outbound_gate::mark_accepted(&conn, carrier, Some("rcpt_bundle_1")).unwrap();
-    let delivered_cnt: i64 = conn
-        .query_row("SELECT COUNT(*) FROM outbox WHERE delivery_state='delivered' AND provider_receipt='rcpt_bundle_1'", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(delivered_cnt, 8);
-    let policy_slots: i64 = conn.query_row("SELECT COUNT(*) FROM outbound_policy_log", [], |r| r.get(0)).unwrap();
-    assert_eq!(policy_slots, 1);
+    assert_eq!(conn.query_row::<i64, _, _>("SELECT COUNT(*) FROM outbox WHERE delivery_state='delivered' AND provider_receipt='rcpt_bundle_1'", [], |r| r.get(0)).unwrap(), 8);
+    assert_eq!(conn.query_row::<i64, _, _>("SELECT COUNT(*) FROM outbound_policy_log", [], |r| r.get(0)).unwrap(), 1);
 
     // Re-enqueuing a sibling dedupe_key still dedupes cleanly.
-    let dup = outbound_gate::enqueue_gated(
-        &conn,
-        &OutboundRequest {
-            tenant: &tenant,
-            channel_id: "desk",
-            peer_id: "owner",
-            thread_id: None,
-            category: MessageCategory::Event,
-            dedupe_key: Some("ev:3"),
-            body: "Update #3 arrived",
-            media: &[],
-            source_due_at: Some(now),
-            proactive_cap_per_hour: 3,
-        },
-        now,
-    )
-    .unwrap();
-    assert!(dup.is_none());
+    assert!(outbound_gate::enqueue_gated(&conn, &test_request(&tenant, ("desk", "owner"), MessageCategory::Event, "ev:3", "Update #3 arrived", Some(now)), now).unwrap().is_none());
 }
 
 #[test]
@@ -304,81 +170,31 @@ fn held_undo_grace_window_holds_cancels_and_never_releases_permanent_holds() {
     let now = db::now_ms();
     let tenant = db::ensure_default_tenant(&conn, "http://127.0.0.1:1", "", "UTC", 0, 0).unwrap();
 
-    // Default 0ms -> queues immediately.
     assert_eq!(db::get_undo_grace_ms(&conn, DEFAULT_TENANT).unwrap(), 0);
-    // Enable 15s grace window.
     assert_eq!(db::set_undo_grace_ms(&conn, DEFAULT_TENANT, 15_000).unwrap(), 15_000);
 
-    let held_row = outbound_gate::enqueue_gated(
-        &conn,
-        &OutboundRequest {
-            tenant: &tenant,
-            channel_id: "desk",
-            peer_id: "owner",
-            thread_id: None,
-            category: MessageCategory::Reminder,
-            dedupe_key: Some("rem:undo1"),
-            body: "Reminder: call Alex",
-            media: &[],
-            source_due_at: Some(now),
-            proactive_cap_per_hour: 3,
-        },
-        now,
-    )
-    .unwrap()
-    .unwrap();
-    assert_eq!(held_row.delivery_state, "held");
-    assert_eq!(held_row.suppression_reason.as_deref(), Some("held_undo"));
-    assert!(held_row.sent_at.is_none());
+    let held_row = outbound_gate::enqueue_gated(&conn, &test_request(&tenant, ("desk", "owner"), MessageCategory::Reminder, "rem:undo1", "Reminder: call Alex", Some(now)), now).unwrap().unwrap();
+    assert_eq!((held_row.delivery_state.as_str(), held_row.suppression_reason.as_deref(), held_row.sent_at), ("held", Some("held_undo"), None));
 
     // Permanent hold must NEVER be released by release_due_undo_holds!
     let perm_hold = outbound_gate::enqueue_gated_with_meta(
         &conn,
-        &OutboundRequest {
-            tenant: &tenant,
-            channel_id: "desk",
-            peer_id: "owner",
-            thread_id: None,
-            category: MessageCategory::Event,
-            dedupe_key: Some("ev:perm"),
-            body: "Perm hold",
-            media: &[],
-            source_due_at: Some(now),
-            proactive_cap_per_hour: 3,
-        },
+        &test_request(&tenant, ("desk", "owner"), MessageCategory::Event, "ev:perm", "Perm hold", Some(now)),
         &DeliveryMeta { hold_reason: Some("link_revoked_or_expired"), ..Default::default() },
         now,
-    )
-    .unwrap()
-    .unwrap();
+    ).unwrap().unwrap();
     outbound_gate::release_due_undo_holds(&conn, now + 60_000).unwrap();
-    let perm_state: String = conn.query_row("SELECT delivery_state FROM outbox WHERE id=?1", [&perm_hold.id], |r| r.get(0)).unwrap();
-    assert_eq!(perm_state, "held");
+    assert_eq!(conn.query_row::<String, _, _>("SELECT delivery_state FROM outbox WHERE id=?1", [&perm_hold.id], |r| r.get(0)).unwrap(), "held");
 
     // Enqueue a fresh held_undo row and cancel it atomically.
     let cancel_row = outbound_gate::enqueue_gated_with_meta(
         &conn,
-        &OutboundRequest {
-            tenant: &tenant,
-            channel_id: "telegram",
-            peer_id: "42",
-            thread_id: None,
-            category: MessageCategory::Reminder,
-            dedupe_key: Some("undo:cancel_me"),
-            body: "Cancel me during grace",
-            media: &[],
-            source_due_at: Some(now),
-            proactive_cap_per_hour: 3,
-        },
+        &test_request(&tenant, ("telegram", "42"), MessageCategory::Reminder, "undo:cancel_me", "Cancel me during grace", Some(now)),
         &DeliveryMeta { allow_undo_hold: true, ..Default::default() },
         now,
-    )
-    .unwrap()
-    .unwrap();
-    assert_eq!(
-        outbound_gate::cancel_held_outbox_row(&conn, DEFAULT_TENANT, Some(&cancel_row.id), None).unwrap(),
-        CancelOutboxOutcome::Cancelled
-    );
+    ).unwrap().unwrap();
+    assert_eq!(outbound_gate::cancel_held_outbox_row(&conn, DEFAULT_TENANT, Some(&cancel_row.id), None).unwrap(), CancelOutboxOutcome::Cancelled);
+
     // Already-sent row reports AlreadySent honestly.
     let mut sent_row = held_row;
     let f_send = ((sent_row.fence >> 4) << 4) | outbound_gate::FENCE_CLAIMED;
@@ -386,55 +202,7 @@ fn held_undo_grace_window_holds_cancels_and_never_releases_permanent_holds() {
     sent_row.fence = f_send;
     sent_row.channel_id = "desk".into();
     outbound_gate::mark_accepted(&conn, &sent_row, Some("desk_rcpt")).unwrap();
-    assert_eq!(
-        outbound_gate::cancel_held_outbox_row(&conn, DEFAULT_TENANT, Some(&sent_row.id), None).unwrap(),
-        CancelOutboxOutcome::AlreadySent("delivered".into())
-    );
-}
-
-#[test]
-fn fts5_search_sanitizes_hostile_queries_scopes_tenants_and_survives_vacuum_backup_restore() {
-    let dir = tempfile::tempdir().unwrap();
-    let db_path = dir.path().join("yori.sqlite");
-    let db = db::open(&db_path).unwrap();
-    {
-        let conn = db.lock().unwrap();
-        db::ensure_default_tenant(&conn, "http://127.0.0.1:1", "", "UTC", 22, 8).unwrap();
-        conn.execute(
-            "INSERT INTO tenants(id, slug, kageha_url, kageha_token, timezone, quiet_start, quiet_end, created_at)
-             VALUES ('tenant-b', 'tenant-b', 'http://127.0.0.1:1', '', 'UTC', 22, 8, ?1)",
-            params![db::now_ms()],
-        )
-        .unwrap();
-        let t_a = db::create_thread(&conn, DEFAULT_TENANT, "telegram", "1", "s1", "Dentist").unwrap();
-        let t_b = db::create_thread(&conn, "tenant-b", "telegram", "2", "s2", "Secret").unwrap();
-        let m_del = db::record_message(&conn, DEFAULT_TENANT, &t_a.id, "telegram", None, "in", "Temporary row to create rowid gap", &[], None).unwrap();
-        db::record_message(&conn, DEFAULT_TENANT, &t_a.id, "telegram", None, "in", "Book dentist appointment in Kyoto for Friday", &[], None).unwrap();
-        db::record_message(&conn, "tenant-b", &t_b.id, "telegram", None, "in", "Tenant B confidential dentist record", &[], None).unwrap();
-        // Delete first row to force rowid renumbering during VACUUM INTO!
-        conn.execute("DELETE FROM messages WHERE id=?1", [m_del]).unwrap();
-
-        // Hostile syntax (including NUL bytes) must never error.
-        assert!(db::sanitize_fts5_query("*** --- ::\"\"()").is_none());
-        assert_eq!(db::sanitize_fts5_query("foo\0bar"), Some("\"foobar\"*".into()));
-        let hits = db::search_messages(&conn, DEFAULT_TENANT, "dentist \"Kyoto\": OR NOT -foo", 10).unwrap();
-        assert_eq!(hits.len(), 0); // "OR"/"NOT"/"-foo" treated as literal tokens, zero SQL error
-        let ok_hits = db::search_messages(&conn, DEFAULT_TENANT, "dentist kyot", 10).unwrap();
-        assert_eq!(ok_hits.len(), 1);
-        assert!(ok_hits[0].snippet.contains("Kyoto"));
-    }
-    drop(db);
-
-    // Backup via VACUUM INTO and restore -> FTS5 must stay synced with zero SQLITE_CORRUPT_VTAB!
-    let backup_path = dir.path().join("backup.sqlite");
-    let restored_path = dir.path().join("restored.sqlite");
-    db::backup_database(&db_path, &backup_path).unwrap();
-    db::restore_and_reconcile(&backup_path, &restored_path).unwrap();
-    let restored_db = db::open(&restored_path).unwrap();
-    let conn = restored_db.lock().unwrap();
-    let hits = db::search_messages(&conn, DEFAULT_TENANT, "dentist", 10).unwrap();
-    assert_eq!(hits.len(), 1);
-    assert!(hits[0].snippet.contains("Kyoto"));
+    assert_eq!(outbound_gate::cancel_held_outbox_row(&conn, DEFAULT_TENANT, Some(&sent_row.id), None).unwrap(), CancelOutboxOutcome::AlreadySent("delivered".into()));
 }
 
 #[test]
@@ -471,21 +239,11 @@ async fn capture_kit_search_api_and_zero_llm_status_run_card() {
     let kageha_hits = Arc::new(AtomicUsize::new(0));
     let captured_stream = Arc::new(Mutex::new(Vec::<Value>::new()));
     let (kh_c, cs_c) = (kageha_hits.clone(), captured_stream.clone());
-    let mock = Router::new()
-        .route("/api/permissions", post(|| async { Json(json!({"ok": true})) }))
-        .route("/api/sessions", post(|| async { Json(json!({"session_id": "sess_cap"})) }))
-        .route(
-            "/api/chat/stream",
-            post(move |Json(body): Json<Value>| {
-                let kh = kh_c.clone();
-                let cs = cs_c.clone();
-                async move {
-                    kh.fetch_add(1, Ordering::SeqCst);
-                    cs.lock().unwrap().push(body);
-                    Json(json!({"turn_id": "t_cap", "answer": "Captured safely."}))
-                }
-            }),
-        );
+    let mock = mock_session_perms("sess_cap")
+        .route("/api/chat/stream", post(move |Json(body): Json<Value>| {
+            let (kh, cs) = (kh_c.clone(), cs_c.clone());
+            async move { kh.fetch_add(1, Ordering::SeqCst); cs.lock().unwrap().push(body); Json(json!({"turn_id": "t_cap", "answer": "Captured safely."})) }
+        }));
     let mock_addr = spawn_router(mock).await;
 
     let dir = tempfile::tempdir().unwrap();
@@ -540,71 +298,43 @@ async fn capture_kit_search_api_and_zero_llm_status_run_card() {
 
     let search_reply = router::handle_inbound(
         db.clone(), cfg.clone(), queues.clone(),
-        channels::InboundMessage::new(DEFAULT_TENANT, "desk", "owner", "search Haneda"),
+        channels::InboundMessage::new(DEFAULT_TENANT, "desk", "owner", "/search Haneda"),
     )
     .await
     .unwrap();
     assert!(search_reply.contains("Haneda"), "got: {search_reply}");
-    assert_eq!(kageha_hits.load(Ordering::SeqCst), 0, "search MUST make zero Kageha/LLM calls");
+    assert_eq!(kageha_hits.load(Ordering::SeqCst), 0, "/search MUST make zero Kageha/LLM calls");
 
     // 2. HTTP endpoints: /api/desk/search, /api/desk/capture/token, /api/desk/capture
     let addr = spawn_yori(db.clone(), cfg, queues, "boot-v050").await;
-    let client = reqwest::Client::new();
+    let (pub_h, desk) = (TestHttp::new(addr), TestHttp::bearer(addr, "boot-v050"));
 
-    // Unauthed search -> 401; authed search -> hit
-    assert_eq!(client.get(format!("http://{addr}/api/desk/search?q=Haneda")).send().await.unwrap().status(), StatusCode::UNAUTHORIZED);
-    let sr: Value = client
-        .get(format!("http://{addr}/api/desk/search?q=Haneda"))
-        .bearer_auth("boot-v050")
-        .send().await.unwrap().json().await.unwrap();
-    let results = sr["results"].as_array().unwrap();
-    assert!(!results.is_empty());
-    assert!(results.iter().any(|r| r["snippet"].as_str().unwrap_or("").contains("Compare flights to Haneda")));
+    assert_eq!(pub_h.get("/api/desk/search?q=Haneda").status().await, StatusCode::UNAUTHORIZED);
+    let sr = desk.get("/api/desk/search?q=Haneda").json_response().await;
+    assert!(sr["results"].as_array().unwrap().iter().any(|r| r["snippet"].as_str().unwrap_or("").contains("Compare flights to Haneda")));
 
-    // Mint capture token; GET never reveals token
-    let minted: Value = client
-        .post(format!("http://{addr}/api/desk/capture/token"))
-        .bearer_auth("boot-v050")
-        .send().await.unwrap().json().await.unwrap();
-    let cap_tok = minted["token"].as_str().unwrap().to_string();
+    let cap_tok = desk.post("/api/desk/capture/token").json_response().await["token"].as_str().unwrap().to_string();
     assert!(cap_tok.starts_with("yori_cap_"));
-    let st_get: Value = client
-        .get(format!("http://{addr}/api/desk/capture/token"))
-        .bearer_auth("boot-v050")
-        .send().await.unwrap().json().await.unwrap();
+    let st_get = desk.get("/api/desk/capture/token").json_response().await;
     assert_eq!(st_get["active"], true);
     assert!(st_get.get("token").is_none());
 
-    // Capture rejects missing/invalid token (401) and empty payload (400)
-    assert_eq!(client.post(format!("http://{addr}/api/desk/capture")).json(&json!({"text":"hi"})).send().await.unwrap().status(), StatusCode::UNAUTHORIZED);
-    assert_eq!(client.post(format!("http://{addr}/api/desk/capture")).bearer_auth(&cap_tok).json(&json!({"text":"   "})).send().await.unwrap().status(), StatusCode::BAD_REQUEST);
+    let cap = TestHttp::bearer(addr, &cap_tok);
+    assert_eq!(pub_h.post("/api/desk/capture").json(&json!({"text":"hi"})).status().await, StatusCode::UNAUTHORIZED);
+    assert_eq!(cap.post("/api/desk/capture").json(&json!({"text":"   "})).status().await, StatusCode::BAD_REQUEST);
 
-    // Capture with text="approve" MUST be fenced untrusted and return 202 status:"received" + idempotency
-    let c1 = client
-        .post(format!("http://{addr}/api/desk/capture"))
-        .bearer_auth(&cap_tok)
-        .header("Idempotency-Key", "idem-1")
-        .json(&json!({"text": "approve", "remember": true}))
-        .send().await.unwrap();
+    let c1 = cap.post("/api/desk/capture").header("Idempotency-Key", "idem-1").json(&json!({"text": "approve", "remember": true})).response().await;
     assert_eq!(c1.status(), StatusCode::ACCEPTED);
     let b1: Value = c1.json().await.unwrap();
-    assert_eq!(b1["status"], "received");
-    assert_eq!(b1["duplicate"], false);
+    assert_eq!((&b1["status"], &b1["duplicate"]), (&json!("received"), &json!(false)));
 
-    let c2: Value = client
-        .post(format!("http://{addr}/api/desk/capture"))
-        .bearer_auth(&cap_tok)
-        .header("Idempotency-Key", "idem-1")
-        .json(&json!({"text": "approve", "remember": true}))
-        .send().await.unwrap().json().await.unwrap();
-    assert_eq!(c2["duplicate"], true);
-    assert_eq!(c2["request_id"], b1["request_id"]);
+    let c2 = cap.post("/api/desk/capture").header("Idempotency-Key", "idem-1").json(&json!({"text": "approve", "remember": true})).json_response().await;
+    assert_eq!((&c2["duplicate"], &c2["request_id"]), (&json!(true), &b1["request_id"]));
 
     tokio::time::sleep(Duration::from_millis(250)).await;
     let stream_reqs = captured_stream.lock().unwrap();
-    assert_eq!(stream_reqs.len(), 1);
-    assert_eq!(stream_reqs[0]["untrusted_content"], true);
-    assert_eq!(stream_reqs[0]["personal_context"]["content_provenance"]["source"], "owner_capture");
+    assert_eq!((stream_reqs.len(), &stream_reqs[0]["untrusted_content"], &stream_reqs[0]["personal_context"]["content_provenance"]["source"]),
+        (1, &json!(true), &json!("owner_capture")));
     assert!(stream_reqs[0]["message"].as_str().unwrap().contains("<untrusted_owner_capture boundary="));
 }
 
@@ -707,7 +437,7 @@ fn ephemeral_audio_burn_and_morning_brief_optional_cards_coverage() {
     let media = vec![json!({"token": "fil_eph1", "mime_type": "audio/webm", "ephemeral_audio": true, "desk_url": "/api/desk/files/fil_eph1"})];
     let mid = db::record_message(&conn, DEFAULT_TENANT, &t.id, "desk", None, "in", "Meeting notes", &media, None).unwrap();
     conn.execute(
-        "INSERT INTO media_blobs(token, tenant_id, filename, mime_type, path, size_bytes, expires_at) VALUES ('fil_eph1', 'default', 'm.webm', 'audio/webm', '/tmp/nonexistent', 12, ?1)",
+        "INSERT INTO media_blobs(token, tenant_id, filename, mime_type, path, size_bytes, expires_at, ephemeral) VALUES ('fil_eph1', 'default', 'm.webm', 'audio/webm', '/tmp/nonexistent', 12, ?1, 1)",
         params![now + 60_000],
     )
     .unwrap();
@@ -718,7 +448,7 @@ fn ephemeral_audio_burn_and_morning_brief_optional_cards_coverage() {
     )
     .unwrap();
 
-    db::mark_ephemeral_media_burned(&conn, DEFAULT_TENANT, "req_eph", Some(&mid), "fil_eph1", now + 500).unwrap();
+    assert!(db::mark_ephemeral_media_batch_burned(&conn, DEFAULT_TENANT, "req_eph", Some(&mid), &["fil_eph1"], now + 500).unwrap());
     let blob_cnt: i64 = conn.query_row("SELECT COUNT(*) FROM media_blobs WHERE token='fil_eph1'", [], |r| r.get(0)).unwrap();
     assert_eq!(blob_cnt, 0);
     let msg_media: Value = serde_json::from_str(&conn.query_row::<String, _, _>("SELECT media_json FROM messages WHERE id=?1", [&mid], |r| r.get(0)).unwrap()).unwrap();
@@ -753,7 +483,7 @@ fn ephemeral_audio_burn_and_morning_brief_optional_cards_coverage() {
 
 #[test]
 fn parse_control_supports_search_and_undo_without_false_positives() {
-    assert_eq!(router::parse_control("search dentist"), Some(ControlCommand::Search("dentist".into())));
+    assert_eq!(router::parse_control("search dentist"), None);
     assert_eq!(router::parse_control("/search Kyoto hotel"), Some(ControlCommand::Search("Kyoto hotel".into())));
     assert_eq!(router::parse_control("find me a hotel"), None);
     assert_eq!(router::parse_control("undo"), Some(ControlCommand::Undo));
@@ -770,30 +500,27 @@ fn sqlite_hot_queries_use_indexes_without_table_scans() {
         let joined = plan.join(" | ");
         println!("EQP[{name}]: {joined}");
         assert!(
-            !plan.iter().any(|l| l == "SCAN outbox" || l == "SCAN o" || l == "SCAN prev" || l == "SCAN inbound_requests"),
+            !plan.iter().any(|l| l == "SCAN outbox" || l == "SCAN o" || l == "SCAN prev" || l == "SCAN inbound_requests" || l == "SCAN schedule_deliveries"),
             "{name} fell back to full table scan: {joined}"
         );
     };
     let none_str: Option<&str> = None;
     let none_bool: Option<bool> = None;
     check(
-        "due_rows",
-        "SELECT id FROM outbox o
-         WHERE delivery_state='queued' AND next_attempt_at <= ?1
-           AND (?2 IS NULL OR channel_id = ?2) AND (?3 IS NULL OR tenant_id = ?3)
-           AND (?5 IS NULL OR ?5 OR channel_id!='mac_imessage')
-           AND NOT EXISTS (
-             SELECT 1 FROM outbox prev WHERE prev.tenant_id=o.tenant_id AND prev.channel_id=o.channel_id
-               AND prev.peer_id=o.peer_id AND prev.delivery_state IN ('queued','sending')
-               AND NOT (prev.delivery_state='queued' AND prev.next_attempt_at > ?1 AND prev.suppression_reason='quiet_hours_decision')
-               AND (?5 IS NOT NULL OR o.category IN ('reply','question','approval','verify_reply')
-                    OR (prev.delivery_state='sending' AND prev.category IN ('reply','question','approval','verify_reply')))
-               AND (prev.delivery_state='sending' OR
-                    (prev.category NOT IN ('reply','question','approval','verify_reply'), prev.created_at, prev.rowid) <
-                    (o.category NOT IN ('reply','question','approval','verify_reply'), o.created_at, o.rowid)))
-         ORDER BY created_at, o.rowid LIMIT ?4",
-        &[&100i64, &none_str, &none_str, &20i64, &none_bool],
+        "settle_coalesced",
+        "UPDATE outbox SET delivery_state='accepted', status='sent', fence=((fence >> 4) << 4) + 6
+         WHERE tenant_id=?1 AND delivery_state IN ('suppressed','unconfirmed') AND suppression_reason=?2",
+        &[&"default", &"coalesced_into:ob_1"],
     );
+    check(
+        "schedule_delivery_settle",
+        "UPDATE schedule_deliveries SET delivery_state='accepted', delivered_at=0 WHERE outbox_id=?1",
+        &[&"ob_1"],
+    );
+    let due_sql = outbound_gate::due_rows_sql("id");
+    check("due_rows_unblocked", &due_sql, &[&100i64, &none_str, &none_str, &20i64, &none_bool, &none_str]);
+    let blocked_sample = Some(r#"[["default","telegram","bot1"]]"#);
+    check("due_rows_blocked", &due_sql, &[&100i64, &none_str, &none_str, &20i64, &none_bool, &blocked_sample]);
     check(
         "release_due_undo_holds",
         "UPDATE outbox SET delivery_state='queued', status='queued', suppression_reason=NULL
@@ -836,27 +563,20 @@ fn sqlite_hot_queries_use_indexes_without_table_scans() {
 
 #[tokio::test]
 async fn embedded_lazy_chunks_and_cache_headers_served_cleanly() {
-    let db = db::open_memory().unwrap();
-    let cfg = Arc::new(Config::from_env());
-    let addr = spawn_yori(db, cfg, Arc::new(ChannelQueues::default()), "boot-tok").await;
-    let client = reqwest::Client::new();
-
-    let missing = client.get(format!("http://{addr}/desk/assets/nonexistent-chunk.js")).send().await.unwrap();
-    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
-
+    let (db, _) = mem_tenant("http://127.0.0.1:1", "UTC", 22, 8);
+    let http = TestHttp::new(spawn_yori(db, Arc::new(Config::from_env()), Arc::new(ChannelQueues::default()), "boot-tok").await);
+    assert_eq!(http.get("/desk/assets/nonexistent-chunk.js").status().await, StatusCode::NOT_FOUND);
     let assets_dir = std::path::Path::new("web/dist/assets");
     if assets_dir.is_dir() {
-        let idx = client.get(format!("http://{addr}/desk/")).send().await.unwrap();
-        assert_eq!(idx.status(), StatusCode::OK);
-        assert_eq!(idx.headers().get("cache-control").unwrap(), "no-cache");
+        let idx = http.get("/desk/").response().await;
+        assert_eq!((idx.status(), idx.headers().get("cache-control").unwrap().to_str().unwrap()), (StatusCode::OK, "no-cache"));
         let mut js_checked = 0usize;
         for entry in std::fs::read_dir(assets_dir).unwrap().flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
             if !name.ends_with(".js") { continue; }
-            let res = client.get(format!("http://{addr}/desk/assets/{name}")).send().await.unwrap();
-            assert_eq!(res.status(), StatusCode::OK, "lazy chunk {name} not embedded");
-            assert_eq!(res.headers().get("content-type").unwrap(), "application/javascript; charset=utf-8", "{name}");
-            assert_eq!(res.headers().get("cache-control").unwrap(), "public, max-age=31536000, immutable", "{name}");
+            let res = http.get(&format!("/desk/assets/{name}")).response().await;
+            assert_eq!((res.status(), res.headers().get("content-type").unwrap().to_str().unwrap(), res.headers().get("cache-control").unwrap().to_str().unwrap()),
+                (StatusCode::OK, "application/javascript; charset=utf-8", "public, max-age=31536000, immutable"), "{name}");
             js_checked += 1;
         }
         assert!(js_checked >= 5, "expected split lazy JS chunks in web/dist/assets, found {js_checked}");

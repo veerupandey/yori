@@ -1,7 +1,7 @@
 use crate::api::hub::{err_500, lock_db, require_admin};
 use crate::api::{bearer_token, err_json as json_err, extract_session, AppState};
 use crate::auth;
-use crate::channels::read_capped_text;
+use crate::channels::{read_bounded_body, read_capped_text, BoundedReadError};
 use crate::config::{Config, Mode};
 use crate::db;
 use axum::body::{Body, Bytes};
@@ -14,10 +14,9 @@ use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
-const MAX_INFLIGHT_PER_TENANT: usize = 6;
-const HUB_ADMISSION_BUDGET: usize = 64;   // Global concurrent LLM/search slots B
-const HUB_PROTECTED_TENANTS: usize = 16;  // Protected newcomer slots H
-const HUB_PROTECTED_FLOOR: usize = 2;     // Guaranteed initial slots W per protected tenant (H*W=32 <= B)
+const MAX_LLM_INFLIGHT_PER_TENANT: usize = 6;
+const MAX_SEARCH_INFLIGHT_PER_TENANT: usize = 12;
+const SEARCH_TIMEOUT_SECS: u64 = 15;
 const MAX_LLM_RESPONSE_BYTES: usize = 10 * 1024 * 1024;
 const MAX_SEARCH_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_UPSTREAM_ERR_BYTES: usize = 8192;
@@ -40,7 +39,7 @@ fn proxy_http_client() -> &'static reqwest::Client {
     })
 }
 
-/// Departure-safe Hub admission via the Ky Fan H-norm closed form:
+/// Departure-safe Hub admission via the ordered excess-load envelope:
 ///   F(x) = max(sum_i x_i, H*W + sum_i (x_i - W)_+) <= B
 /// Prevents heavy tenants exceeding W slots from exhausting the H*W protected pool, in O(1).
 #[derive(Default)]
@@ -73,35 +72,79 @@ impl HubAdmissionState {
     }
 }
 
-#[derive(Debug)]
-struct InflightPermit(String);
-impl Drop for InflightPermit {
-    fn drop(&mut self) {
-        if let Some(m) = HUB_ADMISSION.get() {
-            m.lock().unwrap_or_else(|e| e.into_inner()).release(&self.0, HUB_PROTECTED_FLOOR);
+struct AdmissionPool {
+    budget: usize,
+    h: usize,
+    w: usize,
+    per_cap: usize,
+    state: OnceLock<Mutex<HubAdmissionState>>,
+}
+
+impl AdmissionPool {
+    const fn new(budget: usize, h: usize, w: usize, per_cap: usize) -> Self {
+        Self { budget, h, w, per_cap, state: OnceLock::new() }
+    }
+
+    fn acquire(&'static self, tenant_id: &str) -> Result<InflightPermit, Response> {
+        let mut guard = self.state.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+        if guard.try_acquire(tenant_id, self.budget, self.h, self.w, self.per_cap) {
+            Ok(InflightPermit { pool: self, tenant_id: tenant_id.to_string() })
+        } else {
+            Err(openai_err(StatusCode::TOO_MANY_REQUESTS, "Too many concurrent Hub AI requests. Please retry shortly."))
         }
     }
 }
 
-static HUB_ADMISSION: OnceLock<Mutex<HubAdmissionState>> = OnceLock::new();
+/// Independent departure-safe pools so 300s streaming LLM turns cannot head-of-line starve 200ms web search.
+static LLM_ADMISSION: AdmissionPool = AdmissionPool::new(64, 16, 2, MAX_LLM_INFLIGHT_PER_TENANT);
+static SEARCH_ADMISSION: AdmissionPool = AdmissionPool::new(96, 16, 3, MAX_SEARCH_INFLIGHT_PER_TENANT);
 
-fn acquire_inflight_permit(tenant_id: &str) -> Result<InflightPermit, Response> {
-    let mut guard = HUB_ADMISSION.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
-    if guard.try_acquire(tenant_id, HUB_ADMISSION_BUDGET, HUB_PROTECTED_TENANTS, HUB_PROTECTED_FLOOR, MAX_INFLIGHT_PER_TENANT) {
-        Ok(InflightPermit(tenant_id.to_string()))
-    } else {
-        Err(openai_err(StatusCode::TOO_MANY_REQUESTS, "Too many concurrent Hub AI requests. Please retry shortly."))
+struct InflightPermit {
+    pool: &'static AdmissionPool,
+    tenant_id: String,
+}
+
+impl std::fmt::Debug for InflightPermit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InflightPermit").field("tenant_id", &self.tenant_id).field("w", &self.pool.w).finish()
+    }
+}
+
+impl Drop for InflightPermit {
+    fn drop(&mut self) {
+        if let Some(m) = self.pool.state.get() {
+            m.lock().unwrap_or_else(|e| e.into_inner()).release(&self.tenant_id, self.pool.w);
+        }
     }
 }
 
 fn utc_day_string() -> String { jiff::Timestamp::now().strftime("%Y-%m-%d").to_string() }
 
-fn llm_proxy_configured(cfg: &Config) -> bool {
-    cfg.mode == Mode::Hub && cfg.hub_llm_upstream_url.is_some() && cfg.hub_llm_api_key.is_some() && !cfg.hub_llm_models.is_empty()
+fn llm_upstream_config(cfg: &Config) -> Option<(&str, &str)> {
+    if cfg.mode != Mode::Hub || cfg.hub_llm_models.is_empty() { return None; }
+    Some((cfg.hub_llm_upstream_url.as_deref()?, cfg.hub_llm_api_key.as_deref()?))
 }
 
-fn search_proxy_configured(cfg: &Config) -> bool {
-    cfg.mode == Mode::Hub && cfg.hub_search_backend.is_some() && cfg.hub_search_api_key.is_some()
+#[derive(Clone, Copy)]
+enum SearchBackend { Tavily, Brave, Exa }
+
+impl SearchBackend {
+    fn parse(raw: &str) -> Option<Self> {
+        match raw { "tavily" => Some(Self::Tavily), "brave" => Some(Self::Brave), "exa" => Some(Self::Exa), _ => None }
+    }
+    fn default_url(self) -> &'static str {
+        match self {
+            Self::Tavily => "https://api.tavily.com/search",
+            Self::Brave => "https://api.search.brave.com/res/v1/web/search",
+            Self::Exa => "https://api.exa.ai/search",
+        }
+    }
+}
+
+fn search_upstream_config(cfg: &Config) -> Option<(SearchBackend, &str)> {
+    if cfg.mode != Mode::Hub { return None; }
+    let backend = SearchBackend::parse(cfg.hub_search_backend.as_deref()?)?;
+    Some((backend, cfg.hub_search_api_key.as_deref()?))
 }
 
 fn is_tok_byte(b: u8) -> bool {
@@ -131,21 +174,19 @@ pub(crate) fn scrub_upstream_error(status: StatusCode, raw: &str, secrets: &[&st
     let (mut out, mut i) = (String::with_capacity(text.len().min(516)), 0usize);
     while i < bytes.len() {
         let boundary = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
-        if boundary && (bytes[i..].len() > 6 && bytes[i..i + 6].eq_ignore_ascii_case(b"bearer") && bytes[i + 6] == b' ') {
-            let mut j = i + 6;
-            while j < bytes.len() && bytes[j] == b' ' { j += 1; }
-            let start = j;
-            while j < bytes.len() && is_tok_byte(bytes[j]) { j += 1; }
-            if j > start { out.push_str("Bearer [REDACTED]"); i = j; continue; }
-        }
-        if boundary && (bytes[i..].len() > 5 && bytes[i..i + 5].eq_ignore_ascii_case(b"basic") && bytes[i + 5] == b' ') {
-            let mut j = i + 5;
-            while j < bytes.len() && bytes[j] == b' ' { j += 1; }
-            let start = j;
-            while j < bytes.len() && is_tok_byte(bytes[j]) { j += 1; }
-            if j > start { out.push_str("Basic [REDACTED]"); i = j; continue; }
-        }
         if boundary {
+            let mut matched_scheme = false;
+            for (scheme, label) in [(&b"bearer"[..], "Bearer [REDACTED]"), (&b"basic"[..], "Basic [REDACTED]")] {
+                let n = scheme.len();
+                if bytes[i..].len() > n && bytes[i..i + n].eq_ignore_ascii_case(scheme) && bytes[i + n] == b' ' {
+                    let mut j = i + n;
+                    while j < bytes.len() && bytes[j] == b' ' { j += 1; }
+                    let start = j;
+                    while j < bytes.len() && is_tok_byte(bytes[j]) { j += 1; }
+                    if j > start { out.push_str(label); i = j; matched_scheme = true; break; }
+                }
+            }
+            if matched_scheme { continue; }
             if let Some(p) = PREFIXES.iter().find(|p| text[i..].starts_with(**p)) {
                 let mut j = i + p.len();
                 while j < bytes.len() && is_tok_byte(bytes[j]) { j += 1; }
@@ -172,31 +213,6 @@ pub(crate) fn scrub_upstream_error(status: StatusCode, raw: &str, secrets: &[&st
 
 fn release_quota_best_effort(st: &AppState, tenant_id: &str, day: &str, kind: &str) {
     if let Ok(conn) = st.db.lock() { let _ = db::release_proxy_quota(&conn, tenant_id, day, kind); }
-}
-
-enum ReadCapError {
-    TooLarge,
-    Transport,
-}
-
-async fn read_capped_bytes(
-    mut resp: reqwest::Response,
-    max_bytes: usize,
-) -> Result<Vec<u8>, ReadCapError> {
-    if resp
-        .content_length()
-        .is_some_and(|len| len > max_bytes as u64)
-    {
-        return Err(ReadCapError::TooLarge);
-    }
-    let mut buf = Vec::new();
-    while let Some(chunk) = resp.chunk().await.map_err(|_| ReadCapError::Transport)? {
-        if buf.len().saturating_add(chunk.len()) > max_bytes {
-            return Err(ReadCapError::TooLarge);
-        }
-        buf.extend_from_slice(&chunk);
-    }
-    Ok(buf)
 }
 
 fn parse_optional_limit(obj: &serde_json::Map<String, Value>, key: &str, max: u32) -> Result<Option<u32>, Response> {
@@ -256,7 +272,7 @@ pub async fn desk_managed_proxy_status(State(st): State<AppState>, headers: Head
     let conn = try_res!(lock_db(&st));
     let Some(tenant) = try_res!(db::get_tenant(&conn, &sess.tenant_id).map_err(err_500)) else { return StatusCode::NOT_FOUND.into_response(); };
     let (llm_used, search_used) = try_res!(db::get_proxy_usage(&conn, &sess.tenant_id, &utc_day_string()).map_err(err_500));
-    let (llm_enabled, search_enabled) = (llm_proxy_configured(&st.cfg), search_proxy_configured(&st.cfg));
+    let (llm_enabled, search_enabled) = (llm_upstream_config(&st.cfg).is_some(), search_upstream_config(&st.cfg).is_some());
     let models: &[String] = if llm_enabled { &st.cfg.hub_llm_models } else { &[] };
     Json(json!({
         "enabled": llm_enabled, "models": models, "llm_used_today": llm_used, "llm_daily_limit": tenant.llm_daily_limit,
@@ -266,7 +282,7 @@ pub async fn desk_managed_proxy_status(State(st): State<AppState>, headers: Head
 
 pub async fn managed_llm_models(State(st): State<AppState>, headers: HeaderMap) -> Response {
     let _tenant = try_res!(verify_proxy_caller(&st, &headers));
-    if !llm_proxy_configured(&st.cfg) { return openai_err(StatusCode::SERVICE_UNAVAILABLE, "Hub managed AI proxy is not configured on this server."); }
+    if llm_upstream_config(&st.cfg).is_none() { return openai_err(StatusCode::SERVICE_UNAVAILABLE, "Hub managed AI proxy is not configured on this server."); }
     let data: Vec<Value> = st.cfg.hub_llm_models.iter().map(|id| json!({ "id": id, "object": "model", "owned_by": "yori-hub" })).collect();
     (StatusCode::OK, [(header::CACHE_CONTROL, "no-store")], Json(json!({ "object": "list", "data": data }))).into_response()
 }
@@ -281,9 +297,8 @@ pub async fn managed_llm_responses(State(st): State<AppState>, headers: HeaderMa
 
 async fn forward_managed_llm(st: &AppState, headers: &HeaderMap, body: Bytes, suffix: &str) -> Response {
     let tenant = try_res!(verify_proxy_caller(st, headers));
-    let (Some(upstream_url), Some(api_key)) = (st.cfg.hub_llm_upstream_url.as_deref(), st.cfg.hub_llm_api_key.as_deref())
+    let Some((upstream_url, api_key)) = llm_upstream_config(&st.cfg)
     else { return openai_err(StatusCode::SERVICE_UNAVAILABLE, "Hub managed AI proxy is not configured on this server."); };
-    if !llm_proxy_configured(&st.cfg) { return openai_err(StatusCode::SERVICE_UNAVAILABLE, "Hub managed AI proxy is not configured on this server."); }
 
     let mut body_json: Value = match serde_json::from_slice(&body) {
         Ok(v) => v, Err(_) => return openai_err(StatusCode::BAD_REQUEST, "Request body must be valid JSON"),
@@ -297,7 +312,7 @@ async fn forward_managed_llm(st: &AppState, headers: &HeaderMap, body: Bytes, su
     let is_stream_req = obj.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
     let Ok(canonical_body) = serde_json::to_vec(&body_json) else { return openai_err(StatusCode::BAD_REQUEST, "Failed to encode request JSON"); };
 
-    let permit = try_res!(acquire_inflight_permit(&tenant.id));
+    let permit = try_res!(LLM_ADMISSION.acquire(&tenant.id));
     let day = utc_day_string();
     let allowed = try_res!(db::try_reserve_proxy_quota(&*try_res!(lock_db(st)), &tenant.id, &day, "llm", tenant.llm_daily_limit).map_err(err_500)).0;
     if !allowed { return openai_err(StatusCode::TOO_MANY_REQUESTS, "Daily Hub AI request limit reached. Add your own API key in Settings or try again tomorrow."); }
@@ -334,57 +349,57 @@ async fn forward_managed_llm(st: &AppState, headers: &HeaderMap, body: Bytes, su
         });
         return (StatusCode::OK, [(header::CONTENT_TYPE, "text/event-stream"), (header::CACHE_CONTROL, "no-cache, no-store"), (header::HeaderName::from_static("x-accel-buffering"), "no")], Body::from_stream(stream)).into_response();
     }
-    match read_capped_bytes(upstream_resp, MAX_LLM_RESPONSE_BYTES).await {
+    match read_bounded_body(upstream_resp, MAX_LLM_RESPONSE_BYTES).await {
         Ok(bytes) => {
             let safe_ct = if (upstream_ct.starts_with("application/json") || upstream_ct.starts_with("text/plain")) && !upstream_ct.chars().any(char::is_control) {
                 header::HeaderValue::from_str(&upstream_ct).unwrap_or_else(|_| header::HeaderValue::from_static("application/json"))
             } else { header::HeaderValue::from_static("application/json") };
             (StatusCode::OK, [(header::CONTENT_TYPE, safe_ct), (header::CACHE_CONTROL, header::HeaderValue::from_static("no-store"))], bytes).into_response()
         }
-        Err(ReadCapError::TooLarge) => openai_err(StatusCode::BAD_GATEWAY, "Hub AI upstream response exceeded maximum allowed size."),
-        Err(ReadCapError::Transport) => openai_err(StatusCode::BAD_GATEWAY, "Hub AI upstream response was interrupted."),
+        Err(BoundedReadError::TooLarge) => openai_err(StatusCode::BAD_GATEWAY, "Hub AI upstream response exceeded maximum allowed size."),
+        Err(BoundedReadError::Transport(_)) => openai_err(StatusCode::BAD_GATEWAY, "Hub AI upstream response was interrupted."),
     }
 }
 
-fn search_upstream_url(backend: &str) -> Option<String> {
+fn search_upstream_url(backend: SearchBackend) -> String {
     #[cfg(test)]
     if let Ok(v) = std::env::var("YORI_TEST_SEARCH_UPSTREAM_URL") {
         let t = v.trim();
-        if !t.is_empty() { return Some(t.to_string()); }
+        if !t.is_empty() { return t.to_string(); }
     }
-    match backend {
-        "tavily" => Some("https://api.tavily.com/search".into()),
-        "brave" => Some("https://api.search.brave.com/res/v1/web/search".into()),
-        "exa" => Some("https://api.exa.ai/search".into()),
-        _ => None,
-    }
+    backend.default_url().into()
 }
 
 pub async fn managed_search(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
     let tenant = try_res!(verify_proxy_caller(&st, &headers));
-    let (Some(backend), Some(api_key)) = (st.cfg.hub_search_backend.as_deref(), st.cfg.hub_search_api_key.as_deref())
+    let Some((backend, api_key)) = search_upstream_config(&st.cfg)
     else { return openai_err(StatusCode::SERVICE_UNAVAILABLE, "Hub managed web search proxy is not configured on this server."); };
-    if !search_proxy_configured(&st.cfg) { return openai_err(StatusCode::SERVICE_UNAVAILABLE, "Hub managed web search proxy is not configured on this server."); }
-    let Some(upstream_url) = search_upstream_url(backend) else { return openai_err(StatusCode::SERVICE_UNAVAILABLE, "Hub managed web search backend is not supported."); };
+    let upstream_url = search_upstream_url(backend);
     let query = body["query"].as_str().unwrap_or("").trim();
     if query.is_empty() || query.chars().count() > 500 || query.chars().any(char::is_control) {
         return openai_err(StatusCode::BAD_REQUEST, "query must be 1..=500 printable characters");
     }
     let max_results = body["max_results"].as_u64().unwrap_or(5).clamp(1, 10) as u32;
-    let _permit = try_res!(acquire_inflight_permit(&tenant.id));
+    let _permit = try_res!(SEARCH_ADMISSION.acquire(&tenant.id));
     let day = utc_day_string();
     let allowed = try_res!(db::try_reserve_proxy_quota(&*try_res!(lock_db(&st)), &tenant.id, &day, "search", tenant.search_daily_limit).map_err(err_500)).0;
     if !allowed { return openai_err(StatusCode::TOO_MANY_REQUESTS, "Daily Hub web search limit reached. Add your own search key in Settings or try again tomorrow."); }
     let client = proxy_http_client();
     let req = match backend {
-        "tavily" => client.post(&upstream_url).header(reqwest::header::CONTENT_TYPE, "application/json").json(&json!({ "api_key": api_key, "query": query, "max_results": max_results })),
-        "brave" => client.get(&upstream_url).header("X-Subscription-Token", api_key).header(reqwest::header::ACCEPT, "application/json").query(&[("q", query), ("count", &max_results.to_string())]),
-        "exa" => client.post(&upstream_url).header("x-api-key", api_key).header(reqwest::header::CONTENT_TYPE, "application/json").json(&json!({ "query": query, "numResults": max_results })),
-        _ => { release_quota_best_effort(&st, &tenant.id, &day, "search"); return openai_err(StatusCode::SERVICE_UNAVAILABLE, "Hub managed web search backend is not supported."); }
+        SearchBackend::Tavily => client.post(&upstream_url).header(reqwest::header::CONTENT_TYPE, "application/json").json(&json!({ "api_key": api_key, "query": query, "max_results": max_results })),
+        SearchBackend::Brave => client.get(&upstream_url).header("X-Subscription-Token", api_key).header(reqwest::header::ACCEPT, "application/json").query(&[("q", query), ("count", &max_results.to_string())]),
+        SearchBackend::Exa => client.post(&upstream_url).header("x-api-key", api_key).header(reqwest::header::CONTENT_TYPE, "application/json").json(&json!({ "query": query, "numResults": max_results })),
     };
-    let Ok(upstream_resp) = req.send().await else {
-        release_quota_best_effort(&st, &tenant.id, &day, "search");
-        return openai_err(StatusCode::BAD_GATEWAY, "Hub web search upstream could not be reached. Please try again shortly.");
+    let upstream_resp = match req.timeout(Duration::from_secs(SEARCH_TIMEOUT_SECS)).send().await {
+        Ok(r) => r,
+        Err(e) => {
+            release_quota_best_effort(&st, &tenant.id, &day, "search");
+            return if e.is_timeout() {
+                openai_err(StatusCode::GATEWAY_TIMEOUT, "Hub web search upstream timed out. Please retry shortly.")
+            } else {
+                openai_err(StatusCode::BAD_GATEWAY, "Hub web search upstream could not be reached. Please try again shortly.")
+            };
+        }
     };
     let status = upstream_resp.status();
     if !status.is_success() {
@@ -393,13 +408,13 @@ pub async fn managed_search(State(st): State<AppState>, headers: HeaderMap, Json
         let (mapped_status, msg) = scrub_upstream_error(status, &raw_err, &[api_key]);
         return openai_err(mapped_status, msg);
     }
-    match read_capped_bytes(upstream_resp, MAX_SEARCH_RESPONSE_BYTES).await {
+    match read_bounded_body(upstream_resp, MAX_SEARCH_RESPONSE_BYTES).await {
         Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
             Ok(parsed) => (StatusCode::OK, [(header::CACHE_CONTROL, "no-store")], Json(parsed)).into_response(),
             Err(_) => openai_err(StatusCode::BAD_GATEWAY, "Hub web search upstream returned invalid JSON."),
         },
-        Err(ReadCapError::TooLarge) => openai_err(StatusCode::BAD_GATEWAY, "Hub web search upstream response exceeded maximum allowed size."),
-        Err(ReadCapError::Transport) => { release_quota_best_effort(&st, &tenant.id, &day, "search"); openai_err(StatusCode::BAD_GATEWAY, "Hub web search upstream response was interrupted.") }
+        Err(BoundedReadError::TooLarge) => openai_err(StatusCode::BAD_GATEWAY, "Hub web search upstream response exceeded maximum allowed size."),
+        Err(BoundedReadError::Transport(_)) => { release_quota_best_effort(&st, &tenant.id, &day, "search"); openai_err(StatusCode::BAD_GATEWAY, "Hub web search upstream response was interrupted.") }
     }
 }
 
@@ -466,20 +481,46 @@ mod tests {
         assert_eq!(&day[7..8], "-");
 
         let tid = format!("ten_inflight_{}", uuid::Uuid::new_v4().simple());
-        let mut permits = Vec::new();
-        for _ in 0..MAX_INFLIGHT_PER_TENANT {
-            permits.push(acquire_inflight_permit(&tid).expect("permit available"));
+        let mut llm_permits = Vec::new();
+        for _ in 0..MAX_LLM_INFLIGHT_PER_TENANT {
+            llm_permits.push(LLM_ADMISSION.acquire(&tid).expect("llm permit available"));
         }
-        let err = acquire_inflight_permit(&tid).unwrap_err();
-        assert_eq!(err.status(), StatusCode::TOO_MANY_REQUESTS);
-        permits.pop();
-        assert!(acquire_inflight_permit(&tid).is_ok());
+        assert_eq!(LLM_ADMISSION.acquire(&tid).unwrap_err().status(), StatusCode::TOO_MANY_REQUESTS);
+        // Independent pool isolation: saturated LLM pool MUST NOT starve fast web search permits!
+        let mut search_permits = Vec::new();
+        for _ in 0..MAX_SEARCH_INFLIGHT_PER_TENANT {
+            search_permits.push(SEARCH_ADMISSION.acquire(&tid).expect("search permit isolated from LLM pool"));
+        }
+        assert_eq!(SEARCH_ADMISSION.acquire(&tid).unwrap_err().status(), StatusCode::TOO_MANY_REQUESTS);
+        llm_permits.pop();
+        assert!(LLM_ADMISSION.acquire(&tid).is_ok());
+        drop(search_permits);
+        assert!(SEARCH_ADMISSION.acquire(&tid).is_ok());
 
-        // Ky Fan H-norm departure-safe admission: B=5, H=2, W=2 -> x=(4,1) rejected since F(4,1)=max(5, 4+2)=6>5.
+        // Departure-safe excess-load envelope exact check across both pool configs (plus small-state proof):
         let mut adm = HubAdmissionState::default();
         for _ in 0..3 { assert!(adm.try_acquire("a", 5, 2, 2, 6)); }
         assert!(adm.try_acquire("b", 5, 2, 2, 6));
         assert!(!adm.try_acquire("a", 5, 2, 2, 6), "4th slot for a would violate departure-safe reserve");
         assert!(adm.try_acquire("b", 5, 2, 2, 6), "newcomer b up to W=2 must still succeed");
+
+        // Randomized invariant check: incremental (total, excess) matches full ordered-load F(x) <= B across arbitrary departures.
+        for (budget, h, w, per_cap) in [(64usize, 16usize, 2usize, 6usize), (96, 16, 3, 12)] {
+            let mut st = HubAdmissionState::default();
+            let mut seed = (budget as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            for _ in 0..2_000 {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let t = format!("t{}", (seed >> 32) % 24);
+                if (seed & 3) != 0 { let _ = st.try_acquire(&t, budget, h, w, per_cap); }
+                else { st.release(&t, w); }
+                let mut loads: Vec<usize> = st.per_tenant.values().copied().collect();
+                loads.sort_unstable_by(|a, b| b.cmp(a));
+                let exact_total: usize = loads.iter().sum();
+                let exact_excess: usize = loads.iter().map(|&x| x.saturating_sub(w)).sum();
+                let ordered_env = (0..=h).map(|k| loads.iter().take(k).sum::<usize>() + (h - k) * w).max().unwrap_or(0);
+                assert_eq!((st.total, st.excess), (exact_total, exact_excess));
+                assert!(exact_total.max(ordered_env) <= budget);
+            }
+        }
     }
 }

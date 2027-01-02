@@ -24,7 +24,7 @@ use axum::body::Bytes;
 use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::{header, Extensions, HeaderMap, StatusCode, Uri};
 use axum::response::{Html, IntoResponse, Response};
-use axum::routing::{any, delete, get, post, put};
+use axum::routing::{any, delete, get, patch, post, put};
 use axum::{Json, Router};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -77,6 +77,7 @@ pub struct AppState {
     pub workers: Arc<crate::kageha::WorkerPool>,
     pub whatsapp: Arc<whatsapp_qr::WhatsappSidecarManager>,
     pub runtime: Arc<std::sync::Mutex<RuntimeDiagnostics>>,
+    pub shutdown: tokio::sync::watch::Receiver<bool>,
 }
 
 impl AppState {
@@ -101,6 +102,29 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/desk/auth/sessions/revoke-others", post(auth_desk::desk_revoke_other_sessions))
         .route("/api/desk/managed-proxy", get(hub_proxy::desk_managed_proxy_status))
         .route("/handoff/secret/{token}", get(handoff::secret).post(handoff::secret).layer(DefaultBodyLimit::max(64 * 1024)))
+        .route("/connect/{token}", get(handoff::oauth_connect).head(handoff::oauth_connect).post(handoff::oauth_connect).layer(axum::middleware::from_fn(|req: axum::http::Request<axum::body::Body>, next: axum::middleware::Next| async move {
+            const MAX_BYTES: usize = 8 * 1024;
+            let err_headers = [
+                ("cache-control", "no-store"),
+                ("referrer-policy", "same-origin"),
+                ("x-content-type-options", "nosniff"),
+                ("content-security-policy", "default-src 'none'; form-action 'none'; frame-ancestors 'none'; base-uri 'none'"),
+            ];
+            let too_large = req
+                .headers()
+                .get(axum::http::header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<usize>().ok())
+                .is_some_and(|n| n > MAX_BYTES);
+            if too_large {
+                return (StatusCode::PAYLOAD_TOO_LARGE, err_headers, "Request body too large.").into_response();
+            }
+            let (parts, body) = req.into_parts();
+            let Ok(bytes) = axum::body::to_bytes(body, MAX_BYTES).await else {
+                return (StatusCode::PAYLOAD_TOO_LARGE, err_headers, "Request body too large.").into_response();
+            };
+            next.run(axum::http::Request::from_parts(parts, axum::body::Body::from(bytes))).await
+        })))
         .route("/handoff/{token}", get(handoff::page))
         .route("/handoff/{token}/state", get(handoff::state))
         .route("/handoff/{token}/frame", get(handoff::frame))
@@ -113,6 +137,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/desk/search", get(desk::search_messages))
         .route("/api/desk/outbox/{id}/cancel", post(desk::cancel_outbox))
         .route("/api/desk/readiness", get(desk::readiness))
+        .route("/api/desk/ledger/verify", get(desk::verify_ledger))
+        .route("/api/desk/ledger/checkpoint", post(desk::checkpoint_ledger))
         .route("/api/desk/usage", get(desk::usage_report))
         .route("/api/desk/allowance", get(desk::get_allowance))
         .route("/api/desk/allowance/consent", post(desk::set_allowance_consent))
@@ -121,9 +147,19 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/desk/approvals", post(desk::decide_approval))
         .route("/api/desk/approvals/{id}", post(desk::decide_approval_by_id))
         .route("/api/desk/questions", post(desk::answer_question))
+        .route("/api/desk/decisions/{id}/refresh", post(desk::refresh_decision))
+        .route("/api/desk/threads/{id}", patch(desk::rename_thread))
         .route("/api/desk/threads/{id}/control", post(desk::thread_control))
         .route("/api/desk/threads/{id}/staff", get(desk::thread_staff))
         .route("/api/desk/threads/{id}/staff/{job_id}/stop", post(desk::stop_thread_staff))
+        .route("/api/desk/threads/{id}/browser/state", get(handoff::desk_browser_state))
+        .route("/api/desk/threads/{id}/browser/frame", get(handoff::desk_browser_frame))
+        .route("/api/desk/threads/{id}/browser/live-ws", get(handoff::desk_browser_live_ws))
+        .route("/api/desk/threads/{id}/browser/ws", get(handoff::desk_browser_input_ws))
+        .route("/api/desk/threads/{id}/browser/take", post(handoff::desk_browser_take))
+        .route("/api/desk/threads/{id}/browser/renew", post(handoff::desk_browser_renew))
+        .route("/api/desk/threads/{id}/browser/action", post(handoff::desk_browser_action))
+        .route("/api/desk/threads/{id}/browser/return", post(handoff::desk_browser_return))
         .route("/api/desk/staff", get(desk::list_staff))
         .route("/api/desk/staff/draft", post(desk::draft_staff))
         .route("/api/desk/staff/{agent_id}", put(desk::upsert_staff).delete(desk::delete_staff))
@@ -141,7 +177,6 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/desk/channels/whatsapp/stop", post(desk::stop_whatsapp_sidecar))
         .route("/api/desk/channels/email", put(desk::update_email_channel))
         .route("/api/desk/channels/linq/pending", post(desk::resolve_linq_pending))
-        .route("/api/desk/channels/test", post(desk::test_channel))
         .route("/api/desk/links", get(desk::list_channel_links))
         .route("/api/desk/links/challenge", post(desk::issue_channel_link_challenge))
         .route("/api/desk/links/{id}/revoke", post(desk::revoke_channel_link))
@@ -209,7 +244,6 @@ pub fn build_router(state: AppState) -> Router {
         .route("/hooks/twilio/voice/delegated/{call_id}", post(hook_twilio_delegated_voice))
         .route("/hooks/twilio/voice/status/{call_id}", post(hook_twilio_voice_status))
         .route("/hooks/twilio/voice/owner-leg/{call_id}", post(hook_twilio_voice_owner_leg))
-        .route("/ws/twilio/media/{call_id}", get(voice_ws::twilio_media_ws))
         .route("/hooks/whatsapp-qr", post(hook_whatsapp_qr))
         .route("/hooks/email", post(hook_email).layer(DefaultBodyLimit::max(EMAIL_WEBHOOK_BODY_LIMIT)))
         .route("/", get(serve_desk_index))
@@ -278,8 +312,8 @@ pub fn extract_session(st: &AppState, headers: &HeaderMap) -> Result<auth::Sessi
 fn session_cookie_header(raw_token: &str, secure: bool) -> String {
     let sec = if secure { "; Secure" } else { "" };
     format!(
-        "{}={}; Path=/; HttpOnly; SameSite=Lax; Max-Age=1209600{}",
-        auth::SESSION_COOKIE_NAME, raw_token, sec
+        "{}={}; Path=/; HttpOnly; SameSite=Lax; Max-Age={}{}",
+        auth::SESSION_COOKIE_NAME, raw_token, crate::config::policy::SESSION_TTL_MS / 1000, sec
     )
 }
 
@@ -400,15 +434,25 @@ fn issue_session_response(st: &AppState, headers: &HeaderMap, tenant_id: &str, i
         }
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
+    session_cookie_response(st, headers, tenant_id, &raw, include_token)
+}
+
+pub(crate) fn session_cookie_response(
+    st: &AppState,
+    headers: &HeaderMap,
+    tenant_id: &str,
+    raw_token: &str,
+    include_token: bool,
+) -> Response {
     let secure = is_https_request(st, headers);
     let mut payload = json!({ "ok": true, "tenant_id": tenant_id });
     if include_token {
-        payload["token"] = json!(raw);
+        payload["token"] = json!(raw_token);
     }
     (
         StatusCode::OK,
         [
-            (header::SET_COOKIE, session_cookie_header(&raw, secure)),
+            (header::SET_COOKIE, session_cookie_header(raw_token, secure)),
             (header::CACHE_CONTROL, "no-store".to_string()),
         ],
         Json(payload),
@@ -505,45 +549,15 @@ pub(crate) fn record_inbound_with_thread(
     msg: &crate::channels::InboundMessage,
     thread_binding: Option<(&str, &str)>,
 ) -> Result<db::IntakeOutcome, StatusCode> {
-    db::record_inbound_request_with_thread(
-        conn,
-        &msg.tenant_id,
-        &msg.channel_id,
-        &msg.provider_account,
-        &msg.peer_id,
-        msg.sender_id.as_deref().unwrap_or(""),
-        &msg.conversation_kind,
-        msg.external_msg_id.as_deref(),
-        None,
-        &msg.text,
-        &msg.media,
-        msg.reply_to_external_id.as_deref(),
-        msg.received_at,
-        thread_binding,
-        msg.reasoning_effort.as_deref(),
-    )
-    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+    db::record_inbound_intake(conn, &db::InboundIntake::from_message(msg, None, thread_binding))
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
 }
 
 pub(crate) fn record_inbound_event(
     conn: &rusqlite::Connection, msg: &crate::channels::InboundMessage, event_id: Option<&str>,
 ) -> Result<db::IntakeOutcome, StatusCode> {
-    db::record_inbound_request_with_meta(
-        conn,
-        &msg.tenant_id,
-        &msg.channel_id,
-        &msg.provider_account,
-        &msg.peer_id,
-        msg.sender_id.as_deref().unwrap_or(""),
-        &msg.conversation_kind,
-        event_id.or(msg.external_msg_id.as_deref()),
-        event_id.and(msg.external_msg_id.as_deref()),
-        &msg.text,
-        &msg.media,
-        msg.reply_to_external_id.as_deref(),
-        msg.received_at,
-    )
-    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+    db::record_inbound_intake(conn, &db::InboundIntake::from_message(msg, event_id, None))
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
 }
 
 pub(crate) fn spawn_durable_inbound(
@@ -567,13 +581,28 @@ pub(crate) fn spawn_durable_inbound(
     });
 }
 
-fn spawn_inbound_reaction(st: &AppState, label: &'static str, rx: crate::channels::InboundReaction) {
-    let (db_c, cfg_c, q_c) = (st.db.clone(), st.cfg.clone(), st.queues.clone());
-    tokio::spawn(async move {
-        if let Err(e) = router::handle_inbound_reaction(db_c, cfg_c, q_c, rx).await {
-            eprintln!("{label} webhook reaction error: {e}");
+async fn admit_webhook_reaction(st: &AppState, label: &'static str, rx: crate::channels::InboundReaction) -> StatusCode {
+    match router::admit_inbound_reaction_durable(&st.db, &st.cfg, rx, None) {
+        Ok(router::ReactionIntake::DurableApproval(b)) => {
+            spawn_durable_inbound(st, b.0, b.1, true);
+            StatusCode::OK
         }
-    });
+        Ok(router::ReactionIntake::Handled(tid) | router::ReactionIntake::NeedsConfirm(tid)) => {
+            st.notify(&tid, "update");
+            StatusCode::OK
+        }
+        Ok(router::ReactionIntake::Ignored) => StatusCode::OK,
+        Ok(router::ReactionIntake::DurableRemember(req_row)) => {
+            let (db, cfg, queues) = (st.db.clone(), st.cfg.clone(), st.queues.clone());
+            tokio::spawn(async move {
+                if let Err(e) = router::execute_remember_reaction(db, cfg, queues, *req_row).await {
+                    eprintln!("{label} webhook remember reaction deferred: {e}");
+                }
+            });
+            StatusCode::OK
+        }
+        Err(code) => code,
+    }
 }
 
 fn persist_webhook_event(
@@ -587,10 +616,12 @@ fn persist_webhook_event(
     }
     let intake = {
         let conn = st.db.lock().map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        let tx = conn.unchecked_transaction().map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         // Resolve authoritative tenant BEFORE durable intake — fail closed on cross-tenant impersonation.
+        let mut active_link_id: Option<String> = None;
         if msg.channel_id != "desk" {
             if let Some(link) = db::find_active_verified_link(
-                &conn, &msg.channel_id, &msg.provider_account, &msg.peer_id, db::now_ms(),
+                &tx, &msg.channel_id, &msg.provider_account, &msg.peer_id, db::now_ms(),
             )
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
             {
@@ -598,12 +629,19 @@ fn persist_webhook_event(
                     return Err(StatusCode::FORBIDDEN);
                 }
                 msg.tenant_id = link.tenant_id;
+                active_link_id = Some(link.id);
             }
         }
-        if !is_tenant_active(&conn, &msg.tenant_id) {
+        if !is_tenant_active(&tx, &msg.tenant_id) {
             return Err(StatusCode::FORBIDDEN);
         }
-        record_inbound_event(&conn, &msg, event_id)?
+        let mut outcome = record_inbound_event(&tx, &msg, event_id)?;
+        if let db::IntakeOutcome::Created(ref mut req_row) = outcome {
+            router::finalize_inbound_intake_tx(&tx, req_row, &msg, active_link_id.as_deref())
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        }
+        tx.commit().map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        outcome
     };
     if let db::IntakeOutcome::Created(req_row) = intake {
         spawn_durable_inbound(st, req_row, msg, true);
@@ -659,7 +697,7 @@ async fn hook_telegram(
         if tg_cfg.webhook_secret.as_deref().is_none_or(|s| s.trim().is_empty()) { return StatusCode::UNAUTHORIZED; }
         if let Some(mut rx) = telegram::parse_reaction(&payload, tenant_id, &tg_cfg.allowed_chat_ids) {
             rx.provider_account = tg_cfg.bot_token.as_deref().and_then(|t| t.split(':').next()).unwrap_or("bot").to_string();
-            spawn_inbound_reaction(&st, "Telegram", rx);
+            return admit_webhook_reaction(&st, "Telegram", rx).await;
         }
     } else if let Some(msg) = telegram::parse_update(&payload, tenant_id, &tg_cfg.allowed_chat_ids) {
         let event = payload["update_id"].as_i64().map(|uid| format!("upd:{uid}"));
@@ -713,7 +751,7 @@ async fn hook_linq(
             } else if tenant_id != db::DEFAULT_TENANT {
                 return StatusCode::FORBIDDEN;
             }
-            spawn_inbound_reaction(&st, "Linq", rx);
+            return admit_webhook_reaction(&st, "Linq", rx).await;
         }
         linq::LinqWebhookOutcome::Accepted(mut msg) => {
             let ext_for_tapback = msg.external_msg_id.clone();
@@ -738,52 +776,8 @@ async fn hook_linq(
     StatusCode::OK
 }
 
-fn decode_form_component(bytes: &[u8]) -> String {
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'+' => {
-                out.push(b' ');
-                i += 1;
-            }
-            b'%' if i + 2 < bytes.len() => {
-                if let (Some(hi), Some(lo)) = (
-                    (bytes[i + 1] as char).to_digit(16),
-                    (bytes[i + 2] as char).to_digit(16),
-                ) {
-                    out.push(((hi << 4) | lo) as u8);
-                    i += 3;
-                } else {
-                    out.push(b'%');
-                    i += 1;
-                }
-            }
-            b => {
-                out.push(b);
-                i += 1;
-            }
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
 fn parse_form_urlencoded(bytes: &[u8]) -> HashMap<String, String> {
-    let mut map = HashMap::new();
-    for part in bytes.split(|&b| b == b'&') {
-        if part.is_empty() {
-            continue;
-        }
-        if let Some(eq) = part.iter().position(|&b| b == b'=') {
-            map.insert(
-                decode_form_component(&part[..eq]),
-                decode_form_component(&part[eq + 1..]),
-            );
-        } else {
-            map.insert(decode_form_component(part), String::new());
-        }
-    }
-    map
+    form_urlencoded::parse(bytes).into_owned().collect()
 }
 
 fn req_path_and_query(uri: &Uri) -> &str {
@@ -931,10 +925,6 @@ async fn hook_twilio_delegated_voice(
         ).await;
     }
     let speech = form.get("SpeechResult").or_else(|| form.get("Digits")).map(|s| s.trim()).unwrap_or("");
-    #[cfg(test)]
-    let stream_mode = q.get("mode").is_some_and(|m| m.eq_ignore_ascii_case("stream"));
-    #[cfg(not(test))]
-    let stream_mode = false;
     let candidate_utterance = if speech.is_empty() {
         let disclosure = call["assistant_disclosure"]
             .as_str()
@@ -959,14 +949,7 @@ async fn hook_twilio_delegated_voice(
     let payload = json!({ "text": candidate_utterance });
     let speak = desk::kageha_proxy_json(&kageha, reqwest::Method::POST, &format!("voice/calls/{call_id}/speak"), &payload).await;
     let twiml = match speak {
-        Ok((200..=299, _, _)) if stream_mode && speech.is_empty() => {
-            let pb = desk::carrier_public_url(&st, &tenant);
-            let ws_base = KagehaClient::ws_base(&pb);
-            let tok = auth::sign_voice_stream_token(&st.cfg.auth_secret, &tenant.id, &call_id, call_sid, 600_000);
-            twilio::voice_twiml_stream(&format!("{ws_base}/ws/twilio/media/{call_id}"), &tok, &tenant.id, &call_id, Some(&candidate_utterance))
-        }
         Ok((200..=299, _, _)) => twilio::voice_twiml(&candidate_utterance, Some(gather_action)),
-        _ if stream_mode && speech.is_empty() => return xml_ok(twilio::voice_twiml_silent()),
         Ok((409, _, _)) => twilio::voice_twiml_silent(),
         _ => twilio::voice_twiml_hold("One moment please while I confirm the details with the owner.", gather_action),
     };
@@ -1006,7 +989,6 @@ async fn hook_twilio_voice_status(
             }),
         ).await;
         if matches!(kind, "audio_dropped" | "terminated") && matches!(ev_res, Ok((200..=299, _, _))) {
-            voice_ws::close_active_stream(&tenant.id, &call_id);
             enqueue_voice_owner_notice(&st, &tenant, &format!("voice-summary:{}:{call_id}", tenant.id),
                 &format!("Voice call update ({call_id}): call ended ({raw_status}). Check Owner Desk for transcript, agreement status, and any follow-up receipt."));
         }
@@ -1045,7 +1027,6 @@ async fn hook_twilio_voice_owner_leg(
     if is_ans || is_fail {
         let kageha = KagehaClient::for_tenant(&st.cfg, &tenant);
         let ev_id = format!("owner-leg:{attempt_id}:{child_sid}:{raw_status}:{}", twilio_seq(&form));
-        if is_ans { voice_ws::clear_active_stream(&tenant.id, &call_id); }
         let ev = if is_ans { json!({"event_id": ev_id, "kind": "owner_leg_answered", "child_call_sid": child_sid, "owner_phone": attempt.owner_phone}) }
                  else { json!({"event_id": ev_id, "kind": "owner_leg_failed", "child_call_sid": child_sid, "reason": raw_status}) };
         let _ = desk::post_voice_event(&kageha, &call_id, &ev).await;
@@ -1075,12 +1056,21 @@ async fn hook_whatsapp_qr(
     if let Err(code) = check_webhook_secret(wa_cfg.shared_secret.as_deref(), hdr(&headers, "x-yori-sidecar-secret")) {
         return code;
     }
-    if let Some(msg) = whatsapp_qr::parse_webhook(&payload, tenant_id) {
-        if let Err(code) = persist_webhook_inbound(&st, msg, "sidecar") {
-            return code;
+    if let Some(mut msg) = whatsapp_qr::parse_webhook(&payload, tenant_id) {
+        match whatsapp_qr::admit_inbound_whatsapp(&st.db, &st.cfg, &mut msg, None) {
+            Ok(db::IntakeOutcome::Created(req_row)) => spawn_durable_inbound(&st, req_row, msg, true),
+            Ok(db::IntakeOutcome::Duplicate(_)) => {}
+            Err(code) => return code,
         }
     }
     StatusCode::OK
+}
+
+/// Shared email webhook delivery-ID header extractor.
+pub(crate) fn extract_email_delivery_id(headers: &HeaderMap) -> Option<&str> {
+    ["svix-id", "webhook-id", "x-agentmail-event-id", "x-resend-delivery-id", "x-webhook-id"]
+        .into_iter()
+        .find_map(|h| hdr(headers, h))
 }
 
 async fn hook_email(
@@ -1095,30 +1085,51 @@ async fn hook_email(
     if let Err(code) = check_webhook_secret(email_cfg.webhook_secret.as_deref(), provided) {
         return code;
     }
-    if let Some(mut msg) = email::parse_webhook(&payload, tenant_id, &email_cfg.agent_email) {
-        if !email_cfg.agent_email.is_empty() && msg.peer_id == email_cfg.agent_email {
+    let http_delivery_id = extract_email_delivery_id(&headers);
+    let env = email::parse_email_envelope(&payload, &email_cfg.agent_email);
+    if !email_cfg.agent_email.is_empty() && env.from_addr == email_cfg.agent_email {
+        return StatusCode::OK;
+    }
+    // Resolve tenant account namespace and enforce cross-tenant 403 BEFORE both success and unusable-email paths.
+    let mut eff_acct = if env.to_addr.is_empty() { email_cfg.agent_email.clone() } else { env.to_addr.clone() };
+    if tenant_id != db::DEFAULT_TENANT {
+        let Ok(conn) = st.db.lock() else { return StatusCode::SERVICE_UNAVAILABLE; };
+        if !eff_acct.is_empty()
+            && db::get_tenant_by_email(&conn, &eff_acct).ok().flatten().is_some_and(|t| t.id != tenant_id)
+        {
+            return StatusCode::FORBIDDEN;
+        }
+        let assigned = db::get_tenant(&conn, tenant_id).ok().flatten()
+            .and_then(|t| t.assigned_email).map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty());
+        if assigned.as_deref() != Some(eff_acct.trim().to_ascii_lowercase().as_str()) {
+            eff_acct = format!("own:{tenant_id}");
+        }
+    }
+    // Classify incomplete metadata-only summaries BEFORE subject fallback so subjects never execute as prompts
+    // and unpolled/uninitialized tenants receive a durable non-executing failure record.
+    if email::is_incomplete_email_summary(&env) {
+        if email::can_poller_hydrate_email(&st.db, tenant_id, &email_cfg, &env) {
             return StatusCode::OK;
         }
-        if msg.provider_account.is_empty() {
-            msg.provider_account = email_cfg.agent_email.clone();
-        }
-        if tenant_id != db::DEFAULT_TENANT {
-            let Ok(conn) = st.db.lock() else { return StatusCode::SERVICE_UNAVAILABLE; };
-            if !msg.provider_account.is_empty()
-                && db::get_tenant_by_email(&conn, &msg.provider_account).ok().flatten().is_some_and(|t| t.id != tenant_id)
-            {
-                return StatusCode::FORBIDDEN;
-            }
-            let assigned = db::get_tenant(&conn, tenant_id).ok().flatten()
-                .and_then(|t| t.assigned_email).map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty());
-            if assigned.as_deref() != Some(msg.provider_account.trim().to_ascii_lowercase().as_str()) {
-                msg.provider_account = format!("own:{tenant_id}");
+        if !env.from_addr.is_empty() {
+            if let Err(code) = email::record_unusable_webhook_email(&st.db, &st.cfg, &payload, &env, tenant_id, &eff_acct, http_delivery_id) {
+                return code;
             }
         }
-        match email::admit_inbound_email(&st.db, &st.cfg, &mut msg, None, tenant_id == db::DEFAULT_TENANT) {
+        return StatusCode::OK;
+    }
+    if let Some(mut msg) = email::parse_webhook_from_envelope(&payload, &env, tenant_id) {
+        msg.provider_account = eff_acct;
+        let ident = email::canonical_email_identity(&env, Some(&msg.provider_account), http_delivery_id);
+        match email::admit_inbound_email_with_identity(&st.db, &st.cfg, &mut msg, &ident, tenant_id == db::DEFAULT_TENANT) {
             Ok(db::IntakeOutcome::Created(req_row)) => spawn_durable_inbound(&st, req_row, msg, true),
             Ok(db::IntakeOutcome::Duplicate(_)) => {}
             Err(code) => return code,
+        }
+    } else if !env.from_addr.is_empty() {
+        // Record a tenant-scoped durable non-executing disposition; return 503 if storage fails.
+        if let Err(code) = email::record_unusable_webhook_email(&st.db, &st.cfg, &payload, &env, tenant_id, &eff_acct, http_delivery_id) {
+            return code;
         }
     }
     StatusCode::OK
@@ -1296,14 +1307,10 @@ async fn serve_root_asset(Path(path): Path<String>) -> Response {
 mod tests {
     use super::*;
     use crate::config::Mode;
-    use crate::integration_tests::{spawn_router, TestRequest};
+    use crate::integration_tests::{mem_tenant, seed_tenant_row, spawn_router, TestHttp, TestRequest};
 
     fn test_state(mode: Mode) -> AppState {
-        let db = db::open_memory().unwrap();
-        {
-            let conn = db.lock().unwrap();
-            db::ensure_default_tenant(&conn, "http://127.0.0.1:8787", "", "UTC", 22, 8).unwrap();
-        }
+        let (db, _) = mem_tenant("http://127.0.0.1:8787", "UTC", 22, 8);
         let mut cfg = Config::from_env();
         cfg.mode = mode;
         cfg.telegram.webhook_secret = None;
@@ -1319,176 +1326,101 @@ mod tests {
         spawn_router(build_router(state)).await
     }
 
+    fn fake_push_keys() -> (String, String) {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+        use ring::{agreement::{EphemeralPrivateKey, ECDH_P256}, rand::{SecureRandom, SystemRandom}};
+        let rng = SystemRandom::new();
+        let ua_pub = EphemeralPrivateKey::generate(&ECDH_P256, &rng).unwrap().compute_public_key().unwrap();
+        let mut auth_bytes = [0u8; 16];
+        rng.fill(&mut auth_bytes).unwrap();
+        (URL_SAFE_NO_PAD.encode(ua_pub.as_ref()), URL_SAFE_NO_PAD.encode(auth_bytes))
+    }
+
     #[tokio::test]
     async fn desk_proxy_limits_work_and_eval_routes_and_protects_mutations() {
         let upstream = spawn_router(Router::new().fallback(|| async { StatusCode::OK })).await;
         let state = test_state(Mode::Local);
         db::ensure_default_tenant(&state.db.lock().unwrap(), &format!("http://{upstream}"), "", "UTC", 22, 8).unwrap();
-        let addr = spawn_test_server(state).await;
-        let client = reqwest::Client::new();
-        let request = |method, path: &str| client.request(method, format!("http://{addr}/api/desk/kageha/{path}"))
-            .bearer_auth("test-bootstrap").response();
+        let http = TestHttp::bearer(spawn_test_server(state).await, "test-bootstrap");
         for path in ["work-inbox", "continuity/memory", "eval/summary", "eval/insights", "activity?limit=10"] {
-            assert_eq!(request(reqwest::Method::GET, path).await.status(), 200, "{path}");
+            assert_eq!(http.get(&format!("/api/desk/kageha/{path}")).status().await, 200, "{path}");
         }
-        for path in [
-            "continuity/consolidate",
-            "mcp/demo/oauth/complete",
-            "integrations/google-calendar/calendar-write",
-        ] {
-            assert_eq!(request(reqwest::Method::POST, path).await.status(), 200, "{path}");
+        for path in ["continuity/consolidate", "mcp/demo/oauth/complete", "integrations/google-calendar/calendar-write"] {
+            assert_eq!(http.post(&format!("/api/desk/kageha/{path}")).status().await, 200, "{path}");
         }
         for path in ["sessions", "allowance", "allowance/consent", "voice/calls", "eval/other", "activity"] {
-            assert_eq!(request(reqwest::Method::POST, path).await.status(), 403, "{path}");
+            assert_eq!(http.post(&format!("/api/desk/kageha/{path}")).status().await, 403, "{path}");
         }
     }
 
     #[test]
     fn parse_form_urlencoded_preserves_hashes_plus_percent_and_unicode() {
-        let raw = b"From=%2B15551234567&Body=Meet+at+%235+with+caf%C3%A9+#tag&Extra=a%3Db%26c";
-        let form = parse_form_urlencoded(raw);
+        let form = parse_form_urlencoded(b"From=%2B15551234567&Body=Meet+at+%235+with+caf%C3%A9+#tag&Extra=a%3Db%26c");
         assert_eq!(form.get("From").map(String::as_str), Some("+15551234567"));
-        assert_eq!(
-            form.get("Body").map(String::as_str),
-            Some("Meet at #5 with café #tag")
-        );
+        assert_eq!(form.get("Body").map(String::as_str), Some("Meet at #5 with café #tag"));
         assert_eq!(form.get("Extra").map(String::as_str), Some("a=b&c"));
     }
 
     #[tokio::test]
     async fn webhooks_reject_missing_secret_in_both_hub_and_local_modes() {
-        let client = reqwest::Client::new();
-        let post_empty = |addr, path: &str| client.post(format!("http://{addr}{path}")).json(&json!({})).response();
         let paths = ["/hooks/telegram", "/hooks/whatsapp-qr", "/hooks/email"];
-        let hub_addr = spawn_test_server(test_state(Mode::Hub)).await;
+        let hub = TestHttp::new(spawn_test_server(test_state(Mode::Hub)).await);
+        let local = TestHttp::new(spawn_test_server(test_state(Mode::Local)).await);
         for path in paths {
-            let res = post_empty(hub_addr, path).await;
-            assert_eq!(res.status(), StatusCode::UNAUTHORIZED, "{path} in hub mode");
-        }
-        let local_addr = spawn_test_server(test_state(Mode::Local)).await;
-        for path in paths {
-            let res = post_empty(local_addr, path).await;
-            assert_eq!(res.status(), StatusCode::UNAUTHORIZED, "{path} in local mode without secret");
+            assert_eq!(hub.post(path).json(&json!({})).status().await, StatusCode::UNAUTHORIZED, "{path} in hub mode");
+            assert_eq!(local.post(path).json(&json!({})).status().await, StatusCode::UNAUTHORIZED, "{path} in local mode without secret");
         }
 
         // Configured secrets succeed in Mode::Local when valid headers are supplied.
         let mut authed = test_state(Mode::Local);
         Arc::make_mut(&mut authed.cfg).telegram.webhook_secret = Some("local-tg-sec".into());
         Arc::make_mut(&mut authed.cfg).whatsapp_qr.shared_secret = Some("local-wa-sec".into());
-        {
-            let conn = authed.db.lock().unwrap();
-            db::upsert_channel_config(&conn, "default", "email", &json!({"webhook_secret": "local-em-sec"})).unwrap();
+        db::upsert_channel_config(&authed.db.lock().unwrap(), "default", "email", &json!({"webhook_secret": "local-em-sec"})).unwrap();
+        let authed = TestHttp::new(spawn_test_server(authed).await);
+        for (path, hdr, val) in [
+            ("/hooks/telegram", "x-telegram-bot-api-secret-token", "local-tg-sec"),
+            ("/hooks/whatsapp-qr", "x-yori-sidecar-secret", "local-wa-sec"),
+            ("/hooks/email", "x-yori-email-secret", "local-em-sec"),
+        ] {
+            assert_eq!(authed.post(path).header(hdr, val).json(&json!({})).status().await, StatusCode::OK);
         }
-        let authed_addr = spawn_test_server(authed).await;
-        assert_eq!(
-            client.post(format!("http://{authed_addr}/hooks/telegram"))
-                .header("x-telegram-bot-api-secret-token", "local-tg-sec")
-                .json(&json!({})).response().await.status(),
-            StatusCode::OK
-        );
-        assert_eq!(
-            client.post(format!("http://{authed_addr}/hooks/whatsapp-qr"))
-                .header("x-yori-sidecar-secret", "local-wa-sec")
-                .json(&json!({})).response().await.status(),
-            StatusCode::OK
-        );
-        assert_eq!(
-            client.post(format!("http://{authed_addr}/hooks/email"))
-                .header("x-yori-email-secret", "local-em-sec")
-                .json(&json!({})).response().await.status(),
-            StatusCode::OK
-        );
     }
 
     #[tokio::test]
     async fn webhooks_and_tokens_reject_missing_or_inactive_tenant() {
         let mut state = test_state(Mode::Hub);
         Arc::make_mut(&mut state.cfg).whatsapp_qr.shared_secret = Some("wa-sec".into());
-        {
-            let conn = state.db.lock().unwrap();
-            conn.execute(
-                "INSERT INTO tenants(id, slug, kageha_url, kageha_token, timezone, quiet_start, quiet_end, created_at, status)
-                 VALUES ('ten_susp', 'susp', 'http://127.0.0.1:8787', '', 'UTC', 22, 8, 1, 'suspended')",
-                [],
-            )
-            .unwrap();
-            for (channel, settings) in [
-                ("telegram", json!({"bot_token": "123:susp-bot", "webhook_secret": "tg-sec"})),
-                ("email", json!({"webhook_secret": "em-sec", "agent_email": "yori@susp.test"})),
-            ] {
-                db::upsert_channel_config(&conn, "ten_susp", channel, &settings).unwrap();
-            }
-        }
         let secret = state.cfg.auth_secret.clone();
         let tmp = tempfile::tempdir().unwrap();
         let blob_path = tmp.path().join("hello.txt");
         std::fs::write(&blob_path, b"secret-blob").unwrap();
         {
             let conn = state.db.lock().unwrap();
+            seed_tenant_row(&conn, "ten_susp", "susp", "http://127.0.0.1:8787", "", 22, 8, None, 1);
+            conn.execute("UPDATE tenants SET status='suspended' WHERE id='ten_susp'", []).unwrap();
+            db::upsert_channel_config(&conn, "ten_susp", "telegram", &json!({"bot_token": "123:susp-bot", "webhook_secret": "tg-sec"})).unwrap();
+            db::upsert_channel_config(&conn, "ten_susp", "email", &json!({"webhook_secret": "em-sec", "agent_email": "yori@susp.test"})).unwrap();
             conn.execute(
-                "INSERT INTO media_blobs(token, tenant_id, filename, mime_type, path, size_bytes, expires_at)
-                 VALUES ('tok_susp', 'ten_susp', 'hello.txt', 'text/plain', ?1, 11, ?2)",
+                "INSERT INTO media_blobs(token, tenant_id, filename, mime_type, path, size_bytes, expires_at) VALUES ('tok_susp', 'ten_susp', 'hello.txt', 'text/plain', ?1, 11, ?2)",
                 rusqlite::params![blob_path.to_string_lossy().to_string(), db::now_ms() + 60_000],
-            )
-            .unwrap();
+            ).unwrap();
         }
-        let addr = spawn_test_server(state).await;
-        let client = reqwest::Client::new();
+        let http = TestHttp::new(spawn_test_server(state).await);
 
-        // Missing ?tenant= without secret -> 401
-        let missing_res = client
-            .post(format!("http://{addr}/hooks/telegram?tenant=no_such_tenant"))
-            .json(&json!({ "message": { "message_id": 1, "chat": { "id": 42 }, "text": "hi" } }))
-            .response().await;
-        assert_eq!(missing_res.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(http.post("/hooks/telegram?tenant=no_such_tenant").json(&json!({"message": {"message_id": 1, "chat": {"id": 42}, "text": "hi"}})).status().await, StatusCode::UNAUTHORIZED);
+        assert_eq!(http.post("/hooks/telegram?tenant=ten_susp").header("x-telegram-bot-api-secret-token", "tg-sec").json(&json!({"message": {"message_id": 1, "chat": {"id": 42}, "text": "hi"}})).status().await, StatusCode::FORBIDDEN);
+        assert_eq!(http.post("/hooks/whatsapp-qr?tenant=ten_susp").header("x-yori-sidecar-secret", "wa-sec").json(&json!({"id": "w1", "from": "15551234567@s.whatsapp.net", "text": "hi"})).status().await, StatusCode::FORBIDDEN);
+        assert_eq!(http.post("/hooks/email?tenant=ten_susp").header("x-yori-email-secret", "em-sec").json(&json!({"from": "alice@example.com", "to": "yori@susp.test", "text": "hi"})).status().await, StatusCode::FORBIDDEN);
 
-        // Suspended tenant with valid secret -> 403 from persist_webhook_inbound
-        let tg_susp = client
-            .post(format!("http://{addr}/hooks/telegram?tenant=ten_susp"))
-            .header("x-telegram-bot-api-secret-token", "tg-sec")
-            .json(&json!({ "message": { "message_id": 1, "chat": { "id": 42 }, "text": "hi" } }))
-            .response().await;
-        assert_eq!(tg_susp.status(), StatusCode::FORBIDDEN);
-
-        let wa_susp = client
-            .post(format!("http://{addr}/hooks/whatsapp-qr?tenant=ten_susp"))
-            .header("x-yori-sidecar-secret", "wa-sec")
-            .json(&json!({ "id": "w1", "from": "15551234567@s.whatsapp.net", "text": "hi" }))
-            .response().await;
-        assert_eq!(wa_susp.status(), StatusCode::FORBIDDEN);
-
-        let em_susp = client
-            .post(format!("http://{addr}/hooks/email?tenant=ten_susp"))
-            .header("x-yori-email-secret", "em-sec")
-            .json(&json!({ "from": "alice@example.com", "to": "yori@susp.test", "text": "hi" }))
-            .response().await;
-        assert_eq!(em_susp.status(), StatusCode::FORBIDDEN);
-
-        // auth_magic_exchange rejects suspended tenant
         let magic = auth::sign_magic_token(&secret, "ten_susp", db::now_ms());
-        let magic_res = client
-            .post(format!("http://{addr}/api/auth/magic"))
-            .json(&json!({ "token": magic }))
-            .response().await;
-        assert_eq!(magic_res.status(), StatusCode::FORBIDDEN);
+        assert_eq!(http.post("/api/auth/magic").json(&json!({ "token": magic })).status().await, StatusCode::FORBIDDEN);
 
-        // Active magic link succeeds once and rejects replay (single-use via kv_state)
         let ok_magic = auth::sign_magic_token(&secret, "default", db::now_ms());
-        assert_eq!(
-            client.post(format!("http://{addr}/api/auth/magic")).json(&json!({ "token": ok_magic })).response().await.status(),
-            StatusCode::OK
-        );
-        assert_eq!(
-            client.post(format!("http://{addr}/api/auth/magic")).json(&json!({ "token": ok_magic })).response().await.status(),
-            StatusCode::UNAUTHORIZED
-        );
+        assert_eq!(http.post("/api/auth/magic").json(&json!({ "token": ok_magic })).status().await, StatusCode::OK);
+        assert_eq!(http.post("/api/auth/magic").json(&json!({ "token": ok_magic })).status().await, StatusCode::UNAUTHORIZED);
 
-        // serve_signed_media rejects suspended tenant
         let sig = auth::sign_media_token(&secret, "tok_susp");
-        let media_res = client
-            .get(format!("http://{addr}/api/media/tok_susp/{sig}/hello.txt"))
-            .response().await;
-        assert_eq!(media_res.status(), StatusCode::FORBIDDEN);
+        assert_eq!(http.get(&format!("/api/media/tok_susp/{sig}/hello.txt")).status().await, StatusCode::FORBIDDEN);
     }
 
     #[test]
@@ -1556,385 +1488,124 @@ mod tests {
 
         // 2. Share target auth + staging + single-use draft
         let tmp = tempfile::tempdir().unwrap();
-        let db = db::open_memory().unwrap();
-        {
-            let conn = db.lock().unwrap();
-            db::ensure_default_tenant(&conn, "http://127.0.0.1:8787", "", "UTC", 22, 8).unwrap();
-        }
+        let (db, _) = mem_tenant("http://127.0.0.1:8787", "UTC", 22, 8);
         let mut cfg = Config::from_env();
-        cfg.mode = Mode::Local;
-        cfg.data_dir = tmp.path().to_path_buf();
-        let state = crate::integration_tests::test_state(db.clone(), Arc::new(cfg), Default::default(), "share-tok", 16);
-        let addr = spawn_test_server(state).await;
-
-        let no_redir = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .unwrap();
+        (cfg.mode, cfg.data_dir) = (Mode::Local, tmp.path().to_path_buf());
+        let addr = spawn_test_server(crate::integration_tests::test_state(db.clone(), Arc::new(cfg), Default::default(), "share-tok", 16)).await;
+        let unauth = TestHttp::no_redirect(addr);
+        let mut authed = TestHttp::no_redirect(addr);
+        authed.bearer = Some("share-tok".into());
 
         // Unauthenticated POST -> 303 to /desk/ with zero staged blobs or kv drafts
-        let unauth_form = reqwest::multipart::Form::new()
-            .text("title", "Secret")
+        let unauth_form = reqwest::multipart::Form::new().text("title", "Secret")
             .part("files", reqwest::multipart::Part::bytes(b"hello".to_vec()).file_name("a.txt"));
-        let unauth_res = no_redir
-            .post(format!("http://{addr}/api/desk/share-target"))
-            .multipart(unauth_form)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(unauth_res.status(), StatusCode::SEE_OTHER);
-        assert_eq!(unauth_res.headers().get(header::LOCATION).unwrap(), "/desk/");
+        let unauth_res = unauth.post("/api/desk/share-target").multipart(unauth_form).response().await;
+        assert_eq!((unauth_res.status(), unauth_res.headers().get(header::LOCATION).unwrap().to_str().unwrap()), (StatusCode::SEE_OTHER, "/desk/"));
         {
             let conn = db.lock().unwrap();
-            let blob_cnt: i64 = conn.query_row("SELECT COUNT(*) FROM media_blobs", [], |r| r.get(0)).unwrap();
-            let kv_cnt: i64 = conn.query_row("SELECT COUNT(*) FROM kv_state WHERE ns='share_draft'", [], |r| r.get(0)).unwrap();
-            assert_eq!(blob_cnt, 0, "unauthenticated share_target must never stage blobs");
-            assert_eq!(kv_cnt, 0, "unauthenticated share_target must never stage drafts");
+            assert_eq!(conn.query_row::<i64, _, _>("SELECT COUNT(*) FROM media_blobs", [], |r| r.get(0)).unwrap(), 0);
+            assert_eq!(conn.query_row::<i64, _, _>("SELECT COUNT(*) FROM kv_state WHERE ns='share_draft'", [], |r| r.get(0)).unwrap(), 0);
         }
 
         // Authenticated POST -> stages sanitized file + 303 redirect to /desk/#desk?share_draft={id}
-        let auth_form = reqwest::multipart::Form::new()
-            .text("title", "Quarterly Report")
-            .text("text", "Take a look")
-            .text("url", "https://example.com/q4")
-            .part(
-                "files",
-                reqwest::multipart::Part::bytes(b"%PDF-1.4\nhello".to_vec())
-                    .file_name("report.pdf")
-                    .mime_str("application/pdf")
-                    .unwrap(),
-            );
-        let auth_res = no_redir
-            .post(format!("http://{addr}/api/desk/share-target"))
-            .bearer_auth("share-tok")
-            .multipart(auth_form)
-            .send()
-            .await
-            .unwrap();
+        let auth_form = reqwest::multipart::Form::new().text("title", "Quarterly Report").text("text", "Take a look").text("url", "https://example.com/q4")
+            .part("files", reqwest::multipart::Part::bytes(b"%PDF-1.4\nhello".to_vec()).file_name("report.pdf").mime_str("application/pdf").unwrap());
+        let auth_res = authed.post("/api/desk/share-target").multipart(auth_form).response().await;
         assert_eq!(auth_res.status(), StatusCode::SEE_OTHER);
         let loc = auth_res.headers().get(header::LOCATION).unwrap().to_str().unwrap().to_string();
-        let draft_id = loc
-            .strip_prefix("/desk/#desk?share_draft=")
-            .expect("redirect must target /desk/#desk?share_draft=<id>");
+        let draft_id = loc.strip_prefix("/desk/#desk?share_draft=").expect("redirect must target /desk/#desk?share_draft=<id>");
         assert!(!draft_id.is_empty());
+        assert_eq!(db.lock().unwrap().query_row::<i64, _, _>("SELECT COUNT(*) FROM inbound_requests", [], |r| r.get(0)).unwrap(), 0);
 
-        // Never auto-sends shared content
-        {
-            let conn = db.lock().unwrap();
-            let req_cnt: i64 = conn.query_row("SELECT COUNT(*) FROM inbound_requests", [], |r| r.get(0)).unwrap();
-            assert_eq!(req_cnt, 0, "share_target must never auto-send");
-        }
-
-        // Single-use GET /api/desk/share-draft/{id}
-        let draft_res = no_redir
-            .get(format!("http://{addr}/api/desk/share-draft/{draft_id}"))
-            .bearer_auth("share-tok")
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(draft_res.status(), StatusCode::OK);
-        let draft_json: Value = draft_res.json().await.unwrap();
+        let draft_json = authed.get(&format!("/api/desk/share-draft/{draft_id}")).json_ok().await;
         assert_eq!(draft_json["text"], "Quarterly Report\nTake a look\nhttps://example.com/q4");
-        assert_eq!(draft_json["files"].as_array().unwrap().len(), 1);
-        assert_eq!(draft_json["files"][0]["filename"], "report.pdf");
-        assert_eq!(draft_json["files"][0]["mime_type"], "application/pdf");
-
-        // Second GET must return 404 (single-use)
-        let replay = no_redir
-            .get(format!("http://{addr}/api/desk/share-draft/{draft_id}"))
-            .bearer_auth("share-tok")
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(replay.status(), StatusCode::NOT_FOUND);
+        assert_eq!((draft_json["files"].as_array().unwrap().len(), draft_json["files"][0]["filename"].as_str(), draft_json["files"][0]["mime_type"].as_str()),
+            (1, Some("report.pdf"), Some("application/pdf")));
+        assert_eq!(authed.get(&format!("/api/desk/share-draft/{draft_id}")).status().await, StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]
     async fn desk_push_subscribe_test_and_delete_api_uses_outbound_gate() {
-        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-        use base64::Engine;
-        use ring::agreement::{EphemeralPrivateKey, ECDH_P256};
-        use ring::rand::{SecureRandom, SystemRandom};
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 
         let state = test_state(Mode::Local);
-        {
-            let conn = state.db.lock().unwrap();
-            // Disable quiet hours so test push queues immediately without deferral
-            conn.execute("UPDATE tenants SET quiet_start=0, quiet_end=0 WHERE id='default'", []).unwrap();
-        }
+        state.db.lock().unwrap().execute("UPDATE tenants SET quiet_start=0, quiet_end=0 WHERE id='default'", []).unwrap();
         let db = state.db.clone();
-        let addr = spawn_test_server(state).await;
-        let client = reqwest::Client::new();
+        let http = TestHttp::bearer(spawn_test_server(state).await, "test-bootstrap");
 
-        // 1. GET /api/desk/push/vapid-key auto-generates per-tenant VAPID key
-        let key_res: Value = client
-            .get(format!("http://{addr}/api/desk/push/vapid-key"))
-            .bearer_auth("test-bootstrap")
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        let pub_key = key_res["public_key"].as_str().unwrap();
-        assert_eq!(URL_SAFE_NO_PAD.decode(pub_key).unwrap().len(), 65);
-        assert_eq!(key_res["subscriptions"].as_array().unwrap().len(), 0);
+        let key_res = http.get("/api/desk/push/vapid-key").json_ok().await;
+        assert_eq!((URL_SAFE_NO_PAD.decode(key_res["public_key"].as_str().unwrap()).unwrap().len(), key_res["subscriptions"].as_array().unwrap().len()), (65, 0));
 
-        // 2. POST /api/desk/push/subscribe rejects SSRF endpoint
-        let rng = SystemRandom::new();
-        let ua_priv = EphemeralPrivateKey::generate(&ECDH_P256, &rng).unwrap();
-        let ua_pub = ua_priv.compute_public_key().unwrap();
-        let mut auth_bytes = [0u8; 16];
-        rng.fill(&mut auth_bytes).unwrap();
-        let p256dh = URL_SAFE_NO_PAD.encode(ua_pub.as_ref());
-        let auth_b64 = URL_SAFE_NO_PAD.encode(auth_bytes);
+        let (p256dh, auth_b64) = fake_push_keys();
+        assert_eq!(http.post("/api/desk/push/subscribe").json(&json!({"endpoint": "https://169.254.169.254/latest/meta-data/", "keys": { "p256dh": p256dh, "auth": auth_b64 }})).status().await, StatusCode::BAD_REQUEST);
 
-        let ssrf_res = client
-            .post(format!("http://{addr}/api/desk/push/subscribe"))
-            .bearer_auth("test-bootstrap")
-            .json(&json!({
-                "endpoint": "https://169.254.169.254/latest/meta-data/",
-                "keys": { "p256dh": p256dh, "auth": auth_b64 },
-            }))
-            .response()
-            .await;
-        assert_eq!(ssrf_res.status(), StatusCode::BAD_REQUEST);
-
-        // 3. Valid subscribe (test-only loopback mock endpoint)
-        let sub_res = client
-            .post(format!("http://{addr}/api/desk/push/subscribe"))
-            .bearer_auth("test-bootstrap")
-            .json(&json!({
-                "endpoint": "http://127.0.0.1:41999/push/sub1",
-                "keys": { "p256dh": p256dh, "auth": auth_b64 },
-                "label": "MacBook Safari",
-            }))
-            .response()
-            .await;
-        assert_eq!(sub_res.status(), StatusCode::OK);
-        let sub_json: Value = sub_res.json().await.unwrap();
+        let sub_json = http.post("/api/desk/push/subscribe").json(&json!({"endpoint": "http://127.0.0.1:41999/push/sub1", "keys": { "p256dh": p256dh, "auth": auth_b64 }, "label": "MacBook Safari"})).json_ok().await;
         assert_eq!(sub_json["ok"], true);
         let sub_id = sub_json["id"].as_str().unwrap().to_string();
 
-        // 4. POST /api/desk/push/test enqueues strictly via outbound_gate
-        let test_res = client
-            .post(format!("http://{addr}/api/desk/push/test"))
-            .bearer_auth("test-bootstrap")
-            .json(&json!({ "id": sub_id }))
-            .response()
-            .await;
-        assert_eq!(test_res.status(), StatusCode::OK);
-        let test_json: Value = test_res.json().await.unwrap();
-        assert_eq!(test_json["ok"], true);
-        assert_eq!(test_json["delivery_state"], "queued");
-        let outbox_id = test_json["outbox_id"].as_str().unwrap();
-        {
-            let conn = db.lock().unwrap();
-            let ch: String = conn
-                .query_row("SELECT channel_id FROM outbox WHERE id=?1", [outbox_id], |r| r.get(0))
-                .unwrap();
-            assert_eq!(ch, "web_push");
-        }
+        let test_json = http.post("/api/desk/push/test").json(&json!({ "id": sub_id })).json_ok().await;
+        assert_eq!((&test_json["ok"], &test_json["delivery_state"]), (&json!(true), &json!("queued")));
+        let ch: String = db.lock().unwrap().query_row("SELECT channel_id FROM outbox WHERE id=?1", [test_json["outbox_id"].as_str().unwrap()], |r| r.get(0)).unwrap();
+        assert_eq!(ch, "web_push");
 
-        // 5. DELETE /api/desk/push/subscribe/{id} revokes link + deletes kv_state sub
-        let del_res = client
-            .delete(format!("http://{addr}/api/desk/push/subscribe/{sub_id}"))
-            .bearer_auth("test-bootstrap")
-            .response()
-            .await;
-        assert_eq!(del_res.status(), StatusCode::OK);
-        let after_key: Value = client
-            .get(format!("http://{addr}/api/desk/push/vapid-key"))
-            .bearer_auth("test-bootstrap")
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        assert_eq!(after_key["subscriptions"].as_array().unwrap().len(), 0);
+        assert_eq!(http.delete(&format!("/api/desk/push/subscribe/{sub_id}")).status().await, StatusCode::OK);
+        assert_eq!(http.get("/api/desk/push/vapid-key").json_ok().await["subscriptions"].as_array().unwrap().len(), 0);
         assert!(crate::channels::web_push::load_subscription(&db.lock().unwrap(), "default", &sub_id).unwrap().is_none());
     }
 
     #[tokio::test]
     async fn targeted_push_test_validates_subscription_id_and_falls_back_when_omitted() {
-        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-        use base64::Engine;
-        use ring::agreement::{EphemeralPrivateKey, ECDH_P256};
-        use ring::rand::{SecureRandom, SystemRandom};
-
         let state = test_state(Mode::Local);
-        {
-            let conn = state.db.lock().unwrap();
-            conn.execute("UPDATE tenants SET quiet_start=0, quiet_end=0 WHERE id='default'", []).unwrap();
-        }
+        state.db.lock().unwrap().execute("UPDATE tenants SET quiet_start=0, quiet_end=0 WHERE id='default'", []).unwrap();
         let db = state.db.clone();
-        let addr = spawn_test_server(state).await;
-        let client = reqwest::Client::new();
+        let http = TestHttp::bearer(spawn_test_server(state).await, "test-bootstrap");
+        let (p256dh, auth_b64) = fake_push_keys();
 
-        let rng = SystemRandom::new();
-        let ua_priv = EphemeralPrivateKey::generate(&ECDH_P256, &rng).unwrap();
-        let ua_pub = ua_priv.compute_public_key().unwrap();
-        let mut auth_bytes = [0u8; 16];
-        rng.fill(&mut auth_bytes).unwrap();
-        let p256dh = URL_SAFE_NO_PAD.encode(ua_pub.as_ref());
-        let auth_b64 = URL_SAFE_NO_PAD.encode(auth_bytes);
-
-        let sub1: Value = client
-            .post(format!("http://{addr}/api/desk/push/subscribe"))
-            .bearer_auth("test-bootstrap")
-            .json(&json!({
-                "endpoint": "http://127.0.0.1:41991/push/device-a",
-                "keys": { "p256dh": p256dh, "auth": auth_b64 },
-                "label": "Device A",
-            }))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        let sub1_id = sub1["id"].as_str().unwrap().to_string();
-
+        let sub1_id = http.post("/api/desk/push/subscribe").json(&json!({"endpoint": "http://127.0.0.1:41991/push/device-a", "keys": { "p256dh": p256dh, "auth": auth_b64 }, "label": "Device A"})).json_ok().await["id"].as_str().unwrap().to_string();
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-
-        let sub2: Value = client
-            .post(format!("http://{addr}/api/desk/push/subscribe"))
-            .bearer_auth("test-bootstrap")
-            .json(&json!({
-                "endpoint": "http://127.0.0.1:41992/push/device-b",
-                "keys": { "p256dh": p256dh, "auth": auth_b64 },
-                "label": "Device B",
-            }))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        let sub2_id = sub2["id"].as_str().unwrap().to_string();
+        let sub2_id = http.post("/api/desk/push/subscribe").json(&json!({"endpoint": "http://127.0.0.1:41992/push/device-b", "keys": { "p256dh": p256dh, "auth": auth_b64 }, "label": "Device B"})).json_ok().await["id"].as_str().unwrap().to_string();
         assert_ne!(sub1_id, sub2_id);
 
-        // 1. Unknown subscription_id -> 404
-        let missing = client
-            .post(format!("http://{addr}/api/desk/push/test"))
-            .bearer_auth("test-bootstrap")
-            .json(&json!({ "subscription_id": "nonexistent_sub" }))
-            .response()
-            .await;
-        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+        assert_eq!(http.post("/api/desk/push/test").json(&json!({ "subscription_id": "nonexistent_sub" })).status().await, StatusCode::NOT_FOUND);
 
-        // 2. Targeted subscription_id (older device A) enqueues strictly for sub1_id
-        let targeted = client
-            .post(format!("http://{addr}/api/desk/push/test"))
-            .bearer_auth("test-bootstrap")
-            .json(&json!({ "subscription_id": sub1_id }))
-            .response()
-            .await;
-        assert_eq!(targeted.status(), StatusCode::OK);
-        let t_json: Value = targeted.json().await.unwrap();
+        let t_json = http.post("/api/desk/push/test").json(&json!({ "subscription_id": sub1_id })).json_response().await;
         assert_eq!(t_json["subscription_id"], sub1_id);
-        let outbox1 = t_json["outbox_id"].as_str().unwrap().to_string();
-        {
-            let conn = db.lock().unwrap();
-            let peer: String = conn
-                .query_row("SELECT peer_id FROM outbox WHERE id=?1", [&outbox1], |r| r.get(0))
-                .unwrap();
-            assert_eq!(peer, sub1_id);
-        }
+        assert_eq!(db.lock().unwrap().query_row::<String, _, _>("SELECT peer_id FROM outbox WHERE id=?1", [t_json["outbox_id"].as_str().unwrap()], |r| r.get(0)).unwrap(), sub1_id);
 
-        // 3. Omitted subscription_id falls back to latest active subscription (sub2_id)
-        let latest = client
-            .post(format!("http://{addr}/api/desk/push/test"))
-            .bearer_auth("test-bootstrap")
-            .body("")
-            .response()
-            .await;
-        assert_eq!(latest.status(), StatusCode::OK);
-        let l_json: Value = latest.json().await.unwrap();
+        let l_json = http.post("/api/desk/push/test").body("").json_response().await;
         assert_eq!(l_json["subscription_id"], sub2_id);
-        let outbox2 = l_json["outbox_id"].as_str().unwrap().to_string();
-        {
-            let conn = db.lock().unwrap();
-            let peer: String = conn
-                .query_row("SELECT peer_id FROM outbox WHERE id=?1", [&outbox2], |r| r.get(0))
-                .unwrap();
-            assert_eq!(peer, sub2_id);
-        }
+        assert_eq!(db.lock().unwrap().query_row::<String, _, _>("SELECT peer_id FROM outbox WHERE id=?1", [l_json["outbox_id"].as_str().unwrap()], |r| r.get(0)).unwrap(), sub2_id);
     }
 
     #[tokio::test]
     async fn share_target_cleans_up_on_multipart_error_and_share_draft_is_atomic() {
         let tmp = tempfile::tempdir().unwrap();
-        let db = db::open_memory().unwrap();
-        {
-            let conn = db.lock().unwrap();
-            db::ensure_default_tenant(&conn, "http://127.0.0.1:8787", "", "UTC", 22, 8).unwrap();
-        }
+        let (db, _) = mem_tenant("http://127.0.0.1:8787", "UTC", 22, 8);
         let mut cfg = Config::from_env();
-        cfg.mode = Mode::Local;
-        cfg.data_dir = tmp.path().to_path_buf();
-        let state = crate::integration_tests::test_state(db.clone(), Arc::new(cfg), Default::default(), "share-tok", 16);
-        let addr = spawn_test_server(state).await;
-
-        let no_redir = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .unwrap();
+        (cfg.mode, cfg.data_dir) = (Mode::Local, tmp.path().to_path_buf());
+        let mut http = TestHttp::no_redirect(spawn_test_server(crate::integration_tests::test_state(db.clone(), Arc::new(cfg), Default::default(), "share-tok", 16)).await);
+        http.bearer = Some("share-tok".into());
 
         // 1. Truncated multipart upload after staging 1 valid file must return 400 and clean up staged file + DB row
         let boundary = "----yoriTruncatedBoundary";
         let truncated_body = format!(
             "--{boundary}\r\nContent-Disposition: form-data; name=\"files\"; filename=\"ok.txt\"\r\nContent-Type: text/plain\r\n\r\nhello world\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"files\"; filename=\"cut.txt\"\r\nContent-Type: text/plain\r\n\r\npartial-without-closing-boundary"
         );
-        let bad_res = no_redir
-            .post(format!("http://{addr}/api/desk/share-target"))
-            .bearer_auth("share-tok")
-            .header(header::CONTENT_TYPE, format!("multipart/form-data; boundary={boundary}"))
-            .body(truncated_body)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(bad_res.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(http.post("/api/desk/share-target").header(header::CONTENT_TYPE, format!("multipart/form-data; boundary={boundary}")).body(truncated_body).status().await, StatusCode::BAD_REQUEST);
         {
             let conn = db.lock().unwrap();
-            let blob_cnt: i64 = conn.query_row("SELECT COUNT(*) FROM media_blobs", [], |r| r.get(0)).unwrap();
-            let kv_cnt: i64 = conn.query_row("SELECT COUNT(*) FROM kv_state WHERE ns='share_draft'", [], |r| r.get(0)).unwrap();
-            assert_eq!(blob_cnt, 0, "failed multipart share must clean up all media_blobs rows");
-            assert_eq!(kv_cnt, 0, "failed multipart share must not persist a draft");
+            assert_eq!(conn.query_row::<i64, _, _>("SELECT COUNT(*) FROM media_blobs", [], |r| r.get(0)).unwrap(), 0);
+            assert_eq!(conn.query_row::<i64, _, _>("SELECT COUNT(*) FROM kv_state WHERE ns='share_draft'", [], |r| r.get(0)).unwrap(), 0);
         }
-        let media_dir = tmp.path().join("media");
-        let remaining_files = std::fs::read_dir(&media_dir)
-            .map(|rd| rd.flatten().count())
-            .unwrap_or(0);
-        assert_eq!(remaining_files, 0, "failed multipart share must remove all staged files from disk");
+        assert_eq!(std::fs::read_dir(tmp.path().join("media")).map(|rd| rd.flatten().count()).unwrap_or(0), 0);
 
         // 2. Concurrent GET /api/desk/share-draft/{id} is atomic: exactly one 200 and one 404
-        let form = reqwest::multipart::Form::new().text("text", "Atomic single-use draft");
-        let created = no_redir
-            .post(format!("http://{addr}/api/desk/share-target"))
-            .bearer_auth("share-tok")
-            .multipart(form)
-            .send()
-            .await
-            .unwrap();
+        let created = http.post("/api/desk/share-target").multipart(reqwest::multipart::Form::new().text("text", "Atomic single-use draft")).response().await;
         assert_eq!(created.status(), StatusCode::SEE_OTHER);
-        let draft_id = created
-            .headers()
-            .get(header::LOCATION)
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .strip_prefix("/desk/#desk?share_draft=")
-            .unwrap()
-            .to_string();
-
-        let url = format!("http://{addr}/api/desk/share-draft/{draft_id}");
-        let (r1, r2) = tokio::join!(
-            no_redir.get(&url).bearer_auth("share-tok").send(),
-            no_redir.get(&url).bearer_auth("share-tok").send(),
-        );
-        let mut statuses = vec![r1.unwrap().status(), r2.unwrap().status()];
+        let draft_id = created.headers().get(header::LOCATION).unwrap().to_str().unwrap().strip_prefix("/desk/#desk?share_draft=").unwrap().to_string();
+        let path = format!("/api/desk/share-draft/{draft_id}");
+        let (r1, r2) = tokio::join!(http.get(&path).status(), http.get(&path).status());
+        let mut statuses = vec![r1, r2];
         statuses.sort_by_key(|s| s.as_u16());
         assert_eq!(statuses, vec![StatusCode::OK, StatusCode::NOT_FOUND]);
     }
@@ -1944,63 +1615,45 @@ mod tests {
         use std::sync::Mutex;
         let seen_bodies: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
         let seen_c = seen_bodies.clone();
-        let upstream = spawn_router(Router::new().route(
-            "/api/mcp/linear/authorize",
-            post(move |Json(body): Json<Value>| {
-                let seen = seen_c.clone();
-                async move {
-                    seen.lock().unwrap().push(body.clone());
-                    Json(json!({ "ok": true, "received": body }))
-                }
-            }),
-        ))
-        .await;
+        let upstream = spawn_router(Router::new().route("/api/mcp/linear/authorize", post(move |Json(body): Json<Value>| {
+            let seen = seen_c.clone();
+            async move { seen.lock().unwrap().push(body.clone()); Json(json!({ "ok": true, "received": body })) }
+        }))).await;
 
         let mut cfg = Config::from_env();
-        cfg.mode = Mode::Hub;
-        cfg.public_url = "https://hub.yori.example/".into();
+        (cfg.mode, cfg.public_url) = (Mode::Hub, "https://hub.yori.example/".into());
         let db = db::open_memory().unwrap();
         let raw_sess = {
             let conn = db.lock().unwrap();
-            conn.execute(
-                "INSERT INTO tenants(id, slug, kageha_url, kageha_token, timezone, quiet_start, quiet_end, created_at, status)
-                 VALUES ('t_acme', 'acme-team', ?1, 'k-tok', 'UTC', 22, 8, 1, 'active')",
-                [format!("http://{upstream}")],
-            )
-            .unwrap();
+            seed_tenant_row(&conn, "t_acme", "acme-team", &format!("http://{upstream}"), "k-tok", 22, 8, None, 1);
             auth::create_session(&conn, "t_acme", "owner").unwrap()
         };
-        let state = crate::integration_tests::test_state(db, Arc::new(cfg), Default::default(), "unused", 16);
-        let addr = spawn_test_server(state).await;
-        let client = reqwest::Client::new();
+        let http = TestHttp::bearer(spawn_test_server(crate::integration_tests::test_state(db, Arc::new(cfg), Default::default(), "unused", 16)).await, &raw_sess);
+        assert_eq!(http.post("/api/desk/kageha/mcp/linear/authorize").json(&json!({})).json_response().await["received"]["callback_url"], "https://hub.yori.example/t/acme-team/api/mcp/oauth/callback");
+        assert_eq!(http.post("/api/desk/kageha/mcp/linear/authorize").json(&json!({ "callback_url": "https://custom.example/cb" })).json_response().await["received"]["callback_url"], "https://custom.example/cb");
+    }
 
-        // 1. Omitted callback_url -> injected tenant-qualified callback URL
-        let res1: Value = client
-            .post(format!("http://{addr}/api/desk/kageha/mcp/linear/authorize"))
-            .bearer_auth(&raw_sess)
-            .json(&json!({}))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        assert_eq!(
-            res1["received"]["callback_url"],
-            "https://hub.yori.example/t/acme-team/api/mcp/oauth/callback"
-        );
+    #[tokio::test]
+    async fn sse_stream_validates_auth_sessions_and_exits_on_shutdown() {
+        let (db, _) = mem_tenant("http://127.0.0.1:8787", "UTC", 22, 8);
+        let raw_sess = auth::create_session(&db.lock().unwrap(), "default", "owner").unwrap();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let mut st = crate::integration_tests::test_state(db, Arc::new(Config::from_env()), Default::default(), "boot", 16);
+        st.shutdown = shutdown_rx;
+        let addr = spawn_test_server(st).await;
 
-        // 2. Explicit callback_url -> preserved untouched
-        let res2: Value = client
-            .post(format!("http://{addr}/api/desk/kageha/mcp/linear/authorize"))
-            .bearer_auth(&raw_sess)
-            .json(&json!({ "callback_url": "https://custom.example/cb" }))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        assert_eq!(res2["received"]["callback_url"], "https://custom.example/cb");
+        let mut resp = reqwest::Client::new()
+            .get(format!("http://{addr}/api/desk/stream"))
+            .header(header::COOKIE, format!("yori_session={raw_sess}"))
+            .send().await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let first = tokio::time::timeout(std::time::Duration::from_secs(2), resp.chunk()).await.unwrap().unwrap().unwrap();
+        assert!(String::from_utf8_lossy(&first).contains("event: ready"), "expected initial SSE ready event");
+        // Trigger graceful shutdown -> SSE stream must close immediately!
+        let _ = shutdown_tx.send(true);
+        let closed = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while let Ok(Some(_)) = resp.chunk().await {}
+        }).await;
+        assert!(closed.is_ok(), "SSE stream must terminate promptly on shutdown signal");
     }
 }

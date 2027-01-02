@@ -65,64 +65,29 @@ export function normalizeBriefCards(brief: MorningBrief): BriefCard[] {
   }
 
   const rawBody = (brief.body || "").trim();
-  if (!rawBody) {
-    return [{ id: "brief-card-0", title: brief.title || "Morning Brief", body: "" }];
-  }
+  if (!rawBody) return [{ id: "brief-card-0", title: brief.title || "Morning Brief", body: "" }];
 
-  const lines = rawBody.split(/\r?\n/);
-  const headingSections: BriefCard[] = [];
-  let currentTitle: string | null = null;
-  let currentLines: string[] = [];
-
-  const flushHeading = () => {
-    const content = currentLines.join("\n").trim();
-    if (currentTitle !== null) {
-      headingSections.push({
-        id: `brief-sec-${headingSections.length}`,
-        title: currentTitle,
-        body: content,
-      });
-    } else if (content) {
-      const parsed = summarizeChunkTitle(content, headingSections.length);
-      headingSections.push({
-        id: `brief-sec-${headingSections.length}`,
-        title: brief.title || parsed.title,
-        body: content,
-      });
-    }
-    currentLines = [];
+  const sections: BriefCard[] = [];
+  let title: string | null = null, buf: string[] = [], sawHeading = false;
+  const flush = () => {
+    const body = buf.join("\n").trim();
+    buf = [];
+    if (title !== null) sections.push({ id: `brief-sec-${sections.length}`, title, body });
+    else if (body) sections.push({ id: `brief-sec-${sections.length}`, title: brief.title || summarizeChunkTitle(body, sections.length).title, body });
   };
-
-  let sawHeading = false;
-  for (const line of lines) {
+  for (const line of rawBody.split(/\r?\n/)) {
     const hm = line.match(HEADING_RE);
-    if (hm) {
-      sawHeading = true;
-      flushHeading();
-      currentTitle = hm[1].trim();
-    } else {
-      currentLines.push(line);
-    }
+    if (hm) { sawHeading = true; flush(); title = hm[1].trim(); }
+    else buf.push(line);
   }
-  if (sawHeading) {
-    flushHeading();
-    if (headingSections.length > 0) return collapseToMaxCards(headingSections);
-  }
+  if (sawHeading) { flush(); if (sections.length) return collapseToMaxCards(sections); }
 
-  // Fallback: split on blank lines into paragraph/bullet chunks.
   let chunks = rawBody.split(/\n{2,}/).map((c) => c.trim()).filter(Boolean);
   if (chunks.length === 1) {
-    const bulletLines = chunks[0].split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-    if (bulletLines.length >= 2 && bulletLines.every((l) => /^[-*•]\s+/.test(l) || /^\d+\.\s+/.test(l))) {
-      chunks = bulletLines;
-    }
+    const lines = chunks[0].split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    if (lines.length >= 2 && lines.every((l) => /^[-*•]\s+/.test(l) || /^\d+\.\s+/.test(l))) chunks = lines;
   }
-
-  const chunkCards = chunks.map((chunk, idx) => {
-    const { title, body } = summarizeChunkTitle(chunk, idx);
-    return { id: `brief-chunk-${idx}`, title, body };
-  });
-  return collapseToMaxCards(chunkCards);
+  return collapseToMaxCards(chunks.map((c, i) => ({ id: `brief-chunk-${i}`, ...summarizeChunkTitle(c, i) })));
 }
 
 function formatCoverageTime(raw?: number | string): string | null {
@@ -157,7 +122,8 @@ export function MorningBriefDeck({
   const activeVote = votes[cardKey];
 
   const coverage = brief.coverage;
-  const hasCoverage = Boolean(coverage);
+  const ledgerAnchor = brief.ledger_anchor;
+  const hasCoverage = Boolean(coverage) || Boolean(ledgerAnchor);
   const checkedSources = Array.isArray(coverage?.checked_sources) ? coverage.checked_sources : [];
   const skippedSources = Array.isArray(coverage?.skipped) ? coverage.skipped : [];
   const generatedTime = formatCoverageTime(coverage?.generated_at);
@@ -302,7 +268,7 @@ export function MorningBriefDeck({
           <div className="brief-card-actions">
             <div className="row" style={{ gap: 6 }}>
               {cardBtn("up", "Keep watching", <ThumbsUp size={13} />, "var(--accent)", "var(--accent-soft)")}
-              {cardBtn("down", "Mute topic", <ThumbsDown size={13} />, "var(--warn)", "var(--warn-soft)")}
+              {cardBtn("down", "Show less like this", <ThumbsDown size={13} />, "var(--warn)", "var(--warn-soft)")}
               {activeVote && <span className="subtle" role="status">Preference saved</span>}
             </div>
             <button type="button" className="btn sm" onClick={() => onFollowUp(followUpPrompt)} style={{ borderColor: "var(--accent)", color: "var(--accent)" }}>
@@ -316,7 +282,7 @@ export function MorningBriefDeck({
         <div className="brief-calm-footer">
           <span className="row subtle" style={{ gap: 6, fontWeight: 500 }}>
             <CheckCircle2 size={14} style={{ color: "var(--success)" }} />
-            All caught up for today
+            {skippedSources.length > 0 ? "Reviewed today’s cards (some sources skipped)" : "All caught up for today"}
           </span>
           <button type="button" className="btn ghost sm" onClick={onDismiss}>Done</button>
         </div>
@@ -350,6 +316,28 @@ export function MorningBriefDeck({
               </span>
             );
           })}
+          {(ledgerAnchor?.status === "consistent" || ledgerAnchor?.status === "head") && ledgerAnchor.short_hash && (
+            <span
+              className={`pill ${ledgerAnchor.status === "consistent" ? "ok" : ""} tabular`}
+              style={{ fontSize: 11, padding: "1px 7px" }}
+              title={
+                ledgerAnchor.status === "consistent"
+                  ? `Verified SHA-256 receipt ledger head: ${ledgerAnchor.head_hash || ledgerAnchor.short_hash}`
+                  : `Latest receipt ledger head: ${ledgerAnchor.head_hash || ledgerAnchor.short_hash} (run yori ledger verify for full chain check)`
+              }
+            >
+              Ledger #{ledgerAnchor.entries} · {ledgerAnchor.short_hash}
+            </span>
+          )}
+          {ledgerAnchor?.status === "invalid" && (
+            <span
+              className="pill warn tabular"
+              style={{ fontSize: 11, padding: "1px 7px" }}
+              title={ledgerAnchor.reason || "Receipt ledger integrity check failed"}
+            >
+              Ledger check failed #{ledgerAnchor.first_bad_seq}
+            </span>
+          )}
           {generatedTime && <span className="tabular" style={{ marginLeft: "auto" }}>Generated {generatedTime}</span>}
         </div>
       )}

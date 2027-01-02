@@ -1,5 +1,6 @@
-import React, { useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 import { ArrowRight, KeyRound, Lock, User } from "lucide-react";
+import { isLoopbackHost } from "../api";
 import { YoriMark } from "./YoriMark";
 
 interface Props {
@@ -10,8 +11,6 @@ interface Props {
   onRedeemPair: (code: string) => Promise<boolean>;
   initialTab?: "signin" | "invite";
 }
-
-const isLoopbackHost = () => ["127.0.0.1", "localhost", "::1", "[::1]"].includes(window.location.hostname);
 
 export function AuthScreen({
   mode, error, onLocalSignIn, onPasswordSignIn, onRedeemInvite, onRedeemPair, initialTab,
@@ -47,7 +46,7 @@ export function AuthScreen({
         <h1>Yori Personal Desk</h1>
         <p className="muted" style={{ margin: "0 0 20px" }}>
           {isLocal
-            ? "Your private assistant studio, running locally. Start talking right away and link messaging channels whenever you're ready."
+            ? "Your private personal assistant, running locally. Start talking right away and connect messaging apps whenever you're ready."
             : tab === "signin"
               ? "Sign in with your handle and password to open your Personal Desk."
               : "Enter your single-use invitation code or a 5-minute device pairing code."}
@@ -97,8 +96,9 @@ export function AuthScreen({
           >
             {showTokenDirectly && (
               <div className="field" style={{ marginBottom: 0 }}>
-                <label htmlFor="bootstrap-token"><span className="row" style={{ gap: 6 }}><KeyRound size={13} /> Bootstrap Token</span></label>
-                <input id="bootstrap-token" type="password" value={bootstrapToken} onChange={(e) => setBootstrapToken(e.target.value)} placeholder="Paste bootstrap token for remote/Docker sign-in" autoComplete="current-password" autoFocus />
+                <label htmlFor="bootstrap-token"><span className="row" style={{ gap: 6 }}><KeyRound size={13} /> Device Access Token</span></label>
+                <input id="bootstrap-token" type="password" value={bootstrapToken} onChange={(e) => setBootstrapToken(e.target.value)} placeholder="Paste token from ~/.yori/bootstrap.token" autoComplete="current-password" autoFocus />
+                <span className="subtle" style={{ fontSize: 11.5 }}>Found in <code>~/.yori/bootstrap.token</code> or <code>YORI_BOOTSTRAP_TOKEN</code> on the host machine.</span>
               </div>
             )}
             <button type="submit" className="btn primary" style={{ width: "100%", padding: "11px 16px", fontSize: 14 }} disabled={busy}>
@@ -108,8 +108,9 @@ export function AuthScreen({
               <details style={{ marginTop: 4 }}>
                 <summary className="subtle" style={{ cursor: "pointer", fontSize: 12.5 }}>Signing in remotely, via Docker, or over a tunnel?</summary>
                 <div className="field" style={{ marginTop: 10, marginBottom: 0 }}>
-                  <label htmlFor="bootstrap-token-opt"><span className="row" style={{ gap: 6 }}><KeyRound size={13} /> Bootstrap Token</span></label>
+                  <label htmlFor="bootstrap-token-opt"><span className="row" style={{ gap: 6 }}><KeyRound size={13} /> Device Access Token</span></label>
                   <input id="bootstrap-token-opt" type="password" value={bootstrapToken} onChange={(e) => setBootstrapToken(e.target.value)} placeholder="Optional on localhost" autoComplete="current-password" />
+                  <span className="subtle" style={{ fontSize: 11.5 }}>Copy from <code>~/.yori/bootstrap.token</code> or <code>YORI_BOOTSTRAP_TOKEN</code> when opening outside localhost.</span>
                 </div>
               </details>
             )}

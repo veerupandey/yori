@@ -3,7 +3,7 @@ import {
   AlertTriangle, Brain, CalendarClock, Cpu, FolderOpen, Lock, MessageSquare,
   Monitor, Moon, Plug, RefreshCw, Search, Settings, Sun,
 } from "lucide-react";
-import { NavSpace, ThemeMode } from "../api";
+import { friendlyModelName, NavSpace, ThemeMode } from "../api";
 import { YoriMark, YoriMarkStatus } from "./YoriMark";
 
 interface Props {
@@ -35,7 +35,7 @@ export function AppShell({
     { id: "desk", label: "Desk", shortLabel: "Desk", icon: <MessageSquare size={17} />, badge: pendingCount || undefined, alert: pendingCount > 0 },
     { id: "schedule", label: "Schedule", shortLabel: "Schedule", icon: <CalendarClock size={17} />, badge: scheduleCount || undefined },
     { id: "files", label: "Files", shortLabel: "Files", icon: <FolderOpen size={17} />, badge: fileCount || undefined },
-    { id: "connections", label: "Connections", shortLabel: "Connect", icon: <Plug size={17} /> },
+    { id: "connections", label: "Connections", shortLabel: "Links", icon: <Plug size={17} /> },
     { id: "memory", label: "Memory", shortLabel: "Memory", icon: <Brain size={17} /> },
     { id: "settings", label: "Settings", shortLabel: "Settings", icon: <Settings size={17} /> },
   ];
@@ -50,10 +50,10 @@ export function AppShell({
   ].filter(Boolean) as Array<{ key: string; icon: React.ReactNode; text: string; action: string; primary: boolean; onClick: () => void }>;
 
   const railModelLabel = !kagehaReachable
-    ? "Kageha offline"
+    ? "Engine offline"
     : vaultLocked
-      ? "Vault locked"
-      : activeModel || (readyModelCount === 0 ? "No model set" : readyModelCount == null ? "Checking…" : "Auto model");
+      ? "Credentials locked"
+      : friendlyModelName(activeModel) || (readyModelCount === 0 ? "No model set" : readyModelCount == null ? "Checking…" : "Auto model");
 
   return (
     <div className="shell">
@@ -89,7 +89,7 @@ export function AppShell({
               <span>Quiet hours · holding until {quietHoursUntil}</span>
             </div>
           )}
-          <button type="button" className="rail-model-btn" onClick={!kagehaReachable ? onOpenDiagnostics : onOpenModels} title="Configure AI models and runtime">
+          <button type="button" className="rail-model-btn" onClick={!kagehaReachable ? onOpenDiagnostics : onOpenModels} title={activeModel ? `Model: ${activeModel}` : "Configure AI models and runtime"}>
             <Cpu size={14} style={{ color: !kagehaReachable || vaultLocked || readyModelCount === 0 ? "var(--warn)" : "var(--accent)", flexShrink: 0 }} />
             <span className="rail-model-name">{railModelLabel}</span>
           </button>

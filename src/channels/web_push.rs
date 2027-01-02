@@ -1,5 +1,8 @@
 use crate::auth;
-use crate::channels::{classify_http_status, classify_reqwest_error, ChannelSendError};
+use crate::channels::{
+    classify_http_status_with_retry_after, classify_reqwest_error, extract_retry_after_header,
+    ChannelSendError,
+};
 use crate::config::Config;
 use crate::db::{self, Db, OutboxRow};
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
@@ -123,22 +126,49 @@ pub fn validate_endpoint_syntax(endpoint: &str) -> Result<reqwest::Url, String> 
     Ok(url)
 }
 
+#[derive(Debug)]
+pub enum EndpointValidationError {
+    Retryable(String),
+    Permanent(String),
+}
+
+impl EndpointValidationError {
+    pub fn into_channel_error(self) -> ChannelSendError {
+        match self {
+            Self::Retryable(m) => ChannelSendError::retryable_local(m),
+            Self::Permanent(m) => ChannelSendError::permanent_local(m),
+        }
+    }
+    pub fn into_string(self) -> String {
+        match self { Self::Retryable(m) | Self::Permanent(m) => m }
+    }
+}
+
 pub async fn validate_endpoint(endpoint: &str) -> Result<(reqwest::Url, Vec<SocketAddr>), String> {
-    let url = validate_endpoint_syntax(endpoint)?;
+    validate_endpoint_typed(endpoint).await.map_err(EndpointValidationError::into_string)
+}
+
+pub async fn validate_endpoint_typed(endpoint: &str) -> Result<(reqwest::Url, Vec<SocketAddr>), EndpointValidationError> {
+    let url = validate_endpoint_syntax(endpoint).map_err(EndpointValidationError::Permanent)?;
     if is_test_loopback_allowed(&url) {
         return Ok((url.clone(), vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), url.port_or_known_default().unwrap_or(80))]));
     }
-    let host = unbracket(url.host_str().ok_or("Push endpoint host missing")?);
+    let host = unbracket(url.host_str().ok_or_else(|| EndpointValidationError::Permanent("Push endpoint host missing".into()))?);
     let port = url.port_or_known_default().unwrap_or(443);
     if let Ok(ip) = host.parse::<IpAddr>() {
-        return if is_disallowed_ip(ip) { Err("Push endpoint cannot target private, loopback, or metadata IP addresses".into()) }
-        else { Ok((url, vec![SocketAddr::new(ip, port)])) };
+        return if is_disallowed_ip(ip) {
+            Err(EndpointValidationError::Permanent("Push endpoint cannot target private, loopback, or metadata IP addresses".into()))
+        } else {
+            Ok((url, vec![SocketAddr::new(ip, port)]))
+        };
     }
     let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port)).await
-        .map_err(|_| "Push endpoint host could not be resolved")?.collect();
-    if addrs.is_empty() { return Err("Push endpoint host resolved to no addresses".into()); }
+        .map_err(|_| EndpointValidationError::Retryable("Push endpoint host could not be resolved (transient DNS error)".into()))?.collect();
+    if addrs.is_empty() {
+        return Err(EndpointValidationError::Retryable("Push endpoint host resolved to no addresses".into()));
+    }
     if addrs.iter().any(|a| is_disallowed_ip(a.ip())) {
-        return Err("Push endpoint resolves to a disallowed private, loopback, or metadata address".into());
+        return Err(EndpointValidationError::Permanent("Push endpoint resolves to a disallowed private, loopback, or metadata address".into()));
     }
     Ok((url, addrs))
 }
@@ -355,27 +385,64 @@ pub(crate) fn json_char_cost(ch: char) -> usize {
     }
 }
 
-/// Single-pass exact JSON-escaped byte-budget payload builder (zero binary-search re-serializations).
-fn build_push_payload_bytes(row: &OutboxRow) -> Vec<u8> {
-    let title = match row.category.as_str() {
+pub(crate) fn push_payload_title(category: &str) -> &'static str {
+    match category {
         "approval" => "Yori — Approval needed", "question" => "Yori — Question",
         "reminder" => "Yori — Reminder", "digest" => "Yori — Daily brief", _ => "Yori",
-    };
+    }
+}
+
+/// Exact `(utf8_budget, json_budget)` available to `row.body` inside `build_push_payload_bytes`,
+/// computed from the actual serialized envelope so `outbound_gate` guarantees zero truncation.
+pub(crate) fn effective_push_body_budgets(row: &OutboxRow) -> (usize, usize) {
+    let title = push_payload_title(&row.category);
+    let tag = format!("yori-{}", row.id);
+    let empty_len = serde_json::to_vec(&json!({ "title": title, "body": "", "url": "/desk/", "category": row.category, "tag": tag }))
+        .map(|v| v.len())
+        .unwrap_or(MAX_PLAINTEXT_BYTES);
+    (2400usize, MAX_PLAINTEXT_BYTES.saturating_sub(empty_len))
+}
+
+pub(crate) const REDACTED_PUSH_PREVIEW: &str = "A private update is available in Personal Desk.";
+
+#[cfg(test)]
+pub(crate) fn build_push_payload_bytes_for_test(row: &OutboxRow) -> Vec<u8> {
+    build_push_payload_bytes(row)
+}
+
+/// Single-pass exact JSON-escaped byte-budget payload builder (zero binary-search re-serializations).
+/// Redacts lock-screen preview bodies that carry `CONF_RESTRICTED_SECRET` material without mutating `row.body`.
+fn build_push_payload_bytes(row: &OutboxRow) -> Vec<u8> {
+    let title = push_payload_title(&row.category);
     let fallback = br#"{"title":"Yori","body":"New update","url":"/desk/"}"#.to_vec();
-    let (trimmed, tag) = (row.body.trim(), format!("yori-{}", row.id));
+    let has_media = row.media_json != "[]" && !row.media_json.trim().is_empty();
+    let owned_body: String;
+    let trimmed = if crate::corroborate::is_restricted_secret(&row.body) {
+        REDACTED_PUSH_PREVIEW
+    } else {
+        let raw = row.body.trim();
+        if has_media && raw.is_empty() {
+            "New file(s) available in Personal Desk."
+        } else if has_media && !raw.to_ascii_lowercase().contains("personal desk") {
+            owned_body = format!("{raw} (Attachments in Personal Desk)");
+            owned_body.as_str()
+        } else {
+            raw
+        }
+    };
+    let tag = format!("yori-{}", row.id);
     let ser = |body: &str| serde_json::to_vec(&json!({ "title": title, "body": body, "url": "/desk/", "category": row.category, "tag": tag }))
         .unwrap_or_else(|_| fallback.clone());
-    let empty_len = ser("").len();
-    if empty_len > MAX_PLAINTEXT_BYTES { return fallback; }
-    let json_budget = MAX_PLAINTEXT_BYTES - empty_len;
+    let (utf8_budget, json_budget) = effective_push_body_budgets(row);
+    if json_budget == 0 { return fallback; }
     let (mut utf8_used, mut json_used, mut cut_with_ellipsis) = (0usize, 0usize, 0usize);
     let mut fits_all = true;
     for (idx, ch) in trimmed.char_indices() {
         let (cu, cj) = (ch.len_utf8(), json_char_cost(ch));
-        if utf8_used + cu <= 2400 && json_used + cj <= json_budget {
+        if utf8_used + cu <= utf8_budget && json_used + cj <= json_budget {
             utf8_used += cu;
             json_used += cj;
-            if utf8_used + 3 <= 2400 && json_used + 3 <= json_budget { cut_with_ellipsis = idx + cu; }
+            if utf8_used + 3 <= utf8_budget && json_used + 3 <= json_budget { cut_with_ellipsis = idx + cu; }
         } else {
             fits_all = false;
             break;
@@ -408,34 +475,35 @@ fn vapid_subject_with_env(public_url: &str, env_subject: Option<&str>) -> String
 
 pub async fn dispatch_outbox_row(db: &Db, cfg: &Config, row: &OutboxRow) -> Result<Option<String>, ChannelSendError> {
     let (vapid, sub, subject) = {
-        let conn = db.lock().map_err(|_| ChannelSendError::Retryable("Database unavailable".into()))?;
-        let tenant = db::get_tenant(&conn, &row.tenant_id).map_err(|e| ChannelSendError::Retryable(e.to_string()))?
-            .ok_or_else(|| ChannelSendError::Permanent("Tenant not found".into()))?;
-        let vapid = ensure_tenant_vapid_keypair(&conn, &row.tenant_id).map_err(ChannelSendError::Permanent)?;
-        let Some(sub) = load_subscription(&conn, &row.tenant_id, &row.peer_id).map_err(ChannelSendError::Permanent)? else {
+        let conn = db.lock().map_err(|_| ChannelSendError::retryable_local("Database unavailable"))?;
+        let tenant = db::get_tenant(&conn, &row.tenant_id).map_err(|e| ChannelSendError::retryable_local(e.to_string()))?
+            .ok_or_else(|| ChannelSendError::permanent_local("Tenant not found"))?;
+        let vapid = ensure_tenant_vapid_keypair(&conn, &row.tenant_id).map_err(ChannelSendError::retryable_local)?;
+        let Some(sub) = load_subscription(&conn, &row.tenant_id, &row.peer_id).map_err(ChannelSendError::retryable_local)? else {
             let msg = if revoke_subscription(&conn, &row.tenant_id, Some(&row.peer_id)).is_ok() {
                 "Web Push subscription not found; subscription revoked"
             } else {
                 "Web Push subscription not found; subscription gone (revocation cleanup failed)"
             };
-            return Err(ChannelSendError::Permanent(msg.into()));
+            return Err(ChannelSendError::permanent_local(msg));
         };
         let env_sub = std::env::var("YORI_VAPID_SUBJECT").ok();
         (vapid, sub, vapid_subject_with_env(&db::effective_public_url(&tenant, &cfg.public_url), env_sub.as_deref()))
     };
 
-    let (url, addrs) = validate_endpoint(&sub.endpoint).await.map_err(ChannelSendError::Permanent)?;
-    let client = build_pinned_push_client(&url, &addrs).map_err(ChannelSendError::Permanent)?;
-    let (ua_pub, auth_secret) = validate_subscription_keys(&sub.p256dh, &sub.auth).map_err(ChannelSendError::Permanent)?;
-    let encrypted = encrypt_aes128gcm(&ua_pub, &auth_secret, &build_push_payload_bytes(row)).map_err(ChannelSendError::Permanent)?;
+    let (url, addrs) = validate_endpoint_typed(&sub.endpoint).await.map_err(EndpointValidationError::into_channel_error)?;
+    let client = build_pinned_push_client(&url, &addrs).map_err(ChannelSendError::permanent_local)?;
+    let (ua_pub, auth_secret) = validate_subscription_keys(&sub.p256dh, &sub.auth).map_err(ChannelSendError::permanent_local)?;
+    let encrypted = encrypt_aes128gcm(&ua_pub, &auth_secret, &build_push_payload_bytes(row)).map_err(ChannelSendError::permanent_local)?;
     let now_secs = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-    let auth_header = build_vapid_auth_header(&vapid, &url, &subject, now_secs).map_err(ChannelSendError::Permanent)?;
+    let auth_header = build_vapid_auth_header(&vapid, &url, &subject, now_secs).map_err(ChannelSendError::permanent_local)?;
     let urgency = if matches!(row.category.as_str(), "approval" | "question") { "high" } else { "normal" };
 
     let res = client.post(url).header("Authorization", auth_header).header("Content-Encoding", "aes128gcm")
         .header("Content-Type", "application/octet-stream").header("TTL", "86400").header("Urgency", urgency)
         .body(encrypted).send().await.map_err(|e| classify_reqwest_error("Web Push send", e))?;
     let status = res.status().as_u16();
+    let hdr_ra = extract_retry_after_header(res.headers(), SystemTime::now());
     let loc = res.headers().get(reqwest::header::LOCATION).and_then(|v| v.to_str().ok()).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
     if (200..300).contains(&status) {
         return Ok(Some(loc.unwrap_or_else(|| format!("webpush:{status}:{}", row.peer_id))));
@@ -448,9 +516,9 @@ pub async fn dispatch_outbox_row(db: &Db, cfg: &Config, row: &OutboxRow) -> Resu
         });
         let detail = if ok { format!("Web Push HTTP {status}: subscription revoked") }
             else { format!("Web Push HTTP {status}: subscription gone (revocation cleanup failed)") };
-        return Err(ChannelSendError::Permanent(detail));
+        return Err(ChannelSendError::permanent_remote(detail, Some(status)));
     }
-    Err(classify_http_status("Web Push", status, &body))
+    Err(classify_http_status_with_retry_after("Web Push", status, &body, hdr_ra))
 }
 
 #[cfg(test)]
@@ -652,37 +720,21 @@ mod tests {
 
     #[tokio::test]
     async fn web_push_dispatch_201_delivery_and_410_auto_revocation_through_outbound_gate() {
-        use crate::outbound_gate::{self as gate, DeliveryMeta, MessageCategory, OutboundRequest};
-        use axum::body::Bytes;
-        use axum::http::{HeaderMap, StatusCode};
-        use axum::routing::post;
-        use axum::Router;
+        use crate::outbound_gate::{self as gate, tests::test_request, DeliveryMeta, MessageCategory};
+        use axum::{body::Bytes, http::{HeaderMap, StatusCode}, routing::post, Router};
         use std::sync::{Arc, Mutex};
 
-        type CapturedPushes = Arc<Mutex<Vec<(String, String, Vec<u8>)>>>;
-        let captured: CapturedPushes = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::new(Mutex::new(Vec::new()));
         let cap_c = captured.clone();
         let app = Router::new()
-            .route(
-                "/push/ok",
-                post(move |headers: HeaderMap, body: Bytes| {
-                    let cap = cap_c.clone();
-                    async move {
-                        let authz = headers
-                            .get("authorization")
-                            .and_then(|v| v.to_str().ok())
-                            .unwrap_or("")
-                            .to_string();
-                        let enc = headers
-                            .get("content-encoding")
-                            .and_then(|v| v.to_str().ok())
-                            .unwrap_or("")
-                            .to_string();
-                        cap.lock().unwrap().push((authz, enc, body.to_vec()));
-                        (StatusCode::CREATED, [("location", "https://push.example/msg/1")])
-                    }
-                }),
-            )
+            .route("/push/ok", post(move |h: HeaderMap, body: Bytes| {
+                let cap = cap_c.clone();
+                async move {
+                    let g = |k| h.get(k).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+                    cap.lock().unwrap().push((g("authorization"), g("content-encoding"), body.to_vec()));
+                    (StatusCode::CREATED, [("location", "https://push.example/msg/1")])
+                }
+            }))
             .route("/push/gone", post(|| async { StatusCode::GONE }));
         let addr = crate::integration_tests::spawn_router(app).await;
 
@@ -691,303 +743,102 @@ mod tests {
         let ua_pub: [u8; 65] = ua_priv.compute_public_key().unwrap().as_ref().try_into().unwrap();
         let mut auth_secret = [0u8; 16];
         rng.fill(&mut auth_secret).unwrap();
-        let p256dh_b64 = URL_SAFE_NO_PAD.encode(ua_pub);
-        let auth_b64 = URL_SAFE_NO_PAD.encode(auth_secret);
+        let (p256dh_b64, auth_b64) = (URL_SAFE_NO_PAD.encode(ua_pub), URL_SAFE_NO_PAD.encode(auth_secret));
 
-        let db = db::open_memory().unwrap();
+        let (db, tenant) = crate::integration_tests::mem_tenant("http://127.0.0.1:8787", "UTC", 0, 0);
         let mut cfg = Config::from_env();
         cfg.proactive_cap_per_hour = 3;
         let now = db::now_ms();
 
-        let (tenant, ok_sub, ok_link_id, gone_sub, gone_link_id) = {
+        let (ok_sub, ok_link_id, gone_sub, gone_link_id) = {
             let conn = db.lock().unwrap();
-            let tenant = db::ensure_default_tenant(&conn, "http://127.0.0.1:8787", "", "UTC", 0, 0).unwrap();
-            let ok_sub = save_subscription(
-                &conn,
-                &tenant.id,
-                &format!("http://{addr}/push/ok"),
-                &p256dh_b64,
-                &auth_b64,
-                Some("Laptop Chrome"),
-            )
-            .unwrap();
-            let ok_link = find_active_subscription_link(&conn, &tenant.id, Some(&ok_sub.id))
-                .unwrap()
-                .unwrap();
-
-            let gone_sub = save_subscription(
-                &conn,
-                &tenant.id,
-                &format!("http://{addr}/push/gone"),
-                &p256dh_b64,
-                &auth_b64,
-                Some("Old Phone"),
-            )
-            .unwrap();
-            let gone_link = find_active_subscription_link(&conn, &tenant.id, Some(&gone_sub.id))
-                .unwrap()
-                .unwrap();
-            (tenant, ok_sub, ok_link.id, gone_sub, gone_link.id)
+            let ok_sub = save_subscription(&conn, &tenant.id, &format!("http://{addr}/push/ok"), &p256dh_b64, &auth_b64, Some("Laptop Chrome")).unwrap();
+            let ok_link = find_active_subscription_link(&conn, &tenant.id, Some(&ok_sub.id)).unwrap().unwrap();
+            let gone_sub = save_subscription(&conn, &tenant.id, &format!("http://{addr}/push/gone"), &p256dh_b64, &auth_b64, Some("Old Phone")).unwrap();
+            let gone_link = find_active_subscription_link(&conn, &tenant.id, Some(&gone_sub.id)).unwrap().unwrap();
+            (ok_sub, ok_link.id, gone_sub, gone_link.id)
         };
-
-        // 1. Enqueue & dispatch 201 Created via outbound_gate
-        let ok_row = {
+        let enqueue_claim = |peer: &str, link: &str, key: &str, body: &str| {
             let conn = db.lock().unwrap();
-            gate::enqueue_gated_with_meta(
-                &conn,
-                &OutboundRequest {
-                    tenant: &tenant,
-                    channel_id: "web_push",
-                    peer_id: &ok_sub.id,
-                    thread_id: None,
-                    category: MessageCategory::Event,
-                    dedupe_key: Some("wp-ok-1"),
-                    body: "Flight check-in is open",
-                    media: &[],
-                    source_due_at: Some(now),
-                    proactive_cap_per_hour: 3,
-                },
-                &DeliveryMeta {
-                    destination_link_id: Some(&ok_link_id),
-                    provider_account: "",
-                    ..Default::default()
-                },
-                now,
-            )
-            .unwrap()
-            .unwrap();
-            gate::claim_batch(&conn, Some("web_push"), Some(&tenant.id), 4, 3, Some(false))
-                .unwrap()
-                .pop()
-                .unwrap()
+            gate::enqueue_gated_with_meta(&conn, &test_request(&tenant, ("web_push", peer), MessageCategory::Event, key, body, Some(now)),
+                &DeliveryMeta { destination_link_id: Some(link), ..Default::default() }, now).unwrap().unwrap();
+            gate::claim_batch(&conn, Some("web_push"), Some(&tenant.id), 4, 3, Some(false)).unwrap().pop().unwrap()
         };
 
         let http = reqwest::Client::new();
+        let ok_row = enqueue_claim(&ok_sub.id, &ok_link_id, "wp-ok-1", "Flight check-in is open");
         let outcome = crate::channels::dispatch_claimed_row(&http, &db, &cfg, &ok_row).await;
-        assert!(
-            matches!(outcome, crate::channels::DispatchOutcome::Accepted(Some(ref r)) if r == "https://push.example/msg/1"),
-            "expected Accepted receipt from 201 Created"
-        );
+        assert!(matches!(outcome, crate::channels::DispatchOutcome::Accepted(Some(ref r)) if r == "https://push.example/msg/1"));
         let (authz, enc, raw_body) = captured.lock().unwrap().pop().unwrap();
-        assert!(authz.starts_with("vapid t=") && authz.contains(", k="));
-        assert_eq!(enc, "aes128gcm");
-        let decrypted = decrypt_aes128gcm_for_test(ua_priv, &ua_pub, &auth_secret, &raw_body);
-        let parsed: Value = serde_json::from_slice(&decrypted).unwrap();
-        assert_eq!(parsed["body"], "Flight check-in is open");
-        assert_eq!(parsed["url"], "/desk/");
+        assert!(authz.starts_with("vapid t=") && authz.contains(", k=") && enc == "aes128gcm");
+        let parsed: Value = serde_json::from_slice(&decrypt_aes128gcm_for_test(ua_priv, &ua_pub, &auth_secret, &raw_body)).unwrap();
+        assert_eq!((&parsed["body"], &parsed["url"]), (&json!("Flight check-in is open"), &json!("/desk/")));
 
-        // 2. Enqueue & dispatch 410 Gone -> Permanent error + auto-revoked link + deleted kv_state sub
-        let gone_row = {
-            let conn = db.lock().unwrap();
-            gate::enqueue_gated_with_meta(
-                &conn,
-                &OutboundRequest {
-                    tenant: &tenant,
-                    channel_id: "web_push",
-                    peer_id: &gone_sub.id,
-                    thread_id: None,
-                    category: MessageCategory::Event,
-                    dedupe_key: Some("wp-gone-1"),
-                    body: "Should auto-revoke",
-                    media: &[],
-                    source_due_at: Some(now),
-                    proactive_cap_per_hour: 3,
-                },
-                &DeliveryMeta {
-                    destination_link_id: Some(&gone_link_id),
-                    provider_account: "",
-                    ..Default::default()
-                },
-                now,
-            )
-            .unwrap()
-            .unwrap();
-            gate::claim_batch(&conn, Some("web_push"), Some(&tenant.id), 4, 3, Some(false))
-                .unwrap()
-                .pop()
-                .unwrap()
-        };
-
-        let gone_outcome = crate::channels::dispatch_claimed_row(&http, &db, &cfg, &gone_row).await;
-        assert!(matches!(gone_outcome, crate::channels::DispatchOutcome::Permanent(_)));
-        {
-            let conn = db.lock().unwrap();
-            let link = db::get_verified_link_by_id(&conn, &tenant.id, &gone_link_id)
-                .unwrap()
-                .unwrap();
-            assert_eq!(link.status, "revoked", "410 Gone must auto-revoke verified_channel_links row");
-            assert!(
-                load_subscription(&conn, &tenant.id, &gone_sub.id).unwrap().is_none(),
-                "410 Gone must delete kv_state subscription entry"
-            );
-            // Active laptop subscription must remain untouched
-            assert!(find_active_subscription_link(&conn, &tenant.id, Some(&ok_sub.id))
-                .unwrap()
-                .is_some());
-        }
+        let gone_row = enqueue_claim(&gone_sub.id, &gone_link_id, "wp-gone-1", "Should auto-revoke");
+        assert!(matches!(crate::channels::dispatch_claimed_row(&http, &db, &cfg, &gone_row).await, crate::channels::DispatchOutcome::Permanent(_)));
+        let conn = db.lock().unwrap();
+        assert_eq!(db::get_verified_link_by_id(&conn, &tenant.id, &gone_link_id).unwrap().unwrap().status, "revoked");
+        assert!(load_subscription(&conn, &tenant.id, &gone_sub.id).unwrap().is_none());
+        assert!(find_active_subscription_link(&conn, &tenant.id, Some(&ok_sub.id)).unwrap().is_some());
     }
 
     #[test]
     fn ipv6_ssrf_blocks_nat64_6to4_teredo_and_special_ranges() {
         for bad in [
-            // NAT64 well-known (64:ff9b::/96) & local-use (64:ff9b:1::/48)
-            "64:ff9b::169.254.169.254",
-            "64:ff9b::127.0.0.1",
-            "64:ff9b::10.0.0.1",
-            "64:ff9b:1::10.0.0.1",
-            "64:ff9b:1::8.8.8.8",
-            // 6to4 (2002::/16)
-            "2002:7f00:0001::1",
-            "2002:a9fe:a9fe::1",
-            "2002:0a00:0001::1",
-            // Teredo (2001:0000::/32)
-            "2001:0000:4136:e378:8000:63bf:3fff:fdd2",
-            "2001:0::5601:5601",
-            // IPv4-compatible (::/96) & IPv4-translated (::ffff:0:0:0/96)
-            "::127.0.0.1",
-            "::169.254.169.254",
-            "::ffff:0:127.0.0.1",
-            // IPv4-mapped private/loopback/metadata
-            "::ffff:10.0.0.1",
-            "::ffff:127.0.0.1",
-            "::ffff:169.254.169.254",
-            // Documentation, site-local, benchmarking, discard-only, multicast, ULA, link-local, loopback, unspecified
-            "2001:db8::1",
-            "3fff::1",
-            "fec0::1",
-            "2001:2::1",
-            "100::1",
-            "ff02::1",
-            "fc00::1",
-            "fd12:3456::1",
-            "fe80::1",
-            "::1",
-            "::",
+            "64:ff9b::169.254.169.254", "64:ff9b::127.0.0.1", "64:ff9b::10.0.0.1", "64:ff9b:1::10.0.0.1", "64:ff9b:1::8.8.8.8",
+            "2002:7f00:0001::1", "2002:a9fe:a9fe::1", "2002:0a00:0001::1",
+            "2001:0000:4136:e378:8000:63bf:3fff:fdd2", "2001:0::5601:5601",
+            "::127.0.0.1", "::169.254.169.254", "::ffff:0:127.0.0.1",
+            "::ffff:10.0.0.1", "::ffff:127.0.0.1", "::ffff:169.254.169.254",
+            "2001:db8::1", "3fff::1", "fec0::1", "2001:2::1", "100::1", "ff02::1", "fc00::1", "fd12:3456::1", "fe80::1", "::1", "::",
         ] {
             let ip: IpAddr = bad.parse().unwrap();
-            assert!(is_disallowed_ip(ip), "expected IPv6 address to be blocked: {bad}");
-            let endpoint = format!("https://[{bad}]/push");
-            assert!(
-                validate_endpoint_syntax(&endpoint).is_err(),
-                "expected endpoint syntax to reject {endpoint}"
-            );
+            assert!(is_disallowed_ip(ip) && validate_endpoint_syntax(&format!("https://[{bad}]/push")).is_err(), "{bad}");
         }
-
-        // Legitimate public IPv6 & public IPv4-mapped remain allowed
-        for ok in [
-            "2607:f8b0:4005:80b::200e",
-            "2001:4860:4860::8888",
-            "2606:4700::1111",
-            "::ffff:8.8.8.8",
-        ] {
-            let ip: IpAddr = ok.parse().unwrap();
-            assert!(!is_disallowed_ip(ip), "expected public IPv6 to be allowed: {ok}");
+        for ok in ["2607:f8b0:4005:80b::200e", "2001:4860:4860::8888", "2606:4700::1111", "::ffff:8.8.8.8"] {
+            assert!(!is_disallowed_ip(ok.parse().unwrap()), "{ok}");
         }
     }
 
     #[test]
     fn json_first_payload_truncation_fits_3900_bytes_even_with_2400_control_chars_and_newlines() {
         let make_row = |body: String| OutboxRow {
-            id: "ob_ctrl_test".into(),
-            tenant_id: "default".into(),
-            channel_id: "web_push".into(),
-            peer_id: "sub_1".into(),
-            thread_id: None,
-            category: "event".into(),
-            dedupe_key: None,
-            body,
-            media_json: "[]".into(),
-            status: "claimed".into(),
-            suppression_reason: None,
-            attempts: 1,
-            next_attempt_at: 0,
-            created_at: 0,
-            result_ref: None,
-            part_index: 0,
-            provider_request_key: None,
-            provider_receipt: None,
-            delivery_state: "sending".into(),
-            sent_at: None,
-            confirmed_at: None,
-            source_due_at: None,
-            notification_created_at: None,
-            responsibility_id: None,
-            responsibility_revision: None,
-            expires_at: None,
-            destination_link_id: None,
-            provider_account: String::new(),
-            fence: 2,
-            undo_served_ms: 0,
+            id: "ob_ctrl_test".into(), tenant_id: "default".into(), channel_id: "web_push".into(), peer_id: "sub_1".into(),
+            thread_id: None, category: "event".into(), dedupe_key: None, body, media_json: "[]".into(), status: "claimed".into(),
+            suppression_reason: None, attempts: 1, next_attempt_at: 0, created_at: 0, result_ref: None, part_index: 0,
+            provider_request_key: None, provider_receipt: None, delivery_state: "sending".into(), sent_at: None, confirmed_at: None,
+            source_due_at: None, notification_created_at: None, responsibility_id: None, responsibility_revision: None,
+            expires_at: None, destination_link_id: None, provider_account: String::new(), fence: 2, undo_served_ms: 0,
         };
-
         let rng = SystemRandom::new();
-        let ua_priv = EphemeralPrivateKey::generate(&ECDH_P256, &rng).unwrap();
-        let ua_pub: [u8; 65] = ua_priv.compute_public_key().unwrap().as_ref().try_into().unwrap();
+        let ua_pub: [u8; 65] = EphemeralPrivateKey::generate(&ECDH_P256, &rng).unwrap().compute_public_key().unwrap().as_ref().try_into().unwrap();
         let mut auth_secret = [0u8; 16];
         rng.fill(&mut auth_secret).unwrap();
 
-        for (label, body) in [
-            ("2400 control chars", "\x01".repeat(2400)),
-            ("2400 newlines", format!("A{}B", "\n".repeat(2400))),
-            ("mixed quotes/backslashes/emoji", "😀\"\\\x07\n".repeat(700)),
-        ] {
+        for (label, body) in [("2400 control chars", "\x01".repeat(2400)), ("2400 newlines", format!("A{}B", "\n".repeat(2400))), ("mixed", "😀\"\\\x07\n".repeat(700))] {
             let payload = build_push_payload_bytes(&make_row(body));
-            assert!(
-                payload.len() <= MAX_PLAINTEXT_BYTES,
-                "{label}: serialized payload {} exceeded {MAX_PLAINTEXT_BYTES}",
-                payload.len()
-            );
-            let parsed: Value = serde_json::from_slice(&payload).expect("truncated payload must be valid JSON");
+            assert!(payload.len() <= MAX_PLAINTEXT_BYTES, "{label}: {}", payload.len());
+            let parsed: Value = serde_json::from_slice(&payload).expect("valid JSON");
             assert!(parsed["body"].as_str().is_some_and(|s| !s.is_empty()));
-            assert!(
-                encrypt_aes128gcm(&ua_pub, &auth_secret, &payload).is_ok(),
-                "{label}: encryption must succeed without permanent length error"
-            );
+            assert!(encrypt_aes128gcm(&ua_pub, &auth_secret, &payload).is_ok(), "{label}");
         }
     }
 
     #[test]
     fn vapid_subject_honors_validated_env_fallback() {
-        assert_eq!(
-            vapid_subject_with_env("https://yori.example.com/", Some("mailto:ops@example.com")),
-            "https://yori.example.com"
-        );
-        assert_eq!(
-            vapid_subject_with_env("http://127.0.0.1:4141", Some("mailto:ops@example.com")),
-            "mailto:ops@example.com"
-        );
-        assert_eq!(
-            vapid_subject_with_env("http://127.0.0.1:4141", Some("https://push.example.com/")),
-            "https://push.example.com"
-        );
-        for bad in [
-            "http://insecure.example.com",
-            "mailto:missing-at",
-            "mailto:@no-user.com",
-            "mailto:user@",
-            "mailto:user@host.com\r\nX-Bad: 1",
-            "javascript:alert(1)",
-            "",
-        ] {
-            assert_eq!(
-                vapid_subject_with_env("http://127.0.0.1:4141", Some(bad)),
-                "mailto:assistant@yori.local",
-                "invalid YORI_VAPID_SUBJECT must fall back: {bad:?}"
-            );
+        assert_eq!(vapid_subject_with_env("https://yori.example.com/", Some("mailto:ops@example.com")), "https://yori.example.com");
+        assert_eq!(vapid_subject_with_env("http://127.0.0.1:4141", Some("mailto:ops@example.com")), "mailto:ops@example.com");
+        assert_eq!(vapid_subject_with_env("http://127.0.0.1:4141", Some("https://push.example.com/")), "https://push.example.com");
+        for bad in ["http://insecure.example.com", "mailto:missing-at", "mailto:@no-user.com", "mailto:user@", "mailto:user@host.com\r\nX-Bad: 1", "javascript:alert(1)", ""] {
+            assert_eq!(vapid_subject_with_env("http://127.0.0.1:4141", Some(bad)), "mailto:assistant@yori.local", "{bad:?}");
         }
     }
 
     #[tokio::test]
     async fn pinned_push_client_routes_hostname_to_validated_addrs() {
-        use axum::http::StatusCode;
-        use axum::routing::post;
-        use axum::Router;
-
-        let app = Router::new().route("/push/pinned", post(|| async { StatusCode::CREATED }));
-        let addr = crate::integration_tests::spawn_router(app).await;
+        use axum::{http::StatusCode, routing::post, Router};
+        let addr = crate::integration_tests::spawn_router(Router::new().route("/push/pinned", post(|| async { StatusCode::CREATED }))).await;
         let url = reqwest::Url::parse(&format!("http://pinned-push.invalid:{}/push/pinned", addr.port())).unwrap();
-        let client = build_pinned_push_client(&url, &[addr]).unwrap();
-        let res = client.post(url).send().await.unwrap();
-        assert_eq!(res.status(), StatusCode::CREATED);
+        assert_eq!(build_pinned_push_client(&url, &[addr]).unwrap().post(url).send().await.unwrap().status(), StatusCode::CREATED);
     }
 }

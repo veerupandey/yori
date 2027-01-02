@@ -5,8 +5,25 @@ import { copyText } from "../api";
 export interface FieldSpec {
   k: string; l: string; t?: "text" | "password" | "number" | "date" | "time" | "textarea" | "select" | "checkbox" | "copy";
   ph?: string; saved?: boolean; opts?: Array<[string, string]>; def?: any; when?: boolean;
-  strong?: boolean; id?: string; required?: boolean; min?: number; max?: number; step?: string; fontSize?: number;
+  strong?: boolean; id?: string; required?: boolean; min?: number; max?: number; step?: string;
+  fontSize?: number; autoComplete?: string; minLength?: number;
 }
+
+export const QuotaMeter = ({ label, used, limit }: { label: string; used: number; limit: number }) => {
+  const pct = limit > 0 ? Math.min(100, Math.round((used / limit) * 100)) : 0;
+  const atLimit = limit > 0 && used >= limit;
+  return (
+    <div>
+      <div className="between">
+        <span style={{ fontSize: 12.5, fontWeight: 600 }}>{label}</span>
+        <span className="subtle tabular" style={atLimit ? { color: "var(--warn)", fontWeight: 600 } : undefined}>{used} / {limit} today</span>
+      </div>
+      <div className="progress-track" role="progressbar" aria-valuenow={used} aria-valuemin={0} aria-valuemax={limit} aria-label={label}>
+        <div className="progress-fill" style={{ width: `${pct}%`, ...(atLimit ? { background: "var(--warn)" } : {}) }} />
+      </div>
+    </div>
+  );
+};
 
 export const CopyRow = ({ text, label, strong, onNotice }: { text: string; label: string; strong?: boolean; onNotice: (m: string) => void }) => (
   <div className="copybox">
@@ -64,8 +81,8 @@ export function FieldList({ specs, f, set, onNotice, defaults }: {
           <div className="field" key={s.k}>
             <label htmlFor={s.id}>{s.l} {s.saved && <span className="pill ok">Saved</span>}</label>
             {s.t === "select" ? <select id={s.id} value={val} onChange={onChange}>{(s.opts || []).map(([v, lbl]) => <option key={v} value={v}>{lbl}</option>)}</select>
-              : s.t === "textarea" ? <textarea id={s.id} value={val} placeholder={s.ph} onChange={onChange} />
-              : <input id={s.id} type={s.t || "text"} autoComplete="off" value={val} onChange={onChange} placeholder={s.saved ? "Leave blank to keep saved" : s.ph} required={s.required} min={s.min} max={s.max} step={s.step} />}
+              : s.t === "textarea" ? <textarea id={s.id} value={val} placeholder={s.ph} required={s.required} onChange={onChange} />
+              : <input id={s.id} type={s.t || "text"} autoComplete={s.autoComplete || "off"} minLength={s.minLength} value={val} onChange={onChange} placeholder={s.saved ? "Leave blank to keep saved" : s.ph} required={s.required} min={s.min} max={s.max} step={s.step} />}
           </div>
         );
       })}

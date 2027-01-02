@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import { Download, Eye, FileText, Film, Image, Paperclip, Search, Trash2, Upload, Volume2 } from "lucide-react";
-import { FileItem } from "../api";
+import { FileItem, formatBytes, formatRelativeTime, toMs } from "../api";
 import { FilePreviewDrawer, isPreviewableDoc, Lightbox } from "../components/Drawer";
 import { Card, TabBar } from "../components/UiKit";
 
@@ -13,7 +13,19 @@ interface Props {
 
 const isAudio = (f: FileItem) => /^audio\//i.test(String(f.mime_type || "")) || /\.(mp3|wav|m4a|ogg|oga|opus|aac|flac)$/i.test(f.filename || "");
 const isMedia = (f: FileItem) => /^(image|video|audio)\//i.test(String(f.mime_type || "")) || isAudio(f);
-const formatSize = (b: number) => b < 1024 ? `${b} B` : b < 1048576 ? `${(b / 1024).toFixed(1)} KB` : `${(b / 1048576).toFixed(1)} MB`;
+const friendlyFileType = (f: FileItem) => {
+  const m = String(f.mime_type || "").toLowerCase();
+  if (m === "application/pdf") return "PDF";
+  if (m === "text/csv") return "CSV";
+  if (m === "text/markdown") return "Markdown";
+  if (m === "application/json") return "JSON";
+  if (m.startsWith("image/")) return m.slice(6).toUpperCase();
+  if (m.startsWith("audio/")) return "Audio";
+  if (m.startsWith("video/")) return "Video";
+  if (m.startsWith("text/")) return "Text";
+  const ext = (f.filename || "").split(".").pop();
+  return ext && ext.length <= 6 && ext !== f.filename ? ext.toUpperCase() : "File";
+};
 const fileSrc = (f: FileItem) => f.url || `/api/desk/files/${f.token}`;
 
 export function FilesView({ files, uploading, onUpload, onDelete, onAttachToDesk }: Props) {
@@ -97,12 +109,15 @@ export function FilesView({ files, uploading, onUpload, onDelete, onAttachToDesk
                         </div>
                       )}
                       <div className="file-card-body">
-                        <div><div className="file-name" title={f.filename}>{f.filename}</div><div className="subtle tabular">{formatSize(f.size_bytes)}</div></div>
+                        <div>
+                          <div className="file-name" title={f.filename}>{f.filename}</div>
+                          <div className="subtle tabular">{friendlyFileType(f)} · {formatBytes(f.size_bytes)}{f.created_at ? ` · ${formatRelativeTime(f.created_at)}` : ""}</div>
+                        </div>
                         <div className="between" style={{ gap: 4 }}>
-                          <button type="button" className="btn sm" onClick={() => onAttachToDesk(f)} title="Attach to Desk composer"><Paperclip size={12} /> Desk</button>
+                          <button type="button" className="btn sm" onClick={() => onAttachToDesk(f)} title="Attach to Desk composer"><Paperclip size={12} /> Attach</button>
                           <div className="row" style={{ gap: 4 }}>
                             <a className="btn ghost icon-only" href={src} download={f.filename} title="Download"><Download size={14} /></a>
-                            <button type="button" className="btn ghost icon-only" title="Delete" onClick={() => onDelete(f.token)}><Trash2 size={14} /></button>
+                            <button type="button" className="btn ghost icon-only" title="Delete" onClick={() => { if (window.confirm(`Delete "${f.filename}"?`)) void onDelete(f.token); }}><Trash2 size={14} /></button>
                           </div>
                         </div>
                       </div>
@@ -120,7 +135,7 @@ export function FilesView({ files, uploading, onUpload, onDelete, onAttachToDesk
                     <div className="list-item between" key={f.token}>
                       <div style={{ minWidth: 0, flex: 1 }}>
                         <div style={{ fontWeight: 600 }}>{f.filename}</div>
-                        <div className="subtle tabular">{f.mime_type} · {formatSize(f.size_bytes)}</div>
+                        <div className="subtle tabular">{friendlyFileType(f)} · {formatBytes(f.size_bytes)}{f.created_at ? ` · ${formatRelativeTime(f.created_at)}` : ""}{f.expires_at ? ` · expires ${new Date(toMs(f.expires_at)).toLocaleDateString()}` : ""}</div>
                       </div>
                       <div className="row">
                         {isPreviewableDoc(f.filename, f.mime_type) && (
@@ -128,9 +143,9 @@ export function FilesView({ files, uploading, onUpload, onDelete, onAttachToDesk
                             <Eye size={13} /> Preview
                           </button>
                         )}
-                        <button type="button" className="btn sm" onClick={() => onAttachToDesk(f)}><Paperclip size={13} /> Attach to Desk</button>
+                        <button type="button" className="btn sm" onClick={() => onAttachToDesk(f)}><Paperclip size={13} /> Attach</button>
                         <a className="btn sm" href={src} download={f.filename}><Download size={13} /> Download</a>
-                        <button type="button" className="btn ghost icon-only" title="Delete" onClick={() => onDelete(f.token)}><Trash2 size={14} /></button>
+                        <button type="button" className="btn ghost icon-only" title="Delete" onClick={() => { if (window.confirm(`Delete "${f.filename}"?`)) void onDelete(f.token); }}><Trash2 size={14} /></button>
                       </div>
                     </div>
                   );

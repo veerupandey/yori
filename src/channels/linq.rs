@@ -1,10 +1,9 @@
 use crate::channels::{
-    classify_http_status, classify_reaction, classify_reqwest_error, media_mime, media_name,
-    media_url, pick_str, ChannelSendError, InboundMessage, InboundReaction,
+    classify_reaction, media_mime, media_name, media_url, pick_str, send_json_checked,
+    ChannelSendError, InboundMessage, InboundReaction, TransportObservation,
 };
 use crate::config::LinqConfig;
 use serde_json::{json, Value};
-use std::time::Duration;
 
 #[derive(Debug, Clone)]
 pub enum LinqWebhookOutcome {
@@ -34,7 +33,7 @@ fn extract_envelope<'a>(data: &'a Value) -> Option<LinqEnvelope<'a>> {
         return None;
     }
     let chat_id = pick_str(&[&data["chat_id"], &data["chat"]["id"]]);
-    let sender_handle = pick_str(&[&data["from"], &data["sender_handle"]["handle"]]);
+    let sender_handle = pick_str(&[&data["from"], &data["from_handle"]["handle"], &data["sender_handle"]["handle"]]);
     let peer_id = chat_id.or(sender_handle)?.to_string();
     let sender_identity = sender_handle.unwrap_or(&peer_id).to_string();
     let is_group = data["chat"]["is_group"].as_bool() == Some(true)
@@ -64,7 +63,10 @@ fn parse_linq_reaction(data: &Value, tenant_id: &str, allowed_senders: &[String]
         &data["reply_to"]["message_id"], &data["message_id"],
     ]) else { return LinqWebhookOutcome::Ignored; };
     let Some(raw_emoji) = [
-        &data["emoji"], &data["reaction"]["emoji"], &data["reaction"]["type"], &data["tapback"], &data["type"],
+        &data["custom_emoji"], &data["reaction"]["custom_emoji"],
+        &data["emoji"], &data["reaction"]["emoji"],
+        &data["reaction_type"], &data["reaction"]["reaction_type"],
+        &data["reaction"]["type"], &data["tapback"], &data["type"],
     ]
     .into_iter()
     .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
@@ -158,7 +160,7 @@ async fn post_linq_parts(
     token: &str,
     peer_id: &str,
     parts: &[Value],
-) -> Result<Option<String>, (Option<u16>, ChannelSendError)> {
+) -> Result<Option<String>, ChannelSendError> {
     let existing = is_linq_chat_id(peer_id);
     let endpoint = if existing { format!("{}/chats/{}/messages", cfg.api_base, peer_id.trim()) } else { format!("{}/chats", cfg.api_base) };
     let mut payload = if existing {
@@ -169,33 +171,14 @@ async fn post_linq_parts(
     if !existing {
         if let Some(from) = cfg.from_number.as_deref() { payload["from"] = json!(from); }
     }
-
-    // Retry ONLY proven pre-acceptance failures (TCP connect error or HTTP 429).
-    for attempt in 1..=2 {
-        match http.post(&endpoint).bearer_auth(token).json(&payload).send().await {
-            Ok(r) if r.status().is_success() => {
-                let v: Value = r.json().await.unwrap_or(Value::Null);
-                return Ok(pick_str(&[&v["message"]["id"], &v["data"]["id"], &v["id"]]).map(str::to_string));
-            }
-            Ok(r) => {
-                let (status, txt) = (r.status().as_u16(), r.text().await.unwrap_or_default());
-                if status == 429 && attempt == 1 {
-                    tokio::time::sleep(Duration::from_millis(500)).await;
-                    continue;
-                }
-                return Err((Some(status), classify_http_status("Linq", status, &txt)));
-            }
-            Err(e) => {
-                let err = classify_reqwest_error("Linq network error", e);
-                if matches!(err, ChannelSendError::Retryable(_)) && attempt == 1 {
-                    tokio::time::sleep(Duration::from_millis(400)).await;
-                    continue;
-                }
-                return Err((None, err));
-            }
-        }
+    let v = send_json_checked(http.post(&endpoint).bearer_auth(token).json(&payload), "Linq network error", "Linq").await?;
+    if v["ok"].as_bool() == Some(false) || !v["error"].is_null() {
+        return Err(ChannelSendError::uncertain("Linq returned an error in 2xx response"));
     }
-    unreachable!()
+    let Some(mid) = pick_str(&[&v["message"]["id"], &v["data"]["id"], &v["id"]]).map(str::to_string) else {
+        return Err(ChannelSendError::uncertain("Linq send succeeded without a message id receipt"));
+    };
+    Ok(Some(mid))
 }
 
 async fn post_linq_text(
@@ -205,9 +188,7 @@ async fn post_linq_text(
     peer_id: &str,
     text: &str,
 ) -> Result<Option<String>, ChannelSendError> {
-    post_linq_parts(http, cfg, token, peer_id, &[json!({ "type": "text", "value": text })])
-        .await
-        .map_err(|(_, e)| e)
+    post_linq_parts(http, cfg, token, peer_id, &[json!({ "type": "text", "value": text })]).await
 }
 
 pub async fn send(
@@ -217,62 +198,117 @@ pub async fn send(
     body: &str,
     media: &[Value],
 ) -> Result<Option<String>, ChannelSendError> {
-    let token = cfg.api_token.as_deref().ok_or_else(|| ChannelSendError::Permanent("LINQ_API_TOKEN is not configured".into()))?;
+    let token = cfg.api_token.as_deref().ok_or_else(|| ChannelSendError::permanent_local("LINQ_API_TOKEN is not configured"))?;
     let trimmed_body = body.trim();
     let mut parts: Vec<Value> = (!trimmed_body.is_empty()).then(|| json!({ "type": "text", "value": body })).into_iter().collect();
     let allow_local = cfg.api_base.starts_with("http://127.0.0.1") || cfg.api_base.starts_with("http://localhost");
-    let media_items: Vec<(String, String)> = media
+    let media_items: Vec<(String, String, bool)> = media
         .iter()
         .filter_map(|item| {
             let url = media_url(item, allow_local)?;
+            let has_blob = item["token"].as_str().is_some_and(|s| !s.trim().is_empty());
             parts.push(json!({ "type": "media", "url": url }));
-            Some((media_name(item, "attachment").to_string(), url.to_string()))
+            Some((media_name(item, "attachment").to_string(), url.to_string(), has_blob))
         })
         .collect();
     if parts.is_empty() {
-        return Ok(None);
+        return Err(ChannelSendError::permanent_local("Linq message has no text or deliverable media"));
     }
 
     match post_linq_parts(http, cfg, token, peer_id, &parts).await {
         Ok(msg_id) => Ok(msg_id),
-        Err((Some(code), _)) if (400..500).contains(&code) && code != 429 && !media_items.is_empty() => {
-            eprintln!("Linq rejected media bundle (HTTP {code}); falling back to honest per-item/text delivery");
+        // Fallback ONLY on explicit media-rejection 4xx statuses (never 401/403/404/429/5xx).
+        Err(err) if matches!(err.status(), Some(400 | 413 | 415 | 422)) && !media_items.is_empty() => {
+            eprintln!("Linq rejected media bundle (HTTP {:?}); falling back to honest per-item/text delivery", err.status());
             if media_items.len() == 1 {
-                let name = &media_items[0].0;
-                let fallback = if trimmed_body.is_empty() {
-                    format!("I couldn't attach {name} directly in iMessage right now — it's saved in Owner Desk -> Files.")
+                let (name, url, has_blob) = &media_items[0];
+                let detail = if *has_blob {
+                    format!("couldn't attach {name} directly in iMessage right now — it's saved in Owner Desk -> Files.")
                 } else {
-                    format!("{body}\n\n(Couldn't attach {name} directly in iMessage right now — it's saved in Owner Desk -> Files.)")
+                    format!("couldn't attach {name} directly in iMessage right now — view it here: {url}")
+                };
+                let fallback = if trimmed_body.is_empty() {
+                    format!("I {detail}")
+                } else {
+                    format!("{body}\n\n(Note: {detail})")
                 };
                 return post_linq_text(http, cfg, token, peer_id, &fallback).await;
             }
+            // Monotonic physical-send evidence lattice: once any operation is accepted or uncertain,
+            // aggregate failure MUST stay Uncertain (never downgrading to Retryable or false Accepted).
             let mut primary_id = if !trimmed_body.is_empty() { post_linq_text(http, cfg, token, peer_id, body).await? } else { None };
             let mut any_sent = !trimmed_body.is_empty();
-            let (mut failed_names, mut last_err) = (Vec::new(), None);
-            for (name, url) in &media_items {
+            let mut had_uncertain = false;
+            let mut obs = TransportObservation::Reachable;
+            let (mut failed_blobs, mut failed_urls, mut last_err): (Vec<String>, Vec<String>, Option<ChannelSendError>) =
+                (Vec::new(), Vec::new(), None);
+            for (name, url, has_blob) in &media_items {
                 match post_linq_parts(http, cfg, token, peer_id, &[json!({ "type": "media", "url": url })]).await {
                     Ok(id) => { any_sent = true; primary_id = primary_id.or(id); }
-                    Err((_, err)) => {
-                        eprintln!("Linq rejected individual media {name}: {}", err.as_str());
-                        failed_names.push(name.clone());
-                        last_err = Some(err);
+                    Err(e) => {
+                        obs = obs.combine(e.transport());
+                        let stop = matches!(e, ChannelSendError::Uncertain { .. } | ChannelSendError::Retryable { .. });
+                        if matches!(e, ChannelSendError::Uncertain { .. }) { had_uncertain = true; }
+                        eprintln!("Linq rejected individual media {name}: {}", e.as_str());
+                        if *has_blob {
+                            failed_blobs.push(name.clone());
+                        } else {
+                            failed_urls.push(format!("{name}: {url}"));
+                        }
+                        last_err = Some(e);
+                        if stop { break; }
                     }
                 }
             }
-            if !failed_names.is_empty() {
-                let note = format!("Couldn't attach {} directly in iMessage — saved in Owner Desk -> Files.", failed_names.join(", "));
+            if had_uncertain {
+                let detail = last_err.map(ChannelSendError::into_message).unwrap_or_else(|| "Linq fallback encountered uncertain delivery".into());
+                return Err(ChannelSendError::uncertain_transport(format!("Linq partial/uncertain media fallback: {detail}"), None, obs));
+            }
+            if matches!(last_err, Some(ChannelSendError::Retryable { .. })) {
+                return if any_sent {
+                    let detail = last_err.map(ChannelSendError::into_message).unwrap_or_default();
+                    Err(ChannelSendError::uncertain_transport(format!("Linq partial delivery interrupted by rate limit: {detail}"), None, obs))
+                } else {
+                    Err(last_err.unwrap())
+                };
+            }
+            if !failed_blobs.is_empty() || !failed_urls.is_empty() {
+                let mut note_parts = Vec::new();
+                if !failed_blobs.is_empty() {
+                    note_parts.push(format!(
+                        "Couldn't attach {} directly in iMessage — saved in Owner Desk -> Files.",
+                        failed_blobs.join(", ")
+                    ));
+                }
+                if !failed_urls.is_empty() {
+                    note_parts.push(format!(
+                        "Couldn't attach directly in iMessage — view link(s): {}",
+                        failed_urls.join(", ")
+                    ));
+                }
+                let note = note_parts.join("\n");
                 match post_linq_text(http, cfg, token, peer_id, &note).await {
                     Ok(id) => { any_sent = true; primary_id = primary_id.or(id); }
-                    Err(e) if !any_sent => return Err(e),
-                    Err(_) => {}
+                    Err(e) => {
+                        obs = obs.combine(e.transport());
+                        if any_sent || matches!(e, ChannelSendError::Uncertain { .. }) {
+                            let status = e.status();
+                            return Err(ChannelSendError::uncertain_transport(
+                                format!("Linq partial delivery (fallback notice failed: {})", e.into_message()),
+                                status,
+                                obs,
+                            ));
+                        }
+                        return Err(e);
+                    }
                 }
             }
             if !any_sent {
-                return Err(last_err.unwrap_or_else(|| ChannelSendError::Permanent("Linq failed to deliver any message parts".into())));
+                return Err(last_err.unwrap_or_else(|| ChannelSendError::permanent_remote("Linq failed to deliver any message parts", None)));
             }
             Ok(primary_id)
         }
-        Err((_, err)) => Err(err),
+        Err(err) => Err(err),
     }
 }
 
@@ -359,8 +395,68 @@ mod tests {
         ];
         let res = send(&http, &cfg, "chat_123", "", &media).await;
         assert!(
-            matches!(res, Err(crate::channels::ChannelSendError::Permanent(_))),
+            matches!(res, Err(crate::channels::ChannelSendError::Permanent { .. })),
             "expected Permanent error when body is empty and all media + fallback fail, got {res:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn linq_415_fallback_preserves_external_url_without_claiming_desk_storage() {
+        use std::sync::{Arc, Mutex};
+        let captured = Arc::new(Mutex::new(Vec::<String>::new()));
+        let cap_c = captured.clone();
+        let app = axum::Router::new().fallback(move |axum::Json(body): axum::Json<Value>| {
+            let cap = cap_c.clone();
+            async move {
+                let parts = body["message"]["parts"].as_array().cloned().unwrap_or_default();
+                if parts.iter().any(|p| p["type"] == "media") {
+                    return (axum::http::StatusCode::UNSUPPORTED_MEDIA_TYPE, axum::Json(json!({ "error": "415" })));
+                }
+                if let Some(txt) = parts.first().and_then(|p| p["value"].as_str()) {
+                    cap.lock().unwrap().push(txt.to_string());
+                }
+                (axum::http::StatusCode::OK, axum::Json(json!({ "id": "linq_fb_1" })))
+            }
+        });
+        let addr = crate::integration_tests::spawn_router(app).await;
+        let cfg = LinqConfig {
+            api_base: format!("http://{addr}"),
+            api_token: Some("tok".into()),
+            webhook_secret: None,
+            from_number: None,
+            allowed_senders: vec![],
+        };
+        let http = reqwest::Client::new();
+        let ext_media = vec![json!({ "name": "deck.pdf", "url": "https://cdn.example.com/deck.pdf" })];
+        let rcpt = send(&http, &cfg, "chat_123", "Here is the deck", &ext_media).await.unwrap();
+        assert_eq!(rcpt.as_deref(), Some("linq_fb_1"));
+        let sent_txt = captured.lock().unwrap().join("\n");
+        assert!(sent_txt.contains("https://cdn.example.com/deck.pdf"), "external URL must be preserved in fallback: {sent_txt}");
+        assert!(!sent_txt.contains("Owner Desk -> Files"), "non-blob URL must NOT claim Desk Files storage: {sent_txt}");
+    }
+
+    #[test]
+    fn linq_documented_reaction_schema_parses_custom_emoji_and_from_handle() {
+        let custom = json!({
+            "event_type": "reaction.added",
+            "data": {
+                "chat_id": "chat_99",
+                "message_id": "msg_77",
+                "reaction_type": "custom",
+                "custom_emoji": "❤️",
+                "from_handle": { "handle": "+15551112222" }
+            }
+        });
+        match parse_webhook(&custom, "default", &["+15551112222".into()]) {
+            LinqWebhookOutcome::Reaction(rx) => {
+                assert_eq!((rx.peer_id.as_str(), rx.target_external_msg_id.as_str(), rx.emoji.as_str(), rx.sender_id.as_deref()), ("chat_99", "msg_77", "❤️", Some("+15551112222")));
+            }
+            other => panic!("expected Reaction, got {other:?}"),
+        }
+        let like = json!({
+            "event_type": "reaction.added",
+            "data": { "chat_id": "chat_99", "message_id": "msg_78", "reaction_type": "like", "from_handle": { "handle": "+15551112222" } }
+        });
+        assert!(matches!(parse_webhook(&like, "default", &["+15551112222".into()]), LinqWebhookOutcome::Reaction(rx) if rx.emoji == "like"));
     }
 }

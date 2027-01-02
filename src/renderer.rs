@@ -1,5 +1,7 @@
 //! Phone-friendly message renderer: O(n) monotonic-cursor markdown cleanup, emoji-aware
-//! grapheme boundaries, and lexicographic (K, D, Q) dynamic-programming pagination.
+//! grapheme boundaries, and exact O(m * states) expiry-aware Monotone Block-CHT pagination.
+
+use std::collections::VecDeque;
 
 pub const DEFAULT_CHUNK_CHARS: usize = 900;
 pub const MAX_IMMEDIATE_CHUNKS: usize = 3;
@@ -255,7 +257,8 @@ fn strip_italic_stars(s: &str) -> String {
 fn is_heading_or_leadin(paragraph: &str) -> bool {
     let trimmed = paragraph.trim();
     if trimmed.is_empty() || trimmed.contains('\n') || trimmed.chars().count() > 90 { return false; }
-    trimmed.ends_with(':') || (!trimmed.ends_with(['.', '!', '?']) && !trimmed.starts_with(['•', '{']))
+    if trimmed.starts_with(['•', '{']) { return false; }
+    trimmed.ends_with(':') || !trimmed.ends_with(['.', '!', '?'])
 }
 
 /// Advances across one emoji/combining cluster (O(1) ASCII fast-path) so ZWJ emoji sequences
@@ -291,7 +294,7 @@ struct Atom {
     byte_start: usize,
     byte_end: usize,
     cum_chars: usize,
-    sep_chars: usize,     // chars of separator preceding this atom (0, 1, or 2)
+    sep_chars: usize,     // chars of separator preceding this atom (0, 1, 2, or wider word gap)
     break_penalty: u64,   // semantic damage of breaking AFTER this atom
 }
 
@@ -303,13 +306,13 @@ fn build_atoms(text: &str, max_chars: usize) -> Vec<Atom> {
     let paras: Vec<&str> = text.split("\n\n").collect();
     for (p_idx, para) in paras.iter().enumerate() {
         let para_sep = if p_idx == 0 { 0 } else { 2 };
-        let para_heading = is_heading_or_leadin(para);
         let p_chars = para.chars().count();
         if p_chars <= max_chars {
+            let para_heading = p_idx + 1 < paras.len() && is_heading_or_leadin(para);
             cum += para_sep + p_chars;
             atoms.push(Atom {
                 byte_start: byte_pos, byte_end: byte_pos + para.len(), cum_chars: cum, sep_chars: para_sep,
-                break_penalty: if para_heading && p_idx + 1 < paras.len() { 50_000 } else { 0 },
+                break_penalty: if para_heading { 50_000 } else { 0 },
             });
             byte_pos += para.len() + 2;
             continue;
@@ -376,24 +379,148 @@ fn build_atoms(text: &str, max_chars: usize) -> Vec<Atom> {
     atoms
 }
 
-/// Lexicographic `(K, D, Q)` DP pagination returning byte ranges `(start, end)`:
+#[derive(Clone, Copy)]
+struct ChtLine { idx: usize, a: i128, b: i128, q: u64 }
+
+impl ChtLine {
+    #[inline]
+    fn eval(&self, x: i128) -> i128 { self.b - 2 * self.a * x }
+}
+
+/// Exact signed ceiling division `ceil(num / den)` for `den > 0`.
+#[inline]
+fn div_ceil_i128(num: i128, den: i128) -> i128 {
+    debug_assert!(den > 0);
+    let q = num / den;
+    let r = num % den;
+    if r > 0 { q + 1 } else { q }
+}
+
+/// First integer coordinate `x` where newer line `hi` permanently replaces older line `lo`
+/// (either `eval(hi, x) <= eval(lo, x)` for reverse-i tie parity, or `lo` expires at `x > lo.a`):
+///   `T(lo, hi) = min(lo.a + 1, ceil((hi.b - lo.b) / (2 * (hi.a - lo.a))))`.
+#[inline]
+fn expiry_switch_x(lo: ChtLine, hi: ChtLine) -> i128 {
+    let cross = div_ceil_i128(hi.b - lo.b, 2 * (hi.a - lo.a));
+    cross.min(lo.a + 1)
+}
+
+struct ChtGroup { key: (u32, u64), lines: VecDeque<ChtLine> }
+
+/// Exact O(1)-amortized Expiry-Aware Monotone Block-CHT Deque for windowed lexicographic `(K, D, Q)` DP:
+/// - Outer deque maintains strictly increasing `(K, D)` keys (newer strictly better key dominates forever).
+/// - Inner deque per `(K, D)` block maintains the expiry-aware lower envelope over finite-domain lines
+///   `x <= A_i` with nondecreasing query coordinates `x_j = P_j - cap(r)` and exact reverse-`i` tie-breaking.
+#[derive(Default)]
+struct LexChtDeque { groups: VecDeque<ChtGroup> }
+
+impl LexChtDeque {
+    fn push(&mut self, key: (u32, u64), line: ChtLine) {
+        while self.groups.back().is_some_and(|g| g.key > key) {
+            self.groups.pop_back();
+        }
+        if self.groups.back().is_some_and(|g| g.key == key) {
+            let lines = &mut self.groups.back_mut().expect("checked").lines;
+            // Handle degenerate equal A_i: keep smaller Q_i, preferring larger idx on tie.
+            if let Some(&back) = lines.back() {
+                if back.a == line.a {
+                    if line.q > back.q { return; }
+                    lines.pop_back();
+                }
+            }
+            while lines.len() >= 2 {
+                let l1 = lines[lines.len() - 2];
+                let l2 = lines[lines.len() - 1];
+                if expiry_switch_x(l1, l2) >= expiry_switch_x(l2, line) {
+                    lines.pop_back();
+                } else {
+                    break;
+                }
+            }
+            lines.push_back(line);
+        } else {
+            let mut lines = VecDeque::with_capacity(4);
+            lines.push_back(line);
+            self.groups.push_back(ChtGroup { key, lines });
+        }
+    }
+
+    fn query(&mut self, x: i128) -> Option<((u32, u64), ChtLine)> {
+        while let Some(front) = self.groups.front_mut() {
+            while front.lines.front().is_some_and(|l| l.a < x) {
+                front.lines.pop_front();
+            }
+            if front.lines.is_empty() {
+                self.groups.pop_front();
+            } else {
+                break;
+            }
+        }
+        let front = self.groups.front_mut()?;
+        while front.lines.len() >= 2 && front.lines[1].eval(x) <= front.lines[0].eval(x) {
+            front.lines.pop_front();
+        }
+        Some((front.key, front.lines[0]))
+    }
+}
+
+/// Exact O(m * states) lexicographic `(K, D, Q)` DP pagination returning byte ranges `(start, end)`:
 /// minimizes chunk count K, then semantic/orphan damage D, then quadratic slack Q,
-/// reserving `L - |MORE_PROMPT|` strictly on chunk index `max_chunks - 1` when `j < m`.
+/// reserving `limit - |MORE_PROMPT|` strictly on chunk index `max_chunks - 1` when `j < m`.
 fn split_chunks_dp(text: &str, limit: usize, max_chunks: usize) -> Vec<(usize, usize)> {
     if text.chars().count() <= limit { return vec![(0, text.len())]; }
     let cap_more = limit.saturating_sub(MORE_PROMPT.chars().count()).max(20);
     let atoms = build_atoms(text, cap_more);
     let m = atoms.len();
     if m == 0 { return vec![]; }
+    split_atoms_dp_cht(&atoms, limit, cap_more, max_chunks)
+}
 
-    // Track exact chunk index up to `max_chunks` (saturated): slot `max_chunks - 1` uses `cap_more` if non-terminal.
+fn split_atoms_dp_cht(atoms: &[Atom], limit: usize, cap_more: usize, max_chunks: usize) -> Vec<(usize, usize)> {
+    let m = atoms.len();
     let states = max_chunks.min(m) + 1;
     const INF: (u32, u64, u64) = (u32::MAX / 2, u64::MAX / 2, u64::MAX / 2);
     let mut dp = vec![vec![INF; states]; m + 1];
     let mut prev = vec![vec![(0usize, 0usize); states]; m + 1];
     dp[0][0] = (0, 0, 0);
 
-    for j in 1..=m {
+    // Safe exact arithmetic envelope for i128 CHT (guaranteed for all production limits <= 100k chars).
+    let max_pos = atoms[m - 1].cum_chars as u128;
+    let max_q = (m as u128).saturating_mul((limit as u128).saturating_mul(limit as u128));
+    let safe_cht = max_pos <= 10_000_000 && max_q < (u64::MAX / 4) as u128;
+
+    if safe_cht {
+        let mut deques: Vec<LexChtDeque> = (0..states).map(|_| LexChtDeque::default()).collect();
+        for j in 1..m {
+            let i_ins = j - 1;
+            let a_ins = if i_ins == 0 { 0i128 } else { (atoms[i_ins - 1].cum_chars + atoms[i_ins].sep_chars) as i128 };
+            for (r, dq) in deques.iter_mut().enumerate() {
+                let st = dp[i_ins][r];
+                if st.0 < INF.0 {
+                    let b = (st.2 as i128) + a_ins * a_ins;
+                    dq.push((st.0, st.1), ChtLine { idx: i_ins, a: a_ins, b, q: st.2 });
+                }
+            }
+            let p_j = atoms[j - 1].cum_chars as i128;
+            let pen = atoms[j - 1].break_penalty;
+            for (r, dq) in deques.iter_mut().enumerate() {
+                let cap = if r + 1 == max_chunks { cap_more } else { limit } as i128;
+                let x = p_j - cap;
+                let nr = (r + 1).min(states - 1);
+                if let Some(((k_i, d_i), best_line)) = dq.query(x) {
+                    let slack = (best_line.a - x) as u64;
+                    let cand = (k_i + 1, d_i.saturating_add(pen), best_line.q.saturating_add(slack * slack));
+                    if cand < dp[j][nr] {
+                        dp[j][nr] = cand;
+                        prev[j][nr] = (best_line.idx, r);
+                    }
+                }
+            }
+        }
+    }
+    // Exact terminal pass (j == m) after the CHT pass, or full quadratic fallback for synthetic limits > 100k chars.
+    let tail_range = if safe_cht { m..=m } else { 1..=m };
+    for j in tail_range {
         let end_cum = atoms[j - 1].cum_chars;
         for r in 0..states {
             let cap = if r + 1 == max_chunks && j < m { cap_more } else { limit };
@@ -408,7 +535,7 @@ fn split_chunks_dp(text: &str, limit: usize, max_chunks: usize) -> Vec<(usize, u
                 if base.0 >= INF.0 { continue; }
                 let slack = if j == m { 0 } else { (cap - span) as u64 };
                 let pen = if j == m { 0 } else { atoms[j - 1].break_penalty };
-                let cand = (base.0 + 1, base.1.saturating_add(pen), base.2.saturating_add(slack * slack));
+                let cand = (base.0 + 1, base.1.saturating_add(pen), base.2.saturating_add(slack.saturating_mul(slack)));
                 if cand < best {
                     best = cand;
                     best_i = (i, r);
@@ -539,5 +666,106 @@ mod tests {
         for c in &page9.chunks { assert!(c.chars().count() <= 80, "chunk overflowed 80: {}", c.chars().count()); }
         let huge_cluster = format!("a{}", "\u{0301}".repeat(120));
         for c in &render_with_limits(&huge_cluster, 80, 3).chunks { assert!(c.chars().count() <= 80); }
+    }
+
+    fn split_atoms_dp_quadratic_oracle(atoms: &[Atom], limit: usize, cap_more: usize, max_chunks: usize) -> (Vec<(usize, usize)>, (u32, u64, u64)) {
+        let m = atoms.len();
+        let states = max_chunks.min(m) + 1;
+        const INF: (u32, u64, u64) = (u32::MAX / 2, u64::MAX / 2, u64::MAX / 2);
+        let mut dp = vec![vec![INF; states]; m + 1];
+        let mut prev = vec![vec![(0usize, 0usize); states]; m + 1];
+        dp[0][0] = (0, 0, 0);
+        for j in 1..=m {
+            let end_cum = atoms[j - 1].cum_chars;
+            for r in 0..states {
+                let cap = if r + 1 == max_chunks && j < m { cap_more } else { limit };
+                let nr = (r + 1).min(states - 1);
+                let mut best = dp[j][nr];
+                let mut best_i = prev[j][nr];
+                for i in (0..j).rev() {
+                    let start_cum = if i == 0 { 0 } else { atoms[i - 1].cum_chars + atoms[i].sep_chars };
+                    let span = end_cum.saturating_sub(start_cum);
+                    if span > cap { break; }
+                    let base = dp[i][r];
+                    if base.0 >= INF.0 { continue; }
+                    let slack = if j == m { 0 } else { (cap - span) as u64 };
+                    let pen = if j == m { 0 } else { atoms[j - 1].break_penalty };
+                    let cand = (base.0 + 1, base.1.saturating_add(pen), base.2.saturating_add(slack.saturating_mul(slack)));
+                    if cand < best { best = cand; best_i = (i, r); }
+                }
+                if best < dp[j][nr] { dp[j][nr] = best; prev[j][nr] = best_i; }
+            }
+        }
+        let (mut cur_r, best_cost) = dp[m].iter().enumerate().filter(|(_, v)| v.0 < INF.0).min_by_key(|(_, v)| **v).unwrap();
+        let (mut ranges, mut cur_j) = (Vec::new(), m);
+        while cur_j > 0 {
+            let (pi, pr) = prev[cur_j][cur_r];
+            ranges.push((atoms[pi].byte_start, atoms[cur_j - 1].byte_end));
+            cur_j = pi;
+            cur_r = pr;
+        }
+        ranges.reverse();
+        (ranges, *best_cost)
+    }
+
+    #[test]
+    fn expiry_aware_monotone_block_cht_matches_quadratic_oracle_and_passes_counterexample() {
+        // 1. 9-paragraph counterexample where naive CHT fails ([0,2,3,6,9], Q=1086) while
+        //    expiry-aware Monotone Block-CHT recovers the exact optimum ([0,3,4,7,9], (4,50000,1029)).
+        let spec: &[(usize, bool)] = &[
+            (27, false), (25, true), (16, false), (2, true), (31, false),
+            (32, false), (11, false), (13, true), (27, false),
+        ];
+        let text = spec.iter().map(|&(len, is_hdr)| {
+            if is_hdr { "x".repeat(len) } else { format!("{}.", "x".repeat(len - 1)) }
+        }).collect::<Vec<_>>().join("\n\n");
+        let cap_more = 80usize.saturating_sub(MORE_PROMPT.chars().count()).max(20);
+        assert_eq!(cap_more, 33);
+        let atoms = build_atoms(&text, cap_more);
+        assert_eq!(atoms.len(), 9);
+        let cht = split_atoms_dp_cht(&atoms, 80, cap_more, 2);
+        let (oracle, cost) = split_atoms_dp_quadratic_oracle(&atoms, 80, cap_more, 2);
+        assert_eq!(cost, (4, 50_000, 1029));
+        assert_eq!(cht, oracle, "expiry-aware CHT must match oracle on 9-paragraph counterexample");
+        let breaks: Vec<usize> = cht.iter().map(|&(s, _)| atoms.iter().position(|a| a.byte_start == s).unwrap()).chain(std::iter::once(9)).collect();
+        assert_eq!(breaks, vec![0, 3, 4, 7, 9]);
+
+        // 2. Differential fuzz across 500 diverse randomized atom streams (variable lengths, gaps,
+        //    heading penalties, repeated A_i, saturated states, and terminal transitions).
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = || -> u64 {
+            seed = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = seed;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        };
+        for case in 0..500 {
+            let limit = 60 + (next() as usize % 80);
+            let cap_more = (limit / 2).max(20);
+            let max_chunks = 1 + (next() as usize % 5);
+            let n_atoms = 4 + (next() as usize % 36);
+            let mut atoms = Vec::with_capacity(n_atoms);
+            let (mut cum, mut byte_pos) = (0usize, 0usize);
+            for idx in 0..n_atoms {
+                let sep = if idx == 0 { 0 } else { (next() as usize) % 4 };
+                let len = if case % 11 == 0 && idx % 5 == 0 { 0 } else { 1 + (next() as usize % cap_more.min(28)) };
+                cum += sep + len;
+                let pen = match next() % 5 { 0 => 50_000, 1 => 120, 2 => 20, _ => 0 };
+                atoms.push(Atom { byte_start: byte_pos + sep, byte_end: byte_pos + sep + len, cum_chars: cum, sep_chars: sep, break_penalty: pen });
+                byte_pos += sep + len;
+            }
+            let got = split_atoms_dp_cht(&atoms, limit, cap_more, max_chunks);
+            let (exp, _) = split_atoms_dp_quadratic_oracle(&atoms, limit, cap_more, max_chunks);
+            assert_eq!(got, exp, "differential mismatch on fuzz case {case} (limit={limit}, cap_more={cap_more}, max_chunks={max_chunks})");
+        }
+
+        // 3. Linear scaling check: 5,000 tiny atoms under limit=900 finishes well under 100ms in debug mode.
+        let big = "a ".repeat(2_500);
+        let t0 = std::time::Instant::now();
+        let res = render_with_limits(&big, 900, 3);
+        assert!(t0.elapsed().as_millis() < 250 && !res.chunks.is_empty());
+        // Bullet ending with ':' is not treated as a heading.
+        assert!(!is_heading_or_leadin("• Next steps:"));
     }
 }

@@ -1,9 +1,9 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   AlertTriangle, CalendarClock, ChevronDown, ChevronUp, Clock, Download, Eye, Globe,
   History, Link2, Pause, Pencil, Play, Plus, RefreshCw, Repeat, Sparkles, Trash2, Upload, X,
 } from "lucide-react";
-import { api, ApiError, apiSend, makeClientRequestId, Readiness, ScheduleRun, toMs, useFields } from "../api";
+import { api, ApiError, apiSend, formatShortDateTime, makeClientRequestId, Readiness, ScheduleRun, useFields, watcherHealth } from "../api";
 import { Card, FieldList, TabBar } from "../components/UiKit";
 import { BUILTIN_RECIPES, decodeRecipeHash, encodeRecipeHash, interpolateRecipe, isValidHttpsUrl, parseRecipeJson, YoriRecipe } from "../recipes";
 
@@ -59,25 +59,12 @@ const formatCadenceSecs = (secs?: number | null) =>
 const recipeMeta = (r: YoriRecipe) =>
   r.kind === "watcher" ? formatCadenceSecs(r.watcher_cadence_secs || 3600) : `${r.time || "08:00"} ${r.cadence || "daily"}`;
 
-const CADENCE_OPTS: Array<[string, string]> = [["daily", "Daily"], ["weekdays", "Weekdays"], ["weekly", "Weekly"], ["monthly", "Monthly"], ["once", "One-time reminder"]];
+const CADENCE_OPTS: Array<[string, string]> = [["daily", "Daily"], ["weekdays", "Weekdays"], ["weekly", "Weekly"], ["monthly", "Monthly"], ["once", "One-time"]];
+const KIND_OPTS: Array<[string, string]> = [["reminder", "Remind me"], ["task", "Run a task"]];
 const WATCHER_CADENCES: Array<[string, string]> = [["900", "Every 15 min"], ["3600", "Every 1 hour"], ["21600", "Every 6 hours"], ["86400", "Daily"]];
 const WATCHER_KINDS: Record<string, string> = { web_diff: "Web Watcher", email: "Email", calendar: "Calendar" };
 
-function formatScheduleTs(raw: unknown, tz: string): string | null {
-  if (raw == null || raw === "") return null;
-  const ms = typeof raw === "number" ? toMs(raw) : Date.parse(String(raw));
-  if (Number.isNaN(ms)) return String(raw);
-  const fmt = { month: "short" as const, day: "numeric" as const, hour: "numeric" as const, minute: "2-digit" as const };
-  try { return new Date(ms).toLocaleString([], { timeZone: tz, ...fmt }); } catch { return new Date(ms).toLocaleString([], fmt); }
-}
-
-function watcherHealth(m: any): { label: string; tone: string; unsupported: boolean } {
-  if (m.supported === false || m.status === "unsupported") return { label: "Unsupported", tone: "warn", unsupported: true };
-  if (!m.enabled) return { label: "Paused", tone: "", unsupported: false };
-  if (m.needs_browser === true || m.last_result === "needs_browser") return { label: "Needs Browser", tone: "warn", unsupported: false };
-  if (m.last_error) return { label: "Error", tone: "danger", unsupported: false };
-  return { label: "Watching", tone: "ok", unsupported: false };
-}
+const formatScheduleTs = (raw: unknown, tz: string) => formatShortDateTime(raw, tz);
 
 function scheduleLifecycle(s: any): ScheduleLifecycle {
   if (s.lifecycle === "ended" || s.lifecycle === "paused" || s.lifecycle === "active") return s.lifecycle;
@@ -92,6 +79,17 @@ const extractRuns = (p: any): ScheduleRun[] =>
 
 const needsStartDate = (cadence: string) => cadence === "once" || cadence === "weekly" || cadence === "monthly";
 
+const scheduleToDraft = (s: any, fallbackDate: string) => ({
+  name: s.name || "", kind: s.kind === "reminder" ? "reminder" : "task",
+  cadence: s.timing?.cadence || "daily", time: s.timing?.time || "09:00",
+  date: s.timing?.start_date || fallbackDate, instruction: s.instruction || "",
+  revision: typeof s.revision === "number" ? s.revision : undefined,
+});
+
+const buildTiming = (cadence: string, time: string, date: string, tz: string, fallbackTime: string): Record<string, string> => ({
+  cadence, time: time || fallbackTime, timezone: tz, ...(needsStartDate(cadence) ? { start_date: date } : {}),
+});
+
 function RoutineForm({
   values, setField, today, defaultTime, submitLabel, disabled, compact, onSubmit, onCancel,
 }: {
@@ -104,6 +102,7 @@ function RoutineForm({
       <div className="grid-2">
         <FieldList f={values} set={setField} specs={[
           { k: "name", l: "Name", ph: "e.g. Morning brief, Call dentist", required: compact },
+          { k: "kind", l: "Type", t: "select", def: cadence === "once" ? "reminder" : "task", opts: KIND_OPTS },
           { k: "cadence", l: "Cadence", t: "select", def: "daily", opts: CADENCE_OPTS },
           { k: "date", l: "Start Date", t: "date", def: today, when: needsStartDate(cadence) },
           { k: "time", l: "Time (HH:MM)", t: "time", def: defaultTime },
@@ -121,6 +120,9 @@ function RoutineForm({
 export function ScheduleView({ timezone, schedules, monitors, kagehaReachable, readiness, integrations, incomingRecipeHash, onConsumeIncomingRecipe, onUpdated, onNotice, onError }: Props) {
   const [tab, setTab] = useState<ScheduleTab>("routines");
   const [showForm, setShowForm] = useState(false);
+  const [statusFilter, setStatusFilter] = useState<"active" | "paused" | "ended" | "all">("active");
+  const [showRecipes, setShowRecipes] = useState(() => schedules.length === 0);
+  const [expandedInstr, setExpandedInstr] = useState<Record<string, boolean>>({});
   const [busy, setBusy] = useState<string | null>(null);
   const [conflictMsg, setConflictMsg] = useState<string | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -136,8 +138,9 @@ export function ScheduleView({ timezone, schedules, monitors, kagehaReachable, r
   const [showImport, setShowImport] = useState(false);
   const [importRaw, setImportRaw] = useState("");
   const [importError, setImportError] = useState<string | null>(null);
+  const createReqIdRef = useRef<string | null>(null);
 
-  const { f, setF, val, set } = useFields({ cadence: "daily", time: "08:00" });
+  const { f, setF, val, set } = useFields({ kind: "task", cadence: "daily", time: "08:00" });
   const ownerTz = timezone || Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
   const todayIso = () => {
     try { return new Intl.DateTimeFormat("en-CA", { timeZone: ownerTz, year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date()); }
@@ -199,8 +202,10 @@ export function ScheduleView({ timezone, schedules, monitors, kagehaReachable, r
       onNotice(`Loaded "${resolved.title}" URL into Watchers.`);
       return;
     }
+    createReqIdRef.current = null;
     setF({
       name: resolved.title,
+      kind: resolved.cadence === "once" ? "reminder" : "task",
       cadence: resolved.cadence || "daily",
       time: resolved.time || "08:00",
       date: todayIso(),
@@ -258,8 +263,8 @@ export function ScheduleView({ timezone, schedules, monitors, kagehaReachable, r
     try { await fn(); if (okMsg) onNotice(okMsg); await onUpdated(); }
     catch (err: any) {
       if (err instanceof ApiError && err.status === 409) {
-        setConflictMsg(err.message || "This schedule changed elsewhere. Reloaded the latest revision — please review and try again.");
-        setEditingId(null); setEditDraft(null); await onUpdated();
+        setConflictMsg(err.message || "Changes detected elsewhere. Latest schedules reloaded — review your draft and save again.");
+        await onUpdated();
       } else onError(err?.message || "Request failed");
     } finally { setBusy(null); }
   }
@@ -268,11 +273,7 @@ export function ScheduleView({ timezone, schedules, monitors, kagehaReachable, r
     const id = String(s.id);
     if (editingId === id) { setEditingId(null); setEditDraft(null); return; }
     setEditingId(id);
-    setEditDraft({
-      name: s.name || "", cadence: s.timing?.cadence || "daily", time: s.timing?.time || "09:00",
-      date: s.timing?.start_date || todayIso(), instruction: s.instruction || "",
-      revision: typeof s.revision === "number" ? s.revision : undefined,
-    });
+    setEditDraft(scheduleToDraft(s, todayIso()));
   };
 
   const toggleHistory = async (s: any) => {
@@ -293,7 +294,7 @@ export function ScheduleView({ timezone, schedules, monitors, kagehaReachable, r
     e.preventDefault();
     const cleaned = watchUrl.trim();
     if (!cleaned) return;
-    if (!/^https?:\/\/\S+/i.test(cleaned)) return onError("Enter a valid https:// URL to watch.");
+    if (!isValidHttpsUrl(cleaned)) return onError("Enter a valid https:// URL to watch.");
     await runSchedMutation("watch:add", async () => {
       await apiSend("/api/desk/kageha/monitoring", "POST", { source_kind: "web_diff", account_id: cleaned, enabled: true, cadence_secs: Number(watchCadence) || 3600 });
       setWatchUrl("");
@@ -301,6 +302,9 @@ export function ScheduleView({ timezone, schedules, monitors, kagehaReachable, r
   };
 
   const cadence = val("cadence", "daily");
+  const schedKind = val("kind", cadence === "once" ? "reminder" : "task");
+  const counts = schedules.reduce((acc, s) => { acc[scheduleLifecycle(s)] += 1; return acc; }, { active: 0, paused: 0, ended: 0 });
+  const visibleSchedules = statusFilter === "all" ? schedules : schedules.filter((s) => scheduleLifecycle(s) === statusFilter);
   const activeWatcherCount = monitors.filter((m) => m.enabled && m.supported !== false && m.status !== "unsupported").length;
 
   return (
@@ -308,14 +312,19 @@ export function ScheduleView({ timezone, schedules, monitors, kagehaReachable, r
       <div className="view-container">
         <div className="view-header">
           <div>
-            <h1 className="view-title">Upcoming, Routines &amp; Watchers</h1>
-            <p className="view-subtitle">Scheduled reminders, recurring routines, and conditional web or inbox watchers ({ownerTz}).</p>
+            <h1 className="view-title">Schedule &amp; Routines</h1>
+            <p className="view-subtitle">Reminders, recurring routines, and background watchers ({ownerTz}).</p>
           </div>
-          {tab === "routines" && <button type="button" className="btn primary sm" onClick={() => setShowForm((v) => !v)}><Plus size={14} /> {showForm ? "Close" : "New Routine"}</button>}
+          {tab === "routines" && (
+            <div className="row" style={{ gap: 6 }}>
+              <button type="button" className="btn sm" onClick={() => setShowRecipes((v) => !v)}><Sparkles size={13} /> {showRecipes ? "Hide Recipes" : "Browse Recipes"}</button>
+              <button type="button" className="btn primary sm" onClick={() => setShowForm((v) => !v)}><Plus size={14} /> {showForm ? "Close" : "New Routine"}</button>
+            </div>
+          )}
         </div>
 
         <TabBar label="Schedule sections" active={tab} onChange={setTab} items={[
-          { id: "routines", label: "Routines & Reminders", icon: <Repeat size={14} />, extra: schedules.length > 0 && <span className="pill tabular" style={{ padding: "1px 6px" }}>{schedules.length}</span> },
+          { id: "routines", label: "Routines & Reminders", icon: <Repeat size={14} />, extra: (counts.active + counts.paused) > 0 && <span className="pill tabular" style={{ padding: "1px 6px" }}>{counts.active + counts.paused}</span> },
           { id: "watchers", label: "Watchers", icon: <Eye size={14} />, extra: monitors.length > 0 && <span className={`pill tabular ${activeWatcherCount > 0 ? "ok" : ""}`} style={{ padding: "1px 6px" }}>{monitors.length}</span> },
         ]} />
 
@@ -324,14 +333,169 @@ export function ScheduleView({ timezone, schedules, monitors, kagehaReachable, r
             {conflictMsg && (
               <div className="banner" role="alert">
                 <div className="banner-left"><AlertTriangle size={16} /><span>{conflictMsg}</span></div>
-                <button type="button" className="btn sm" onClick={() => setConflictMsg(null)}>Dismiss</button>
+                <div className="row" style={{ gap: 6 }}>
+                  {editingId && schedules.some((x) => String(x.id) === editingId) && (
+                    <button type="button" className="btn sm primary" onClick={() => {
+                      const latest = schedules.find((x) => String(x.id) === editingId);
+                      if (latest) setEditDraft(scheduleToDraft(latest, todayIso()));
+                      setConflictMsg(null);
+                    }}>Reload latest</button>
+                  )}
+                  <button type="button" className="btn sm" onClick={() => setConflictMsg(null)}>Dismiss</button>
+                </div>
               </div>
             )}
 
+            {(showForm || !schedules.length) && (
+              <Card title="New Routine or Reminder" icon={<CalendarClock size={16} />} style={showForm ? { borderColor: "var(--accent)" } : undefined}>
+                <RoutineForm
+                  values={f} setField={(k, v) => {
+                    createReqIdRef.current = null;
+                    if (k === "cadence") setF((p) => ({ ...p, cadence: v, ...(p.kind ? {} : { kind: v === "once" ? "reminder" : "task" }) }));
+                    else set(k, v);
+                  }} today={todayIso()} defaultTime="08:00"
+                  submitLabel={busy === "sched:create" ? "Saving…" : schedKind === "reminder" ? "Schedule Reminder" : "Create Routine"}
+                  disabled={busy !== null || !val("name").trim() || !val("instruction").trim()}
+                  onCancel={showForm ? () => { createReqIdRef.current = null; setShowForm(false); } : undefined}
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    if (!val("name").trim() || !val("instruction").trim()) return;
+                    const timing = buildTiming(cadence, val("time", "08:00"), val("date") || todayIso(), ownerTz, "08:00");
+                    if (!createReqIdRef.current) createReqIdRef.current = makeClientRequestId("sched-create");
+                    const crid = createReqIdRef.current;
+                    void runSchedMutation("sched:create", async () => {
+                      await apiSend("/api/desk/schedules", "POST", { kind: schedKind, name: val("name").trim(), instruction: val("instruction").trim(), timing, client_request_id: crid });
+                      createReqIdRef.current = null;
+                      setF({ kind: "task", cadence: "daily", time: "08:00" }); setShowForm(false);
+                    }, schedKind === "reminder" ? "Reminder scheduled." : "Routine created.");
+                  }}
+                />
+              </Card>
+            )}
+
+            <Card
+              title="Scheduled Routines & Reminders"
+              icon={<Repeat size={16} />}
+              right={(
+                <div className="activity-filters" role="group" aria-label="Filter schedules" style={{ marginBottom: 0 }}>
+                  {([["active", `Active (${counts.active})`], ["paused", `Paused (${counts.paused})`], ["ended", `Ended (${counts.ended})`], ["all", `All (${schedules.length})`]] as const).map(([k, lbl]) => (
+                    <button key={k} type="button" className={`activity-filter-pill ${statusFilter === k ? "active" : ""}`} aria-pressed={statusFilter === k} onClick={() => setStatusFilter(k)}>{lbl}</button>
+                  ))}
+                </div>
+              )}
+            >
+              {!visibleSchedules.length ? <p className="muted" style={{ margin: 0 }}>{schedules.length ? `No ${statusFilter} routines or reminders. Switch filter above to view ${counts.ended} ended items.` : "No routines or reminders yet. Browse recipes or create one to get started."}</p>
+                : visibleSchedules.map((s: any, idx: number) => {
+                  const id = String(s.id || idx);
+                  const lifecycle = scheduleLifecycle(s);
+                  const [isPaused, isEnded] = [lifecycle === "paused", lifecycle === "ended"];
+                  const nextRun = formatScheduleTs(s.next_run_at ?? s.next, ownerTz);
+                  const isEditing = editingId === id && editDraft !== null;
+                  const histOpen = Boolean(expandedHistory[id]);
+                  const runs: ScheduleRun[] = historyRuns[id] ?? (Array.isArray(s.runs) ? s.runs : []);
+                  const hasRev = typeof s.revision === "number";
+                  const revBody = hasRev ? { expected_revision: s.revision } : {};
+                  const instr = String(s.instruction || "");
+                  const instrLong = instr.length > 160;
+                  const instrOpen = Boolean(expandedInstr[id]);
+
+                  return (
+                    <div className="list-item" key={id}>
+                      <div className="between" style={{ alignItems: "flex-start" }}>
+                        <div style={{ minWidth: 0, flex: 1 }}>
+                          <div className="row" style={{ gap: 6 }}>
+                            <strong>{s.name || id}</strong>
+                            <span className={`pill ${isEnded ? "" : isPaused ? "warn" : "ok"}`}>{isEnded ? "Ended" : isPaused ? "Paused" : "Active"}</span>
+                            {s.kind && <span className="pill">{s.kind === "reminder" ? "Reminder" : "Routine"}</span>}
+                            <span className="pill tabular">{s.timing?.cadence || "scheduled"}{s.timing?.time ? ` · ${s.timing.time}` : ""}{s.timing?.start_date ? ` · ${s.timing.start_date}` : ""}</span>
+                          </div>
+                          {instr && (
+                            <div className="subtle" style={{ marginTop: 4 }}>
+                              {instrLong && !instrOpen ? `${instr.slice(0, 160).trimEnd()}…` : instr}
+                              {instrLong && <button type="button" className="btn ghost sm" style={{ padding: "0 6px", marginLeft: 4 }} onClick={() => setExpandedInstr((p) => ({ ...p, [id]: !instrOpen }))}>{instrOpen ? "Show less" : "Show more"}</button>}
+                            </div>
+                          )}
+                          {nextRun && lifecycle === "active" && <div className="subtle tabular" style={{ marginTop: 4 }}><Clock size={11} style={{ verticalAlign: "-1px", marginRight: 4 }} />Next run: {nextRun}</div>}
+                        </div>
+
+                        {s.id && (
+                          <div className="row" style={{ gap: 5, flexShrink: 0 }}>
+                            {!isEnded && (
+                              <button type="button" className="btn sm" disabled={busy !== null} title="Run once now without changing future recurrence" onClick={() => void runSchedMutation(`run:${id}`, () => apiSend(`/api/desk/schedules/${encodeURIComponent(id)}/run`, "POST", { ...revBody, client_request_id: makeClientRequestId("sched-run") }), `Run requested for "${s.name || id}".`)}>
+                                <Play size={12} /> {busy === `run:${id}` ? "Running…" : "Run now"}
+                              </button>
+                            )}
+                            {!isEnded && (
+                              <button type="button" className="btn sm" disabled={busy !== null} onClick={() => void runSchedMutation(`toggle:${id}`, () => apiSend(`/api/desk/schedules/${encodeURIComponent(id)}/${isPaused ? "resume" : "pause"}`, "POST", { ...revBody, client_request_id: makeClientRequestId(`sched-${isPaused ? "resume" : "pause"}`) }), `${isPaused ? "Resumed" : "Paused"} "${s.name || id}".`)}>
+                                {isPaused ? <><Play size={12} /> Resume</> : <><Pause size={12} /> Pause</>}
+                              </button>
+                            )}
+                            {!isEnded && <button type="button" className="btn ghost sm" disabled={busy !== null} onClick={() => startEditing(s)}><Pencil size={12} /> {isEditing ? "Cancel" : "Edit"}</button>}
+                            <button type="button" className="btn ghost sm" aria-expanded={histOpen} onClick={() => void toggleHistory(s)}><History size={12} /> History {histOpen ? <ChevronUp size={12} /> : <ChevronDown size={12} />}</button>
+                            <button type="button" className="btn ghost icon-only" title={hasRev ? "Delete schedule" : "Refresh to delete (missing revision)"} disabled={busy !== null || !hasRev} onClick={() => { if (!window.confirm(`Delete "${s.name || id}"?`)) return; void runSchedMutation(`del:${id}`, () => apiSend(`/api/desk/schedules/${encodeURIComponent(id)}?expected_revision=${encodeURIComponent(String(s.revision))}`, "DELETE"), "Schedule deleted."); }}><Trash2 size={14} /></button>
+                          </div>
+                        )}
+                      </div>
+
+                      {isEditing && editDraft && (
+                        <RoutineForm
+                          compact values={editDraft} setField={(k, v) => setEditDraft((p) => (p ? { ...p, [k]: v } : p))}
+                          today={todayIso()} defaultTime="09:00"
+                          submitLabel={busy === `edit:${id}` ? "Saving…" : typeof editDraft.revision === "number" ? "Save Changes" : "Refresh to Save"}
+                          disabled={busy !== null || typeof editDraft.revision !== "number"}
+                          onCancel={() => { setEditingId(null); setEditDraft(null); }}
+                          onSubmit={(e) => {
+                            e.preventDefault();
+                            if (!editDraft.name?.trim() || !editDraft.instruction?.trim() || typeof editDraft.revision !== "number") return;
+                            const timing = buildTiming(editDraft.cadence, editDraft.time, editDraft.date || todayIso(), s.timing?.timezone || ownerTz, "09:00");
+                            void runSchedMutation(`edit:${id}`, async () => {
+                              await apiSend(`/api/desk/schedules/${encodeURIComponent(id)}`, "PATCH", {
+                                expected_revision: editDraft.revision,
+                                client_request_id: makeClientRequestId("sched-edit"),
+                                job: { kind: editDraft.kind || "task", name: editDraft.name.trim(), instruction: editDraft.instruction.trim(), timing },
+                              });
+                              setEditingId(null); setEditDraft(null);
+                            }, `Updated "${editDraft.name.trim()}".`);
+                          }}
+                        />
+                      )}
+
+                      {histOpen && (
+                        <div className="subcard" style={{ marginTop: 10 }}>
+                          <div className="between" style={{ marginBottom: 6 }}><strong style={{ fontSize: 12 }}>Recent Runs</strong>{historyLoading[id] && <span className="subtle">Loading…</span>}</div>
+                          {!runs.length ? <div className="subtle">No recorded runs yet.</div> : (
+                            <div className="stack" style={{ gap: 0 }}>
+                              {runs.map((r, ri) => {
+                                const st = (r.status || "recorded").toLowerCase();
+                                const tone = r.missed ? "warn" : ["completed", "ok", "delivered"].includes(st) ? "ok" : ["failed", "error"].includes(st) ? "danger" : "";
+                                return (
+                                  <div className="list-item between" key={`${id}-run-${ri}`} style={{ padding: "6px 0" }}>
+                                    <div style={{ minWidth: 0 }}>
+                                      <div className="row" style={{ gap: 6 }}>
+                                        <span className="tabular" style={{ fontSize: 12.5, fontWeight: 500 }}>{r.due_local || formatScheduleTs(r.due, ownerTz) || "Scheduled run"}</span>
+                                        <span className={`pill ${tone}`}>{r.status || "recorded"}</span>
+                                        {r.missed && <span className="pill warn">Missed</span>}
+                                        {r.silent && <span className="pill">Silent</span>}
+                                      </div>
+                                      {r.reason && <div className="subtle" style={{ marginTop: 2 }}>{r.reason}</div>}
+                                    </div>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+            </Card>
+
+            {showRecipes && (
             <Card
               title="Recipe Gallery"
               icon={<Sparkles size={16} />}
-              desc="Curated routines and watchers with pre-flight connector checks. Export or import portable yori.recipe/v1 JSON."
+              desc="Ready-made routine and watcher templates with live readiness checks."
               right={
                 <button
                   type="button"
@@ -345,7 +509,7 @@ export function ScheduleView({ timezone, schedules, monitors, kagehaReachable, r
               {showImport && (
                 <div className="subcard stack" style={{ marginTop: 0, marginBottom: 12, borderColor: "var(--accent)" }}>
                   <div className="between">
-                    <strong style={{ fontSize: 13 }}>Import Recipe JSON (yori.recipe/v1)</strong>
+                    <strong style={{ fontSize: 13 }}>Import Recipe JSON</strong>
                     <label className="btn ghost sm" style={{ cursor: "pointer" }}>
                       <Upload size={12} /> Choose File
                       <input type="file" accept=".json,application/json" style={{ display: "none" }} onChange={handleImportFile} />
@@ -433,125 +597,7 @@ export function ScheduleView({ timezone, schedules, monitors, kagehaReachable, r
                 })}
               </div>
             </Card>
-
-            {(showForm || !schedules.length) && (
-              <Card title="New Routine or Reminder" icon={<CalendarClock size={16} />} style={showForm ? { borderColor: "var(--accent)" } : undefined}>
-                <RoutineForm
-                  values={f} setField={set} today={todayIso()} defaultTime="08:00"
-                  submitLabel={busy === "sched:create" ? "Saving…" : cadence === "once" ? "Schedule Reminder" : "Create Routine"}
-                  disabled={busy !== null || !val("name").trim() || !val("instruction").trim()}
-                  onCancel={showForm ? () => setShowForm(false) : undefined}
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    if (!val("name").trim() || !val("instruction").trim()) return;
-                    const timing: Record<string, string> = { cadence, time: val("time", "08:00") || "08:00", timezone: ownerTz, ...(needsStartDate(cadence) ? { start_date: val("date") || todayIso() } : {}) };
-                    void runSchedMutation("sched:create", async () => {
-                      await apiSend("/api/desk/schedules", "POST", { name: val("name").trim(), instruction: val("instruction").trim(), timing, client_request_id: makeClientRequestId("sched-create") });
-                      setF({ cadence: "daily", time: "08:00" }); setShowForm(false);
-                    }, cadence === "once" ? "Reminder scheduled." : "Recurring routine created.");
-                  }}
-                />
-              </Card>
             )}
-
-            <Card title="Scheduled Routines & Reminders" icon={<Repeat size={16} />} right={<span className="pill tabular">{schedules.length}</span>}>
-              {!schedules.length ? <p className="muted" style={{ margin: 0 }}>No routines or reminders yet. Pick a template above or create one to get started.</p>
-                : schedules.map((s: any, idx: number) => {
-                  const id = String(s.id || idx);
-                  const lifecycle = scheduleLifecycle(s);
-                  const [isPaused, isEnded] = [lifecycle === "paused", lifecycle === "ended"];
-                  const nextRun = formatScheduleTs(s.next_run_at ?? s.next, ownerTz);
-                  const isEditing = editingId === id && editDraft !== null;
-                  const histOpen = Boolean(expandedHistory[id]);
-                  const runs: ScheduleRun[] = historyRuns[id] ?? (Array.isArray(s.runs) ? s.runs : []);
-                  const revBody = s.revision != null ? { expected_revision: s.revision } : {};
-
-                  return (
-                    <div className="list-item" key={id}>
-                      <div className="between" style={{ alignItems: "flex-start" }}>
-                        <div style={{ minWidth: 0, flex: 1 }}>
-                          <div className="row" style={{ gap: 6 }}>
-                            <strong>{s.name || id}</strong>
-                            <span className={`pill ${isEnded ? "" : isPaused ? "warn" : "ok"}`}>{isEnded ? "Ended" : isPaused ? "Paused" : "Active"}</span>
-                            <span className="pill tabular">{s.timing?.cadence || "scheduled"}{s.timing?.time ? ` · ${s.timing.time}` : ""}{s.timing?.start_date ? ` · ${s.timing.start_date}` : ""}</span>
-                            {s.revision != null && <span className="pill tabular">Rev {s.revision}</span>}
-                          </div>
-                          {s.instruction && <div className="subtle" style={{ marginTop: 4 }}>{s.instruction}</div>}
-                          {nextRun && lifecycle === "active" && <div className="subtle tabular" style={{ marginTop: 4 }}><Clock size={11} style={{ verticalAlign: "-1px", marginRight: 4 }} />Next run: {nextRun}</div>}
-                        </div>
-
-                        {s.id && (
-                          <div className="row" style={{ gap: 5, flexShrink: 0 }}>
-                            <button type="button" className="btn sm" disabled={busy !== null} title="Run once now without changing future recurrence" onClick={() => void runSchedMutation(`run:${id}`, () => apiSend(`/api/desk/schedules/${encodeURIComponent(id)}/run`, "POST", { ...revBody, client_request_id: makeClientRequestId("sched-run") }), `Triggered "${s.name || id}" (recurrence preserved).`)}>
-                              <Play size={12} /> {busy === `run:${id}` ? "Running…" : "Run now"}
-                            </button>
-                            {!isEnded && (
-                              <button type="button" className="btn sm" disabled={busy !== null} onClick={() => void runSchedMutation(`toggle:${id}`, () => apiSend(`/api/desk/schedules/${encodeURIComponent(id)}/${isPaused ? "resume" : "pause"}`, "POST", { ...revBody, client_request_id: makeClientRequestId(`sched-${isPaused ? "resume" : "pause"}`) }), `${isPaused ? "Resumed" : "Paused"} "${s.name || id}".`)}>
-                                {isPaused ? <><Play size={12} /> Resume</> : <><Pause size={12} /> Pause</>}
-                              </button>
-                            )}
-                            <button type="button" className="btn ghost sm" disabled={busy !== null} onClick={() => startEditing(s)}><Pencil size={12} /> {isEditing ? "Cancel" : "Edit"}</button>
-                            <button type="button" className="btn ghost sm" aria-expanded={histOpen} onClick={() => void toggleHistory(s)}><History size={12} /> History {histOpen ? <ChevronUp size={12} /> : <ChevronDown size={12} />}</button>
-                            <button type="button" className="btn ghost icon-only" title="Delete schedule" disabled={busy !== null} onClick={() => void runSchedMutation(`del:${id}`, () => apiSend(`/api/desk/schedules/${encodeURIComponent(id)}${s.revision != null ? `?expected_revision=${encodeURIComponent(String(s.revision))}` : ""}`, "DELETE"), "Schedule deleted.")}><Trash2 size={14} /></button>
-                          </div>
-                        )}
-                      </div>
-
-                      {isEditing && editDraft && (
-                        <RoutineForm
-                          compact values={editDraft} setField={(k, v) => setEditDraft((p) => (p ? { ...p, [k]: v } : p))}
-                          today={todayIso()} defaultTime="09:00"
-                          submitLabel={busy === `edit:${id}` ? "Saving…" : "Save Changes"} disabled={busy !== null}
-                          onCancel={() => { setEditingId(null); setEditDraft(null); }}
-                          onSubmit={(e) => {
-                            e.preventDefault();
-                            if (!editDraft.name?.trim() || !editDraft.instruction?.trim()) return;
-                            const timing: Record<string, string> = {
-                              cadence: editDraft.cadence, time: editDraft.time || "09:00", timezone: s.timing?.timezone || ownerTz,
-                              ...(needsStartDate(editDraft.cadence) ? { start_date: editDraft.date || todayIso() } : {}),
-                            };
-                            void runSchedMutation(`edit:${id}`, async () => {
-                              await apiSend(`/api/desk/schedules/${encodeURIComponent(id)}`, "PATCH", {
-                                ...(editDraft.revision != null ? { expected_revision: editDraft.revision } : {}),
-                                client_request_id: makeClientRequestId("sched-edit"),
-                                job: { name: editDraft.name.trim(), instruction: editDraft.instruction.trim(), timing },
-                              });
-                              setEditingId(null); setEditDraft(null);
-                            }, `Updated "${editDraft.name.trim()}".`);
-                          }}
-                        />
-                      )}
-
-                      {histOpen && (
-                        <div className="subcard" style={{ marginTop: 10 }}>
-                          <div className="between" style={{ marginBottom: 6 }}><strong style={{ fontSize: 12 }}>Recent Runs</strong>{historyLoading[id] && <span className="subtle">Loading…</span>}</div>
-                          {!runs.length ? <div className="subtle">No recorded runs yet.</div> : (
-                            <div className="stack" style={{ gap: 0 }}>
-                              {runs.map((r, ri) => {
-                                const st = (r.status || "recorded").toLowerCase();
-                                const tone = r.missed ? "warn" : ["completed", "ok", "delivered"].includes(st) ? "ok" : ["failed", "error"].includes(st) ? "danger" : "";
-                                return (
-                                  <div className="list-item between" key={`${id}-run-${ri}`} style={{ padding: "6px 0" }}>
-                                    <div style={{ minWidth: 0 }}>
-                                      <div className="row" style={{ gap: 6 }}>
-                                        <span className="tabular" style={{ fontSize: 12.5, fontWeight: 500 }}>{r.due_local || formatScheduleTs(r.due, ownerTz) || "Scheduled run"}</span>
-                                        <span className={`pill ${tone}`}>{r.status || "recorded"}</span>
-                                        {r.missed && <span className="pill warn">Missed</span>}
-                                        {r.silent && <span className="pill">Silent</span>}
-                                      </div>
-                                      {r.reason && <div className="subtle" style={{ marginTop: 2 }}>{r.reason}</div>}
-                                    </div>
-                                  </div>
-                                );
-                              })}
-                            </div>
-                          )}
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
-            </Card>
           </div>
         )}
 
@@ -561,7 +607,7 @@ export function ScheduleView({ timezone, schedules, monitors, kagehaReachable, r
               <Card title="Watchers" icon={<Eye size={16} />}><p className="muted" style={{ margin: 0 }}>Connect Kageha runtime in Settings → Runtime to add and inspect background watchers.</p></Card>
             ) : (
               <>
-                <Card title="Add Web Watcher" icon={<Globe size={16} />} desc="Zero-token conditional HTTP checks (ETag / Last-Modified / content hash). Only wakes Yori when page text materially changes; never bypasses CAPTCHAs.">
+                <Card title="Add Web Watcher" icon={<Globe size={16} />} desc="Lightweight page checks that only wake Yori when content meaningfully changes; never bypasses CAPTCHAs.">
                   <form className="stack" onSubmit={(e) => void handleAddWatcher(e)}>
                     <div className="grid-2">
                       <div className="field"><label htmlFor="watcher-url">Web Page URL (https://)</label><input id="watcher-url" type="url" placeholder="https://status.example.com/incidents" value={watchUrl} onChange={(e) => setWatchUrl(e.target.value)} required /></div>

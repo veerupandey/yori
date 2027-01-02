@@ -3,6 +3,27 @@ use std::collections::HashMap;
 use std::env;
 use std::path::PathBuf;
 
+/// Centralized runtime policy defaults & shared limits (single source of truth; no scattered literals).
+pub mod policy {
+    pub const MAX_FILE_BYTES: usize = 16 * 1024 * 1024;
+    pub const MEDIA_TTL_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+    pub const EPHEMERAL_MEDIA_TTL_MS: i64 = 30 * 60 * 1000;
+    pub const SESSION_TTL_MS: i64 = 14 * 24 * 60 * 60 * 1000;
+    pub const HANDOFF_TTL_MS: i64 = 15 * 60 * 1000;
+    pub const INVITE_TTL_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+    pub const MAX_SEND_ATTEMPTS: i64 = 5;
+    pub const COALESCE_WINDOW_MS: i64 = 60_000;
+    pub const REQUEUE_DELAY_MS: i64 = 15_000;
+    pub const DEFAULT_DESK_PORT: u16 = 4141;
+    pub const DEFAULT_WA_SIDECAR_PORT: u16 = 4143;
+    pub const DEFAULT_QUIET_START_HOUR: u8 = 22;
+    pub const DEFAULT_QUIET_END_HOUR: u8 = 8;
+    pub const DEFAULT_PROACTIVE_CAP_PER_HOUR: usize = 3;
+    pub const MAX_OWNER_NOTES_CHARS: usize = 1400;
+    pub const KAGEHA_REPO_URL: &str = "https://github.com/veerupandey/kageha";
+    pub const DEFAULT_TELEGRAM_API_BASE: &str = "https://api.telegram.org";
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Mode {
@@ -72,10 +93,18 @@ pub struct LinqConfig {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TelegramConfig {
+    pub api_base: String,
     pub bot_token: Option<String>,
     pub webhook_secret: Option<String>,
     pub allowed_chat_ids: Vec<String>,
     pub poll: bool,
+}
+
+impl TelegramConfig {
+    pub fn effective_api_base(&self) -> &str {
+        let base = self.api_base.trim().trim_end_matches('/');
+        if base.is_empty() { policy::DEFAULT_TELEGRAM_API_BASE } else { base }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -110,6 +139,15 @@ pub struct WhatsappQrConfig {
     pub shared_secret: Option<String>,
 }
 
+impl WhatsappQrConfig {
+    pub fn sidecar_port(&self) -> u16 {
+        reqwest::Url::parse(&self.sidecar_url)
+            .ok()
+            .and_then(|u| u.port())
+            .unwrap_or(policy::DEFAULT_WA_SIDECAR_PORT)
+    }
+}
+
 impl Config {
     pub fn from_env() -> Self {
         load_dotenv_defaults();
@@ -123,7 +161,7 @@ impl Config {
             },
             Err(env::VarError::NotUnicode(_)) => panic!("YORI_MODE must be valid UTF-8 ('local' or 'hub')"),
         };
-        let bind = non_empty_env("YORI_BIND").unwrap_or_else(|| "127.0.0.1:4141".into());
+        let bind = non_empty_env("YORI_BIND").unwrap_or_else(|| format!("127.0.0.1:{}", policy::DEFAULT_DESK_PORT));
         let data_dir = data_dir_from_env();
         let kageha_bin = match non_empty_env("KAGEHA_BIN") {
             Some(raw) => Some(expand_tilde(&raw)).filter(|p| is_executable_file(p)),
@@ -170,9 +208,9 @@ impl Config {
             public_url: env_url("YORI_PUBLIC_URL", &format!("http://{}", local_authority(&bind))),
             bind,
             timezone: non_empty_env("YORI_TIMEZONE").unwrap_or_else(detect_system_tz),
-            quiet_start_hour: env_u8("YORI_QUIET_START_HOUR", 22),
-            quiet_end_hour: env_u8("YORI_QUIET_END_HOUR", 8),
-            proactive_cap_per_hour: env::var("YORI_PROACTIVE_CAP_PER_HOUR").ok().and_then(|v| v.parse().ok()).unwrap_or(3),
+            quiet_start_hour: env_u8("YORI_QUIET_START_HOUR", policy::DEFAULT_QUIET_START_HOUR),
+            quiet_end_hour: env_u8("YORI_QUIET_END_HOUR", policy::DEFAULT_QUIET_END_HOUR),
+            proactive_cap_per_hour: env::var("YORI_PROACTIVE_CAP_PER_HOUR").ok().and_then(|v| v.parse().ok()).unwrap_or(policy::DEFAULT_PROACTIVE_CAP_PER_HOUR),
             kageha_url: non_empty_env("KAGEHA_URL").map(|s| s.trim_end_matches('/').to_string()),
             kageha_token: non_empty_env("KAGEHA_TOKEN"),
             kageha_bin, kageha_workspace, kageha_resource_dir,
@@ -194,6 +232,7 @@ impl Config {
                 from_number: non_empty_env("LINQ_FROM_NUMBER"), allowed_senders: env_csv("LINQ_ALLOWED_SENDERS"),
             },
             telegram: TelegramConfig {
+                api_base: env_url("YORI_TELEGRAM_API_BASE", policy::DEFAULT_TELEGRAM_API_BASE),
                 bot_token: non_empty_env("TELEGRAM_BOT_TOKEN"), webhook_secret: non_empty_env("TELEGRAM_WEBHOOK_SECRET"),
                 allowed_chat_ids: env_csv("TELEGRAM_ALLOWED_CHAT_IDS"), poll: env_bool("TELEGRAM_POLL"),
             },
@@ -204,7 +243,7 @@ impl Config {
             },
             whatsapp_qr: WhatsappQrConfig {
                 enabled: env_bool("YORI_WHATSAPP_QR_ENABLED"),
-                sidecar_url: env_url("YORI_WHATSAPP_QR_URL", "http://127.0.0.1:4143"),
+                sidecar_url: env_url("YORI_WHATSAPP_QR_URL", &format!("http://127.0.0.1:{}", policy::DEFAULT_WA_SIDECAR_PORT)),
                 shared_secret: non_empty_env("YORI_WHATSAPP_QR_SECRET"),
             },
             oauth_defaults: load_oauth_defaults(), data_dir,
@@ -394,16 +433,40 @@ pub fn parse_dotenv_line(line: &str) -> Option<(String, String)> {
     }
     let val = raw_val.trim();
     let value = match val.chars().next() {
-        Some(q @ ('"' | '\'')) => val[1..]
-            .find(q)
+        Some('"') => {
+            let mut out = String::new();
+            let mut chars = val[1..].chars().peekable();
+            let mut closed = false;
+            while let Some(c) = chars.next() {
+                if c == '\\' {
+                    match chars.next() {
+                        Some(esc @ ('"' | '\\')) => out.push(esc),
+                        Some('n') => out.push('\n'),
+                        Some(other) => { out.push('\\'); out.push(other); }
+                        None => out.push('\\'),
+                    }
+                } else if c == '"' {
+                    let rest: String = chars.collect();
+                    let after = rest.trim();
+                    if after.is_empty() || after.starts_with('#') { closed = true; }
+                    break;
+                } else {
+                    out.push(c);
+                }
+            }
+            if closed { out } else { val.to_string() }
+        }
+        Some('\'') => val[1..]
+            .find('\'')
             .filter(|&end| {
                 let after = val[1 + end + 1..].trim();
                 after.is_empty() || after.starts_with('#')
             })
-            .map_or(val, |end| &val[1..1 + end]),
-        _ => val.split_once(" #").map_or(val, |(v, _)| v.trim()),
+            .map_or(val, |end| &val[1..1 + end])
+            .to_string(),
+        _ => val.split_once(" #").map_or(val, |(v, _)| v.trim()).to_string(),
     };
-    Some((key.to_string(), value.to_string()))
+    Some((key.to_string(), value))
 }
 
 fn load_dotenv_file(path: &std::path::Path) {
@@ -451,8 +514,7 @@ fn load_or_create_auth_secret(data_dir: &std::path::Path) -> String {
     generated
 }
 
-pub(crate) fn write_private_file(path: &std::path::Path, content: &[u8]) -> std::io::Result<()> {
-    let tmp = path.with_extension(format!("tmp.{}.{}", std::process::id(), crate::auth::random_token(8)));
+pub(crate) fn private_file_open_options() -> std::fs::OpenOptions {
     let mut opts = std::fs::OpenOptions::new();
     opts.create_new(true).write(true);
     #[cfg(unix)]
@@ -460,6 +522,12 @@ pub(crate) fn write_private_file(path: &std::path::Path, content: &[u8]) -> std:
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
+    opts
+}
+
+pub(crate) fn write_private_file(path: &std::path::Path, content: &[u8]) -> std::io::Result<()> {
+    let tmp = path.with_extension(format!("tmp.{}.{}", std::process::id(), crate::auth::random_token(8)));
+    let opts = private_file_open_options();
     use std::io::Write;
     let res = (|| -> std::io::Result<()> {
         let mut f = opts.open(&tmp)?;
@@ -471,7 +539,14 @@ pub(crate) fn write_private_file(path: &std::path::Path, content: &[u8]) -> std:
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
         }
-        std::fs::rename(&tmp, path)
+        std::fs::rename(&tmp, path)?;
+        #[cfg(unix)]
+        if let Some(parent) = path.parent() {
+            if let Ok(dir) = std::fs::File::open(parent) {
+                let _ = dir.sync_all();
+            }
+        }
+        Ok(())
     })();
     if res.is_err() {
         let _ = std::fs::remove_file(&tmp);

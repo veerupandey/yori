@@ -34,13 +34,13 @@ pub async fn send(
     body: &str,
     media: &[Value],
 ) -> Result<Option<String>, ChannelSendError> {
-    let (sid, auth) = twilio_creds(cfg).map_err(ChannelSendError::Permanent)?;
+    let (sid, auth) = twilio_creds(cfg).map_err(ChannelSendError::permanent_local)?;
     let from = if whatsapp {
         cfg.whatsapp_from.as_deref().ok_or("TWILIO_WHATSAPP_FROM is not configured")
     } else {
         cfg.sms_from.as_deref().ok_or("TWILIO_SMS_FROM is not configured")
     }
-    .map_err(|m| ChannelSendError::Permanent(m.into()))?;
+    .map_err(ChannelSendError::permanent_local)?;
     let fmt_addr = |a: &str| if whatsapp && !a.starts_with("whatsapp:") { format!("whatsapp:{a}") } else { a.to_string() };
     let mut form = vec![("To", fmt_addr(peer_id)), ("From", fmt_addr(from)), ("Body", body.to_string())];
     for url in media.iter().take(5).filter_map(|item| media_str(item, "url")) {
@@ -48,7 +48,13 @@ pub async fn send(
     }
     let url = format!("{}/2010-04-01/Accounts/{sid}/Messages.json", cfg.effective_api_base());
     let val = send_json_checked(http.post(url).basic_auth(sid, Some(auth)).form(&form), "Twilio send", "Twilio").await?;
-    Ok(val["sid"].as_str().map(str::to_string))
+    if val["ok"].as_bool() == Some(false) || !val["error_code"].is_null() || !val["error"].is_null() {
+        return Err(ChannelSendError::uncertain("Twilio returned an error in 2xx response"));
+    }
+    let Some(msg_sid) = val["sid"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string) else {
+        return Err(ChannelSendError::uncertain("Twilio send succeeded without a message sid receipt"));
+    };
+    Ok(Some(msg_sid))
 }
 
 fn twilio_creds(cfg: &TwilioConfig) -> Result<(&str, &str), String> {
@@ -66,7 +72,7 @@ async fn post_twilio_form(
 ) -> Result<String, String> {
     let (sid, auth) = twilio_creds(cfg)?;
     let url = format!("{}/2010-04-01/Accounts/{sid}/{endpoint_suffix}", cfg.effective_api_base());
-    let res = http.post(url).basic_auth(sid, Some(auth)).form(form).send().await.map_err(|e| format!("{op} failed: {e}"))?;
+    let res = http.post(url).basic_auth(sid, Some(auth)).form(form).send().await.map_err(|e| format!("{op} failed: {}", e.without_url()))?;
     let (status, body) = (res.status(), res.text().await.unwrap_or_default());
     if !status.is_success() { return Err(format!("{op} HTTP {}: {body}", status.as_u16())); }
     Ok(body)
@@ -130,14 +136,6 @@ pub fn voice_twiml_bridge(owner_phone: &str, dial_action_url: &str, owner_leg_st
     twiml_wrap(&format!(
         "<Dial action=\"{}\" method=\"POST\" timeout=\"25\"><Number statusCallback=\"{}\" statusCallbackMethod=\"POST\" statusCallbackEvent=\"initiated ringing answered completed\">{}</Number></Dial>",
         xml_escape(dial_action_url), xml_escape(owner_leg_status_url), xml_escape(owner_phone),
-    ))
-}
-
-pub fn voice_twiml_stream(ws_url: &str, token: &str, tenant_id: &str, call_id: &str, greeting: Option<&str>) -> String {
-    let say = greeting.map(str::trim).filter(|s| !s.is_empty()).map(|g| format!("<Say>{}</Say>", xml_escape(g))).unwrap_or_default();
-    twiml_wrap(&format!(
-        "{say}<Connect><Stream url=\"{}\"><Parameter name=\"token\" value=\"{}\"/><Parameter name=\"tenant\" value=\"{}\"/><Parameter name=\"call_id\" value=\"{}\"/></Stream></Connect>",
-        xml_escape(ws_url), xml_escape(token), xml_escape(tenant_id), xml_escape(call_id),
     ))
 }
 

@@ -318,20 +318,95 @@ pub fn verify_handoff_token_with_exp(secret: &str, token: &str) -> Option<(Strin
 }
 
 pub fn handoff_url(public_url: &str, secret: &str, tenant_id: &str, session_id: &str, thread_id: &str) -> String {
-    let tok = sign_handoff_token(secret, tenant_id, session_id, thread_id, 15 * 60_000);
+    let tok = sign_handoff_token(secret, tenant_id, session_id, thread_id, crate::config::policy::HANDOFF_TTL_MS);
     format!("{}/handoff/{tok}", public_url.trim_end_matches('/'))
 }
 
-pub fn sign_voice_stream_token(secret: &str, tenant_id: &str, call_id: &str, call_sid: &str, ttl_ms: i64) -> String {
-    let (exp, nonce) = (now_ms() + ttl_ms.clamp(30_000, 600_000), random_token(12));
-    signed_payload(secret, b"voice-ws:", format!("{tenant_id}|{call_id}|{call_sid}|{exp}|{nonce}"))
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OAuthReconnectToken {
+    pub tenant_id: String,
+    pub provider_base: String,
+    pub expected_cred_rev: i64,
+    pub enable_send: bool,
+    pub nonce: String,
+    pub exp: i64,
 }
 
-pub fn verify_voice_stream_token(secret: &str, token: &str) -> Option<(String, String, String, String, i64)> {
-    let raw = verified_payload(secret, b"voice-ws:", token.trim())?;
-    let mut p = raw.splitn(5, '|');
-    let (tid, cid, sid, exp, nonce) = (p.next()?, p.next()?, p.next()?, p.next()?.parse::<i64>().ok()?, p.next()?);
-    (exp >= now_ms() && !tid.is_empty() && !cid.is_empty() && !nonce.is_empty()).then(|| (tid.into(), cid.into(), sid.into(), nonce.into(), exp))
+pub fn oauth_root_provider(provider_base: &str) -> &str {
+    if provider_base.starts_with("gmail/accounts/") { "gmail" } else { provider_base }
+}
+
+pub fn is_valid_oauth_provider_base(base: &str) -> bool {
+    if matches!(base, "gmail" | "google-calendar" | "google-drive" | "github") {
+        return true;
+    }
+    let Some(acct) = base.strip_prefix("gmail/accounts/") else { return false; };
+    !acct.is_empty()
+        && acct.len() <= 128
+        && acct.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+pub fn sign_oauth_reconnect_token(
+    secret: &str,
+    tenant_id: &str,
+    provider_base: &str,
+    expected_cred_rev: i64,
+    enable_send: bool,
+    ttl_ms: i64,
+    now: i64,
+) -> Option<String> {
+    if tenant_id.is_empty()
+        || !is_valid_oauth_provider_base(provider_base)
+        || expected_cred_rev < 0
+        || (enable_send && oauth_root_provider(provider_base) != "gmail")
+    {
+        return None;
+    }
+    let exp = now.saturating_add(ttl_ms.clamp(60_000, 900_000));
+    let nonce = random_token(16);
+    let payload = serde_json::to_string(&(tenant_id, provider_base, expected_cred_rev, enable_send, &nonce, exp)).ok()?;
+    Some(signed_payload(secret, b"oauth-reconnect:v1:", payload))
+}
+
+pub fn verify_oauth_reconnect_token(secret: &str, token: &str, now: i64) -> Option<OAuthReconnectToken> {
+    let raw = verified_payload(secret, b"oauth-reconnect:v1:", token.trim())?;
+    let (tenant_id, provider_base, expected_cred_rev, enable_send, nonce, exp): (String, String, i64, bool, String, i64) =
+        serde_json::from_str(&raw).ok()?;
+    if exp <= now
+        || tenant_id.is_empty()
+        || nonce.is_empty()
+        || expected_cred_rev < 0
+        || !is_valid_oauth_provider_base(&provider_base)
+        || (enable_send && oauth_root_provider(&provider_base) != "gmail")
+    {
+        return None;
+    }
+    Some(OAuthReconnectToken { tenant_id, provider_base, expected_cred_rev, enable_send, nonce, exp })
+}
+
+pub(crate) struct OAuthReconnectSpec<'a> {
+    pub tenant_id: &'a str,
+    pub provider_base: &'a str,
+    pub expected_cred_rev: i64,
+    pub enable_send: bool,
+}
+
+pub(crate) fn oauth_reconnect_url(
+    public_url: &str,
+    secret: &str,
+    spec: &OAuthReconnectSpec<'_>,
+    now: i64,
+) -> Option<String> {
+    let tok = sign_oauth_reconnect_token(
+        secret,
+        spec.tenant_id,
+        spec.provider_base,
+        spec.expected_cred_rev,
+        spec.enable_send,
+        900_000,
+        now,
+    )?;
+    Some(format!("{}/connect/{tok}", public_url.trim_end_matches('/')))
 }
 
 pub fn sign_provision_retry_token(secret: &str, op_id: &str, invite_code_hash: &str) -> String {
@@ -465,14 +540,15 @@ fn issue_scoped_token(
     tenant_id: &str,
     scope: &str,
     prefix: &str,
+    bytes: usize,
 ) -> rusqlite::Result<String> {
-    let token = format!("{prefix}{}", random_token(24));
+    let token = format!("{prefix}{}", random_token(bytes));
     let hash = sha256_hex(&token);
-    conn.execute(
+    conn.prepare_cached(
         "INSERT INTO managed_gateway_tokens(token_hash, tenant_id, scope, created_at)
          VALUES (?1, ?2, ?3, ?4)",
-        params![hash, tenant_id, scope, now_ms()],
-    )?;
+    )?
+    .execute(params![hash, tenant_id, scope, now_ms()])?;
     Ok(token)
 }
 
@@ -481,7 +557,7 @@ pub fn issue_gateway_token(
     tenant_id: &str,
     scope: &str,
 ) -> rusqlite::Result<String> {
-    issue_scoped_token(conn, tenant_id, scope, "yori_gw_")
+    issue_scoped_token(conn, tenant_id, scope, "yori_gw_", 24)
 }
 
 pub fn rotate_gateway_token(
@@ -489,24 +565,13 @@ pub fn rotate_gateway_token(
     tenant_id: &str,
     scope: &str,
 ) -> rusqlite::Result<String> {
-    let now = now_ms();
     conn.prepare_cached(
         "UPDATE managed_gateway_tokens SET revoked_at=?1
          WHERE tenant_id=?2 AND scope=?3 AND revoked_at IS NULL",
     )?
-    .execute(params![now, tenant_id, scope])?;
-    let token = if scope == "llm_proxy" {
-        format!("yori_vkey_{}", random_token(32))
-    } else {
-        random_token(32)
-    };
-    let hash = sha256_hex(&token);
-    conn.prepare_cached(
-        "INSERT INTO managed_gateway_tokens(token_hash, tenant_id, scope, created_at)
-         VALUES (?1, ?2, ?3, ?4)",
-    )?
-    .execute(params![hash, tenant_id, scope, now])?;
-    Ok(token)
+    .execute(params![now_ms(), tenant_id, scope])?;
+    let prefix = if scope == "llm_proxy" { "yori_vkey_" } else { "" };
+    issue_scoped_token(conn, tenant_id, scope, prefix, 32)
 }
 
 /// Revokes any active capture tokens for `tenant_id` and issues a fresh `yori_cap_` token.
@@ -518,7 +583,7 @@ pub fn rotate_capture_token(conn: &Connection, tenant_id: &str) -> rusqlite::Res
          WHERE tenant_id=?2 AND scope='capture' AND revoked_at IS NULL",
         params![now, tenant_id],
     )?;
-    let token = issue_scoped_token(&tx, tenant_id, "capture", "yori_cap_")?;
+    let token = issue_scoped_token(&tx, tenant_id, "capture", "yori_cap_", 24)?;
     tx.commit()?;
     Ok((token, now))
 }
@@ -623,7 +688,7 @@ pub fn issue_channel_link_challenge(
     Ok((full_code, expires_at))
 }
 
-/// Matches an owner-entered identity (e.g. phone `+1 (236) 978-0550` or chat ID) against
+/// Matches an owner-entered identity (e.g. phone `+1 (555) 010-0550` or chat ID) against
 /// the channel-reported `peer_id` or `sender_id`.
 fn identity_matches(expected: &str, actual: &str) -> bool {
     let e = expected.trim();
@@ -825,11 +890,23 @@ pub fn verify_channel_link_from_channel_with_sender(
     )
     .map_err(|e| e.to_string())?;
 
-    // Set preferred link automatically if owner has not chosen one yet.
-    let _ = tx.execute(
-        "INSERT OR IGNORE INTO owner_preferences(tenant_id, preferred_link_id, updated_at) VALUES (?1, ?2, ?3)",
-        params![tenant_id, link_id, now],
-    );
+    // Set or heal preferred link when owner has none OR current preference points to a missing/revoked/expired link.
+    let pref_still_active: bool = tx.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM owner_preferences op
+            JOIN verified_channel_links v ON v.id = op.preferred_link_id AND v.tenant_id = op.tenant_id
+            WHERE op.tenant_id=?1 AND v.status='active' AND (v.expires_at IS NULL OR v.expires_at > ?2)
+         )",
+        params![tenant_id, now],
+        |r| r.get(0),
+    ).map_err(|e| e.to_string())?;
+    if !pref_still_active {
+        tx.execute(
+            "INSERT INTO owner_preferences(tenant_id, preferred_link_id, updated_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(tenant_id) DO UPDATE SET preferred_link_id=excluded.preferred_link_id, updated_at=excluded.updated_at",
+            params![tenant_id, link_id, now],
+        ).map_err(|e| e.to_string())?;
+    }
 
     tx.commit().map_err(|e| e.to_string())?;
     crate::db::get_verified_link_by_id(conn, &tenant_id, &link_id)
@@ -862,23 +939,8 @@ pub fn revoke_channel_link(conn: &mut Connection, tenant_id: &str, link_id: &str
              WHERE tenant_id=?2 AND channel_id=?3 AND provider_account=?4 AND peer_id=?5 AND used_at IS NULL",
             params![now, tenant_id, channel_id, provider_account, peer_id],
         );
-        // Hold any queued outbox rows targeted at this revoked link immediately (by link ID or binding).
-        let _ = tx.execute(
-            "UPDATE outbox SET delivery_state='held', status='held', suppression_reason='link_revoked_or_expired',
-                 fence=((fence >> 4) << 4) + 3
-             WHERE delivery_state='queued'
-               AND (destination_link_id=?1 OR (tenant_id=?2 AND channel_id=?3 AND provider_account=?4 AND peer_id=?5))",
-            params![link_id, tenant_id, channel_id, provider_account, peer_id],
-        );
-        let _ = tx.execute(
-            "UPDATE schedule_deliveries SET delivery_state='held'
-             WHERE outbox_id IN (
-                 SELECT id FROM outbox
-                 WHERE delivery_state='held'
-                   AND (destination_link_id=?1 OR (tenant_id=?2 AND channel_id=?3 AND provider_account=?4 AND peer_id=?5))
-             )",
-            params![link_id, tenant_id, channel_id, provider_account, peer_id],
-        );
+        // Bundle-aware hold of queued carriers AND any coalesced siblings targeted at this revoked link.
+        crate::outbound_gate::hold_link_outbox_rows(&tx, tenant_id, link_id, &channel_id, &provider_account, &peer_id)?;
         tx.commit()?;
         Ok(true)
     })()
@@ -928,47 +990,35 @@ pub fn verify_telegram_secret(expected: &str, provided: Option<&str>) -> bool {
 mod tests {
     use super::*;
     use crate::db;
+    use crate::integration_tests::{mem_tenant, seed_tenant_row};
 
     #[test]
     fn magic_link_and_session_lifecycle() {
-        let conn = db::open_memory().unwrap();
-        let conn = conn.lock().unwrap();
-        db::ensure_default_tenant(&conn, "http://127.0.0.1:8787", "", "UTC", 22, 8).unwrap();
-
+        let (db, _) = mem_tenant("http://127.0.0.1:8787", "UTC", 22, 8);
+        let conn = db.lock().unwrap();
         let now = now_ms();
         let magic = sign_magic_token("super-secret", "default", now);
-        assert_eq!(
-            verify_magic_token("super-secret", &magic, now + 1000).as_deref(),
-            Some("default")
-        );
+        assert_eq!(verify_magic_token("super-secret", &magic, now + 1000).as_deref(), Some("default"));
         assert!(verify_magic_token("wrong", &magic, now + 1000).is_none());
         assert!(verify_magic_token("super-secret", &magic, now + MAGIC_LINK_TTL_MS + 1).is_none());
 
         let raw = create_session(&conn, "default", "owner").unwrap();
         let verified = verify_and_slide_session(&conn, &raw).unwrap().unwrap();
-        assert_eq!(verified.tenant_id, "default");
-        assert_eq!(verified.token_hash.as_deref(), Some(sha256_hex(&raw).as_str()));
+        assert_eq!((verified.tenant_id.as_str(), verified.token_hash.as_deref()), ("default", Some(sha256_hex(&raw).as_str())));
         assert!(verify_and_slide_session(&conn, "bogus").unwrap().is_none());
     }
 
     #[test]
     fn invite_single_use_and_webhook_signatures() {
-        let conn = db::open_memory().unwrap();
-        let conn = conn.lock().unwrap();
-        db::ensure_default_tenant(&conn, "http://127.0.0.1:8787", "", "UTC", 22, 8).unwrap();
-
+        let (db, _) = mem_tenant("http://127.0.0.1:8787", "UTC", 22, 8);
+        let conn = db.lock().unwrap();
         let code = create_invite(&conn, "default", 60_000).unwrap();
-        assert_eq!(
-            redeem_invite(&conn, &code).unwrap().as_deref(),
-            Some("default")
-        );
+        assert_eq!(redeem_invite(&conn, &code).unwrap().as_deref(), Some("default"));
         assert!(redeem_invite(&conn, &code).unwrap().is_none());
 
-        // Known-answer vectors (FIPS 180-4 SHA-256 + RFC 4231 test case 2 HMAC-SHA256)
         assert_eq!(sha256_hex("abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
         assert_eq!(hmac_sha256_hex("Jefe", &[b"what do ya want for nothing?"]), "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843");
 
-        // Linq HMAC-SHA256 with ±5 min timestamp freshness window & overflow-proof negative/i64::MIN guard
         let fresh_ts = (now_ms() / 1000).to_string();
         let sig = hmac_sha256_hex("linq-sec", &[fresh_ts.as_bytes(), b".", br#"{"hello":1}"#]);
         assert!(verify_linq_signature("linq-sec", &fresh_ts, br#"{"hello":1}"#, &sig));
@@ -977,307 +1027,123 @@ mod tests {
         let stale_sig = hmac_sha256_hex("linq-sec", &[b"1700000000.", br#"{"hello":1}"#]);
         assert!(!verify_linq_signature("linq-sec", "1700000000", br#"{"hello":1}"#, &stale_sig));
 
-        // Twilio HMAC-SHA1
-        let params = vec![("Body".to_string(), "Hi".to_string()), ("From".to_string(), "+1555".to_string())];
+        let params = vec![("Body".into(), "Hi".into()), ("From".into(), "+1555".into())];
         let tsig = hmac_sha1_b64("tw-auth", &[b"https://yori.example/hooks/twilio/smsBodyHiFrom+1555"]);
         assert!(verify_twilio_signature("tw-auth", "https://yori.example/hooks/twilio/sms", &params, &tsig));
         assert!(!verify_twilio_signature("tw-auth", "https://yori.example/hooks/twilio/sms", &params, "bad"));
-
-        // Telegram secret token
-        assert!(verify_telegram_secret("tg-sec", Some("tg-sec")));
-        assert!(!verify_telegram_secret("tg-sec", Some("wrong")));
+        assert!(verify_telegram_secret("tg-sec", Some("tg-sec")) && !verify_telegram_secret("tg-sec", Some("wrong")));
     }
 
     #[test]
     fn linq_channel_verify_matches_sender_phone_and_binds_chat_uuid_and_bot_account() {
-        let db = db::open_memory().unwrap();
+        let (db, _) = mem_tenant("http://127.0.0.1:8787", "UTC", 22, 8);
         let mut conn = db.lock().unwrap();
-        db::ensure_default_tenant(&conn, "http://127.0.0.1:8787", "", "UTC", 22, 8).unwrap();
-
-        // Owner issues challenge with phone number & empty optional provider_account
-        let (code, _) = issue_channel_link_challenge(
-            &conn,
-            "sec",
-            "default",
-            "linq",
-            "",
-            "+1 (555) 010-0550",
-            "private",
-            "owner",
-            LINK_CHALLENGE_TTL_MS,
-        )
-        .unwrap();
-
-        // Wrong sender must fail closed
-        assert!(verify_channel_link_from_channel_with_sender(
-            &mut conn,
-            "sec",
-            "linq",
-            "+15550100100",
-            "6c1b1405-chat-uuid",
-            Some("+19995550000"),
-            "private",
-            &code,
-            "linq:6c1b1405-chat-uuid",
-        )
-        .is_err());
-
-        // Real Linq webhook with opaque chat UUID peer_id, matching E.164 sender_id, and bot provider_account succeeds
-        let link = verify_channel_link_from_channel_with_sender(
-            &mut conn,
-            "sec",
-            "linq",
-            "+15550100100",
-            "6c1b1405-chat-uuid",
-            Some("+15550100550"),
-            "private",
-            &code,
-            "linq:6c1b1405-chat-uuid",
-        )
-        .unwrap();
-        assert_eq!(link.channel_id, "linq");
-        assert_eq!(link.provider_account, "+15550100100");
-        assert_eq!(link.peer_id, "6c1b1405-chat-uuid");
-        assert_eq!(link.sender_id, "+15550100550");
-        assert_eq!(link.display_label, "linq:+15550100550");
+        let (code, _) = issue_channel_link_challenge(&conn, "sec", "default", "linq", "", "+1 (555) 010-0550", "private", "owner", LINK_CHALLENGE_TTL_MS).unwrap();
+        assert!(verify_channel_link_from_channel_with_sender(&mut conn, "sec", "linq", "+15550100100", "6c1b1405-chat-uuid", Some("+19995550000"), "private", &code, "linq:6c1b1405-chat-uuid").is_err());
+        let link = verify_channel_link_from_channel_with_sender(&mut conn, "sec", "linq", "+15550100100", "6c1b1405-chat-uuid", Some("+15550100550"), "private", &code, "linq:6c1b1405-chat-uuid").unwrap();
+        assert_eq!((link.channel_id.as_str(), link.provider_account.as_str(), link.peer_id.as_str(), link.sender_id.as_str(), link.display_label.as_str()),
+            ("linq", "+15550100100", "6c1b1405-chat-uuid", "+15550100550", "linq:+15550100550"));
     }
 
     #[test]
     fn verify_bridge_token_rejects_suspended_and_teardown_tenants() {
-        let db = db::open_memory().unwrap();
+        let (db, _) = mem_tenant("http://127.0.0.1:8787", "UTC", 22, 8);
         let mut conn = db.lock().unwrap();
-        db::ensure_default_tenant(&conn, "http://127.0.0.1:8787", "", "UTC", 22, 8).unwrap();
-        conn.execute(
-            "INSERT INTO tenants(id, slug, kageha_url, kageha_token, timezone, quiet_start, quiet_end, created_at)
-             VALUES ('ten_b', 'bob', 'http://127.0.0.1:8787', '', 'UTC', 22, 8, 1)",
-            [],
-        )
-        .unwrap();
+        seed_tenant_row(&conn, "ten_b", "bob", "http://127.0.0.1:8787", "", 22, 8, None, 1);
 
         let tok = issue_bridge_token(&conn, "ten_b").unwrap();
-        assert_eq!(
-            verify_bridge_token(&conn, &tok).unwrap().as_deref(),
-            Some("ten_b")
-        );
-
+        assert_eq!(verify_bridge_token(&conn, &tok).unwrap().as_deref(), Some("ten_b"));
         assert!(db::set_tenant_status(&conn, "ten_b", "suspended").unwrap());
         assert!(verify_bridge_token(&conn, &tok).unwrap().is_none());
-
         assert!(db::set_tenant_status(&conn, "ten_b", "active").unwrap());
-        assert_eq!(
-            verify_bridge_token(&conn, &tok).unwrap().as_deref(),
-            Some("ten_b")
-        );
-
+        assert_eq!(verify_bridge_token(&conn, &tok).unwrap().as_deref(), Some("ten_b"));
         db::teardown_tenant_access(&mut conn, "ten_b").unwrap();
         assert!(verify_bridge_token(&conn, &tok).unwrap().is_none());
     }
 
     #[test]
     fn redeem_invite_trims_whitespace_and_rejects_inactive_tenant() {
-        let db = db::open_memory().unwrap();
+        let (db, _) = mem_tenant("http://127.0.0.1:8787", "UTC", 22, 8);
         let conn = db.lock().unwrap();
-        db::ensure_default_tenant(&conn, "http://127.0.0.1:8787", "", "UTC", 22, 8).unwrap();
-        conn.execute(
-            "INSERT INTO tenants(id, slug, kageha_url, kageha_token, timezone, quiet_start, quiet_end, created_at, status)
-             VALUES ('ten_susp', 'susp', 'http://127.0.0.1:8787', '', 'UTC', 22, 8, 1, 'suspended')",
-            [],
-        )
-        .unwrap();
+        seed_tenant_row(&conn, "ten_susp", "susp", "http://127.0.0.1:8787", "", 22, 8, None, 1);
+        db::set_tenant_status(&conn, "ten_susp", "suspended").unwrap();
 
         let susp_code = create_invite(&conn, "ten_susp", 60_000).unwrap();
         assert!(redeem_invite(&conn, &susp_code).unwrap().is_none());
-
-        // Reactivating allows the still-unused invite to be redeemed even with surrounding whitespace
         db::set_tenant_status(&conn, "ten_susp", "active").unwrap();
-        let padded = format!("  {susp_code}\n\t");
-        assert_eq!(
-            redeem_invite(&conn, &padded).unwrap().as_deref(),
-            Some("ten_susp")
-        );
-        // Single-use: second redemption fails
+        assert_eq!(redeem_invite(&conn, &format!("  {susp_code}\n\t")).unwrap().as_deref(), Some("ten_susp"));
         assert!(redeem_invite(&conn, &susp_code).unwrap().is_none());
     }
 
     #[test]
     fn link_challenge_failed_attempts_accumulate_across_phone_variants() {
-        let db = db::open_memory().unwrap();
+        let (db, _) = mem_tenant("http://127.0.0.1:8787", "UTC", 22, 8);
         let mut conn = db.lock().unwrap();
-        db::ensure_default_tenant(&conn, "http://127.0.0.1:8787", "", "UTC", 22, 8).unwrap();
+        let (code, _) = issue_channel_link_challenge(&conn, "sec", "default", "twilio_sms", "+15550001111", "+15551234567", "private", "owner", LINK_CHALLENGE_TTL_MS).unwrap();
 
-        let (code, _) = issue_channel_link_challenge(
-            &conn,
-            "sec",
-            "default",
-            "twilio_sms",
-            "+15550001111",
-            "+15551234567",
-            "private",
-            "owner",
-            LINK_CHALLENGE_TTL_MS,
-        )
-        .unwrap();
-
-        let variants = [
-            "+15551234567",
-            "1 (555) 123-4567",
-            "+1-555-123-4567",
-            "1.555.123.4567",
-            "15551234567",
-        ];
-        for (idx, variant) in variants.iter().enumerate() {
-            let err = verify_channel_link_from_channel_with_sender(
-                &mut conn,
-                "sec",
-                "twilio_sms",
-                "+15550001111",
-                variant,
-                Some(variant),
-                "private",
-                &format!("WRONG-{idx}"),
-                variant,
-            )
-            .unwrap_err();
+        for (idx, variant) in ["+15551234567", "1 (555) 123-4567", "+1-555-123-4567", "1.555.123.4567", "15551234567"].iter().enumerate() {
+            let err = verify_channel_link_from_channel_with_sender(&mut conn, "sec", "twilio_sms", "+15550001111", variant, Some(variant), "private", &format!("WRONG-{idx}"), variant).unwrap_err();
             assert!(err.contains("Invalid or expired"));
         }
-
-        // At max_attempts (5), challenge is revoked and even the real code must be rejected
-        let locked = verify_channel_link_from_channel_with_sender(
-            &mut conn,
-            "sec",
-            "twilio_sms",
-            "+15550001111",
-            "+15551234567",
-            None,
-            "private",
-            &code,
-            "+15551234567",
-        );
-        assert!(locked.is_err());
+        assert!(verify_channel_link_from_channel_with_sender(&mut conn, "sec", "twilio_sms", "+15550001111", "+15551234567", None, "private", &code, "+15551234567").is_err());
     }
 
     #[test]
     fn claim_invite_for_provisioning_cannot_resurrect_released_op() {
-        let db = db::open_memory().unwrap();
+        let (db, _) = mem_tenant("http://127.0.0.1:8787", "UTC", 22, 8);
         let mut conn = db.lock().unwrap();
-        db::ensure_default_tenant(&conn, "http://127.0.0.1:8787", "", "UTC", 22, 8).unwrap();
-        conn.execute(
-            "INSERT INTO tenants(id, slug, kageha_url, kageha_token, timezone, quiet_start, quiet_end, created_at)
-             VALUES ('ten_rel', 'rel', 'http://127.0.0.1:8787', '', 'UTC', 22, 8, 1)",
-            [],
-        )
-        .unwrap();
+        seed_tenant_row(&conn, "ten_rel", "rel", "http://127.0.0.1:8787", "", 22, 8, None, 1);
         let code = create_invite(&conn, "ten_rel", 60_000).unwrap();
         let tmp = tempfile::tempdir().unwrap();
-
-        let op = match claim_invite_for_provisioning(
-            &mut conn,
-            &code,
-            "dev-1",
-            "0.3.1",
-            tmp.path(),
-            "yori.local",
-        )
-        .unwrap()
-        {
-            ProvisionClaimOutcome::Created(op) => op,
-            other => panic!("expected Created, got {other:?}"),
-        };
-
-        conn.execute(
-            "UPDATE tenant_provisioning_ops SET state='released' WHERE id=?1",
-            [&op.id],
-        )
-        .unwrap();
-
-        let retry = claim_invite_for_provisioning(
-            &mut conn,
-            &code,
-            "dev-1",
-            "0.3.1",
-            tmp.path(),
-            "yori.local",
-        )
-        .unwrap();
-        assert!(matches!(retry, ProvisionClaimOutcome::Conflict(_)));
+        let ProvisionClaimOutcome::Created(op) = claim_invite_for_provisioning(&mut conn, &code, "dev-1", "0.3.1", tmp.path(), "yori.local").unwrap() else { panic!("expected Created") };
+        conn.execute("UPDATE tenant_provisioning_ops SET state='released' WHERE id=?1", [&op.id]).unwrap();
+        assert!(matches!(claim_invite_for_provisioning(&mut conn, &code, "dev-1", "0.3.1", tmp.path(), "yori.local").unwrap(), ProvisionClaimOutcome::Conflict(_)));
     }
 
     #[test]
     fn password_pbkdf2_validation_and_verification() {
-        assert!(hash_password("short7b").is_err());
-        assert!(hash_password("exact8ch").is_ok());
-        assert!(hash_password(&"a".repeat(129)).is_err());
-
-        // Leading/trailing spaces are preserved (no trimming)
+        assert!(hash_password("short7b").is_err() && hash_password("exact8ch").is_ok() && hash_password(&"a".repeat(129)).is_err());
         let pw = "  secret pass 12  ";
         let hash = hash_password(pw).unwrap();
         let parts: Vec<&str> = hash.split('$').collect();
-        assert_eq!(parts.len(), 4);
-        assert_eq!(parts[0], "pbkdf2_sha256");
-        assert_eq!(parts[1], "10000");
-        assert_eq!(parts[2].len(), 32);
-        assert_eq!(parts[3].len(), 64);
-
-        assert!(verify_password(pw, &hash));
-        assert!(!verify_password(pw.trim(), &hash));
-        assert!(!verify_password("wrong password 12", &hash));
+        assert_eq!((parts.len(), parts[0], parts[1], parts[2].len(), parts[3].len()), (4, "pbkdf2_sha256", "10000", 32, 64));
+        assert!(verify_password(pw, &hash) && !verify_password(pw.trim(), &hash) && !verify_password("wrong password 12", &hash));
         assert!(!verify_password(pw, &format!("pbkdf2_sha256$9999${}${}", parts[2], parts[3])));
         assert!(!verify_password(pw, &format!("pbkdf2_sha256$2000001${}${}", parts[2], parts[3])));
-        assert!(!verify_password(pw, "bad$format"));
-        assert!(hash_password(&"x".repeat(128)).is_ok());
+        assert!(!verify_password(pw, "bad$format") && hash_password(&"x".repeat(128)).is_ok());
         verify_password_dummy(pw);
     }
 
     #[test]
     fn pair_codes_revoke_unused_invites_and_rotate_gateway_tokens() {
-        let db = db::open_memory().unwrap();
+        let (db, _) = mem_tenant("http://127.0.0.1:8787", "UTC", 22, 8);
         let conn = db.lock().unwrap();
-        db::ensure_default_tenant(&conn, "http://127.0.0.1:8787", "", "UTC", 22, 8).unwrap();
-        conn.execute(
-            "INSERT INTO tenants(id, slug, kageha_url, kageha_token, timezone, quiet_start, quiet_end, created_at)
-             VALUES ('ten_p', 'pairer', 'http://127.0.0.1:8787', '', 'UTC', 22, 8, 1)",
-            [],
-        )
-        .unwrap();
+        seed_tenant_row(&conn, "ten_p", "pairer", "http://127.0.0.1:8787", "", 22, 8, None, 1);
 
-        // Pair code replaces previous code, consumes once, marks tenant claimed
         let (code1, _) = create_pair_code(&conn, "ten_p").unwrap();
-        assert!(code1.starts_with("pair_"));
         let (code2, exp2) = create_pair_code(&conn, "ten_p").unwrap();
-        assert!(exp2 > now_ms());
+        assert!(code1.starts_with("pair_") && exp2 > now_ms());
         assert!(consume_pair_code(&conn, &code1).unwrap().is_none());
         assert_eq!(consume_pair_code(&conn, &code2).unwrap().as_deref(), Some("ten_p"));
-        assert!(consume_pair_code(&conn, &code2).unwrap().is_none());
-        assert!(db::is_tenant_claimed(&conn, "ten_p").unwrap());
+        assert!(consume_pair_code(&conn, &code2).unwrap().is_none() && db::is_tenant_claimed(&conn, "ten_p").unwrap());
 
-        // Inactive tenant rejects pair code
         let (code3, _) = create_pair_code(&conn, "ten_p").unwrap();
         db::set_tenant_status(&conn, "ten_p", "suspended").unwrap();
         assert!(consume_pair_code(&conn, &code3).unwrap().is_none());
         db::set_tenant_status(&conn, "ten_p", "active").unwrap();
 
-        // revoke_unused_invites deletes unused rows ONLY, preserving used_at IS NOT NULL rows
         let used_inv = create_invite(&conn, "ten_p", 60_000).unwrap();
         assert_eq!(redeem_invite(&conn, &used_inv).unwrap().as_deref(), Some("ten_p"));
-        let _unused_1 = create_invite(&conn, "ten_p", 60_000).unwrap();
-        let _unused_2 = create_invite(&conn, "ten_p", 60_000).unwrap();
+        let (_u1, _u2) = (create_invite(&conn, "ten_p", 60_000).unwrap(), create_invite(&conn, "ten_p", 60_000).unwrap());
         assert_eq!(revoke_unused_invites(&conn, "ten_p").unwrap(), 2);
-        let remaining_used: i64 = conn
-            .query_row("SELECT COUNT(*) FROM invites WHERE tenant_id='ten_p' AND used_at IS NOT NULL", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(remaining_used, 1);
+        assert_eq!(conn.query_row::<i64, _, _>("SELECT COUNT(*) FROM invites WHERE tenant_id='ten_p' AND used_at IS NOT NULL", [], |r| r.get(0)).unwrap(), 1);
 
-        // rotate_gateway_token revokes old token of same scope without affecting other scopes
         let llm_1 = rotate_gateway_token(&conn, "ten_p", "llm_proxy").unwrap();
-        assert!(llm_1.starts_with("yori_vkey_"));
         let del_1 = rotate_gateway_token(&conn, "ten_p", "deliver").unwrap();
-        assert!(!del_1.starts_with("yori_vkey_"));
-        assert_eq!(verify_gateway_token(&conn, &llm_1, "llm_proxy").unwrap().as_deref(), Some("ten_p"));
-        assert_eq!(verify_gateway_token(&conn, &del_1, "deliver").unwrap().as_deref(), Some("ten_p"));
-
+        assert!(llm_1.starts_with("yori_vkey_") && !del_1.starts_with("yori_vkey_"));
+        assert_eq!((verify_gateway_token(&conn, &llm_1, "llm_proxy").unwrap().as_deref(), verify_gateway_token(&conn, &del_1, "deliver").unwrap().as_deref()), (Some("ten_p"), Some("ten_p")));
         let llm_2 = rotate_gateway_token(&conn, "ten_p", "llm_proxy").unwrap();
         assert!(verify_gateway_token(&conn, &llm_1, "llm_proxy").unwrap().is_none());
-        assert_eq!(verify_gateway_token(&conn, &llm_2, "llm_proxy").unwrap().as_deref(), Some("ten_p"));
-        assert_eq!(verify_gateway_token(&conn, &del_1, "deliver").unwrap().as_deref(), Some("ten_p"));
+        assert_eq!((verify_gateway_token(&conn, &llm_2, "llm_proxy").unwrap().as_deref(), verify_gateway_token(&conn, &del_1, "deliver").unwrap().as_deref()), (Some("ten_p"), Some("ten_p")));
     }
 }

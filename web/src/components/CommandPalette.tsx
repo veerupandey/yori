@@ -54,19 +54,8 @@ export function CommandPalette({ open, actions, onClose, onJumpToThread }: Comma
   ], [filtered, hits]);
 
   useEffect(() => {
-    if (!open) {
-      setQuery("");
-      setSelected(0);
-      setHits([]);
-      setSearching(false);
-      setSearchError(null);
-      return;
-    }
-    setQuery("");
-    setSelected(0);
-    setHits([]);
-    setSearching(false);
-    setSearchError(null);
+    setQuery(""); setSelected(0); setHits([]); setSearching(false); setSearchError(null);
+    if (!open) return;
     const timer = setTimeout(() => inputRef.current?.focus(), 10);
     return () => clearTimeout(timer);
   }, [open]);
@@ -76,55 +65,38 @@ export function CommandPalette({ open, actions, onClose, onJumpToThread }: Comma
   useEffect(() => {
     if (!open) return;
     if (trimmedQuery.length < 2) {
-      setHits([]);
-      setSearching(false);
-      setSearchError(null);
+      setHits([]); setSearching(false); setSearchError(null);
       return;
     }
     const controller = new AbortController();
-    setHits([]);
-    setSearchError(null);
-    setSearching(true);
+    setHits([]); setSearchError(null); setSearching(true);
     const timer = setTimeout(() => {
       api<SearchResponse>(`/api/desk/search?q=${encodeURIComponent(trimmedQuery)}&limit=8`, { signal: controller.signal })
-        .then((res) => {
-          if (controller.signal.aborted) return;
-          setHits(Array.isArray(res?.results) ? res.results : []);
-        })
+        .then((res) => { if (!controller.signal.aborted) setHits(Array.isArray(res?.results) ? res.results : []); })
         .catch((err: any) => {
           if (controller.signal.aborted) return;
-          setHits([]);
-          setSearchError(err?.message || "Message search unavailable.");
+          setHits([]); setSearchError(err?.message || "Message search unavailable.");
         })
-        .finally(() => {
-          if (!controller.signal.aborted) setSearching(false);
-        });
+        .finally(() => { if (!controller.signal.aborted) setSearching(false); });
     }, 180);
-
-    return () => {
-      clearTimeout(timer);
-      controller.abort();
-    };
+    return () => { clearTimeout(timer); controller.abort(); };
   }, [open, trimmedQuery]);
 
   useEffect(() => { setSelected(0); }, [trimmedQuery]);
-
+  useEffect(() => { setSelected((s) => (entries.length === 0 ? 0 : Math.min(s, entries.length - 1))); }, [entries.length]);
+  useEffect(() => { if (open) activeRef.current?.scrollIntoView?.({ block: "nearest" }); }, [selected, open]);
   useEffect(() => {
-    setSelected((s) => (entries.length === 0 ? 0 : Math.min(s, entries.length - 1)));
-  }, [entries.length]);
-
-  useEffect(() => {
-    if (open) activeRef.current?.scrollIntoView?.({ block: "nearest" });
-  }, [selected, open]);
+    if (!open) return;
+    const onEsc = (e: KeyboardEvent) => { if (e.key === "Escape") { e.preventDefault(); e.stopImmediatePropagation(); onClose(); } };
+    window.addEventListener("keydown", onEsc, true);
+    return () => window.removeEventListener("keydown", onEsc, true);
+  }, [open, onClose]);
 
   if (!open) return null;
 
   const runEntry = (entry: PaletteEntry) => {
-    if (entry.kind === "action") {
-      entry.action.run();
-    } else {
-      onJumpToThread?.(entry.hit.thread_id);
-    }
+    if (entry.kind === "action") entry.action.run();
+    else onJumpToThread?.(entry.hit.thread_id);
     onClose();
   };
 
@@ -139,8 +111,7 @@ export function CommandPalette({ open, actions, onClose, onJumpToThread }: Comma
             ref={inputRef} value={query} onChange={(e) => setQuery(e.target.value)}
             placeholder="Search messages, jump to a view, channel, or action…"
             onKeyDown={(e) => {
-              if (e.key === "Escape") { e.preventDefault(); onClose(); }
-              else if (e.key === "ArrowDown") { e.preventDefault(); setSelected((s) => Math.min(s + 1, Math.max(0, entries.length - 1))); }
+              if (e.key === "ArrowDown") { e.preventDefault(); setSelected((s) => Math.min(s + 1, Math.max(0, entries.length - 1))); }
               else if (e.key === "ArrowUp") { e.preventDefault(); setSelected((s) => Math.max(0, s - 1)); }
               else if (e.key === "Enter" && entries[selected]) { e.preventDefault(); runEntry(entries[selected]); }
             }}
@@ -150,91 +121,56 @@ export function CommandPalette({ open, actions, onClose, onJumpToThread }: Comma
         <div className="cmd-list">
           {!entries.length && !searching ? (
             <div className="muted" style={{ padding: "18px 12px", textAlign: "center" }}>
-              {searchError ? searchError : trimmedQuery.length >= 2 ? "No matching commands or messages." : "No matching commands."}
+              {searchError || (trimmedQuery.length >= 2 ? "No matching commands or messages." : "No matching commands.")}
             </div>
           ) : (
             <>
-              {showCommandsLabel && <div style={sectionLabelStyle}>Commands</div>}
-              {filtered.map((item, idx) => (
-                <button
-                  key={item.id}
-                  ref={idx === selected ? activeRef : null}
-                  type="button"
-                  className={`cmd-item ${idx === selected ? "active" : ""}`}
-                  onMouseEnter={() => setSelected(idx)}
-                  onClick={() => runEntry({ kind: "action", action: item })}
-                >
-                  <span className="row" style={{ gap: 10 }}>{item.icon}<span>{item.label}</span></span>
-                  <span className="subtle">{item.hint || item.group}</span>
-                </button>
-              ))}
-              {hits.length > 0 && (
-                <>
-                  <div
-                    style={{
-                      ...sectionLabelStyle,
-                      ...(filtered.length > 0 ? { marginTop: 6, paddingTop: 10, borderTop: "1px solid var(--border)" } : {}),
-                    }}
-                  >
-                    <span>Messages</span>
-                    {searching && (
-                      <span role="status" style={{ fontWeight: 500, textTransform: "none", letterSpacing: 0 }}>
-                        Searching messages…
-                      </span>
+              {entries.map((entry, idx) => {
+                const isFirstAction = idx === 0 && entry.kind === "action" && showCommandsLabel;
+                const isFirstMsg = entry.kind === "message" && idx === filtered.length;
+                const isMsg = entry.kind === "message";
+                const channel = isMsg ? channelLabel(entry.hit.channel_id) : "";
+                return (
+                  <React.Fragment key={isMsg ? `msg-${entry.hit.id}` : entry.action.id}>
+                    {isFirstAction && <div style={sectionLabelStyle}>Commands</div>}
+                    {isFirstMsg && (
+                      <div style={{ ...sectionLabelStyle, ...(filtered.length > 0 ? { marginTop: 6, paddingTop: 10, borderTop: "1px solid var(--border)" } : {}) }}>
+                        <span>Messages</span>
+                        {searching && <span role="status" style={{ fontWeight: 500, textTransform: "none", letterSpacing: 0 }}>Searching messages…</span>}
+                      </div>
                     )}
-                  </div>
-                  {hits.map((hit, idx) => {
-                    const entryIdx = filtered.length + idx;
-                    const channel = channelLabel(hit.channel_id);
-                    const title = hit.thread_title || channel;
-                    return (
-                      <button
-                        key={`msg-${hit.id}`}
-                        ref={entryIdx === selected ? activeRef : null}
-                        type="button"
-                        className={`cmd-item ${entryIdx === selected ? "active" : ""}`}
-                        style={{ alignItems: "flex-start" }}
-                        onMouseEnter={() => setSelected(entryIdx)}
-                        onClick={() => runEntry({ kind: "message", hit })}
-                      >
-                        <span style={{ display: "flex", alignItems: "flex-start", gap: 10, minWidth: 0, flex: 1 }}>
-                          <MessageSquare size={15} style={{ flexShrink: 0, marginTop: 3 }} />
-                          <span style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0, flex: 1 }}>
-                            <span style={{ fontWeight: 500, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                              {title}
+                    <button
+                      ref={idx === selected ? activeRef : null}
+                      type="button"
+                      className={`cmd-item ${idx === selected ? "active" : ""}`}
+                      style={isMsg ? { alignItems: "flex-start" } : undefined}
+                      onMouseEnter={() => setSelected(idx)}
+                      onClick={() => runEntry(entry)}
+                    >
+                      {isMsg ? (
+                        <>
+                          <span style={{ display: "flex", alignItems: "flex-start", gap: 10, minWidth: 0, flex: 1 }}>
+                            <MessageSquare size={15} style={{ flexShrink: 0, marginTop: 3 }} />
+                            <span style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0, flex: 1 }}>
+                              <span style={{ fontWeight: 500, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{entry.hit.thread_title || channel}</span>
+                              {entry.hit.snippet && <span style={{ fontSize: 12, color: "var(--ink-secondary)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{entry.hit.snippet}</span>}
                             </span>
-                            {hit.snippet && (
-                              <span
-                                style={{
-                                  fontSize: 12,
-                                  color: "var(--ink-secondary)",
-                                  overflow: "hidden",
-                                  textOverflow: "ellipsis",
-                                  whiteSpace: "nowrap",
-                                }}
-                              >
-                                {hit.snippet}
-                              </span>
-                            )}
                           </span>
-                        </span>
-                        <span className="subtle" style={{ flexShrink: 0, whiteSpace: "nowrap", marginTop: 2 }}>
-                          {channel} · {formatRelativeTime(hit.created_at)}
-                        </span>
-                      </button>
-                    );
-                  })}
-                </>
-              )}
+                          <span className="subtle" style={{ flexShrink: 0, whiteSpace: "nowrap", marginTop: 2 }}>{channel} · {formatRelativeTime(entry.hit.created_at)}</span>
+                        </>
+                      ) : (
+                        <>
+                          <span className="row" style={{ gap: 10 }}>{entry.action.icon}<span>{entry.action.label}</span></span>
+                          <span className="subtle">{entry.action.hint || entry.action.group}</span>
+                        </>
+                      )}
+                    </button>
+                  </React.Fragment>
+                );
+              })}
+              {searchError && entries.length > 0 && <div className="subtle" role="alert" style={{ padding: "8px 12px", color: "var(--warn)" }}>{searchError}</div>}
               {searching && hits.length === 0 && (
-                <div
-                  className="subtle"
-                  role="status"
-                  style={{
-                    padding: "10px 12px",
-                    ...(filtered.length > 0 ? { marginTop: 6, borderTop: "1px solid var(--border)" } : { textAlign: "center" }),
-                  }}
-                >
+                <div className="subtle" role="status" style={{ padding: "10px 12px", ...(filtered.length > 0 ? { marginTop: 6, borderTop: "1px solid var(--border)" } : { textAlign: "center" }) }}>
                   Searching messages…
                 </div>
               )}

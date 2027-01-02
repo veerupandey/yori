@@ -23,7 +23,7 @@ CREATE TABLE IF NOT EXISTS tenants (
 
 CREATE TABLE IF NOT EXISTS auth_sessions (
     token_hash TEXT PRIMARY KEY,
-    tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    tenant_id TEXT NOT NULL DEFAULT 'default' REFERENCES tenants(id) ON DELETE CASCADE,
     role TEXT NOT NULL DEFAULT 'owner',
     expires_at INTEGER NOT NULL,
     last_seen_at INTEGER NOT NULL
@@ -31,14 +31,14 @@ CREATE TABLE IF NOT EXISTS auth_sessions (
 
 CREATE TABLE IF NOT EXISTS invites (
     code_hash TEXT PRIMARY KEY,
-    tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    tenant_id TEXT NOT NULL DEFAULT 'default' REFERENCES tenants(id) ON DELETE CASCADE,
     expires_at INTEGER NOT NULL,
     used_at INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS threads (
     id TEXT PRIMARY KEY,
-    tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    tenant_id TEXT NOT NULL DEFAULT 'default' REFERENCES tenants(id) ON DELETE CASCADE,
     channel_id TEXT NOT NULL,
     peer_id TEXT NOT NULL,
     kageha_session_id TEXT NOT NULL,
@@ -56,7 +56,7 @@ CREATE INDEX IF NOT EXISTS idx_threads_lookup
 
 CREATE TABLE IF NOT EXISTS messages (
     id TEXT PRIMARY KEY,
-    tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    tenant_id TEXT NOT NULL DEFAULT 'default' REFERENCES tenants(id) ON DELETE CASCADE,
     thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
     channel_id TEXT NOT NULL,
     external_msg_id TEXT,
@@ -68,14 +68,14 @@ CREATE TABLE IF NOT EXISTS messages (
 );
 CREATE INDEX IF NOT EXISTS idx_messages_ext
     ON messages(tenant_id, channel_id, external_msg_id);
-CREATE INDEX IF NOT EXISTS idx_messages_thread
-    ON messages(thread_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_messages_tenant_cursor
     ON messages(tenant_id, created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_messages_tenant_thread_cursor
+    ON messages(tenant_id, thread_id, created_at DESC, id DESC);
 
 CREATE TABLE IF NOT EXISTS outbox (
     id TEXT PRIMARY KEY,
-    tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    tenant_id TEXT NOT NULL DEFAULT 'default' REFERENCES tenants(id) ON DELETE CASCADE,
     channel_id TEXT NOT NULL,
     peer_id TEXT NOT NULL,
     thread_id TEXT,
@@ -91,12 +91,10 @@ CREATE TABLE IF NOT EXISTS outbox (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_outbox_dedupe
     ON outbox(tenant_id, dedupe_key) WHERE dedupe_key IS NOT NULL;
-CREATE INDEX IF NOT EXISTS idx_outbox_dispatch
-    ON outbox(status, next_attempt_at);
 
 CREATE TABLE IF NOT EXISTS outbound_policy_log (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    tenant_id TEXT NOT NULL DEFAULT 'default' REFERENCES tenants(id) ON DELETE CASCADE,
     channel_id TEXT NOT NULL,
     category TEXT NOT NULL,
     dispatched_at INTEGER NOT NULL
@@ -105,7 +103,7 @@ CREATE INDEX IF NOT EXISTS idx_policy_log_window
     ON outbound_policy_log(tenant_id, channel_id, dispatched_at);
 
 CREATE TABLE IF NOT EXISTS schedule_deliveries (
-    tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    tenant_id TEXT NOT NULL DEFAULT 'default' REFERENCES tenants(id) ON DELETE CASCADE,
     schedule_id TEXT NOT NULL,
     due_at INTEGER NOT NULL,
     delivered_at INTEGER NOT NULL,
@@ -114,16 +112,17 @@ CREATE TABLE IF NOT EXISTS schedule_deliveries (
 
 CREATE TABLE IF NOT EXISTS media_blobs (
     token TEXT PRIMARY KEY,
-    tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    tenant_id TEXT NOT NULL DEFAULT 'default' REFERENCES tenants(id) ON DELETE CASCADE,
     filename TEXT NOT NULL,
     mime_type TEXT NOT NULL,
     path TEXT NOT NULL,
     size_bytes INTEGER NOT NULL,
-    expires_at INTEGER NOT NULL
+    expires_at INTEGER NOT NULL,
+    ephemeral INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS channel_configs (
-    tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    tenant_id TEXT NOT NULL DEFAULT 'default' REFERENCES tenants(id) ON DELETE CASCADE,
     channel_id TEXT NOT NULL,
     config_json TEXT NOT NULL,
     updated_at INTEGER NOT NULL,
@@ -146,6 +145,7 @@ CREATE TABLE IF NOT EXISTS inbound_requests (
     media_json TEXT NOT NULL DEFAULT '[]',
     reply_to_external_id TEXT,
     payload_json TEXT,
+    ingested_media_tokens_json TEXT,
     admission_state TEXT NOT NULL DEFAULT 'received',
     waiting_for TEXT,
     waiting_id TEXT,
@@ -245,14 +245,14 @@ CREATE INDEX IF NOT EXISTS idx_verified_links_tenant
     ON verified_channel_links(tenant_id, status, updated_at DESC);
 
 CREATE TABLE IF NOT EXISTS owner_preferences (
-    tenant_id TEXT PRIMARY KEY REFERENCES tenants(id) ON DELETE CASCADE,
+    tenant_id TEXT PRIMARY KEY DEFAULT 'default' REFERENCES tenants(id) ON DELETE CASCADE,
     preferred_link_id TEXT REFERENCES verified_channel_links(id),
     updated_at INTEGER NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS tenant_provisioning_ops (
     id TEXT PRIMARY KEY,
-    tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    tenant_id TEXT NOT NULL DEFAULT 'default' REFERENCES tenants(id) ON DELETE CASCADE,
     invite_code_hash TEXT NOT NULL UNIQUE,
     redeemer_id TEXT NOT NULL,
     state TEXT NOT NULL DEFAULT 'reserved',
@@ -270,7 +270,7 @@ CREATE INDEX IF NOT EXISTS idx_provisioning_ops_tenant
 
 CREATE TABLE IF NOT EXISTS managed_gateway_tokens (
     token_hash TEXT PRIMARY KEY,
-    tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    tenant_id TEXT NOT NULL DEFAULT 'default' REFERENCES tenants(id) ON DELETE CASCADE,
     scope TEXT NOT NULL DEFAULT 'deliver',
     revoked_at INTEGER,
     created_at INTEGER NOT NULL
@@ -293,13 +293,13 @@ CREATE INDEX IF NOT EXISTS idx_inbound_thread ON inbound_requests(tenant_id, thr
 
 CREATE TABLE IF NOT EXISTS pair_codes (
     code_hash TEXT PRIMARY KEY,
-    tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    tenant_id TEXT NOT NULL DEFAULT 'default' REFERENCES tenants(id) ON DELETE CASCADE,
     expires_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_pair_codes_tenant ON pair_codes(tenant_id);
 
 CREATE TABLE IF NOT EXISTS hub_proxy_usage (
-    tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    tenant_id TEXT NOT NULL DEFAULT 'default' REFERENCES tenants(id) ON DELETE CASCADE,
     day_utc TEXT NOT NULL,
     kind TEXT NOT NULL,
     req_count INTEGER NOT NULL DEFAULT 0,

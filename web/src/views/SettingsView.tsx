@@ -1,7 +1,7 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { ArrowRight, BarChart3, Check, Cpu, ExternalLink, KeyRound, Lock, Moon, RefreshCw, Server, Shield, Sliders, Smartphone, Sparkles, Zap } from "lucide-react";
-import { api, apiSend, CaptureTokenMint, CaptureTokenStatus, formatRelativeTime, formatTokens, formatUsd, Overview, Readiness, StaffListResponse, toMs, useFields, useRun } from "../api";
-import { Card, CopyRow, FieldList, TabBar } from "../components/UiKit";
+import { api, ApiError, apiSend, AuthSecuritySummary, CaptureTokenMint, CaptureTokenStatus, formatHour12, formatRelativeTime, formatTokens, formatUsd, Overview, Readiness, StaffListResponse, toMs, useFields, useRun } from "../api";
+import { Card, CopyRow, FieldList, QuotaMeter, TabBar } from "../components/UiKit";
 
 export type SettingsSubTab = "preferences" | "models" | "usage" | "runtime";
 
@@ -13,13 +13,6 @@ interface ProviderSetup {
   roles?: { default?: string; planner?: string; worker?: string; route?: string };
   search?: { configured?: string; options?: Array<{ id: string; label: string; ready?: boolean }> };
   gemini_images?: { ready?: boolean; configured?: boolean };
-}
-
-interface AuthSecurityState {
-  slug: string;
-  has_password: boolean;
-  active_sessions: number;
-  sessions: Array<{ id: string; last_seen_at: number; expires_at: number; is_current: boolean }>;
 }
 
 interface PairCodeReceipt {
@@ -42,9 +35,9 @@ interface ManagedProxyState {
 interface Props {
   subTab: SettingsSubTab; onSubTabChange: (t: SettingsSubTab) => void;
   overview: Overview | null; setOverview: React.Dispatch<React.SetStateAction<Overview | null>>;
-  readiness: Readiness | null; dirtySettings: React.MutableRefObject<boolean>; mode: "local" | "hub";
+  readiness: Readiness | null; mode: "local" | "hub";
   kagehaReachable: boolean; kagehaMeta: any; integrations: Record<string, any>;
-  onUpdated: () => Promise<void>; onGoDesk: () => void; onNotice: (msg: string) => void; onError: (msg: string) => void;
+  onUpdated: () => Promise<void>; onGoDesk: () => void; onOpenTunnel: () => void; onNotice: (msg: string) => void; onError: (msg: string) => void;
 }
 
 const AUTONOMY = [
@@ -93,8 +86,8 @@ const fmtSessionSeen = (ts: number) => {
 };
 
 export function SettingsView({
-  subTab, onSubTabChange, overview, setOverview, readiness, dirtySettings, mode,
-  kagehaReachable, kagehaMeta, integrations, onUpdated, onGoDesk, onNotice, onError,
+  subTab, onSubTabChange, overview, setOverview, readiness, mode,
+  kagehaReachable, kagehaMeta, integrations, onUpdated, onGoDesk, onOpenTunnel, onNotice, onError,
 }: Props) {
   const defaultCustomPreset = mode === "hub" ? PRESETS[1] : PRESETS[0];
   const { busy, run } = useRun(onNotice, onError);
@@ -123,21 +116,25 @@ export function SettingsView({
   const [staffErr, setStaffErr] = useState<string | null>(null);
   const [hirePrompt, setHirePrompt] = useState("");
   const [hireDraft, setHireDraft] = useState<{ id: string; name: string; description: string; system_prompt: string; preset: string; expected_revision?: number } | null>(null); // in-memory only; never persisted
-  const [sec, setSec] = useState<AuthSecurityState | null>(null);
+  const [sec, setSec] = useState<AuthSecuritySummary | null>(null);
   const [secErr, setSecErr] = useState<string | null>(null);
-  const [curPw, setCurPw] = useState("");
-  const [newPw, setNewPw] = useState("");
-  const [confirmPw, setConfirmPw] = useState("");
-  const [revokeOthersOnPw, setRevokeOthersOnPw] = useState(false);
+  const { f: pwF, set: setPwF, setF: resetPwF } = useFields({ cur: "", next: "", conf: "", revokeOthers: false });
   const [pairCode, setPairCode] = useState<PairCodeReceipt | null>(null);
   const [managedProxy, setManagedProxy] = useState<ManagedProxyState | null>(null);
+  const [tenantDraft, setTenantDraft] = useState<Partial<Overview["tenant"]>>({});
+  const autonomyBaselineRef = useRef<Overview["tenant"]["autonomy"] | null>(null);
+  const [permSyncWarn, setPermSyncWarn] = useState<{ autonomy: string; error: string } | null>(null);
 
   const vaultLocked = Boolean(localVaultLocked || setup?.credentials?.locked || readiness?.vault.state === "locked");
 
   const setTenant = (patch: Partial<Overview["tenant"]>) => {
-    dirtySettings.current = true;
-    setOverview((prev) => (prev ? { ...prev, tenant: { ...prev.tenant, ...patch } } : prev));
+    if ("autonomy" in patch && autonomyBaselineRef.current === null && overview?.tenant.autonomy) {
+      autonomyBaselineRef.current = overview.tenant.autonomy;
+    }
+    setTenantDraft((prev) => ({ ...prev, ...patch }));
   };
+  const effTenant = overview ? { ...overview.tenant, ...tenantDraft } : null;
+  const hasUnsavedPrefs = Object.keys(tenantDraft).length > 0;
 
   useEffect(() => { if (overview?.tenant.kageha_url !== undefined) set("kagehaUrl", overview.tenant.kageha_url); }, [overview?.tenant.kageha_url]);
 
@@ -186,7 +183,7 @@ export function SettingsView({
     if (mode !== "hub") return;
     try {
       setSecErr(null);
-      setSec(await api<AuthSecurityState>("/api/desk/auth/security"));
+      setSec(await api<AuthSecuritySummary>("/api/desk/auth/security"));
     } catch (err: any) {
       setSecErr(err?.message || "Unable to load account security details.");
     }
@@ -260,21 +257,34 @@ export function SettingsView({
   const isReady = (id: string) => Boolean(setup?.connections?.some((c) => c.id === id && c.ready) || readyModels.some((m) => m.provider === id));
   const channelModels: string[] = integrations?.models?.channel_models || readiness?.diagnostics?.channel_models || [];
   const envKeys: string[] = readiness?.diagnostics?.detected_env_keys || [];
-  // Fixed data paths: media_providers is top-level on integrations; ready models are at integrations.models.ready.
+  // Fixed data paths: derive media/vision readiness strictly from explicit runtime capability metadata.
   const mp = integrations?.media_providers || {};
   const mpProviders = mp?.providers || mp || {};
-  const hasMedia = (k: "image" | "video") => Array.isArray(mpProviders?.[k]) ? mpProviders[k].some((p: any) => p?.ready) : Boolean(mpProviders?.[k]?.ready);
   const geminiImg = Boolean(mp?.gemini_images?.ready || setup?.gemini_images?.ready || setup?.gemini_images?.configured);
-  const imageReady = Boolean(hasMedia("image") || geminiImg || isReady("openai"));
-  const videoReady = Boolean(hasMedia("video") || geminiImg);
+  const mediaState = (k: "image" | "video"): "ready" | "off" | "unknown" => {
+    const entry = mpProviders?.[k];
+    if (Array.isArray(entry)) return entry.some((p: any) => p?.ready === true) ? "ready" : "off";
+    if (entry && typeof entry.ready === "boolean") return entry.ready ? "ready" : "off";
+    if (k === "image" && (mp?.gemini_images?.ready === true || setup?.gemini_images?.ready === true)) return "ready";
+    return Object.keys(mp).length === 0 ? "unknown" : "off";
+  };
+  const imageState = mediaState("image");
+  const videoState = mediaState("video");
   const readyList = Array.isArray(integrations?.models?.ready) ? integrations.models.ready : readyModels;
-  const visionReady = Boolean(readyList.some((m: any) => Array.isArray(m.capabilities) && m.capabilities.includes("vision")) || isReady("gemini") || isReady("openai") || isReady("anthropic"));
+  const hasCapMeta = readyList.some((m: any) => Array.isArray(m.capabilities));
+  const visionState: "ready" | "off" | "unknown" = !readyList.length
+    ? "off"
+    : !hasCapMeta
+      ? "unknown"
+      : readyList.some((m: any) => Array.isArray(m.capabilities) && m.capabilities.includes("vision")) ? "ready" : "off";
 
-  const autonomy = overview?.tenant.autonomy || "auto_review";
-  const qStart = overview?.tenant.quiet_start ?? 22;
-  const qEnd = overview?.tenant.quiet_end ?? 8;
-  const dHour = overview?.tenant.digest_hour ?? null;
-  const undoMs = overview?.tenant.undo_grace_ms ?? 0;
+  const autonomy = effTenant?.autonomy || "auto_review";
+  const qStart = effTenant?.quiet_start ?? 22;
+  const qEnd = effTenant?.quiet_end ?? 8;
+  const dHour = effTenant?.digest_hour ?? null;
+  const undoMs = effTenant?.undo_grace_ms ?? 0;
+  const curPw = String(pwF.cur || ""), newPw = String(pwF.next || ""), confirmPw = String(pwF.conf || ""), revokeOthersOnPw = Boolean(pwF.revokeOthers);
+  const HOURS_24 = Array.from({ length: 24 }, (_, h) => h);
   const captureCurl = captureToken && capture
     ? `curl -X POST '${capture.capture_url}' -H 'Authorization: Bearer ${captureToken}' -H "Idempotency-Key: $(uuidgen)" -H 'Content-Type: application/json' -d '{"text":"Buy oat milk","remember":true}'`
     : "";
@@ -350,7 +360,7 @@ export function SettingsView({
                           revoke_others: revokeOthersOnPw,
                         });
                         const wasSet = sec.has_password;
-                        setCurPw(""); setNewPw(""); setConfirmPw(""); setRevokeOthersOnPw(false);
+                        resetPwF({ cur: "", next: "", conf: "", revokeOthers: false });
                         await loadSecurity();
                         await onUpdated();
                         const revokedNote = res.revoked_sessions > 0 ? ` Signed out ${res.revoked_sessions} other ${res.revoked_sessions === 1 ? "session" : "sessions"}.` : "";
@@ -360,54 +370,19 @@ export function SettingsView({
                   >
                     <strong style={{ fontSize: 13 }}>{sec.has_password ? "Change Password" : "Set Password"}</strong>
                     {sec.has_password && (
-                      <div className="field" style={{ maxWidth: 360 }}>
-                        <label htmlFor="sec-cur-pw">Current Password</label>
-                        <input
-                          id="sec-cur-pw"
-                          type="password"
-                          autoComplete="current-password"
-                          value={curPw}
-                          onChange={(e) => setCurPw(e.target.value)}
-                          placeholder="Enter current password"
-                        />
+                      <div style={{ maxWidth: 360 }}>
+                        <FieldList f={pwF} set={setPwF} specs={[{ k: "cur", id: "sec-cur-pw", l: "Current Password", t: "password", ph: "Enter current password", autoComplete: "current-password" }]} />
                       </div>
                     )}
                     <div className="grid-2">
-                      <div className="field">
-                        <label htmlFor="sec-new-pw">New Password (min 8 chars)</label>
-                        <input
-                          id="sec-new-pw"
-                          type="password"
-                          autoComplete="new-password"
-                          minLength={8}
-                          value={newPw}
-                          onChange={(e) => setNewPw(e.target.value)}
-                          placeholder="At least 8 characters"
-                        />
-                      </div>
-                      <div className="field">
-                        <label htmlFor="sec-conf-pw">Confirm Password</label>
-                        <input
-                          id="sec-conf-pw"
-                          type="password"
-                          autoComplete="new-password"
-                          minLength={8}
-                          value={confirmPw}
-                          onChange={(e) => setConfirmPw(e.target.value)}
-                          placeholder="Re-enter new password"
-                        />
-                      </div>
+                      <FieldList f={pwF} set={setPwF} specs={[
+                        { k: "next", id: "sec-new-pw", l: "New Password (min 8 chars)", t: "password", ph: "At least 8 characters", autoComplete: "new-password", minLength: 8 },
+                        { k: "conf", id: "sec-conf-pw", l: "Confirm Password", t: "password", ph: "Re-enter new password", autoComplete: "new-password", minLength: 8 },
+                      ]} />
                     </div>
-                    {newPw.length > 0 && newPw.length < 8 && (
-                      <div className="subtle" style={{ color: "var(--warn)" }}>Password must be at least 8 characters ({newPw.length}/8).</div>
-                    )}
-                    {newPw.length >= 8 && confirmPw.length > 0 && newPw !== confirmPw && (
-                      <div className="subtle" style={{ color: "var(--warn)" }}>Passwords do not match.</div>
-                    )}
-                    <label className="row" style={{ fontSize: 13, cursor: "pointer" }}>
-                      <input type="checkbox" checked={revokeOthersOnPw} onChange={(e) => setRevokeOthersOnPw(e.target.checked)} style={{ width: "auto" }} />
-                      Sign out all other devices
-                    </label>
+                    {newPw.length > 0 && newPw.length < 8 && <div className="subtle" style={{ color: "var(--warn)" }}>Password must be at least 8 characters ({newPw.length}/8).</div>}
+                    {newPw.length >= 8 && confirmPw.length > 0 && newPw !== confirmPw && <div className="subtle" style={{ color: "var(--warn)" }}>Passwords do not match.</div>}
+                    <FieldList f={pwF} set={setPwF} specs={[{ k: "revokeOthers", l: "Sign out all other devices", t: "checkbox", def: false }]} />
                     <div>
                       <button
                         type="submit"
@@ -491,19 +466,73 @@ export function SettingsView({
               )}
             </Card>
           )}
-          {overview && (
+          {effTenant && (
           <>
           <form className="stack" style={{ gap: 16 }} onSubmit={(e) => {
             e.preventDefault();
+            const submitted = { ...tenantDraft };
+            const keys = Object.keys(submitted) as Array<keyof Overview["tenant"]>;
+            if (!keys.length) return;
             void run("prefs", async () => {
-              await apiSend("/api/desk/settings", "PUT", { timezone: overview.tenant.timezone, quiet_start: overview.tenant.quiet_start, quiet_end: overview.tenant.quiet_end, digest_hour: overview.tenant.digest_hour, autonomy, undo_grace_ms: undoMs });
-              dirtySettings.current = false; await onUpdated();
-            }, "Preferences & quiet hours saved.");
+              const payload: Record<string, unknown> = {};
+              for (const k of keys) payload[k] = submitted[k];
+              if ("autonomy" in submitted) {
+                const baseline = autonomyBaselineRef.current || overview?.tenant.autonomy;
+                if (baseline) payload.expected_autonomy = baseline;
+              }
+              try {
+                const res = await apiSend<{
+                  autonomy?: string; permissions_synced?: boolean; permissions_sync_error?: string;
+                }>("/api/desk/settings", "PUT", payload);
+                setOverview((prev) => (prev ? { ...prev, tenant: { ...prev.tenant, ...submitted } } : prev));
+                setTenantDraft((prev) => {
+                  const next = { ...prev };
+                  for (const k of keys) {
+                    if (next[k] === submitted[k]) delete next[k];
+                  }
+                  if (!("autonomy" in next)) autonomyBaselineRef.current = null;
+                  return next;
+                });
+                await onUpdated();
+                if ("autonomy" in payload && res?.permissions_synced !== true) {
+                  const errText = res?.permissions_sync_error || "Runtime did not confirm permission sync.";
+                  setPermSyncWarn({ autonomy: res?.autonomy || String(payload.autonomy || autonomy), error: errText });
+                  onError(`Preferences saved locally, but runtime permission sync failed: ${errText}`);
+                } else {
+                  if (res?.permissions_synced === true) setPermSyncWarn(null);
+                  onNotice("Preferences saved.");
+                }
+              } catch (err: any) {
+                if (err instanceof ApiError && err.status === 409) {
+                  autonomyBaselineRef.current = null;
+                  setTenantDraft((prev) => { const next = { ...prev }; delete next.autonomy; return next; });
+                  await onUpdated();
+                }
+                throw err;
+              }
+            });
           }}>
+            {permSyncWarn && (
+              <div className="banner" role="alert">
+                <div className="banner-left">
+                  <span>Saved locally, but Kageha runtime permission sync for <strong>{permSyncWarn.autonomy}</strong> failed ({permSyncWarn.error}).</span>
+                </div>
+                <button type="button" className="btn sm primary" disabled={busy !== null} onClick={() => void run("prefs_sync", async () => {
+                  const res = await apiSend<{ autonomy?: string; permissions_synced?: boolean; permissions_sync_error?: string }>("/api/desk/settings", "PUT", { sync_only: true });
+                  if (res?.permissions_synced !== true) {
+                    const msg = res?.permissions_sync_error || "Runtime did not confirm permission sync";
+                    setPermSyncWarn({ autonomy: res?.autonomy || permSyncWarn.autonomy, error: msg });
+                    throw new Error(`Permission sync failed again: ${msg}`);
+                  }
+                  setPermSyncWarn(null);
+                  await onUpdated();
+                }, "Runtime permissions synchronized.")}>{busy === "prefs_sync" ? "Retrying…" : "Retry Sync"}</button>
+              </div>
+            )}
             <Card title="Assistant Autonomy" icon={<Sparkles size={16} />} desc="Choose how independently Yori works. Real external-world safety gates stay enforced in every mode.">
               <div className="autonomy-grid">
                 {AUTONOMY.map((opt) => (
-                  <button key={opt.id} type="button" className={`autonomy-option ${autonomy === opt.id ? "selected" : ""}`} onClick={() => setTenant({ autonomy: opt.id })}>
+                  <button key={opt.id} type="button" disabled={busy === "prefs"} className={`autonomy-option ${autonomy === opt.id ? "selected" : ""}`} onClick={() => setTenant({ autonomy: opt.id })}>
                     <div className="between" style={{ width: "100%" }}>
                       <span className="row" style={{ gap: 7, fontWeight: 650 }}><span style={{ color: autonomy === opt.id ? "var(--accent)" : "var(--ink-secondary)" }}>{opt.icon}</span>{opt.title}</span>
                       {opt.badge && <span className="pill accent">{opt.badge}</span>}
@@ -514,33 +543,46 @@ export function SettingsView({
               </div>
             </Card>
 
-            <Card title="Quiet Hours & Daily Brief" icon={<Moon size={16} />} right={<span className="pill tabular">{qStart}:00 – {qEnd}:00</span>} desc="Proactive messages hold automatically during quiet hours and deliver once your day begins.">
+            <Card title="Quiet Hours & Daily Brief" icon={<Moon size={16} />} right={<span className="pill tabular">{formatHour12(qStart)} – {formatHour12(qEnd)}</span>} desc="Proactive messages pause during quiet hours; overdue or stale reminders are flagged honestly once your day resumes.">
               <div className="hours-bar" aria-label="24-hour quiet hours preview">
-                {Array.from({ length: 24 }, (_, h) => <div key={h} className={`hours-cell ${dHour === h ? "digest" : isQuiet(h, qStart, qEnd) ? "quiet" : ""}`} title={`${h}:00 — ${dHour === h ? "Daily Brief" : isQuiet(h, qStart, qEnd) ? "Quiet Hours" : "Active"}`} />)}
+                {HOURS_24.map((h) => <div key={h} className={`hours-cell ${dHour === h ? "digest" : isQuiet(h, qStart, qEnd) ? "quiet" : ""}`} title={`${formatHour12(h)} — ${dHour === h ? "Daily Brief" : isQuiet(h, qStart, qEnd) ? "Quiet Hours" : "Active"}`} />)}
               </div>
               <div className="hours-legend" style={{ marginBottom: 16 }}>{["12 AM", "6 AM", "12 PM", "6 PM", "11 PM"].map((t) => <span key={t}>{t}</span>)}</div>
               <div className="grid-2">
-                <div className="field"><label htmlFor="s-tz">Timezone (IANA)</label><input id="s-tz" value={overview.tenant.timezone} onChange={(e) => setTenant({ timezone: e.target.value })} /></div>
+                <div className="field"><label htmlFor="s-tz">Timezone (governs schedules &amp; quiet hours)</label><input id="s-tz" disabled={busy === "prefs"} value={effTenant.timezone} onChange={(e) => setTenant({ timezone: e.target.value })} /></div>
                 <div className="grid-3">
-                  {([["s-qs", "Quiet Start", qStart, "", (v: string) => setTenant({ quiet_start: Number(v) })], ["s-qe", "Quiet End", qEnd, "", (v: string) => setTenant({ quiet_end: Number(v) })], ["s-dh", "Brief Hour", dHour ?? "", "Off", (v: string) => setTenant({ digest_hour: v === "" ? null : Number(v) })]] as const).map(([id, label, v, ph, onCh]) => (
-                    <div className="field" key={id}><label htmlFor={id}>{label}</label><input id={id} type="number" min={0} max={23} value={v} placeholder={ph} onChange={(e) => onCh(e.target.value)} /></div>
+                  {([
+                    ["s-qs", "Quiet Start", qStart, false, (v: string) => setTenant({ quiet_start: Number(v) })],
+                    ["s-qe", "Quiet End", qEnd, false, (v: string) => setTenant({ quiet_end: Number(v) })],
+                    ["s-dh", "Brief Hour", dHour ?? "", true, (v: string) => setTenant({ digest_hour: v === "" ? null : Number(v) })],
+                  ] as const).map(([id, label, v, allowOff, onCh]) => (
+                    <div className="field" key={id}>
+                      <label htmlFor={id}>{label}</label>
+                      <select id={id} disabled={busy === "prefs"} value={v} onChange={(e) => onCh(e.target.value)}>
+                        {allowOff && <option value="">Off</option>}
+                        {HOURS_24.map((h) => <option key={h} value={h}>{formatHour12(h)}</option>)}
+                      </select>
+                    </div>
                   ))}
                 </div>
               </div>
               <div className="field" style={{ marginTop: 16, maxWidth: 320 }}>
                 <label htmlFor="s-undo">Proactive Undo Grace Window</label>
-                <select id="s-undo" value={undoMs} onChange={(e) => setTenant({ undo_grace_ms: Number(e.target.value) })}>
+                <select id="s-undo" disabled={busy === "prefs"} value={undoMs} onChange={(e) => setTenant({ undo_grace_ms: Number(e.target.value) })}>
                   {UNDO_OPTIONS.map(([ms, label]) => <option key={ms} value={ms}>{label}</option>)}
                 </select>
                 <span className="subtle" style={{ fontSize: 12 }}>Holds proactive messages briefly so you can reply <code>undo</code> or cancel in Desk before send. Never holds direct replies or approvals.</span>
               </div>
-              <div style={{ marginTop: 16 }}><button type="submit" className="btn primary" disabled={busy !== null}>{busy === "prefs" ? "Saving…" : "Save Preferences"}</button></div>
+              <div className="row" style={{ marginTop: 16 }}>
+                <button type="submit" className="btn primary" disabled={busy !== null || !hasUnsavedPrefs}>{busy === "prefs" ? "Saving…" : "Save Preferences"}</button>
+                {hasUnsavedPrefs && <button type="button" className="btn ghost sm" disabled={busy === "prefs"} onClick={() => { autonomyBaselineRef.current = null; setTenantDraft({}); }}>Discard changes</button>}
+              </div>
             </Card>
 
             <Card title="iOS Shortcut & Quick Capture" icon={<Smartphone size={16} />} desc="Send text from your iPhone, Action Button, Share Sheet, or Watch straight into Yori with a revocable capture token." right={(
               <div className="row">
                 <span className={`pill ${capture?.active ? "ok" : ""}`}>{capture?.active ? `Active since ${capture.created_at ? new Date(capture.created_at).toLocaleString() : "unknown"}` : "Not set up"}</span>
-                {capture && !capture.public_url_is_https && <span className="pill warn">Needs public HTTPS — start Tunnel in Runtime</span>}
+                {capture && !capture.public_url_is_https && <button type="button" className="btn sm" style={{ borderColor: "var(--warn)", color: "var(--warn)" }} onClick={onOpenTunnel}>Needs public HTTPS — Open Tunnel</button>}
               </div>
             )}>
               <div className="row" style={{ marginBottom: 12 }}>
@@ -647,13 +689,13 @@ export function SettingsView({
                             {s.preset !== "custom" && s.revision != null && (
                               <button type="button" className="btn ghost sm" disabled={busy !== null} onClick={() => setHireDraft({ id: s.id, name: s.name, description: s.description, system_prompt: s.system_prompt, preset: s.preset, expected_revision: s.revision! })}>Edit</button>
                             )}
-                            <button type="button" className="btn ghost sm" disabled={busy !== null} onClick={() => run(`staff_del_${s.id}`, async () => {
+                            <button type="button" className="btn ghost sm" disabled={busy !== null} onClick={() => { if (!window.confirm(`Remove specialist "${s.name}"?`)) return; void run(`staff_del_${s.id}`, async () => {
                               const q = s.revision != null ? `?expected_revision=${encodeURIComponent(String(s.revision))}` : "";
                               try {
                                 await apiSend(`/api/desk/staff/${encodeURIComponent(s.id)}${q}`, "DELETE");
                                 if (hireDraft?.id === s.id) setHireDraft(null);
                               } finally { await loadStaff(); }
-                            }, `Removed ${s.name}.`)}>Remove</button>
+                            }, `Removed ${s.name}.`); }}>Remove</button>
                           </div>
                         </div>
                       ))}
@@ -669,12 +711,7 @@ export function SettingsView({
 
         {subTab === "models" && (
           <div className="stack" style={{ gap: 16 }}>
-            {mode === "hub" && managedProxy?.enabled && (() => {
-              const llmPct = managedProxy.llm_daily_limit > 0 ? Math.min(100, Math.round((managedProxy.llm_used_today / managedProxy.llm_daily_limit) * 100)) : 0;
-              const llmAtLimit = managedProxy.llm_daily_limit > 0 && managedProxy.llm_used_today >= managedProxy.llm_daily_limit;
-              const searchPct = managedProxy.search_daily_limit > 0 ? Math.min(100, Math.round((managedProxy.search_used_today / managedProxy.search_daily_limit) * 100)) : 0;
-              const searchAtLimit = managedProxy.search_daily_limit > 0 && managedProxy.search_used_today >= managedProxy.search_daily_limit;
-              return (
+            {mode === "hub" && managedProxy?.enabled && (
                 <Card
                   title="Hub Managed AI"
                   icon={<Sparkles size={16} />}
@@ -688,35 +725,12 @@ export function SettingsView({
                       </div>
                     )}
                     <div className="subcard stack" style={{ marginTop: 0, gap: 10 }}>
-                      <div>
-                        <div className="between">
-                          <span style={{ fontSize: 12.5, fontWeight: 600 }}>Daily AI Quota</span>
-                          <span className="subtle tabular" style={llmAtLimit ? { color: "var(--warn)", fontWeight: 600 } : undefined}>
-                            {managedProxy.llm_used_today} / {managedProxy.llm_daily_limit} today
-                          </span>
-                        </div>
-                        <div className="progress-track" role="progressbar" aria-valuenow={managedProxy.llm_used_today} aria-valuemin={0} aria-valuemax={managedProxy.llm_daily_limit} aria-label="Daily AI quota">
-                          <div className="progress-fill" style={{ width: `${llmPct}%`, ...(llmAtLimit ? { background: "var(--warn)" } : {}) }} />
-                        </div>
-                      </div>
-                      {managedProxy.search_enabled && (
-                        <div>
-                          <div className="between">
-                            <span style={{ fontSize: 12.5, fontWeight: 600 }}>Daily Web Search Quota</span>
-                            <span className="subtle tabular" style={searchAtLimit ? { color: "var(--warn)", fontWeight: 600 } : undefined}>
-                              {managedProxy.search_used_today} / {managedProxy.search_daily_limit} today
-                            </span>
-                          </div>
-                          <div className="progress-track" role="progressbar" aria-valuenow={managedProxy.search_used_today} aria-valuemin={0} aria-valuemax={managedProxy.search_daily_limit} aria-label="Daily web search quota">
-                            <div className="progress-fill" style={{ width: `${searchPct}%`, ...(searchAtLimit ? { background: "var(--warn)" } : {}) }} />
-                          </div>
-                        </div>
-                      )}
+                      <QuotaMeter label="Daily AI Quota" used={managedProxy.llm_used_today} limit={managedProxy.llm_daily_limit} />
+                      {managedProxy.search_enabled && <QuotaMeter label="Daily Web Search Quota" used={managedProxy.search_used_today} limit={managedProxy.search_daily_limit} />}
                     </div>
                   </div>
                 </Card>
-              );
-            })()}
+            )}
             {!kagehaReachable ? (
               <div className="card between" style={{ gap: 12 }}>
                 <div>
@@ -766,8 +780,8 @@ export function SettingsView({
                           })}>{busy === "test_m" ? "Testing…" : "Test Live"}</button>
                         </div>
                         <div className="row">
-                          {([["Images", imageReady, "Requires OpenAI or Gemini media key"], ["Video", videoReady, "Requires Gemini media key"], ["Vision", visionReady, "Requires a vision-capable model"]] as const).map(([lbl, ok, tip]) => (
-                            <span key={lbl} title={tip} className={`pill ${ok ? "ok" : "warn"}`}>{lbl}: {ok ? "Ready" : "Off"}</span>
+                          {([["Images", imageState, "Requires a ready image media provider"], ["Video", videoState, "Requires a ready video media provider"], ["Vision", visionState, "Requires a ready model reporting vision capability"]] as const).map(([lbl, st, tip]) => (
+                            <span key={lbl} title={tip} className={`pill ${st === "ready" ? "ok" : st === "off" ? "warn" : ""}`}>{lbl}: {st === "ready" ? "Ready" : st === "off" ? "Off" : "Unknown"}</span>
                           ))}
                         </div>
                       </div>
@@ -894,7 +908,7 @@ export function SettingsView({
                             window.open(r.authorization_url, "_blank", "noopener,noreferrer");
                             onNotice("Codex sign-in opened. Return here or click Refresh once authorized.");
                           }
-                        })}>Sign In</button>
+                        })}>{isReady("openai-codex-app") ? "Reconnect" : "Sign In"}</button>
                         <button type="button" className="btn sm" disabled={busy !== null} onClick={() => run("codex_ref", async () => { applySetup(await postSetup<ProviderSetup>("codex/refresh")); setCodexUrl(null); setCodexDevice(null); await onUpdated(); }, "Refreshed Codex models.")}>Refresh</button>
                       </div>
                     </div>
@@ -939,7 +953,7 @@ export function SettingsView({
                           { k: "cProv", l: "Provider", def: defaultCustomPreset.provider, ph: "Provider" },
                           { k: "cProto", l: "Protocol", t: "select", def: defaultCustomPreset.protocol, opts: [["openai_compat", "OpenAI Chat"], ["openai_responses", "OpenAI Responses"], ["anthropic_compat", "Anthropic Messages"]] },
                           { k: "cUrl", l: "Base URL", ph: defaultCustomPreset.url },
-                          { k: "cKey", l: activePreset?.needsKey ? "API Key (required)" : "API Key (optional for local)", t: "password", ph: activePreset?.needsKey ? "sk-or-v1-..." : "Optional for Ollama / LM Studio" },
+                          { k: "cKey", l: activePreset?.needsKey ? "API Key (required)" : "API Key (optional)", t: "password", ph: activePreset?.needsKey ? "sk-or-v1-..." : "Optional for local models" },
                         ]} />
                       </div>
                       <div className="row">

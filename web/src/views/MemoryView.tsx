@@ -18,7 +18,13 @@ interface ActState {
   metrics: ActivityMetrics | null; loading: boolean; more: boolean; unavailable: boolean; error: string | null;
 }
 interface Props {
-  profile: OwnerProfile; setProfile: (p: OwnerProfile) => void; dirtyProfile: React.MutableRefObject<boolean>;
+  profile: OwnerProfile;
+  profileBusy: "profile" | "clr" | null;
+  profileConflict: { current_revision: number; current_profile: OwnerProfile } | null;
+  onMutateProfile: (updater: (cur: OwnerProfile) => OwnerProfile) => void;
+  onSaveProfile: () => Promise<void>;
+  onClearProfile: () => Promise<void>;
+  onLoadLatestConflict: () => void;
   grants: any[]; suggestions: any[]; skills: any[]; kagehaReachable: boolean; activeSessionId?: string | null;
   onUpdated: () => Promise<void>; onNotice: (msg: string) => void; onError: (msg: string) => void;
 }
@@ -37,11 +43,45 @@ const SOUL_PRESETS = [
 ] as const;
 const Muted = ({ t }: { t: string }) => <p className="muted" style={{ margin: 0 }}>{t}</p>;
 
-const asPrefsObject = (raw: unknown): Record<string, any> =>
-  raw && typeof raw === "object" && !Array.isArray(raw) ? { ...(raw as Record<string, any>) } : {};
+export const asPrefsObject = (raw: unknown): Record<string, any> => {
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) return { ...(raw as Record<string, any>) };
+  if (typeof raw === "string") {
+    const t = raw.trim();
+    return t ? { notes: t } : {};
+  }
+  if (Array.isArray(raw)) {
+    const out: Record<string, any> = {};
+    const fallbackItems: string[] = [];
+    // First pass: claim explicit "key: value" entries first so fallback keys never collide or overwrite them.
+    for (const item of raw) {
+      if (item == null) continue;
+      if (typeof item === "string") {
+        const t = item.trim();
+        if (!t) continue;
+        const colon = t.indexOf(":");
+        if (colon > 0 && colon < 40) {
+          const k = t.slice(0, colon).trim();
+          const v = t.slice(colon + 1).trim();
+          if (k && v && !(k in out) && !RESERVED_PREF_KEYS.has(k)) { out[k] = v; continue; }
+        }
+        fallbackItems.push(t);
+      } else {
+        fallbackItems.push(JSON.stringify(item));
+      }
+    }
+    let nextIdx = 1;
+    for (const val of fallbackItems) {
+      while (`pref_${nextIdx}` in out) nextIdx += 1;
+      out[`pref_${nextIdx}`] = val;
+      nextIdx += 1;
+    }
+    return out;
+  }
+  return {};
+};
 
-const readPreferences = (raw: unknown): Array<[string, string]> =>
-  Object.entries(asPrefsObject(raw))
+const readPreferencesFromObj = (prefsObj: Record<string, any>): Array<[string, string]> =>
+  Object.entries(prefsObj)
     .filter(([k]) => k.trim() && !RESERVED_PREF_KEYS.has(k.trim()))
     .map(([k, v]) => [k, typeof v === "string" ? v : v == null ? "" : JSON.stringify(v)]);
 
@@ -58,7 +98,8 @@ function estimateProfileDigestChars(
   contacts: ContactEntry[],
 ): number {
   const lines: string[] = [];
-  const [name, tz, comm, notes] = [(profile.name || "").trim(), (profile.timezone || "").trim(), (profile.communication || "").trim(), (profile.notes || "").trim()];
+  const strTrim = (v: unknown) => (typeof v === "string" ? v.trim() : "");
+  const [name, tz, comm, notes] = [strTrim(profile.name), strTrim(profile.timezone), strTrim(profile.communication), strTrim(profile.notes)];
   const [soul, rl] = [typeof rawPrefs.soul_preset === "string" ? rawPrefs.soul_preset.trim() : "", redLines.trim()];
   if (name) lines.push(`Name: ${name}`);
   if (tz) lines.push(`Timezone: ${tz}`);
@@ -101,13 +142,41 @@ function filterMarkdownMemory(markdown: string, rawQuery: string): { text: strin
   return { text: out.join("\n").trim(), matchCount };
 }
 
-const readContacts = (raw: unknown): ContactEntry[] =>
-  Array.isArray(raw) ? raw.map((it) => {
-    if (typeof it === "string") return { name: it };
-    if (!it || typeof it !== "object") return { name: String(it) };
-    const o = it as Record<string, unknown>;
-    return { name: String(o.name || o.label || "Contact"), role: o.role ? String(o.role) : o.relation ? String(o.relation) : undefined, contact: o.contact ? String(o.contact) : [o.email, o.phone].filter(Boolean).map(String).join(" · ") || undefined, notes: o.notes ? String(o.notes) : undefined };
-  }) : raw && typeof raw === "object" ? Object.entries(raw as Record<string, unknown>).map(([name, v]) => ({ name, contact: typeof v === "string" ? v : JSON.stringify(v) })) : [];
+/** Lossless raw contact array normalization for editing so extra fields (birthday, email, phone, timezone) are never dropped. */
+export const normalizeContactsForEdit = (raw: unknown): Array<Record<string, unknown>> => {
+  if (Array.isArray(raw)) {
+    return raw.map((it) => {
+      if (it && typeof it === "object" && !Array.isArray(it)) return { ...(it as Record<string, unknown>) };
+      if (typeof it === "string") return { name: it };
+      return { name: String(it) };
+    });
+  }
+  if (typeof raw === "string") {
+    return raw.split(/\r?\n/).map((l) => l.replace(/^[-*•]\s+/, "").trim()).filter(Boolean).map((name) => ({ name }));
+  }
+  if (raw && typeof raw === "object") {
+    return Object.entries(raw as Record<string, unknown>).map(([name, v]) => ({ name, contact: typeof v === "string" ? v : JSON.stringify(v) }));
+  }
+  return [];
+};
+
+export const readContacts = (raw: unknown): ContactEntry[] => {
+  if (Array.isArray(raw)) {
+    return raw.map((it) => {
+      if (typeof it === "string") return { name: it };
+      if (!it || typeof it !== "object") return { name: String(it) };
+      const o = it as Record<string, unknown>;
+      return { name: String(o.name || o.label || "Contact"), role: o.role ? String(o.role) : o.relation ? String(o.relation) : undefined, contact: o.contact ? String(o.contact) : [o.email, o.phone].filter(Boolean).map(String).join(" · ") || undefined, notes: o.notes ? String(o.notes) : undefined };
+    });
+  }
+  if (typeof raw === "string") {
+    return raw.split(/\r?\n/).map((l) => l.replace(/^[-*•]\s+/, "").trim()).filter(Boolean).map((name) => ({ name }));
+  }
+  if (raw && typeof raw === "object") {
+    return Object.entries(raw as Record<string, unknown>).map(([name, v]) => ({ name, contact: typeof v === "string" ? v : JSON.stringify(v) }));
+  }
+  return [];
+};
 
 const extractSlot = (d: ContinuityMemory | null | undefined, scope: MemScope) => {
   const [c, r] = scope === "global" ? [d?.global_memory, d?.global_revision] : [d?.session_memory, d?.session_revision];
@@ -222,11 +291,11 @@ function MemoryEditorCard({ title, desc, ariaLabel, placeholder, saveLabel, busy
   );
 }
 
-export function MemoryView({ profile, setProfile, dirtyProfile, grants, suggestions, skills, kagehaReachable, activeSessionId, onUpdated, onNotice, onError }: Props) {
+export function MemoryView({ profile, profileBusy, profileConflict, onMutateProfile, onSaveProfile, onClearProfile, onLoadLatestConflict, grants, suggestions, skills, kagehaReachable, activeSessionId, onUpdated, onNotice, onError }: Props) {
   const [tab, setTab] = useState<MemoryTab>("profile");
-  const [conflict, setConflict] = useState<{ current_revision: number; current_profile: OwnerProfile } | null>(null);
   const [skillVersions, setSkillVersions] = useState<Record<string, any[]>>({});
   const [ruleDraft, setRuleDraft] = useState<Record<string, any> | null>(null);
+  const [expandedAct, setExpandedAct] = useState<Record<string, boolean>>({});
   const [mem, setMem] = useState<{ loaded: boolean; unavailable: boolean; global: MemSlot; session: MemSlot }>({ loaded: false, unavailable: false, global: EMPTY_SLOT, session: EMPTY_SLOT });
   const [activityKind, setActivityKind] = useState<ActivityKind>("all");
   const [act, setAct] = useState<ActState>(EMPTY_ACT);
@@ -242,18 +311,21 @@ export function MemoryView({ profile, setProfile, dirtyProfile, grants, suggesti
 
   const patchSlot = (scope: MemScope, fn: (s: MemSlot) => MemSlot) => setMem((p) => ({ ...p, [scope]: fn(p[scope]) }));
 
-  const loadMemory = useCallback(async (forceReplace = false) => {
+  const loadMemory = useCallback(async (forceScope: MemScope | "all" | false = false) => {
     if (!kagehaReachable) return;
     try {
-      const qs = activeSessionId ? `?session_id=${encodeURIComponent(activeSessionId)}` : "";
+      const qs = activeSessionId ? `?chat_id=${encodeURIComponent(activeSessionId)}` : "";
       const data = await api<ContinuityMemory>(`/api/desk/kageha/continuity/memory${qs}`);
       setMem((p) => ({
         loaded: true, unavailable: false,
-        global: syncSlot(p.global, extractSlot(data, "global"), slotRefs.current.gDirty, slotRefs.current.gRev, forceReplace),
-        session: syncSlot(p.session, extractSlot(data, "session"), slotRefs.current.sDirty, slotRefs.current.sRev, forceReplace),
+        global: syncSlot(p.global, extractSlot(data, "global"), slotRefs.current.gDirty, slotRefs.current.gRev, forceScope === "all" || forceScope === "global"),
+        session: syncSlot(p.session, extractSlot(data, "session"), slotRefs.current.sDirty, slotRefs.current.sRev, forceScope === "all" || forceScope === "session"),
       }));
-    } catch (err: any) { if (err instanceof ApiError && err.status === 404) setMem((p) => ({ ...p, loaded: true, unavailable: true })); }
-  }, [activeSessionId, kagehaReachable]);
+    } catch (err: any) {
+      if (err instanceof ApiError && err.status === 404) setMem((p) => ({ ...p, loaded: true, unavailable: true }));
+      else onError(err?.message || "Could not load saved memory.");
+    }
+  }, [activeSessionId, kagehaReachable, onError]);
 
   useEffect(() => { if (kagehaReachable) void loadMemory(false); }, [kagehaReachable, loadMemory]);
 
@@ -288,22 +360,22 @@ export function MemoryView({ profile, setProfile, dirtyProfile, grants, suggesti
     setBusy(isG ? "mem_save" : "sess_save"); patchSlot(scope, (p) => ({ ...p, conflict: null }));
     try {
       const res = await apiSend<ContinuityMemory>("/api/desk/kageha/continuity/memory", "PUT", {
-        scope, ...(scope === "session" && activeSessionId ? { session_id: activeSessionId } : {}), content: slot.draft, expected_revision: slot.rev,
+        scope, ...(scope === "session" && activeSessionId ? { chat_id: activeSessionId } : {}), content: slot.draft, expected_revision: slot.rev,
       });
       const next = extractSlot(res, scope);
       if (next.content !== undefined && next.revision !== null) patchSlot(scope, () => ({ draft: next.content!, server: next.content!, rev: next.revision, available: true, conflict: null }));
-      else await loadMemory(true);
-      onNotice(isG ? "Global active memory saved." : "Session memory saved.");
+      else await loadMemory(scope);
+      onNotice(isG ? "Saved memory updated." : "Conversation memory saved.");
     } catch (err: any) {
-      if (err instanceof ApiError && err.status === 409) { patchSlot(scope, (p) => ({ ...p, conflict: extractSlot(err.data?.current, scope) })); onError(`${isG ? "Global" : "Session"} memory was updated elsewhere. Your draft is preserved.`); }
-      else onError(err.message || `Failed to save ${isG ? "active" : "session"} memory`);
+      if (err instanceof ApiError && err.status === 409) { patchSlot(scope, (p) => ({ ...p, conflict: extractSlot(err.data?.current, scope) })); onError(`${isG ? "Saved" : "Conversation"} memory was updated elsewhere. Your draft is preserved.`); }
+      else onError(err.message || `Failed to save ${isG ? "saved" : "conversation"} memory`);
     } finally { setBusy(null); }
   }
 
   const reloadSlot = (scope: MemScope, label: string) => {
     const c = mem[scope].conflict;
     if (c?.content !== undefined && c.revision !== null) { patchSlot(scope, () => ({ draft: c.content!, server: c.content!, rev: c.revision, available: true, conflict: null })); onNotice(`Reloaded latest ${label}.`); }
-    else void loadMemory(true);
+    else void loadMemory(scope);
   };
 
   async function consolidateMemory() {
@@ -358,9 +430,9 @@ export function MemoryView({ profile, setProfile, dirtyProfile, grants, suggesti
     }, "Standing rule activated.");
   }
 
-  const updateField = (k: string, v: any) => { dirtyProfile.current = true; setProfile({ ...profile, [k]: v }); };
+  const updateField = (k: string, v: any) => onMutateProfile((cur) => ({ ...cur, [k]: v }));
   const rawPrefs = asPrefsObject(profile.preferences);
-  const [prefs, contacts, redLines] = [readPreferences(profile.preferences), readContacts(profile.contacts), readRedLines(rawPrefs)];
+  const [prefs, contacts, redLines] = [readPreferencesFromObj(rawPrefs), readContacts(profile.contacts), readRedLines(rawPrefs)];
   const activeSoul = typeof rawPrefs.soul_preset === "string" ? rawPrefs.soul_preset.trim() : "";
   const digestChars = estimateProfileDigestChars(profile, rawPrefs, prefs, redLines, contacts);
   const digestWarn = digestChars > DIGEST_WARN_CHARS && digestChars <= DIGEST_MAX_CHARS;
@@ -369,36 +441,56 @@ export function MemoryView({ profile, setProfile, dirtyProfile, grants, suggesti
   const digestColor = digestOverLimit ? "var(--danger)" : digestWarn ? "var(--warn)" : undefined;
 
   const applySoulPreset = (preset: (typeof SOUL_PRESETS)[number]) => {
-    const nextPrefs = asPrefsObject(profile.preferences);
-    nextPrefs.soul_preset = preset.id;
-    dirtyProfile.current = true;
-    setProfile({ ...profile, communication: preset.communication, preferences: nextPrefs });
+    onMutateProfile((cur) => {
+      const nextPrefs = asPrefsObject(cur.preferences);
+      nextPrefs.soul_preset = preset.id;
+      return { ...cur, communication: preset.communication, preferences: nextPrefs };
+    });
   };
 
   const updateRedLines = (val: string) => {
-    const nextPrefs = asPrefsObject(profile.preferences);
-    if (val.length > 0) nextPrefs.red_lines = val;
-    else delete nextPrefs.red_lines;
-    updateField("preferences", nextPrefs);
+    onMutateProfile((cur) => {
+      const nextPrefs = asPrefsObject(cur.preferences);
+      if (val.length > 0) nextPrefs.red_lines = val;
+      else delete nextPrefs.red_lines;
+      return { ...cur, preferences: nextPrefs };
+    });
   };
 
   const addPreference = () => {
     const [k, v] = [inVal("pk").trim(), inVal("pv").trim()];
     if (!k || !v) return;
     if (RESERVED_PREF_KEYS.has(k)) { onError(`Use the dedicated section above to edit "${k}".`); return; }
-    const nextPrefs = asPrefsObject(profile.preferences);
-    nextPrefs[k] = v;
-    updateField("preferences", nextPrefs);
+    onMutateProfile((cur) => {
+      const nextPrefs = asPrefsObject(cur.preferences);
+      nextPrefs[k] = v;
+      return { ...cur, preferences: nextPrefs };
+    });
     setIn("pk", ""); setIn("pv", "");
   };
 
   const removePreference = (key: string) => {
-    const nextPrefs = asPrefsObject(profile.preferences);
-    delete nextPrefs[key];
-    updateField("preferences", nextPrefs);
+    onMutateProfile((cur) => {
+      const nextPrefs = asPrefsObject(cur.preferences);
+      delete nextPrefs[key];
+      return { ...cur, preferences: nextPrefs };
+    });
   };
 
-  const addContact = () => { const name = inVal("cn").trim(); if (name) { updateField("contacts", [...contacts, { name, ...(inVal("cr").trim() ? { role: inVal("cr").trim() } : {}), ...(inVal("ci").trim() ? { contact: inVal("ci").trim() } : {}) }]); setIn("cn", ""); setIn("cr", ""); setIn("ci", ""); } };
+  const addContact = () => {
+    const name = inVal("cn").trim();
+    if (!name) return;
+    const role = inVal("cr").trim();
+    const info = inVal("ci").trim();
+    onMutateProfile((cur) => ({
+      ...cur,
+      contacts: [...normalizeContactsForEdit(cur.contacts), { name, ...(role ? { role } : {}), ...(info ? { contact: info } : {}) }],
+    }));
+    setIn("cn", ""); setIn("cr", ""); setIn("ci", "");
+  };
+  const removeContact = (idx: number) => {
+    onMutateProfile((cur) => ({ ...cur, contacts: normalizeContactsForEdit(cur.contacts).filter((_, i) => i !== idx) }));
+  };
 
   const globalCharCount = mem.global.draft.length;
   const globalLineCount = globalCharCount === 0 ? 0 : mem.global.draft.replace(/\r?\n$/, "").split(/\r?\n/).length;
@@ -411,16 +503,7 @@ export function MemoryView({ profile, setProfile, dirtyProfile, grants, suggesti
       onError("Profile exceeds Kageha's 1,600-char digest limit. Shorten fields before saving so red-lines are never truncated.");
       return;
     }
-    setBusy("profile"); setConflict(null);
-    try {
-      const res = await apiSend<any>("/api/desk/profile", "PUT", { ...profile, expected_revision: profile.revision ?? 0 });
-      dirtyProfile.current = false;
-      if (res?.profile) setProfile(res.profile);
-      onNotice("Remembered facts saved."); await onUpdated();
-    } catch (err: any) {
-      if (err instanceof ApiError && err.status === 409 && err.data?.conflict) setConflict({ current_revision: err.data.current_revision, current_profile: err.data.current_profile || {} });
-      onError(err.message);
-    } finally { setBusy(null); }
+    await onSaveProfile();
   }
 
   const loadVersions = (name: string) => run(`v:${name}`, async () => {
@@ -434,33 +517,39 @@ export function MemoryView({ profile, setProfile, dirtyProfile, grants, suggesti
     }, action === "restore_version" ? `Restored "${name}" to Rev ${target_revision}.` : `Skill "${name}" ${action}d.`);
 
   const activeGrants = grants.filter((g) => g.status === "active");
+  const revokeGrant = (id: string, tag: string) => run(tag, async () => {
+    const res = await apiSend<{ revoked?: boolean }>(`/api/desk/kageha/grants/${encodeURIComponent(id)}/revoke`, "POST");
+    if (res?.revoked === false) throw new Error("Revocation was not confirmed.");
+    await Promise.all([onUpdated(), loadActivity(activityKind, null)]);
+  }, "Standing rule revoked.");
 
   return (
     <div className="view-scroll">
       <div className="view-container">
         <div className="view-header">
-          <div><h1 className="view-title">Memory &amp; Boundaries</h1><p className="view-subtitle">What Yori remembers about you, active working memory, standing rules, and installed skills.</p></div>
-          <span className="pill tabular">Profile Rev {profile.revision ?? 0}</span>
+          <div><h1 className="view-title">Memory &amp; Boundaries</h1><p className="view-subtitle">What Yori remembers about you, saved notes, standing rules, and installed skills.</p></div>
+          <span className="pill tabular">Saved v{profile.revision ?? 0}</span>
         </div>
 
         <TabBar label="Memory sections" active={tab} onChange={setTab} items={[
-          { id: "profile", label: "Profile & Preferences", icon: <User size={14} /> },
-          { id: "active", label: "Active Memory", icon: <FileText size={14} />, extra: (memDirty || sessDirty) && <span className="pill warn" style={{ padding: "1px 6px" }}>Unsaved</span> },
+          { id: "profile", label: "Profile & Style", icon: <User size={14} /> },
+          { id: "active", label: "Saved Memory", icon: <FileText size={14} />, extra: (memDirty || sessDirty) && <span className="pill warn" style={{ padding: "1px 6px" }}>Unsaved</span> },
           { id: "rules", label: "Rules & Skills", icon: <Shield size={14} />, extra: (activeGrants.length + suggestions.length) > 0 && <span className="pill tabular" style={{ padding: "1px 6px" }}>{activeGrants.length}</span> },
         ]} />
 
         {tab === "profile" && (
-          <Card title="Profile & Preferences" icon={<User size={16} />} right={<span className="pill accent"><Lock size={11} /> Disclosure-protected</span>} desc="Durable preferences, contacts, and private context—guarded from leaking in external messages, emails, or calls. Never store API keys here.">
-            {conflict && (
+          <Card title="Profile & Style" icon={<User size={16} />} right={<span className="pill accent"><Lock size={11} /> Privacy-guarded</span>} desc="Your name, communication style, contacts, and private boundaries—guarded from leaking in external messages, emails, or calls. Never store API keys here.">
+            {profileConflict && (
               <div className="banner" role="alert" style={{ marginBottom: 14 }}>
-                <div className="banner-left"><AlertTriangle size={16} /><span>Newer version found (Rev {conflict.current_revision}). Load latest before saving.</span></div>
-                <button type="button" className="btn primary sm" onClick={() => { dirtyProfile.current = false; setProfile({ ...conflict.current_profile, revision: conflict.current_revision }); setConflict(null); onNotice("Loaded latest facts."); }}>Load Latest</button>
+                <div className="banner-left"><AlertTriangle size={16} /><span>Newer version found (v{profileConflict.current_revision}). Load latest before saving.</span></div>
+                <button type="button" className="btn primary sm" disabled={profileBusy !== null} onClick={onLoadLatestConflict}>Load Latest</button>
               </div>
             )}
             <form className="stack" onSubmit={saveProfile}>
-              <div className="grid-2"><FieldList f={profile as Record<string, any>} set={updateField} specs={[{ k: "name", id: "p-name", l: "Your Name", ph: "How Yori should address you" }, { k: "timezone", id: "p-tz", l: "Home Timezone", ph: "America/Toronto" }]} /></div>
+              <fieldset className="stack" disabled={profileBusy !== null} style={{ border: 0, padding: 0, margin: 0, minWidth: 0 }}>
+              <div className="grid-2"><FieldList f={profile as Record<string, any>} set={updateField} specs={[{ k: "name", id: "p-name", l: "Your Name", ph: "How Yori should address you" }, { k: "timezone", id: "p-tz", l: "Home Timezone (for context; quiet hours & schedules use Settings)", ph: "America/Vancouver" }]} /></div>
               <div className="field">
-                <label><span>Assistant Persona (<code>SOUL</code>)</span><span className="subtle">One-click presets — freely editable below</span></label>
+                <label><span>Assistant Style</span><span className="subtle">One-click presets — freely editable below</span></label>
                 <div className="row" role="group" aria-label="Assistant Persona presets" style={{ gap: 6 }}>
                   {SOUL_PRESETS.map((preset) => {
                     const isActive = activeSoul === preset.id || activeSoul === preset.label;
@@ -504,7 +593,7 @@ export function MemoryView({ profile, setProfile, dirtyProfile, grants, suggesti
                     {contacts.map((c, idx) => (
                       <div className="list-item between" key={`${c.name}-${idx}`} style={{ padding: "6px 0" }}>
                         <div style={{ minWidth: 0 }}><strong style={{ fontSize: 13 }}>{c.name}</strong>{c.role && <span className="subtle"> · {c.role}</span>}{(c.contact || c.notes) && <div className="subtle" style={{ marginTop: 1 }}>{[c.contact, c.notes].filter(Boolean).join(" · ")}</div>}</div>
-                        <button type="button" className="btn ghost icon-only" style={{ width: 24, height: 24, padding: 3 }} aria-label={`Remove contact ${c.name}`} onClick={() => updateField("contacts", contacts.filter((_, i) => i !== idx))}><X size={12} /></button>
+                        <button type="button" className="btn ghost icon-only" style={{ width: 24, height: 24, padding: 3 }} aria-label={`Remove contact ${c.name}`} onClick={() => removeContact(idx)}><X size={12} /></button>
                       </div>
                     ))}
                   </div>
@@ -537,9 +626,10 @@ export function MemoryView({ profile, setProfile, dirtyProfile, grants, suggesti
                 </div>
               </div>
               <div className="row">
-                <button className="btn primary" type="submit" disabled={busy !== null || digestOverLimit}>{busy === "profile" ? "Saving…" : "Save Facts"}</button>
-                <button type="button" className="btn ghost" disabled={busy !== null} onClick={() => { if (window.confirm("Clear all remembered owner facts?")) void run("clr", async () => { await apiSend("/api/desk/profile", "DELETE"); dirtyProfile.current = false; setProfile({}); setConflict(null); }, "Owner memory cleared."); }}>Clear All</button>
+                <button className="btn primary" type="submit" disabled={profileBusy !== null || busy !== null || digestOverLimit}>{profileBusy === "profile" ? "Saving…" : "Save Facts"}</button>
+                <button type="button" className="btn ghost" disabled={profileBusy !== null || busy !== null} onClick={() => { if (window.confirm("Clear all remembered owner facts?")) void onClearProfile(); }}>Clear All</button>
               </div>
+              </fieldset>
             </form>
           </Card>
         )}
@@ -609,7 +699,7 @@ export function MemoryView({ profile, setProfile, dirtyProfile, grants, suggesti
                         <div className="row" style={{ gap: 6 }}><strong>{g.action}</strong><span className="subtle">→</span><code>{g.recipient}</code></div>
                         <div className="subtle tabular" style={{ marginTop: 2 }}>{g.account}{g.max_per_action_cents ? ` · Max ${(g.max_per_action_cents / 100).toFixed(2)} ${g.currency || ""}` : ""}{g.expires_at ? ` · Exp ${new Date(g.expires_at * 1000).toLocaleDateString()}` : ""}</div>
                       </div>
-                      <button type="button" className="btn danger sm" disabled={busy !== null} onClick={() => run(`rg:${g.id}`, async () => { await apiSend(`/api/desk/kageha/grants/${encodeURIComponent(g.id)}/revoke`, "POST"); await Promise.all([onUpdated(), loadActivity(activityKind, null)]); }, "Standing rule revoked.")}>Revoke</button>
+                      <button type="button" className="btn danger sm" disabled={busy !== null} onClick={() => void revokeGrant(g.id, `rg:${g.id}`)}>Revoke</button>
                     </div>
                     {pct !== null && <div><div className="progress-track"><div className="progress-fill" style={{ width: `${pct}%` }} /></div><div className="subtle tabular" style={{ marginTop: 3 }}>Spent ${((g.spent_cents || 0) / 100).toFixed(2)} of ${(g.max_cumulative_cents / 100).toFixed(2)}</div></div>}
                   </div>
@@ -646,18 +736,27 @@ export function MemoryView({ profile, setProfile, dirtyProfile, grants, suggesti
                       {act.items.map((item) => {
                         const [kLabel, kTone] = KIND_META[item.kind] || [item.kind || "Event", ""];
                         const revId = item.revocable_grant_id;
+                        const itemKey = `${item.kind}:${item.id}`;
+                        const detail = item.detail || "";
+                        const longDetail = detail.length > 180;
+                        const openDetail = Boolean(expandedAct[itemKey]);
                         return (
-                          <div className="list-item between" key={`${item.kind}:${item.id}`}>
+                          <div className="list-item between" key={itemKey}>
                             <div style={{ minWidth: 0, flex: 1 }}>
                               <div className="row" style={{ gap: 6 }}>
                                 <span className={`pill ${kTone}`}>{kLabel}</span><strong style={{ fontSize: 13.5 }}>{item.title}</strong>
                                 {item.status && <span className={`pill ${activityStatusTone(item.status)}`}>{item.status}</span>}
                                 {item.scope && <span className="pill">{item.scope}</span>}
                               </div>
-                              {item.detail && <div className="muted" style={{ marginTop: 3, fontSize: 12.5 }}>{item.detail}</div>}
+                              {detail && (
+                                <div className="muted" style={{ marginTop: 3, fontSize: 12.5, wordBreak: "break-word" }}>
+                                  {longDetail && !openDetail ? `${detail.slice(0, 180).trimEnd()}…` : detail}
+                                  {longDetail && <button type="button" className="btn ghost sm" style={{ padding: "0 6px", marginLeft: 4 }} onClick={() => setExpandedAct((p) => ({ ...p, [itemKey]: !openDetail }))}>{openDetail ? "Hide details" : "Show details"}</button>}
+                                </div>
+                              )}
                               <div className="subtle tabular" style={{ marginTop: 3 }} title={new Date(toMs(item.ts)).toLocaleString()}>{formatRelativeTime(item.ts)}{item.provenance ? ` · ${item.provenance}` : ""}</div>
                             </div>
-                            {revId && <button type="button" className="btn danger sm" disabled={busy !== null} onClick={() => { if (window.confirm("Revoke this standing grant immediately?")) void run(`act_rev:${revId}`, async () => { await apiSend(`/api/desk/kageha/grants/${encodeURIComponent(revId)}`, "DELETE"); await Promise.all([onUpdated(), loadActivity(activityKind, null)]); }, "Standing grant revoked."); }}>{busy === `act_rev:${revId}` ? "Revoking…" : "Revoke"}</button>}
+                            {revId && <button type="button" className="btn danger sm" disabled={busy !== null} onClick={() => { if (window.confirm("Revoke this standing rule immediately?")) void revokeGrant(revId, `act_rev:${revId}`); }}>{busy === `act_rev:${revId}` ? "Revoking…" : "Revoke"}</button>}
                           </div>
                         );
                       })}

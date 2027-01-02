@@ -113,7 +113,7 @@ pub async fn create_tenant(State(st): State<AppState>, headers: HeaderMap, Json(
     ) {
         return json_err(StatusCode::CONFLICT, e.to_string());
     }
-    let invite = try_res!(auth::create_invite(&tx, &id, 7 * 24 * 60 * 60 * 1000).map_err(err_500));
+    let invite = try_res!(auth::create_invite(&tx, &id, crate::config::policy::INVITE_TTL_MS).map_err(err_500));
     try_res!(tx.commit().map_err(err_500));
     let invite_url = format!("{}/desk/#invite={invite}", st.cfg.public_url);
     Json(json!({
@@ -191,15 +191,31 @@ pub async fn bridge_inbound(State(st): State<AppState>, headers: HeaderMap, Json
         let Ok(conn) = st.db.lock() else {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         };
-        if let Ok(Some(link)) = db::find_active_verified_link(
-            &conn, &msg.channel_id, &msg.provider_account, &msg.peer_id, db::now_ms(),
-        ) {
-            // Never allow an authenticated bridge token to switch to another tenant!
-            if link.tenant_id != msg.tenant_id {
+        let Ok(tx) = conn.unchecked_transaction() else {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        };
+        let Ok(link) = db::find_active_verified_link(
+            &tx, &msg.channel_id, &msg.provider_account, &msg.peer_id, db::now_ms(),
+        ) else {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        };
+        let active_link_id = match link {
+            Some(l) if l.tenant_id != msg.tenant_id => {
                 return json_err(StatusCode::FORBIDDEN, "Cross-tenant bridge routing rejected");
             }
+            Some(l) => Some(l.id),
+            None => None,
+        };
+        let mut outcome = try_res!(record_inbound(&tx, &msg).map_err(IntoResponse::into_response));
+        if let db::IntakeOutcome::Created(ref mut req_row) = outcome {
+            if crate::router::finalize_inbound_intake_tx(&tx, req_row, &msg, active_link_id.as_deref()).is_err() {
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            }
         }
-        try_res!(record_inbound(&conn, &msg).map_err(IntoResponse::into_response))
+        if tx.commit().is_err() {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+        outcome
     };
     if let db::IntakeOutcome::Created(req_row) = intake {
         spawn_durable_inbound(&st, req_row, msg, false);
@@ -210,7 +226,7 @@ pub async fn bridge_inbound(State(st): State<AppState>, headers: HeaderMap, Json
 pub async fn bridge_outbox(State(st): State<AppState>, headers: HeaderMap) -> Response {
     let tenant_id = try_res!(require_bridge(&st, &headers));
     let rows = outbound_gate::claim_validated(
-        &st.db, 20, st.cfg.proactive_cap_per_hour, true, Some((&tenant_id, bearer_token(&headers).unwrap_or_default())),
+        &st.db, &st.cfg, 20, st.cfg.proactive_cap_per_hour, true, Some((&tenant_id, bearer_token(&headers).unwrap_or_default())),
     ).await.unwrap_or_default();
     let items: Vec<Value> = rows
         .into_iter()
@@ -248,10 +264,15 @@ pub async fn bridge_ack(State(st): State<AppState>, headers: HeaderMap, Json(bod
         return StatusCode::NOT_FOUND.into_response();
     };
     row.fence = req_fence;
+    let explicitly_retryable = body["retryable"].as_bool() == Some(true);
     let applied = if ok {
         try_res!(outbound_gate::mark_accepted(&conn, &row, receipt).map_err(err_500))
-    } else {
+    } else if explicitly_retryable {
         try_res!(outbound_gate::mark_retry_or_fail_fenced(&conn, &row, row.attempts, err).map_err(err_500))
+    } else {
+        // Ambiguous negative Mac bridge acks (e.g., attachment failure after text already sent)
+        // must never replay the entire row; record honestly as unconfirmed.
+        try_res!(outbound_gate::mark_unconfirmed_fenced(&conn, &row, err).map_err(err_500))
     };
     Json(json!({ "ok": true, "applied": applied })).into_response()
 }
@@ -358,28 +379,16 @@ async fn advance_provisioning_op(st: &AppState, mut op: db::ProvisioningOpRow, s
     };
     let mut worker_spawned = false;
     if health.is_err() && st.cfg.kageha_bin.is_some() && tenant.kageha_source != "configured" {
-        let worker_gw_token = st
-            .db
-            .lock()
-            .ok()
-            .and_then(|conn| auth::issue_gateway_token(&conn, &op.tenant_id, "deliver").ok());
-        match st
-            .workers
-            .ensure_worker(&op.tenant_id, worker_path, &st.cfg, worker_gw_token.as_deref())
-            .await
-        {
-            Ok((url, token)) => {
-                if let Ok(conn) = st.db.lock() {
-                    let _ = conn.execute(
-                        "UPDATE tenants SET kageha_url=?1, kageha_token=?2 WHERE id=?3",
-                        params![url, token, op.tenant_id],
-                    );
-                }
+        match ensure_managed_tenant_worker_locked(
+            &st.db, &st.workers, &st.cfg, &op.tenant_id, Some(worker_path), &["provisioning", "active"],
+        ).await {
+            Ok(Some((url, token, spawned))) => {
                 tenant.kageha_url = url;
                 tenant.kageha_token = token;
-                worker_spawned = true;
+                worker_spawned = spawned;
                 health = crate::kageha::KagehaClient::new(&tenant.kageha_url, &tenant.kageha_token).health_check().await;
             }
+            Ok(None) => health = Err("Tenant is no longer eligible for managed worker spawning".into()),
             Err(e) => health = Err(e),
         }
     }
@@ -461,7 +470,6 @@ pub async fn provision_reap(State(st): State<AppState>, headers: HeaderMap, Json
 
 async fn stop_tenant_runtime(st: &AppState, tenant_id: &str) -> bool {
     crate::api::handoff::revoke_tenant_relays(tenant_id);
-    crate::api::voice_ws::close_tenant_streams(tenant_id);
     st.queues.clear_live_plans_for_tenant(tenant_id);
     st.workers.stop_worker(tenant_id).await
 }
@@ -480,18 +488,99 @@ pub async fn suspend_tenant(State(st): State<AppState>, headers: HeaderMap, Path
     Json(json!({ "ok": true, "tenant_id": tenant_id, "status": "suspended", "worker_stopped": worker_stopped })).into_response()
 }
 
+/// Ensures a Hub-managed tenant (`kageha_source != "configured"`) has a live `kageha-loop` worker
+/// while caller holds the tenant lifecycle lock. Re-reads authoritative tenant status/source inside
+/// the lock, fails closed if `KAGEHA_BIN` is missing or DB persistence fails, and mints a gateway
+/// token ONLY when spawning a new worker process.
+async fn ensure_managed_tenant_worker_locked(
+    db: &db::Db,
+    workers: &crate::kageha::WorkerPool,
+    cfg: &crate::config::Config,
+    tenant_id: &str,
+    worker_dir_override: Option<&std::path::Path>,
+    allowed_statuses: &[&str],
+) -> Result<Option<(String, String, bool)>, String> {
+    let (tenant, worker_dir) = {
+        let conn = db.lock().map_err(|_| "Database lock unavailable".to_string())?;
+        let Some(t) = db::get_tenant(&conn, tenant_id).map_err(|e| e.to_string())? else {
+            return Ok(None);
+        };
+        if !allowed_statuses.contains(&t.status.as_str()) || t.kageha_source == "configured" {
+            return Ok(None);
+        }
+        let dir = worker_dir_override.map(std::path::Path::to_path_buf).unwrap_or_else(|| {
+            conn.query_row(
+                "SELECT worker_data_dir FROM tenant_provisioning_ops WHERE tenant_id=?1 AND state='active' ORDER BY updated_at DESC LIMIT 1",
+                [&t.id], |r| r.get::<_, String>(0),
+            )
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| cfg.data_dir.join("tenants").join(&t.id))
+        });
+        (t, dir)
+    };
+    if cfg.kageha_bin.is_none() {
+        return Err("KAGEHA_BIN is not configured for managed tenant worker".into());
+    }
+    std::fs::create_dir_all(worker_dir.join("kageha")).map_err(|e| e.to_string())?;
+    let tid_for_mint = tenant.id.clone();
+    let (url, token, spawned) = workers
+        .ensure_worker(&tenant.id, &worker_dir, cfg, || {
+            let conn = db.lock().map_err(|_| "Database lock unavailable".to_string())?;
+            auth::issue_gateway_token(&conn, &tid_for_mint, "deliver")
+                .map(Some)
+                .map_err(|e| format!("Failed to mint managed worker gateway token: {e}"))
+        })
+        .await?;
+    let persist_res = db
+        .lock()
+        .map_err(|_| "Database lock unavailable".to_string())
+        .and_then(|conn| {
+            conn.execute(
+                "UPDATE tenants SET kageha_url=?1, kageha_token=?2 WHERE id=?3",
+                params![url, token, tenant.id],
+            )
+            .map_err(|e| e.to_string())
+        });
+    if let Err(e) = persist_res {
+        if spawned {
+            let _ = workers.stop_worker(&tenant.id).await;
+        }
+        return Err(format!("Failed to persist managed worker endpoint: {e}"));
+    }
+    Ok(Some((url, token, spawned)))
+}
+
+pub(crate) async fn ensure_managed_tenant_worker(
+    db: &db::Db, workers: &crate::kageha::WorkerPool, cfg: &crate::config::Config, tenant_id: &str, allowed_statuses: &[&str],
+) -> Result<bool, String> {
+    Ok(ensure_managed_tenant_worker_locked(db, workers, cfg, tenant_id, None, allowed_statuses)
+        .await?
+        .is_some_and(|(_, _, spawned)| spawned))
+}
+
 pub async fn resume_tenant(State(st): State<AppState>, headers: HeaderMap, Path(tenant_id): Path<String>) -> Response {
     try_res!(require_admin(&st, &headers));
     let lifecycle = st.workers.lifecycle_lock(&tenant_id).await;
     let _guard = lifecycle.lock().await;
-    let conn = try_res!(lock_db(&st));
-    let Some(t) = try_res!(db::get_tenant(&conn, &tenant_id).map_err(err_500)) else { return StatusCode::NOT_FOUND.into_response(); };
-    match t.status.as_str() {
-        "active" => return Json(json!({ "ok": true, "tenant_id": tenant_id, "status": "active" })).into_response(),
-        "suspended" => { try_res!(db::set_tenant_status(&conn, &tenant_id, "active").map_err(err_500)); }
-        other => return json_err(StatusCode::CONFLICT, format!("Tenant in '{other}' state cannot be resumed")),
+    let tenant = {
+        let conn = try_res!(lock_db(&st));
+        let Some(t) = try_res!(db::get_tenant(&conn, &tenant_id).map_err(err_500)) else { return StatusCode::NOT_FOUND.into_response(); };
+        match t.status.as_str() {
+            "active" | "suspended" => t,
+            other => return json_err(StatusCode::CONFLICT, format!("Tenant in '{other}' state cannot be resumed")),
+        }
+    };
+    let worker_started = match ensure_managed_tenant_worker(&st.db, &st.workers, &st.cfg, &tenant.id, &["active", "suspended"]).await {
+        Ok(started) => started,
+        Err(e) => return json_err(StatusCode::BAD_GATEWAY, format!("Failed to restart managed tenant worker: {e}")),
+    };
+    if tenant.status == "suspended" {
+        let conn = try_res!(lock_db(&st));
+        try_res!(db::set_tenant_status(&conn, &tenant_id, "active").map_err(err_500));
     }
-    Json(json!({ "ok": true, "tenant_id": tenant_id, "status": "active" })).into_response()
+    Json(json!({ "ok": true, "tenant_id": tenant_id, "status": "active", "worker_started": worker_started })).into_response()
 }
 
 pub async fn teardown_tenant(State(st): State<AppState>, headers: HeaderMap, Path(tenant_id): Path<String>) -> Response {
@@ -623,13 +712,26 @@ pub async fn shared_email_inbound(State(st): State<AppState>, headers: HeaderMap
             Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         }
     };
-    let Some(mut msg) = crate::channels::email::parse_webhook(&body, &tenant.id, &to_addr) else {
+    let env = crate::channels::email::parse_email_envelope(&body, &to_addr);
+    if crate::channels::email::is_incomplete_email_summary(&env) {
+        if !env.from_addr.is_empty() {
+            if let Err(code) = crate::channels::email::record_unusable_webhook_email(
+                &st.db, &st.cfg, &body, &env, &tenant.id, &to_addr, super::extract_email_delivery_id(&headers),
+            ) {
+                return code.into_response();
+            }
+        }
+        return json_err(StatusCode::BAD_REQUEST, "Email payload is an incomplete summary without body or usable attachment content");
+    }
+    let Some(mut msg) = crate::channels::email::parse_webhook_from_envelope(&body, &env, &tenant.id) else {
         return json_err(StatusCode::BAD_REQUEST, "Email rejected by authentication/validation checks or missing required fields");
     };
     if msg.peer_id == to_addr {
         return Json(json!({ "ok": true, "ignored": true })).into_response();
     }
-    match crate::channels::email::admit_inbound_email(&st.db, &st.cfg, &mut msg, None, false) {
+    let http_delivery_id = super::extract_email_delivery_id(&headers);
+    let ident = crate::channels::email::canonical_email_identity(&env, Some(&to_addr), http_delivery_id);
+    match crate::channels::email::admit_inbound_email_with_identity(&st.db, &st.cfg, &mut msg, &ident, false) {
         Ok(db::IntakeOutcome::Created(req_row)) => {
             match router::handle_durable_inbound(st.db.clone(), st.cfg.clone(), st.queues.clone(), req_row, msg).await {
                 Ok(reply) => Json(json!({ "ok": true, "reply": reply })).into_response(),
@@ -725,10 +827,7 @@ async fn call_provisioner_add(
 }
 
 pub async fn desk_list_invites(State(st): State<AppState>, headers: HeaderMap) -> Response {
-    let sess = match extract_session(&st, &headers) {
-        Ok(s) => s,
-        Err(code) => return code.into_response(),
-    };
+    let sess = try_res!(extract_session(&st, &headers).map_err(IntoResponse::into_response));
     let conn = try_res!(lock_db(&st));
     let Some(tenant) = db::get_tenant(&conn, &sess.tenant_id).ok().flatten() else {
         return StatusCode::NOT_FOUND.into_response();
@@ -769,10 +868,7 @@ pub async fn desk_create_invite(
     let Some(sock_path) = st.cfg.hub_provisioner_sock.clone() else {
         return json_err(StatusCode::SERVICE_UNAVAILABLE, "Hub self-serve invite provisioner is not configured on this server.");
     };
-    let sess = match extract_session(&st, &headers) {
-        Ok(s) => s,
-        Err(code) => return code.into_response(),
-    };
+    let sess = try_res!(extract_session(&st, &headers).map_err(IntoResponse::into_response));
     let slug = req_str(&body, "slug").to_ascii_lowercase();
     if !is_valid_hub_slug(&slug) {
         return json_err(
@@ -836,10 +932,7 @@ pub async fn desk_reissue_invite(
     if st.cfg.mode != crate::config::Mode::Hub {
         return json_err(StatusCode::FORBIDDEN, "User invites are only available in Hub mode.");
     }
-    let sess = match extract_session(&st, &headers) {
-        Ok(s) => s,
-        Err(code) => return code.into_response(),
-    };
+    let sess = try_res!(extract_session(&st, &headers).map_err(IntoResponse::into_response));
     let mut conn = try_res!(lock_db(&st));
     let tx = try_res!(conn.transaction().map_err(err_500));
     let Some(target) = db::get_tenant(&tx, &target_id).ok().flatten() else {
@@ -858,7 +951,7 @@ pub async fn desk_reissue_invite(
         );
     }
     try_res!(auth::revoke_unused_invites(&tx, &target.id).map_err(err_500));
-    let code = try_res!(auth::create_invite(&tx, &target.id, 7 * 24 * 60 * 60 * 1000).map_err(err_500));
+    let code = try_res!(auth::create_invite(&tx, &target.id, crate::config::policy::INVITE_TTL_MS).map_err(err_500));
     try_res!(tx.commit().map_err(err_500));
     (
         StatusCode::OK,

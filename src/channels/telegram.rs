@@ -1,7 +1,8 @@
 use crate::channels::{
     check_media_size, classify_reaction, get_cursor, intake_poller_msg, media_mime, media_name,
-    media_str, media_url, poller_http_client, read_media_bytes, save_cursor, send_json_checked,
-    spawn_poller_inbound, ChannelSendError, InboundMessage, InboundReaction,
+    media_str, media_url, poller_http_client, read_media_bytes, save_cursor,
+    send_json_checked_with_body_hint, spawn_poller_inbound, ChannelSendError, InboundMessage,
+    InboundReaction, MAX_RETRY_AFTER_MS,
 };
 use crate::config::{Config, TelegramConfig};
 use crate::db::{self, Db, OutboxRow, DEFAULT_TENANT};
@@ -10,16 +11,8 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::Duration;
 
-fn tg_api_base() -> String {
-    std::env::var("YORI_TELEGRAM_API_BASE")
-        .ok()
-        .map(|s| s.trim().trim_end_matches('/').to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "https://api.telegram.org".into())
-}
-
-fn tg_base(token: &str) -> String { format!("{}/bot{token}", tg_api_base()) }
-fn tg_url(token: &str, method: &str) -> String { format!("{}/{method}", tg_base(token)) }
+fn tg_base(api_base: &str, token: &str) -> String { format!("{}/bot{token}", api_base.trim().trim_end_matches('/')) }
+fn tg_url(api_base: &str, token: &str, method: &str) -> String { format!("{}/{method}", tg_base(api_base, token)) }
 fn tg_id_str(v: &Value) -> Option<String> { v.as_i64().map(|n| n.to_string()).or_else(|| v.as_str().map(str::to_string)) }
 fn chat_allowed(allowed: &[String], chat_id: &str) -> bool { allowed.is_empty() || allowed.iter().any(|id| id == chat_id) }
 fn reaction_emojis(val: &Value) -> impl Iterator<Item = &str> {
@@ -101,8 +94,8 @@ pub fn parse_reaction(update: &Value, tenant_id: &str, allowed: &[String]) -> Op
     })
 }
 
-pub async fn get_me(http: &reqwest::Client, token: &str) -> Result<(i64, Option<String>), String> {
-    let res = http.get(tg_url(token, "getMe")).send().await.map_err(|e| format!("Telegram getMe failed: {e}"))?;
+pub async fn get_me(http: &reqwest::Client, api_base: &str, token: &str) -> Result<(i64, Option<String>), String> {
+    let res = http.get(tg_url(api_base, token, "getMe")).send().await.map_err(|e| format!("Telegram getMe failed: {}", e.without_url()))?;
     let status = res.status();
     let val: Value = res.json().await.unwrap_or(Value::Null);
     if !status.is_success() || val["ok"].as_bool() != Some(true) {
@@ -114,33 +107,37 @@ pub async fn get_me(http: &reqwest::Client, token: &str) -> Result<(i64, Option<
     Ok((id, username))
 }
 
-pub async fn delete_webhook(http: &reqwest::Client, token: &str) {
-    let _ = http.post(tg_url(token, "deleteWebhook")).json(&json!({ "drop_pending_updates": false })).send().await;
+pub async fn delete_webhook(http: &reqwest::Client, api_base: &str, token: &str) {
+    let _ = http.post(tg_url(api_base, token, "deleteWebhook")).json(&json!({ "drop_pending_updates": false })).send().await;
 }
 
-pub async fn send_typing(http: &reqwest::Client, token: &str, chat_id: &str) {
-    let _ = http.post(tg_url(token, "sendChatAction")).json(&json!({ "chat_id": chat_id, "action": "typing" })).send().await;
+pub async fn send_typing(http: &reqwest::Client, api_base: &str, token: &str, chat_id: &str) {
+    let _ = http.post(tg_url(api_base, token, "sendChatAction"))
+        .timeout(std::time::Duration::from_secs(3))
+        .json(&json!({ "chat_id": chat_id, "action": "typing" })).send().await;
 }
 
-pub async fn resolve_media_urls(http: &reqwest::Client, token: &str, media: &mut [Value]) {
-    const MAX_TG_BYTES: i64 = 16 * 1024 * 1024;
+pub async fn resolve_media_urls(http: &reqwest::Client, api_base: &str, token: &str, media: &mut [Value]) {
+    let max_tg_bytes = crate::config::policy::MAX_FILE_BYTES as i64;
+    let base_trimmed = api_base.trim().trim_end_matches('/');
     for item in media.iter_mut() {
         let Some(fid) = media_str(item, "telegram_file_id").map(str::to_string) else { continue };
         if media_str(item, "url").is_some() { continue; }
         let label = media_name(item, "Telegram attachment").to_string();
-        if !check_media_size(item, item["file_size"].as_i64(), MAX_TG_BYTES, &label) { continue; }
-        let v = match http.get(tg_url(token, &format!("getFile?file_id={fid}"))).send().await {
+        if !check_media_size(item, item["file_size"].as_i64(), max_tg_bytes, &label) { continue; }
+        let v = match http.get(tg_url(base_trimmed, token, &format!("getFile?file_id={fid}")))
+            .timeout(std::time::Duration::from_secs(60)).send().await {
             Ok(r) => match r.json::<Value>().await {
                 Ok(v) => v,
-                Err(e) => { item["download_error"] = json!(format!("{label}: invalid Telegram getFile response ({e})")); continue; }
+                Err(e) => { item["download_error"] = json!(format!("{label}: invalid Telegram getFile response ({})", e.without_url())); continue; }
             },
-            Err(e) => { item["download_error"] = json!(format!("{label}: Telegram getFile failed ({e})")); continue; }
+            Err(e) => { item["download_error"] = json!(format!("{label}: Telegram getFile failed ({})", e.without_url())); continue; }
         };
         if v["ok"].as_bool() != Some(true) {
             item["download_error"] = json!(format!("{label}: {}", v["description"].as_str().unwrap_or("Telegram rejected getFile")));
-        } else if check_media_size(item, v["result"]["file_size"].as_i64(), MAX_TG_BYTES, &label) {
+        } else if check_media_size(item, v["result"]["file_size"].as_i64(), max_tg_bytes, &label) {
             if let Some(fp) = v["result"]["file_path"].as_str().filter(|s| !s.is_empty()) {
-                item["url"] = json!(format!("https://api.telegram.org/file/bot{token}/{fp}"));
+                item["url"] = json!(format!("{base_trimmed}/file/bot{token}/{fp}"));
                 if media_str(item, "name").is_none() {
                     if let Some(name) = fp.rsplit('/').next().filter(|s| !s.is_empty()) { item["name"] = json!(name); }
                 }
@@ -151,13 +148,22 @@ pub async fn resolve_media_urls(http: &reqwest::Client, token: &str, media: &mut
     }
 }
 
+fn telegram_body_retry_after_ms(body: &str) -> Option<u64> {
+    let v: Value = serde_json::from_str(body).ok()?;
+    let secs = v.get("parameters")?.get("retry_after")?.as_u64()?;
+    Some(secs.saturating_mul(1_000).min(MAX_RETRY_AFTER_MS))
+}
+
 async fn post_tg_req(req: reqwest::RequestBuilder, method: &str) -> Result<Option<String>, ChannelSendError> {
     let label = format!("Telegram {method}");
-    let v = send_json_checked(req, &label, &label).await?;
+    let v = send_json_checked_with_body_hint(req, &label, &label, telegram_body_retry_after_ms).await?;
     if v["ok"] != true {
-        return Err(ChannelSendError::Uncertain(format!("{label} did not confirm delivery")));
+        return Err(ChannelSendError::uncertain(format!("{label} did not confirm delivery")));
     }
-    Ok(v["result"]["message_id"].as_i64().map(|m| m.to_string()))
+    let Some(mid) = v["result"]["message_id"].as_i64().map(|m| m.to_string()) else {
+        return Err(ChannelSendError::uncertain(format!("{label} succeeded without a message_id receipt")));
+    };
+    Ok(Some(mid))
 }
 
 async fn post_telegram_file(
@@ -172,7 +178,7 @@ async fn post_telegram_file(
     let mime = media_mime(item, "");
     let bytes = read_media_bytes(local_path, &format!("Telegram read {filename}"))
         .await
-        .map_err(ChannelSendError::Permanent)?;
+        .map_err(ChannelSendError::permanent_local)?;
     let part = reqwest::multipart::Part::bytes(bytes).file_name(filename.to_string());
     let part = if !mime.is_empty() && reqwest::multipart::Part::bytes(&[][..]).mime_str(mime).is_ok() {
         part.mime_str(mime).expect("validated mime")
@@ -246,7 +252,7 @@ pub(crate) async fn handle_callback(
 ) {
     let (Some(token), Some(id)) = (tg.bot_token.as_deref(), media_str(q, "id")) else { return };
     let (text, clear) = callback_response(db, cfg, queues, tg, tenant, q).await;
-    send_feedback(http, &tg_base(token), q, id, text, clear).await;
+    send_feedback(http, &tg_base(tg.effective_api_base(), token), q, id, text, clear).await;
 }
 
 async fn send_feedback(http: &reqwest::Client, base: &str, q: &Value, id: &str, text: &str, clear: bool) {
@@ -268,8 +274,9 @@ pub async fn send(
     media: &[Value],
     markup: Option<Value>,
 ) -> Result<Option<String>, ChannelSendError> {
-    let token = cfg.bot_token.as_deref().ok_or_else(|| ChannelSendError::Permanent("TELEGRAM_BOT_TOKEN is not configured".into()))?;
-    send_to_base(http, &tg_base(token), chat_id, body, media, markup).await
+    let token = cfg.bot_token.as_deref().ok_or_else(|| ChannelSendError::permanent_local("TELEGRAM_BOT_TOKEN is not configured"))?;
+    let base = format!("{}/bot{token}", cfg.effective_api_base());
+    send_to_base(http, &base, chat_id, body, media, markup).await
 }
 
 fn should_fallback_send_voice_to_audio(err_msg: &str) -> bool {
@@ -290,6 +297,17 @@ fn should_fallback_send_voice_to_audio(err_msg: &str) -> bool {
     .any(|needle| lower.contains(needle))
 }
 
+#[cfg(test)]
+pub(crate) async fn send_to_base_for_test(
+    http: &reqwest::Client,
+    base: &str,
+    chat_id: &str,
+    body: &str,
+    media: &[Value],
+) -> Result<Option<String>, ChannelSendError> {
+    send_to_base(http, base, chat_id, body, media, None).await
+}
+
 async fn send_to_base(
     http: &reqwest::Client,
     base: &str,
@@ -307,7 +325,7 @@ async fn send_to_base(
         let req = http.post(format!("{base}/sendMessage")).json(&payload);
         let msg_receipt = post_tg_req(req, "sendMessage").await?;
         if needs_receipt && msg_receipt.is_none() {
-            return Err(ChannelSendError::Uncertain("Missing Telegram approval message ID".into()));
+            return Err(ChannelSendError::uncertain("Missing Telegram approval message ID"));
         }
         if let Some(mid) = msg_receipt {
             receipts.push(mid);
@@ -345,7 +363,7 @@ async fn send_to_base(
             continue;
         };
         if method == "sendVoice" {
-            if let Err(ChannelSendError::Permanent(ref msg)) = res {
+            if let Err(ChannelSendError::Permanent { message: ref msg, .. }) = res {
                 if should_fallback_send_voice_to_audio(msg) {
                     if let Some(fallback_res) = send_media_method("sendAudio", "audio").await {
                         res = fallback_res;
@@ -359,18 +377,26 @@ async fn send_to_base(
                 receipts.push(id);
             }
             Ok(None) => {
-                return Err(ChannelSendError::Uncertain(
-                    "Telegram accepted media upload without returning a message ID receipt".into(),
+                return Err(ChannelSendError::uncertain(
+                    "Telegram accepted media upload without returning a message ID receipt",
                 ));
             }
             Err(err) if any_sent => {
-                return Err(ChannelSendError::Uncertain(format!(
-                    "Telegram partial delivery (prior part already sent; trailing media failed: {})",
-                    err.into_message()
-                )));
+                let status = err.status();
+                let obs = err.transport();
+                return Err(ChannelSendError::uncertain_transport(
+                    format!("Telegram partial delivery (prior part already sent; trailing media failed: {})", err.into_message()),
+                    status,
+                    obs,
+                ));
             }
             Err(err) => return Err(err),
         }
+    }
+    if !any_sent && (!body.trim().is_empty() || !media.is_empty()) {
+        return Err(ChannelSendError::permanent_local(
+            "Telegram delivery had no sendable text or media attachment",
+        ));
     }
     let combined = match receipts.len() {
         0 => None,
@@ -392,11 +418,20 @@ pub fn spawn_poller(db: Db, cfg: Arc<Config>, queues: Arc<ChannelQueues>) {
             };
             let account_key = token.split(':').next().unwrap_or("bot").to_string();
             if account_key != active_account {
-                active_account = account_key.clone();
-                offset = get_cursor(&db, "telegram", &account_key).unwrap_or(0);
+                match get_cursor(&db, "telegram", &account_key) {
+                    Ok(saved) => {
+                        active_account = account_key.clone();
+                        offset = saved.unwrap_or(0);
+                    }
+                    Err(e) => {
+                        eprintln!("Telegram cursor lookup failed (will retry): {e}");
+                        tokio::time::sleep(Duration::from_secs(3)).await;
+                        continue;
+                    }
+                }
             }
             let cursor = offset.to_string();
-            let updates = http.get(tg_url(token, "getUpdates")).query(&[
+            let updates = http.get(tg_url(tg_cfg.effective_api_base(), token, "getUpdates")).query(&[
                 ("timeout", "25"), ("offset", cursor.as_str()),
                 ("allowed_updates", r#"["message","edited_message","callback_query","message_reaction"]"#),
             ]);
@@ -404,25 +439,58 @@ pub fn spawn_poller(db: Db, cfg: Arc<Config>, queues: Arc<ChannelQueues>) {
                 tokio::time::sleep(Duration::from_secs(3)).await;
                 continue;
             };
-            let Ok(v) = resp.json::<Value>().await else { continue };
-            for upd in v["result"].as_array().into_iter().flatten() {
+            let Ok(v) = resp.json::<Value>().await else {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                continue;
+            };
+            let updates_arr = v["result"].as_array().cloned().unwrap_or_default();
+            if updates_arr.is_empty() && v["ok"].as_bool() != Some(true) {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                continue;
+            }
+            for upd in &updates_arr {
                 let uid = upd["update_id"].as_i64();
                 let parsed = if let Some(q) = upd.get("callback_query") {
                     handle_callback(&db, &cfg, &queues, &http, &tg_cfg, None, q).await;
                     None
                 } else if let Some(mut rx) = parse_reaction(upd, DEFAULT_TENANT, &tg_cfg.allowed_chat_ids) {
                     rx.provider_account = account_key.clone();
-                    if let Err(e) = crate::router::handle_inbound_reaction(db.clone(), cfg.clone(), queues.clone(), rx).await {
-                        eprintln!("Telegram reaction error: {e}");
+                    let next_off = uid.map(|u| offset.max(u + 1));
+                    let cur_arg = next_off.map(|n| ("telegram", account_key.as_str(), n));
+                    match crate::router::admit_inbound_reaction_durable(&db, &cfg, rx, cur_arg) {
+                        Ok(crate::router::ReactionIntake::DurableApproval(b)) => {
+                            if let Some(n) = next_off { offset = n; }
+                            spawn_poller_inbound(&db, &cfg, &queues, b.0, b.1, "Telegram reaction");
+                            continue;
+                        }
+                        Ok(crate::router::ReactionIntake::Handled(_) | crate::router::ReactionIntake::NeedsConfirm(_) | crate::router::ReactionIntake::Ignored) => {
+                            if let Some(n) = next_off { offset = n; }
+                            continue;
+                        }
+                        Ok(crate::router::ReactionIntake::DurableRemember(req_row)) => {
+                            if let Some(n) = next_off { offset = n; }
+                            let (db_c, cfg_c, q_c) = (db.clone(), cfg.clone(), queues.clone());
+                            tokio::spawn(async move {
+                                if let Err(e) = crate::router::execute_remember_reaction(db_c, cfg_c, q_c, *req_row).await {
+                                    eprintln!("Telegram remember reaction deferred: {e}");
+                                }
+                            });
+                            continue;
+                        }
+                        Err(code) => {
+                            eprintln!("Telegram reaction intake failed ({code}); backing off");
+                            tokio::time::sleep(Duration::from_secs(3)).await;
+                            break;
+                        }
                     }
-                    None
                 } else {
                     parse_update(upd, DEFAULT_TENANT, &tg_cfg.allowed_chat_ids)
                 };
                 let Some(mut msg) = parsed else {
                     if let Some(u) = uid {
-                        offset = offset.max(u + 1);
-                        save_cursor(&db, "telegram", &account_key, offset);
+                        let next = offset.max(u + 1);
+                        if !save_cursor(&db, "telegram", &account_key, next) { break; }
+                        offset = next;
                     }
                     continue;
                 };
@@ -496,7 +564,7 @@ mod tests {
         assert_eq!((msg2.media.len(), msg2.media[0]["name"].as_str(), msg2.media[1]["kind"].as_str()), (2, Some("memo.m4a"), Some("video")));
 
         let mut big = vec![json!({"kind": "audio", "telegram_file_id": "too_big_1", "name": "long.ogg", "file_size": 20 * 1024 * 1024})];
-        resolve_media_urls(&reqwest::Client::new(), "fake-tok", &mut big).await;
+        resolve_media_urls(&reqwest::Client::new(), crate::config::policy::DEFAULT_TELEGRAM_API_BASE, "fake-tok", &mut big).await;
         assert!(big[0]["url"].is_null() && big[0]["download_error"].as_str().is_some_and(|e| e.contains("16 MB")));
     }
 
@@ -536,16 +604,16 @@ mod tests {
                           VALUES ('tg','telegram','7','42','42',1,1)", []).unwrap();
             (tenant, t)
         };
-        let enqueue = |id: &str| {
+        let enqueue = |id: &str, body: &str, rev: i64| {
             let conn = db.lock().unwrap();
-            db::upsert_pending_decision(&conn, "default", None, &thread.id, "s", None, "approval", id, "Send?", None, Some(1), None).unwrap();
-            let mid = db::record_message(&conn, "default", &thread.id, "telegram", None, "out", "Send?", &[], None).unwrap();
+            db::upsert_pending_decision(&conn, "default", None, &thread.id, "s", None, "approval", id, body, None, Some(rev), None).unwrap();
+            let mid = db::record_message(&conn, "default", &thread.id, "telegram", None, "out", body, &[], None).unwrap();
             let meta = DeliveryMeta { destination_link_id: Some("tg"), provider_account: "7", message_id: Some(&mid), ..Default::default() };
             gate::enqueue_parts(&conn, &cfg, &tenant, ("telegram", "42", Some(&thread.id)), meta,
-                MessageCategory::Approval, &[(Some(gate::approval_dedupe_key("default", id, Some(1))), "Send?", &[])]).unwrap();
+                MessageCategory::Approval, &[(Some(gate::approval_dedupe_key("default", id, Some(rev))), body, &[])]).unwrap();
             gate::claim_batch(&conn, None, None, 1, 3, Some(false)).unwrap().pop().unwrap()
         };
-        let first = enqueue(&long_id);
+        let first = enqueue(&long_id, "Send?", 1);
         let mut ordinary = first.clone();
         ordinary.category = "reply".into();
         assert!(approval_markup(&cfg.auth_secret, &ordinary).is_none());
@@ -557,7 +625,7 @@ mod tests {
         let receipt = send_to_base(&http, &base, "42", &first.body, &[], markup).await.unwrap();
         assert_eq!(receipt.as_deref(), Some("101"));
         gate::mark_accepted(&db.lock().unwrap(), &first, receipt.as_deref()).unwrap();
-        let second = enqueue("new");
+        let second = enqueue("new", "Send?", 1);
         gate::mark_accepted(&db.lock().unwrap(), &second, Some("102")).unwrap();
         let (path, payload) = received.try_recv().unwrap();
         assert_eq!(path, "sendMessage");
@@ -597,25 +665,10 @@ mod tests {
 
         // Revision TOCTOU: moving an approval from rev 1 to rev 2 enqueues a distinct `approval_r:` key
         // and invalidates the rev 1 button HMAC/lookup so it can NEVER silently approve rev 2!
-        let (r1_row, r2_row) = {
-            let conn = db.lock().unwrap();
-            db::upsert_pending_decision(&conn, "default", None, &thread.id, "s", None, "approval", "rev_aid", "Wire $10", None, Some(1), None).unwrap();
-            let mid1 = db::record_message(&conn, "default", &thread.id, "telegram", None, "out", "Wire $10", &[], None).unwrap();
-            let meta1 = DeliveryMeta { destination_link_id: Some("tg"), provider_account: "7", message_id: Some(&mid1), ..Default::default() };
-            gate::enqueue_parts(&conn, &cfg, &tenant, ("telegram", "42", Some(&thread.id)), meta1,
-                MessageCategory::Approval, &[(Some(gate::approval_dedupe_key("default", "rev_aid", Some(1))), "Wire $10", &[])]).unwrap();
-            let r1 = gate::claim_batch(&conn, None, None, 1, 3, Some(false)).unwrap().pop().unwrap();
-            gate::mark_accepted(&conn, &r1, Some("201")).unwrap();
-
-            db::upsert_pending_decision(&conn, "default", None, &thread.id, "s", None, "approval", "rev_aid", "Wire $1000", None, Some(2), None).unwrap();
-            let mid2 = db::record_message(&conn, "default", &thread.id, "telegram", None, "out", "Wire $1000", &[], None).unwrap();
-            let meta2 = DeliveryMeta { destination_link_id: Some("tg"), provider_account: "7", message_id: Some(&mid2), ..Default::default() };
-            gate::enqueue_parts(&conn, &cfg, &tenant, ("telegram", "42", Some(&thread.id)), meta2,
-                MessageCategory::Approval, &[(Some(gate::approval_dedupe_key("default", "rev_aid", Some(2))), "Wire $1000", &[])]).unwrap();
-            let r2 = gate::claim_batch(&conn, None, None, 1, 3, Some(false)).unwrap().pop().unwrap();
-            gate::mark_accepted(&conn, &r2, Some("202")).unwrap();
-            (r1, r2)
-        };
+        let r1_row = enqueue("rev_aid", "Wire $10", 1);
+        gate::mark_accepted(&db.lock().unwrap(), &r1_row, Some("201")).unwrap();
+        let r2_row = enqueue("rev_aid", "Wire $1000", 2);
+        gate::mark_accepted(&db.lock().unwrap(), &r2_row, Some("202")).unwrap();
         let r1_btn = approval_markup(&cfg.auth_secret, &r1_row).unwrap()["inline_keyboard"][0][0]["callback_data"].clone();
         let r2_btn = approval_markup(&cfg.auth_secret, &r2_row).unwrap()["inline_keyboard"][0][0]["callback_data"].clone();
         assert_ne!(r1_btn, r2_btn);
@@ -635,237 +688,112 @@ mod tests {
     async fn send_returns_uncertain_partial_failure_after_text_succeeds() {
         use axum::routing::post;
         let app = axum::Router::new()
-            .route(
-                "/sendMessage",
-                post(|| async { axum::Json(json!({ "ok": true, "result": { "message_id": 101 } })) }),
-            )
-            .route(
-                "/sendDocument",
-                post(|| async {
-                    (
-                        axum::http::StatusCode::TOO_MANY_REQUESTS,
-                        axum::Json(json!({ "ok": false, "description": "rate limited" })),
-                    )
-                }),
-            );
-        let addr = crate::integration_tests::spawn_router(app).await;
-
+            .route("/sendMessage", post(|| async { axum::Json(json!({ "ok": true, "result": { "message_id": 101 } })) }))
+            .route("/sendDocument", post(|| async { (axum::http::StatusCode::TOO_MANY_REQUESTS, axum::Json(json!({ "ok": false, "description": "rate limited" }))) }));
+        let base = format!("http://{}", crate::integration_tests::spawn_router(app).await);
         let tmp = tempfile::tempdir().unwrap();
         let file_path = tmp.path().join("report.pdf");
         std::fs::write(&file_path, b"%PDF-1.4").unwrap();
-
-        let http = reqwest::Client::new();
-        let base = format!("http://{addr}");
-        let media = vec![json!({
-            "local_path": file_path.to_string_lossy().to_string(),
-            "name": "report.pdf",
-            "mime_type": "application/pdf",
-        })];
-        let res = send_to_base(&http, &base, "123456", "Report attached", &media, None).await;
-        match res {
-            Err(crate::channels::ChannelSendError::Uncertain(msg)) => {
-                assert!(msg.contains("partial delivery"), "unexpected message: {msg}");
-            }
+        let media = vec![json!({"local_path": file_path.to_string_lossy().to_string(), "name": "report.pdf", "mime_type": "application/pdf"})];
+        match send_to_base(&reqwest::Client::new(), &base, "123456", "Report attached", &media, None).await {
+            Err(ChannelSendError::Uncertain { message: msg, .. }) => assert!(msg.contains("partial delivery"), "unexpected message: {msg}"),
             other => panic!("expected Uncertain partial-delivery error, got {other:?}"),
         }
     }
 
     #[tokio::test]
     async fn outbound_audio_uses_send_voice_with_400_fallback_and_send_audio_for_other_audio() {
-        use axum::extract::Multipart;
-        use axum::http::StatusCode;
-        use axum::routing::post;
-        use std::sync::{Arc, Mutex};
+        use axum::{extract::Multipart, http::StatusCode, routing::post};
+        use std::sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex};
 
-        type RecordedCalls = Arc<Mutex<Vec<(String, Vec<String>)>>>;
-        let calls: RecordedCalls = Arc::new(Mutex::new(Vec::new()));
-        let calls_v = calls.clone();
-        let calls_a = calls.clone();
-        let fail_voice = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let calls = Arc::new(Mutex::new(Vec::<(String, Vec<String>)>::new()));
+        let (calls_v, calls_a, fail_voice) = (calls.clone(), calls.clone(), Arc::new(AtomicBool::new(false)));
         let fail_v = fail_voice.clone();
-
         let extract_fields = |mut mp: Multipart| async move {
             let mut names = Vec::new();
             while let Ok(Some(f)) = mp.next_field().await {
-                if let Some(n) = f.name() {
-                    names.push(n.to_string());
-                }
+                if let Some(n) = f.name() { names.push(n.to_string()); }
                 let _ = f.bytes().await;
             }
             names
         };
-
         let app = axum::Router::new()
-            .route(
-                "/sendVoice",
-                post(move |mp: Multipart| {
-                    let calls = calls_v.clone();
-                    let fail = fail_v.clone();
-                    async move {
-                        let fields = extract_fields(mp).await;
-                        calls.lock().unwrap().push(("sendVoice".into(), fields));
-                        if fail.load(std::sync::atomic::Ordering::SeqCst) {
-                            return (
-                                StatusCode::BAD_REQUEST,
-                                axum::Json(json!({ "ok": false, "description": "Bad Request: VOICE_MESSAGES_FORBIDDEN" })),
-                            );
-                        }
-                        (StatusCode::OK, axum::Json(json!({ "ok": true, "result": { "message_id": 501 } })))
+            .route("/sendVoice", post(move |mp: Multipart| {
+                let (calls, fail) = (calls_v.clone(), fail_v.clone());
+                async move {
+                    let fields = extract_fields(mp).await;
+                    calls.lock().unwrap().push(("sendVoice".into(), fields));
+                    if fail.load(Ordering::SeqCst) {
+                        return (StatusCode::BAD_REQUEST, axum::Json(json!({ "ok": false, "description": "Bad Request: VOICE_MESSAGES_FORBIDDEN" })));
                     }
-                }),
-            )
-            .route(
-                "/sendAudio",
-                post(move |mp: Multipart| {
-                    let calls = calls_a.clone();
-                    async move {
-                        let fields = extract_fields(mp).await;
-                        calls.lock().unwrap().push(("sendAudio".into(), fields));
-                        (StatusCode::OK, axum::Json(json!({ "ok": true, "result": { "message_id": 502 } })))
-                    }
-                }),
-            );
-        let addr = crate::integration_tests::spawn_router(app).await;
-        let base = format!("http://{addr}");
+                    (StatusCode::OK, axum::Json(json!({ "ok": true, "result": { "message_id": 501 } })))
+                }
+            }))
+            .route("/sendAudio", post(move |mp: Multipart| {
+                let calls = calls_a.clone();
+                async move {
+                    let fields = extract_fields(mp).await;
+                    calls.lock().unwrap().push(("sendAudio".into(), fields));
+                    (StatusCode::OK, axum::Json(json!({ "ok": true, "result": { "message_id": 502 } })))
+                }
+            }));
+        let base = format!("http://{}", crate::integration_tests::spawn_router(app).await);
         let http = reqwest::Client::new();
         let tmp = tempfile::tempdir().unwrap();
-
-        let ogg_path = tmp.path().join("note.ogg");
+        let (ogg_path, mp3_path) = (tmp.path().join("note.ogg"), tmp.path().join("track.mp3"));
         std::fs::write(&ogg_path, b"OggS-fake-opus").unwrap();
-        let mp3_path = tmp.path().join("track.mp3");
         std::fs::write(&mp3_path, b"ID3-fake-mp3").unwrap();
+        let ogg_media = vec![json!({"local_path": ogg_path.to_string_lossy().to_string(), "name": "note.ogg", "mime_type": "audio/ogg; codecs=opus"})];
+        let mp3_media = vec![json!({"local_path": mp3_path.to_string_lossy().to_string(), "name": "track.mp3", "mime_type": "audio/mpeg"})];
 
-        // 1. audio/ogg -> sendVoice with `voice` field
-        let ogg_media = vec![json!({
-            "local_path": ogg_path.to_string_lossy().to_string(),
-            "name": "note.ogg",
-            "mime_type": "audio/ogg; codecs=opus",
-        })];
-        let r1 = send_to_base(&http, &base, "42", "", &ogg_media, None).await.unwrap();
-        assert_eq!(r1.as_deref(), Some("501"));
-
-        // 2. sendVoice 400 (VOICE_MESSAGES_FORBIDDEN) -> clean fallback to sendAudio (`audio` field) with receipt
-        fail_voice.store(true, std::sync::atomic::Ordering::SeqCst);
-        let r2 = send_to_base(&http, &base, "42", "", &ogg_media, None).await.unwrap();
-        assert_eq!(r2.as_deref(), Some("502"));
-
-        // 3. audio/mpeg -> sendAudio directly (`audio` field), never sendDocument
-        let mp3_media = vec![json!({
-            "local_path": mp3_path.to_string_lossy().to_string(),
-            "name": "track.mp3",
-            "mime_type": "audio/mpeg",
-        })];
-        let r3 = send_to_base(&http, &base, "42", "", &mp3_media, None).await.unwrap();
-        assert_eq!(r3.as_deref(), Some("502"));
+        assert_eq!(send_to_base(&http, &base, "42", "", &ogg_media, None).await.unwrap().as_deref(), Some("501"));
+        fail_voice.store(true, Ordering::SeqCst);
+        assert_eq!(send_to_base(&http, &base, "42", "", &ogg_media, None).await.unwrap().as_deref(), Some("502"));
+        assert_eq!(send_to_base(&http, &base, "42", "", &mp3_media, None).await.unwrap().as_deref(), Some("502"));
 
         let recorded = calls.lock().unwrap().clone();
         assert_eq!(recorded.len(), 4);
-        assert_eq!(recorded[0].0, "sendVoice");
-        assert!(recorded[0].1.contains(&"voice".to_string()));
-        assert_eq!(recorded[1].0, "sendVoice");
-        assert_eq!(recorded[2].0, "sendAudio");
-        assert!(recorded[2].1.contains(&"audio".to_string()));
-        assert_eq!(recorded[3].0, "sendAudio");
-        assert!(recorded[3].1.contains(&"audio".to_string()));
+        assert_eq!((recorded[0].0.as_str(), recorded[1].0.as_str(), recorded[2].0.as_str(), recorded[3].0.as_str()), ("sendVoice", "sendVoice", "sendAudio", "sendAudio"));
+        assert!(recorded[0].1.contains(&"voice".to_string()) && recorded[2].1.contains(&"audio".to_string()) && recorded[3].1.contains(&"audio".to_string()));
     }
 
     #[tokio::test]
     async fn send_voice_does_not_fallback_on_unrelated_400_and_combines_multipart_receipts() {
-        use axum::http::StatusCode;
-        use axum::routing::post;
+        use axum::{http::StatusCode, routing::post};
         use std::sync::{Arc, Mutex};
 
-        // Unit check for fallback classifier
-        assert!(should_fallback_send_voice_to_audio(
-            "Telegram sendVoice HTTP 400: Bad Request: VOICE_MESSAGES_FORBIDDEN"
-        ));
-        assert!(should_fallback_send_voice_to_audio(
-            "Telegram sendVoice HTTP 400: Bad Request: wrong file identifier/HTTP URL specified"
-        ));
-        assert!(should_fallback_send_voice_to_audio(
-            "Telegram sendVoice HTTP 400: Bad Request: wrong type of the web page content"
-        ));
-        assert!(should_fallback_send_voice_to_audio(
-            "Telegram sendVoice HTTP 400: unsupported opus codec"
-        ));
-        assert!(!should_fallback_send_voice_to_audio(
-            "Telegram sendVoice HTTP 400: Bad Request: failed to get HTTP URL content"
-        ));
-        assert!(!should_fallback_send_voice_to_audio(
-            "Telegram sendVoice HTTP 400: Bad Request: unsupported parse_mode"
-        ));
-        assert!(!should_fallback_send_voice_to_audio(
-            "Telegram sendVoice HTTP 400: Bad Request: chat not found"
-        ));
-        assert!(!should_fallback_send_voice_to_audio(
-            "Telegram read voice.ogg '/tmp/voice.ogg': No such file or directory"
-        ));
+        for (msg, want) in [
+            ("Telegram sendVoice HTTP 400: Bad Request: VOICE_MESSAGES_FORBIDDEN", true),
+            ("Telegram sendVoice HTTP 400: Bad Request: wrong file identifier/HTTP URL specified", true),
+            ("Telegram sendVoice HTTP 400: Bad Request: wrong type of the web page content", true),
+            ("Telegram sendVoice HTTP 400: unsupported opus codec", true),
+            ("Telegram sendVoice HTTP 400: Bad Request: failed to get HTTP URL content", false),
+            ("Telegram sendVoice HTTP 400: Bad Request: unsupported parse_mode", false),
+            ("Telegram sendVoice HTTP 400: Bad Request: chat not found", false),
+            ("Telegram read voice.ogg '/tmp/voice.ogg': No such file or directory", false),
+        ] {
+            assert_eq!(should_fallback_send_voice_to_audio(msg), want, "{msg}");
+        }
 
         let calls: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-        let c1 = calls.clone();
-        let c2 = calls.clone();
-        let c3 = calls.clone();
+        let (c1, c2, c3) = (calls.clone(), calls.clone(), calls.clone());
         let app = axum::Router::new()
-            .route(
-                "/sendMessage",
-                post(move || {
-                    let c = c1.clone();
-                    async move {
-                        c.lock().unwrap().push("sendMessage".into());
-                        (StatusCode::OK, axum::Json(json!({ "ok": true, "result": { "message_id": 701 } })))
-                    }
-                }),
-            )
-            .route(
-                "/sendVoice",
-                post(move || {
-                    let c = c2.clone();
-                    async move {
-                        c.lock().unwrap().push("sendVoice".into());
-                        (
-                            StatusCode::BAD_REQUEST,
-                            axum::Json(json!({ "ok": false, "description": "Bad Request: chat not found" })),
-                        )
-                    }
-                }),
-            )
-            .route(
-                "/sendAudio",
-                post(move || {
-                    let c = c3.clone();
-                    async move {
-                        c.lock().unwrap().push("sendAudio".into());
-                        (StatusCode::OK, axum::Json(json!({ "ok": true, "result": { "message_id": 702 } })))
-                    }
-                }),
-            );
-        let addr = crate::integration_tests::spawn_router(app).await;
-        let base = format!("http://{addr}");
+            .route("/sendMessage", post(move || { let c = c1.clone(); async move { c.lock().unwrap().push("sendMessage".into()); (StatusCode::OK, axum::Json(json!({ "ok": true, "result": { "message_id": 701 } }))) } }))
+            .route("/sendVoice", post(move || { let c = c2.clone(); async move { c.lock().unwrap().push("sendVoice".into()); (StatusCode::BAD_REQUEST, axum::Json(json!({ "ok": false, "description": "Bad Request: chat not found" }))) } }))
+            .route("/sendAudio", post(move || { let c = c3.clone(); async move { c.lock().unwrap().push("sendAudio".into()); (StatusCode::OK, axum::Json(json!({ "ok": true, "result": { "message_id": 702 } }))) } }));
+        let base = format!("http://{}", crate::integration_tests::spawn_router(app).await);
         let http = reqwest::Client::new();
         let tmp = tempfile::tempdir().unwrap();
-        let ogg_path = tmp.path().join("voice.ogg");
+        let (ogg_path, mp3_path) = (tmp.path().join("voice.ogg"), tmp.path().join("clip.mp3"));
         std::fs::write(&ogg_path, b"OggS-fake").unwrap();
-        let mp3_path = tmp.path().join("clip.mp3");
         std::fs::write(&mp3_path, b"ID3-fake").unwrap();
 
-        // 1. HTTP 400 "chat not found" on sendVoice must NOT fall back to sendAudio
-        let ogg_media = vec![json!({
-            "local_path": ogg_path.to_string_lossy().to_string(),
-            "name": "voice.ogg",
-            "mime_type": "audio/ogg",
-        })];
-        let err = send_to_base(&http, &base, "42", "", &ogg_media, None).await;
-        assert!(matches!(err, Err(ChannelSendError::Permanent(ref m)) if m.contains("chat not found")));
+        let ogg_media = vec![json!({"local_path": ogg_path.to_string_lossy().to_string(), "name": "voice.ogg", "mime_type": "audio/ogg"})];
+        assert!(matches!(send_to_base(&http, &base, "42", "", &ogg_media, None).await, Err(ChannelSendError::Permanent { message: ref m, .. }) if m.contains("chat not found")));
         assert_eq!(*calls.lock().unwrap(), vec!["sendVoice".to_string()]);
 
-        // 2. Text + audio media retains and combines both receipts cleanly
         calls.lock().unwrap().clear();
-        let mp3_media = vec![json!({
-            "local_path": mp3_path.to_string_lossy().to_string(),
-            "name": "clip.mp3",
-            "mime_type": "audio/mpeg",
-        })];
-        let combined = send_to_base(&http, &base, "42", "Listen to this", &mp3_media, None).await.unwrap();
-        assert_eq!(combined.as_deref(), Some("701,702"));
+        let mp3_media = vec![json!({"local_path": mp3_path.to_string_lossy().to_string(), "name": "clip.mp3", "mime_type": "audio/mpeg"})];
+        assert_eq!(send_to_base(&http, &base, "42", "Listen to this", &mp3_media, None).await.unwrap().as_deref(), Some("701,702"));
     }
 }

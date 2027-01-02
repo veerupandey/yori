@@ -53,26 +53,6 @@ impl KagehaCapabilities {
     #[cfg(test)]
     pub const OPTIONAL_CAPABILITIES: &'static [&'static str] = crate::manifest::MANIFEST_OPTIONAL_CAPABILITY_NAMES;
 
-    fn has_capability(&self, name: &str) -> bool {
-        match name {
-            "request_lookup" => self.request_lookup, "replay_protection" => self.replay_protection,
-            "saved_turns" => self.saved_turns, "chat_resume" => self.chat_resume,
-            "structured_conflicts" => self.structured_conflicts, "approval_cas" => self.approval_cas,
-            "responsibilities" => self.responsibilities, "monitoring" => self.monitoring,
-            "standing_grants" => self.standing_grants, "disclosure_scoping" => self.disclosure_scoping,
-            "skill_learning" => self.skill_learning, "managed_allowance" => self.managed_allowance,
-            "provider_boundary_allowance" => self.provider_boundary_allowance, "allowance_resume" => self.allowance_resume,
-            "voice_delegation" => self.voice_delegation, "voice_media_streams" => self.voice_media_streams,
-            "carrier_verified_takeover" => self.carrier_verified_takeover, "task_plan_live" => self.task_plan_live,
-            "continuity_etag" => self.continuity_etag, "monitoring_honest_status" => self.monitoring_honest_status,
-            "schedule_run_existing" => self.schedule_run_existing, "web_diff_monitoring" => self.web_diff_monitoring,
-            "scoped_approvals" => self.scoped_approvals, "reasoning_effort" => self.reasoning_effort,
-            "mcp_oauth_paste_back" => self.mcp_oauth_paste_back, "calendar_write_opt_in" => self.calendar_write_opt_in,
-            "activity_ledger" => self.activity_ledger,
-            _ => false,
-        }
-    }
-
     fn required_guidance(name: &str) -> &'static str {
         match name {
             "request_lookup" => "Upgrade Kageha for crash-safe request lookup before replay.",
@@ -85,16 +65,18 @@ impl KagehaCapabilities {
     }
 
     pub fn evaluate_compatibility(&self) -> CompatibilityReport {
+        let flags = serde_json::to_value(self).unwrap_or(Value::Null);
+        let has_capability = |name: &str| flags[name] == true;
         let mut missing_required = Vec::new();
         let mut upgrade_guidance = Vec::new();
         for &name in crate::manifest::MANIFEST_REQUIRED_CAPABILITIES {
-            if !self.has_capability(name) {
+            if !has_capability(name) {
                 missing_required.push(name.to_string());
                 upgrade_guidance.push(format!("[required:{name}] {}", Self::required_guidance(name)));
             }
         }
         for &(name, hint) in crate::manifest::MANIFEST_OPTIONAL_CAPABILITIES {
-            if !self.has_capability(name) {
+            if !has_capability(name) {
                 upgrade_guidance.push(format!("[optional:{name}] {hint}"));
             }
         }
@@ -115,31 +97,34 @@ pub struct ApprovalSubmission<'a> {
 #[derive(Debug, Clone)]
 pub enum ApprovalOutcome {
     Decided { effective_scope: String, receipt: Value },
-    Conflict { #[allow(dead_code)] status: u16, message: String },
-    Rejected { #[allow(dead_code)] status: u16, message: String },
+    MalformedScope,
+    Conflict { message: String },
+    Rejected { message: String },
 }
 
 #[derive(Debug, Clone)]
 pub enum SendChatOutcome {
-    Accepted { turn_id: Option<String>, after_sequence: Option<i64>, answer: Option<String> },
+    Accepted {
+        turn_id: Option<String>,
+        after_sequence: Option<i64>,
+        answer: Option<String>,
+        result_status: Option<String>,
+        unconfirmed_action: Option<String>,
+        failure_cause: Option<String>,
+    },
     Conflict { code: String, message: String, pre_effect: Option<String> },
     TransportError(String),
     HttpError { status: u16, message: String },
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub enum RequestLookupOutcome {
     Found(Value),
-    RequestNotFound { session_exists: bool, session_erased: bool },
+    RequestNotFound { session_exists: Option<bool>, session_erased: bool },
     SessionNotFound,
     EndpointMissing,
-    Unavailable(String),
+    Unavailable,
 }
-
-#[allow(dead_code)]
-#[derive(Debug, Clone)]
-pub enum SavedTurnOutcome { Found(Value), NotFound, Unavailable(String) }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DecideResponse {
@@ -183,6 +168,31 @@ pub(crate) fn extract_supported_reasoning_efforts(models: &[Value], default_mode
         if matches!(low.as_str(), "low" | "medium" | "high" | "xhigh") && !out.contains(&low) { out.push(low); }
     }
     out
+}
+
+/// Shared helper returning the first non-empty trimmed string value across `keys`.
+pub(crate) fn first_str<'a>(val: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    keys.iter().find_map(|k| val.get(*k).and_then(Value::as_str).filter(|s| !s.trim().is_empty()))
+}
+
+/// Shared helper extracting human-readable negative/unconfirmed evidence from string, bool, object, or array shapes.
+pub(crate) fn extract_evidence_note(val: &Value) -> Option<String> {
+    match val {
+        Value::Bool(true) => Some("an external action could not be confirmed".into()),
+        Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        Value::Object(map) => first_str(val, &["cause", "summary", "reason", "message", "detail", "action", "error", "code"])
+            .map(str::to_string)
+            .or_else(|| {
+                map.values()
+                    .any(|v| !v.is_null() && v != &Value::Bool(false) && v.as_str().is_none_or(|s| !s.trim().is_empty()))
+                    .then(|| "an external action could not be confirmed".into())
+            }),
+        Value::Array(arr) if !arr.is_empty() => arr
+            .first()
+            .and_then(extract_evidence_note)
+            .or_else(|| Some("one or more external actions could not be confirmed".into())),
+        _ => None,
+    }
 }
 
 impl KagehaClient {
@@ -257,8 +267,54 @@ impl KagehaClient {
         Ok(parsed)
     }
 
+    async fn request_json_object_strict(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+        timeout_secs: Option<u64>,
+        label: &str,
+        malformed_err: &str,
+    ) -> Result<Value, String> {
+        let mut req = self.req(method, path, timeout_secs);
+        if let Some(b) = body {
+            req = req.json(b);
+        }
+        let res = req.send().await.map_err(|e| format!("{label} failed: {e}"))?;
+        let status = res.status();
+        let text = res.text().await.map_err(|e| format!("{label} unreadable body: {e}"))?;
+        let parsed_res = serde_json::from_str::<Value>(&text);
+        if !status.is_success() {
+            let parsed = parsed_res.unwrap_or(Value::Null);
+            return Err(http_error_message(label, status, &parsed, &text));
+        }
+        let val = parsed_res.map_err(|_| malformed_err.to_string())?;
+        if !val.is_object() {
+            return Err(malformed_err.to_string());
+        }
+        Ok(val)
+    }
+
+    async fn post_json_strict(&self, path: &str, body: &Value, label: &str) -> Result<Value, String> {
+        let val = self
+            .request_json_object_strict(
+                Method::POST, path, Some(body), None, label, &format!("{label}: malformed JSON object acknowledgement"),
+            )
+            .await?;
+        if !val["error"].is_null() {
+            let err = val["error"].as_str().unwrap_or("request rejected");
+            return Err(format!("{label}: {err}"));
+        }
+        Ok(val)
+    }
+
     async fn post_ok(&self, path: &str, body: &Value, label: &str) -> Result<(), String> {
-        self.send_json(Method::POST, path, Some(body), None, label).await.map(|_| ())
+        let v = self.send_json(Method::POST, path, Some(body), None, label).await?;
+        if v["ok"].as_bool() == Some(false) {
+            let err = v["error"].as_str().or_else(|| v["message"].as_str()).unwrap_or("request rejected");
+            return Err(format!("{label}: {err}"));
+        }
+        Ok(())
     }
 
     pub async fn health_check(&self) -> Result<Value, String> { self.get_json("/api/meta", 5).await }
@@ -286,7 +342,17 @@ impl KagehaClient {
             return ProviderReadiness::unavailable(if unconfigured_state.is_empty() { "unconfigured" } else { unconfigured_state }, startup_err, "setup_runtime");
         }
         match self.probe_provider_setup(secs).await {
-            Err(e) => ProviderReadiness::unavailable("unreachable", Some(e), "check_runtime"),
+            Err(e) => {
+                if self.health_check_timeout(secs.clamp(1, 3)).await.is_ok() {
+                    ProviderReadiness {
+                        runtime_state: "reachable".into(), reachable: true, error: Some(e), vault_state: "unknown",
+                        chat_state: "unknown", default_model: None, ready_count: None, vision_ready: false,
+                        supported_reasoning_efforts: Vec::new(), next_action: "unknown",
+                    }
+                } else {
+                    ProviderReadiness::unavailable("unreachable", Some(e), "check_runtime")
+                }
+            }
             Ok((401 | 403, val)) => ProviderReadiness::unavailable(
                 "auth_rejected", Some(val["error"].as_str().unwrap_or("Kageha rejected bearer token").into()), "update_runtime_credentials",
             ),
@@ -363,12 +429,51 @@ impl KagehaClient {
         v["session_id"].as_str().map(str::to_string).ok_or_else(|| "Missing session_id in Kageha response".into())
     }
 
+    fn permission_rank(p: &str) -> Option<u8> {
+        match p.trim().to_ascii_lowercase().as_str() {
+            "ask" => Some(0),
+            "auto_review" | "session" | "auto" => Some(1),
+            "full" => Some(2),
+            _ => None,
+        }
+    }
+
+    fn verify_restrictive_field(op: &str, val: &Value, key: &str, req_rank: u8, requested: &str, required: bool) -> Result<(), String> {
+        match val.get(key).filter(|v| !v.is_null()) {
+            None if required => Err(format!("{op}: missing string {key} in restrictive permission receipt")),
+            None => Ok(()),
+            Some(v) => {
+                let Some(s) = v.as_str() else {
+                    return Err(format!("{op}: non-string {key} in receipt"));
+                };
+                if Self::permission_rank(s).is_none_or(|r| r > req_rank) {
+                    return Err(format!("{op}: {key} '{s}' is broader than requested '{requested}'"));
+                }
+                Ok(())
+            }
+        }
+    }
+
     pub async fn set_session_permissions(&self, session_id: &str, profile: &str) -> Result<(), String> {
         let mut body = json!({ "session_id": session_id, "profile": profile });
-        if profile == "full" {
-            body["confirm_full"] = json!(true);
+        if profile == "full" { body["confirm_full"] = json!(true); }
+        let val = self.post_json_strict("/api/permissions", &body, "set_session_permissions").await?;
+        if val["ok"].as_bool() != Some(true) {
+            return Err(format!("set_session_permissions: {}", val["message"].as_str().unwrap_or("missing positive permission acknowledgement")));
         }
-        self.post_ok("/api/permissions", &body, "set_session_permissions").await
+        let req_rank = Self::permission_rank(profile)
+            .ok_or_else(|| format!("set_session_permissions: unknown requested profile '{profile}'"))?;
+        if profile != "full" {
+            Self::verify_restrictive_field("set_session_permissions", &val, "effective_profile", req_rank, profile, true)?;
+            if val["session_id"].as_str() != Some(session_id) {
+                return Err(format!("set_session_permissions: receipt session_id {:?} did not match '{session_id}'", val["session_id"]));
+            }
+        } else if let Some(eff_v) = val.get("effective_profile").filter(|v| !v.is_null()) {
+            if eff_v.as_str().and_then(Self::permission_rank).is_none() {
+                return Err("set_session_permissions: invalid effective_profile in receipt".into());
+            }
+        }
+        Ok(())
     }
 
     pub async fn set_global_permissions(&self, autonomy: &str) -> Result<(), String> {
@@ -377,7 +482,16 @@ impl KagehaClient {
             "auto_review" | "session" | "auto" => "session",
             _ => "ask",
         };
-        self.post_ok("/api/permissions", &json!({ "mode": mode }), "set_global_permissions").await
+        let val = self.post_json_strict("/api/permissions", &json!({ "mode": mode }), "set_global_permissions").await?;
+        if val["ok"].as_bool() != Some(true) {
+            return Err(format!("set_global_permissions: {}", val["message"].as_str().unwrap_or("missing positive global permission acknowledgement")));
+        }
+        if mode != "full" {
+            let req_rank = Self::permission_rank(mode).unwrap_or(0);
+            Self::verify_restrictive_field("set_global_permissions", &val, "scope", req_rank, mode, true)?;
+            Self::verify_restrictive_field("set_global_permissions", &val, "effective_profile", req_rank, mode, false)?;
+        }
+        Ok(())
     }
 
     pub async fn connect_gemini_images(&self, api_key: &str) -> Result<Value, String> {
@@ -455,16 +569,62 @@ impl KagehaClient {
             Err(e) => return SendChatOutcome::TransportError(e),
         };
         if status.is_success() {
-            let pick = |keys: &[&str], non_blank: bool| {
+            if v["ok"].as_bool() == Some(false) {
+                return SendChatOutcome::HttpError {
+                    status: status.as_u16(),
+                    message: error_snippet(&v, &text, "Kageha rejected chat request"),
+                };
+            }
+            let pick = |keys: &[&str]| {
                 keys.iter()
                     .find_map(|k| v[k].as_str())
-                    .filter(|s| if non_blank { !s.trim().is_empty() } else { !s.is_empty() })
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
                     .map(str::to_string)
             };
+            let turn_id = pick(&["turn_id", "id"]);
+            let answer = pick(&["answer", "reply"]);
+            if turn_id.is_none() && answer.is_none() {
+                return SendChatOutcome::TransportError(
+                    "Kageha returned HTTP 200 without turn_id or answer".into(),
+                );
+            }
+            let is_neg_status = |s: &str| {
+                matches!(
+                    s.to_ascii_lowercase().as_str(),
+                    "failed" | "error" | "cancelled" | "interrupted" | "partial"
+                        | "unverified" | "unconfirmed" | "blocked" | "rejected" | "denied"
+                )
+            };
+            let neg_status = match v.get("status") {
+                Some(Value::String(s)) => {
+                    let st = s.trim().to_ascii_lowercase();
+                    is_neg_status(&st).then_some(st)
+                }
+                Some(Value::Null) | None => None,
+                Some(_) => Some("unconfirmed".to_string()),
+            };
+            let res_status = match v.get("result_status") {
+                Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_ascii_lowercase()),
+                Some(Value::String(_)) | Some(Value::Null) | None => None,
+                Some(_) => Some("unconfirmed".to_string()),
+            };
+            // Let a negative or malformed `status` override ANY `result_status` that is not itself terminal negative
+            // (so transient `waiting_for_unlock` never erases `status: "failed"`).
+            let result_status = match (res_status, neg_status) {
+                (Some(rs), Some(ns)) if !is_neg_status(&rs) => Some(ns),
+                (Some(rs), _) => Some(rs),
+                (None, ns) => ns,
+            };
             return SendChatOutcome::Accepted {
-                turn_id: pick(&["turn_id", "id"], false),
+                turn_id,
                 after_sequence: v["after_sequence"].as_i64(),
-                answer: pick(&["answer", "reply"], true),
+                answer,
+                result_status,
+                unconfirmed_action: extract_evidence_note(&v["unconfirmed_action"]),
+                failure_cause: extract_evidence_note(&v["failure_cause"])
+                    .or_else(|| extract_evidence_note(&v["failure"]))
+                    .or_else(|| extract_evidence_note(&v["error"])),
             };
         }
         let code_u16 = status.as_u16();
@@ -520,13 +680,30 @@ impl KagehaClient {
 
     pub async fn get_request_receipt(&self, session_id: &str, request_id: &str) -> RequestLookupOutcome {
         let path = format!("/api/sessions/{session_id}/requests/{request_id}");
-        let (status, text, v) = match self.exec_json(self.req(Method::GET, &path, Some(10)), "request lookup").await {
-            Ok(res) => res,
-            Err(e) => return RequestLookupOutcome::Unavailable(e),
+        let res = match self.req(Method::GET, &path, Some(10)).send().await {
+            Ok(r) => r,
+            Err(_) => return RequestLookupOutcome::Unavailable,
+        };
+        let status = res.status();
+        let Ok(text) = res.text().await else {
+            return RequestLookupOutcome::Unavailable;
         };
         if status.is_success() {
+            let Ok(v) = serde_json::from_str::<Value>(&text) else {
+                return RequestLookupOutcome::Unavailable;
+            };
+            let has_valid_receipt = v.get("receipt")
+                .and_then(Value::as_object)
+                .and_then(|r| r.get("state"))
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            if !has_valid_receipt {
+                return RequestLookupOutcome::Unavailable;
+            }
+            // Preserve enclosing `ok: false` inside `Found(v)` so receipt classifiers reject contradictory envelopes.
             return RequestLookupOutcome::Found(v);
         }
+        let v = serde_json::from_str::<Value>(&text).unwrap_or_else(|_| json!({}));
         if status.as_u16() == 404 {
             let code = v["code"].as_str().unwrap_or("");
             if code == "session_not_found" {
@@ -534,34 +711,19 @@ impl KagehaClient {
             }
             if code == "request_not_found" || v["error"].as_str() == Some("Request not found") {
                 return RequestLookupOutcome::RequestNotFound {
-                    session_exists: v["session_exists"].as_bool().unwrap_or(false),
+                    session_exists: v["session_exists"].as_bool(),
                     session_erased: v["session_erased"].as_bool().unwrap_or(false),
                 };
             }
             return RequestLookupOutcome::EndpointMissing;
         }
-        RequestLookupOutcome::Unavailable(format!("request lookup HTTP {}: {}", status.as_u16(), error_snippet(&v, &text, "unavailable")))
+        RequestLookupOutcome::Unavailable
     }
 
-    pub async fn get_saved_turn(&self, session_id: &str, turn_id: &str) -> SavedTurnOutcome {
+    pub async fn get_saved_turn(&self, session_id: &str, turn_id: &str) -> Option<Value> {
         let path = format!("/api/sessions/{session_id}/turns/{turn_id}");
-        let (status, text, v) = match self.exec_json(self.req(Method::GET, &path, Some(15)), "saved turn lookup").await {
-            Ok(res) => res,
-            Err(e) => return SavedTurnOutcome::Unavailable(e),
-        };
-        if status.is_success() {
-            return SavedTurnOutcome::Found(v);
-        }
-        if status.as_u16() == 404 {
-            return SavedTurnOutcome::NotFound;
-        }
-        let snippet = error_snippet(&v, &text, "");
-        let code = status.as_u16();
-        SavedTurnOutcome::Unavailable(if snippet.is_empty() {
-            format!("saved turn HTTP {code}")
-        } else {
-            format!("saved turn HTTP {code}: {snippet}")
-        })
+        let (status, _, v) = self.exec_json(self.req(Method::GET, &path, Some(15)), "saved turn lookup").await.ok()?;
+        status.is_success().then_some(v)
     }
 
     pub async fn poll_events(&self, session_id: &str, turn_id: Option<&str>, after: i64, limit: usize) -> Result<Value, String> {
@@ -570,14 +732,34 @@ impl KagehaClient {
             path.push_str("&turn_id=");
             path.push_str(turn);
         }
-        self.send_json(Method::GET, &path, None, None, "poll_events").await
+        let val = self.request_json_object_strict(Method::GET, &path, None, None, "poll_events", "Malformed Kageha events response").await?;
+        let valid = val.get("events").is_some_and(Value::is_array)
+            || val.get("live").is_some_and(Value::is_object)
+            || val.get("turn").is_some_and(Value::is_object);
+        if !valid {
+            return Err("Malformed Kageha events envelope".into());
+        }
+        Ok(val)
     }
 
     pub async fn cancel_chat(&self, session_id: &str) -> Result<(), String> {
         let body = json!({ "session_id": session_id });
         let receipt = self.send_json(Method::POST, "/api/chat/cancel", Some(&body), None, "cancel_chat").await?;
-        let flags = ["ok", "cancelled", "canceled", "success"].map(|key| receipt[key].as_bool());
-        if flags.contains(&Some(true)) && !flags.contains(&Some(false)) && receipt["error"].is_null() {
+        let ok = receipt["ok"].as_bool();
+        let success = receipt["success"].as_bool();
+        let cancelled = receipt["cancelled"].as_bool().or_else(|| receipt["canceled"].as_bool());
+        let superseded = receipt["superseded"].as_bool();
+        if ok == Some(false) || success == Some(false) || !receipt["error"].is_null() {
+            return Err("Kageha did not confirm cancellation".into());
+        }
+        // Real kageha-loop returns `{"ok": true, "cancelled": false, "superseded": true}` when
+        // stopping/pausing an idle session; reject `cancelled: false` unless `superseded: true` also holds.
+        let confirmed = match cancelled {
+            Some(true) => true,
+            Some(false) => superseded == Some(true) && (ok == Some(true) || success == Some(true)),
+            None => ok == Some(true) || success == Some(true),
+        };
+        if confirmed {
             Ok(())
         } else {
             Err("Kageha did not confirm cancellation".into())
@@ -604,46 +786,69 @@ impl KagehaClient {
             if parsed["approved"].as_bool() != Some(sub.approved) {
                 return Err("Kageha approval receipt approved flag did not match the submitted decision".into());
             }
-            let effective_scope = parsed["effective_scope"].as_str().or_else(|| parsed["scope"].as_str())
-                .map(str::trim).filter(|s| matches!(*s, "once" | "session" | "full"))
-                .ok_or("Kageha approval receipt did not include a recognized effective scope")?.to_string();
+            // Never fall back from an explicit null or malformed `effective_scope` to echoed `scope`.
+            let raw_scope = match parsed.get("effective_scope") {
+                Some(v) => v.as_str(),
+                None => parsed.get("scope").and_then(Value::as_str),
+            };
+            let Some(effective_scope) = raw_scope
+                .map(str::trim)
+                .filter(|s| matches!(*s, "once" | "session" | "full"))
+                .map(str::to_string)
+            else {
+                // Typed outcome so callers know Kageha already decided the approval without matching error text.
+                return Ok(ApprovalOutcome::MalformedScope);
+            };
             return Ok(ApprovalOutcome::Decided { effective_scope, receipt: parsed });
         }
         let (code, message) = (status.as_u16(), error_snippet(&parsed, &text, "Approval conflict"));
-        if matches!(code, 409 | 410) || parsed["conflict"] == true { return Ok(ApprovalOutcome::Conflict { status: code, message }); }
-        if code == 400 { return Ok(ApprovalOutcome::Rejected { status: code, message }); }
+        if matches!(code, 409 | 410) || parsed["conflict"] == true { return Ok(ApprovalOutcome::Conflict { message }); }
+        if code == 400 { return Ok(ApprovalOutcome::Rejected { message }); }
         Err(http_error_message("submit_approval", status, &parsed, &text))
     }
 
-    pub async fn answer_question(&self, session_id: &str, question_id: &str, answer: Option<&str>, skip: bool) -> Result<Value, String> {
-        self.answer_question_structured(session_id, question_id, answer, None, skip).await
-    }
-
-    pub async fn answer_question_structured(
+    #[allow(clippy::too_many_arguments)]
+    pub async fn answer_question_with_request_id(
         &self,
         session_id: &str,
         question_id: &str,
         answer: Option<&str>,
         answers: Option<&Value>,
         skip: bool,
+        use_custom: bool,
+        client_request_id: Option<&str>,
     ) -> Result<Value, String> {
-        let payload = if skip {
+        let mut payload = if skip {
             json!({ "skip": true })
         } else if let Some(structured) = answers.filter(|v| v.is_object()) {
             json!({ "answer": answer.unwrap_or(""), "answers": structured })
-        } else {
-            // Free-text chat replies (Telegram/iMessage/Desk composer) must pass `custom: true`
-            // so Kageha accepts them even when the `ask_human` prompt declared structured `fields`.
+        } else if use_custom {
             json!({ "answer": answer.unwrap_or(""), "custom": true })
+        } else {
+            json!({ "answer": answer.unwrap_or("") })
         };
-        self.send_json(Method::POST, &format!("/api/sessions/{session_id}/questions/{question_id}"), Some(&payload), None, "answer_question").await
+        if let Some(cid) = client_request_id.map(str::trim).filter(|s| !s.is_empty()) {
+            payload["client_request_id"] = json!(cid);
+        }
+        let val = self.post_json_strict(&format!("/api/sessions/{session_id}/questions/{question_id}"), &payload, "answer_question").await?;
+        if val["ok"].as_bool() != Some(true) {
+            let msg = val["message"].as_str().unwrap_or("Kageha did not confirm question answer");
+            return Err(format!("answer_question: {msg}"));
+        }
+        Ok(val)
     }
 
     pub async fn upload_session_file(&self, session_id: &str, filename: &str, mime: &str, bytes: Vec<u8>) -> Result<String, String> {
+        let safe_mime = mime.split(';').next().unwrap_or("").trim();
+        let valid_mime = if !safe_mime.is_empty() && reqwest::multipart::Part::bytes(Vec::new()).mime_str(safe_mime).is_ok() {
+            safe_mime
+        } else {
+            "application/octet-stream"
+        };
         let part = reqwest::multipart::Part::bytes(bytes)
             .file_name(filename.to_string())
-            .mime_str(mime)
-            .unwrap_or_else(|_| reqwest::multipart::Part::bytes(Vec::new()).file_name(filename.to_string()));
+            .mime_str(valid_mime)
+            .map_err(|e| format!("upload_session_file: invalid multipart content-type ({e})"))?;
         let req = self
             .req(Method::POST, &format!("/api/sessions/{session_id}/upload"), None)
             .multipart(reqwest::multipart::Form::new().part("file", part));
@@ -651,11 +856,16 @@ impl KagehaClient {
         if !status.is_success() {
             return Err(http_error_message("upload_session_file", status, &body, &text));
         }
+        if body["ok"].as_bool() == Some(false) || !body["error"].is_null() {
+            return Err(http_error_message("upload_session_file", status, &body, &text));
+        }
         body["path"]
             .as_str()
             .or_else(|| body["file"]["path"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .map(str::to_string)
-            .ok_or_else(|| "Missing path in Kageha upload response".into())
+            .ok_or_else(|| "Missing non-empty path in Kageha upload response".into())
     }
 
     pub async fn decide(
@@ -689,12 +899,159 @@ impl KagehaClient {
         self.send_json(Method::GET, path, None, Some(timeout_secs), path).await
     }
 
-    pub async fn get_owner_profile(&self) -> Result<Value, String> { self.get_json("/api/owner-profile", 45).await }
+    fn has_negative_profile_envelope(obj: &serde_json::Map<String, Value>, strict_status: bool) -> bool {
+        let status_lower = obj.get("status").and_then(Value::as_str).map(|s| s.trim().to_ascii_lowercase());
+        let bad_status = if strict_status {
+            obj.get("status").is_some_and(|v| !v.is_null())
+                && !status_lower.as_deref().is_some_and(|s| matches!(s, "ok" | "saved" | "updated" | "success" | "completed"))
+        } else {
+            status_lower.as_deref().is_some_and(|s| matches!(s, "failed" | "error" | "rejected" | "denied" | "invalid" | "unavailable"))
+        };
+        obj.get("ok") == Some(&Value::Bool(false))
+            || obj.get("success") == Some(&Value::Bool(false))
+            || obj.get("saved") == Some(&Value::Bool(false))
+            || obj.get("updated") == Some(&Value::Bool(false))
+            || bad_status
+            || obj.get("error").is_some_and(|e| !e.is_null())
+    }
+
+    /// Validates that a nested/flat owner-profile object contains at least one recognized Kageha
+    /// profile field (or integer `revision`) and that recognized fields have valid JSON types
+    /// (preventing e.g. `{"name": {}}` from crashing UI `.trim()` or unknown metadata like
+    /// `{"message": "unavailable"}` from impersonating a saved profile).
+    fn validate_profile_object(pobj: &serde_json::Map<String, Value>) -> bool {
+        if pobj.is_empty() { return false; }
+        let mut has_recognized = false;
+        for (k, v) in pobj {
+            if v.is_null() { continue; }
+            match k.as_str() {
+                "revision" => {
+                    if v.as_i64().is_none() { return false; }
+                    has_recognized = true;
+                }
+                "name" | "timezone" | "communication" | "notes" => {
+                    if !v.is_string() { return false; }
+                    has_recognized = true;
+                }
+                "preferences" | "private_facts" => {
+                    if !(v.is_object() || v.is_array() || v.is_string()) { return false; }
+                    has_recognized = true;
+                }
+                "contacts" => {
+                    if !(v.is_array() || v.is_string()) { return false; }
+                    has_recognized = true;
+                }
+                _ => {}
+            }
+        }
+        has_recognized
+    }
+
+    pub fn validate_profile_get_envelope(val: &Value) -> Result<(), String> {
+        let Some(obj) = val.as_object() else {
+            return Err("Malformed owner profile response from Kageha".into());
+        };
+        if Self::has_negative_profile_envelope(obj, false) {
+            return Err("Malformed owner profile response from Kageha".into());
+        }
+        if let Some(prof) = obj.get("profile") {
+            if !prof.is_null() {
+                let Some(pobj) = prof.as_object() else {
+                    return Err("Malformed owner profile response from Kageha".into());
+                };
+                if Self::has_negative_profile_envelope(pobj, false) || !Self::validate_profile_object(pobj) {
+                    return Err("Malformed owner profile response from Kageha".into());
+                }
+            }
+        } else if !Self::validate_profile_object(obj) {
+            return Err("Malformed owner profile response from Kageha".into());
+        }
+        if let Some(rev) = obj.get("revision").filter(|v| !v.is_null()) {
+            if rev.as_i64().is_none() {
+                return Err("Malformed owner profile response from Kageha".into());
+            }
+        }
+        Ok(())
+    }
+
+    pub fn validate_profile_put_receipt(val: &Value, expected_next_rev: Option<i64>) -> Result<(), String> {
+        let Some(obj) = val.as_object() else {
+            return Err("Kageha did not confirm owner profile save".into());
+        };
+        if obj.is_empty() || Self::has_negative_profile_envelope(obj, true) {
+            return Err("Kageha did not confirm owner profile save".into());
+        }
+        let mut nested_profile_confirms = false;
+        if let Some(prof) = obj.get("profile") {
+            let Some(pobj) = prof.as_object() else {
+                return Err("Kageha did not confirm owner profile save".into());
+            };
+            if Self::has_negative_profile_envelope(pobj, true) || !Self::validate_profile_object(pobj) {
+                return Err("Kageha did not confirm owner profile save".into());
+            }
+            nested_profile_confirms = true;
+        }
+        let parse_checked_rev = |rv: Option<&Value>| -> Result<Option<i64>, String> {
+            let Some(v) = rv.filter(|v| !v.is_null()) else { return Ok(None); };
+            let Some(n) = v.as_i64() else {
+                return Err("Kageha did not confirm owner profile save".into());
+            };
+            if expected_next_rev.is_some_and(|exp| n < exp) {
+                return Err("Kageha returned a stale owner profile revision after save".into());
+            }
+            Ok(Some(n))
+        };
+        let outer_rev = parse_checked_rev(obj.get("revision"))?;
+        let inner_rev = parse_checked_rev(obj.get("profile").and_then(|p| p.get("revision")))?;
+        if let (Some(o), Some(i)) = (outer_rev, inner_rev) {
+            if o != i {
+                return Err("Kageha returned contradictory owner profile revisions after save".into());
+            }
+        }
+        let status_lower = obj.get("status").and_then(Value::as_str).map(|s| s.trim().to_ascii_lowercase());
+        let positive_status = status_lower.as_deref().is_some_and(|s| matches!(s, "ok" | "saved" | "updated" | "success" | "completed"));
+        let confirmed = obj.get("ok") == Some(&Value::Bool(true))
+            || obj.get("success") == Some(&Value::Bool(true))
+            || obj.get("saved") == Some(&Value::Bool(true))
+            || obj.get("updated") == Some(&Value::Bool(true))
+            || positive_status
+            || nested_profile_confirms;
+        if !confirmed {
+            return Err("Kageha did not confirm owner profile save".into());
+        }
+        Ok(())
+    }
+
+    pub async fn get_owner_profile(&self) -> Result<Value, String> {
+        let val = self.request_json_object_strict(
+            Method::GET, "/api/owner-profile", None, Some(45), "get_owner_profile",
+            "Malformed owner profile response from Kageha",
+        ).await?;
+        Self::validate_profile_get_envelope(&val)?;
+        Ok(val)
+    }
+
     pub async fn put_owner_profile(&self, profile: &Value) -> Result<Value, String> {
-        self.send_json(Method::PUT, "/api/owner-profile", Some(profile), None, "put_owner_profile").await
+        let expected_next_rev = profile.get("revision").and_then(Value::as_i64);
+        let val = self.request_json_object_strict(
+            Method::PUT, "/api/owner-profile", Some(profile), None, "put_owner_profile",
+            "Kageha did not confirm owner profile save",
+        ).await?;
+        Self::validate_profile_put_receipt(&val, expected_next_rev)?;
+        Ok(val)
     }
     pub async fn delete_owner_profile(&self) -> Result<(), String> {
-        self.send_json(Method::DELETE, "/api/owner-profile", None, None, "delete_owner_profile").await.map(|_| ())
+        let val = self.request_json_object_strict(
+            Method::DELETE, "/api/owner-profile", None, None, "delete_owner_profile",
+            "Kageha did not confirm owner profile deletion",
+        ).await?;
+        let Some(obj) = val.as_object() else {
+            return Err("Kageha did not confirm owner profile deletion".into());
+        };
+        if Self::has_negative_profile_envelope(obj, true) || obj.get("deleted") != Some(&Value::Bool(true)) {
+            return Err("Kageha did not confirm owner profile deletion (deleted!=true)".into());
+        }
+        Ok(())
     }
     pub async fn get_continuity_memory(&self) -> Result<(u16, Value), String> {
         self.checked_json(self.req(Method::GET, "/api/continuity/memory", Some(20)), "get_continuity_memory", "Failed to read memory").await
@@ -712,14 +1069,17 @@ impl KagehaClient {
     }
 
     pub async fn create_schedule_checked(&self, spec: &Value) -> Result<(u16, Value), String> {
-        let payload = if spec.get("op").is_some() { spec.clone() } else {
-            let mut job = spec.clone();
-            let crid = job.as_object_mut().and_then(|m| m.remove("client_request_id"));
-            let mut req = json!({ "op": "create", "job": job });
-            if let Some(id) = crid.filter(|v| v.as_str().is_some_and(|s| !s.trim().is_empty())) { req["client_request_id"] = id; }
-            req
-        };
-        self.schedule_op(&payload).await
+        // Always enforce op="create" from a clean job payload; never let callers smuggle arbitrary ops here.
+        let mut job = if let Some(j) = spec.get("job").filter(|v| v.is_object()) { j.clone() } else { spec.clone() };
+        let crid = spec.get("client_request_id").cloned()
+            .or_else(|| job.as_object_mut().and_then(|m| m.remove("client_request_id")));
+        if let Some(m) = job.as_object_mut() {
+            m.remove("op");
+            m.remove("client_request_id");
+        }
+        let mut req = json!({ "op": "create", "job": job });
+        if let Some(id) = crid.filter(|v| v.as_str().is_some_and(|s| !s.trim().is_empty())) { req["client_request_id"] = id; }
+        self.schedule_op(&req).await
     }
 
     pub async fn get_schedule_status(&self, id: &str) -> Result<(u16, Value), String> {
@@ -736,8 +1096,93 @@ impl KagehaClient {
         self.schedule_op(&payload).await
     }
 
-    pub async fn delete_schedule(&self, id: &str) -> Result<(), String> {
-        self.post_ok("/api/schedules", &json!({ "op": "delete", "id": id }), "delete_schedule").await
+    /// Validates non-delete schedule mutation receipts (`create`, `update`, `pause`, `resume`, `run_existing`).
+    /// Rejects non-object bodies, empty `{}`, explicit `ok: false`, non-null `error`, missing create ID,
+    /// mismatched target ID, or contradictory pause/resume active state on HTTP 2xx.
+    pub(crate) fn validate_schedule_mutation_receipt(op: &str, expected_id: Option<&str>, val: &Value) -> Result<(), String> {
+        let Some(obj) = val.as_object() else {
+            return Err(format!("schedule_{op}: expected JSON object receipt"));
+        };
+        if !val["error"].is_null() {
+            let msg = val["error"].as_str().unwrap_or("Kageha rejected schedule operation");
+            return Err(format!("schedule_{op}: {msg}"));
+        }
+        if val["ok"].as_bool() == Some(false)
+            || ["updated", "paused", "resumed", "created", "scheduled", "ran"].iter().any(|k| val[*k].as_bool() == Some(false))
+        {
+            return Err(format!("schedule_{op}: Kageha reported negative mutation outcome"));
+        }
+        if obj.is_empty() {
+            return Err(format!("schedule_{op}: Kageha returned an empty unconfirmed receipt"));
+        }
+        let returned_id = val["id"].as_str()
+            .or_else(|| val["job"]["id"].as_str())
+            .or_else(|| val["schedule"]["id"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if op == "create" {
+            if returned_id.is_none() {
+                return Err("schedule_create: missing schedule id in Kageha receipt".into());
+            }
+            return Ok(());
+        }
+        if let (Some(exp), Some(got)) = (expected_id, returned_id) {
+            if exp != got {
+                return Err(format!("schedule_{op}: receipt id '{got}' did not match target '{exp}'"));
+            }
+        }
+        let active_flag = val["active"].as_bool()
+            .or_else(|| val["job"]["active"].as_bool())
+            .or_else(|| val["schedule"]["active"].as_bool());
+        if op == "pause" && active_flag == Some(true) {
+            return Err("schedule_pause: Kageha receipt still reports schedule active".into());
+        }
+        if op == "resume" && active_flag == Some(false) {
+            return Err("schedule_resume: Kageha receipt still reports schedule paused".into());
+        }
+        let positive_marker = returned_id.is_some()
+            || val["ok"].as_bool() == Some(true)
+            || val["run_id"].as_str().is_some_and(|s| !s.trim().is_empty())
+            || val["turn_id"].as_str().is_some_and(|s| !s.trim().is_empty());
+        if !positive_marker {
+            return Err(format!("schedule_{op}: missing positive confirmation in Kageha receipt"));
+        }
+        Ok(())
+    }
+
+    /// Single shared schedule deletion receipt validator for both chat controls and Desk DELETE.
+    /// Accepts Kageha's `{"deleted": "<id>"}` or `{"deleted": true}` (with no mismatched `id`),
+    /// rejecting empty objects, bare `{"ok": true}`, wrong IDs, nulls, malformed values, or errors.
+    pub(crate) fn validate_schedule_delete_receipt(id: &str, val: &Value) -> Result<(), String> {
+        if !val.is_object() {
+            return Err("delete_schedule: expected JSON object receipt".into());
+        }
+        if !val["error"].is_null() {
+            let msg = val["error"].as_str().unwrap_or("Kageha rejected schedule deletion");
+            return Err(format!("delete_schedule: {msg}"));
+        }
+        if val["ok"].as_bool() == Some(false) || val["deleted"].as_bool() == Some(false) {
+            let msg = val["message"].as_str().unwrap_or("Kageha reported schedule was not deleted");
+            return Err(format!("delete_schedule: {msg}"));
+        }
+        let confirmed = match val.get("deleted") {
+            Some(Value::String(deleted_id)) => deleted_id == id && val.get("id").is_none_or(|v| v.as_str() == Some(id)),
+            Some(Value::Bool(true)) => val.get("id").is_none_or(|v| v.as_str() == Some(id)),
+            _ => false,
+        };
+        if !confirmed {
+            return Err("delete_schedule: Kageha did not return a positive deletion receipt matching schedule id".into());
+        }
+        Ok(())
+    }
+
+    pub async fn delete_schedule_checked(&self, id: &str, expected_revision: Option<i64>) -> Result<(), String> {
+        let mut payload = json!({ "op": "delete", "id": id });
+        if let Some(rev) = expected_revision {
+            payload["expected_revision"] = json!(rev);
+        }
+        let val = self.post_json_strict("/api/schedules", &payload, "delete_schedule").await?;
+        Self::validate_schedule_delete_receipt(id, &val)
     }
     // Only explicit "unsupported" responses bypass validation. Missing or malformed
     // entries (including duplicate IDs) cannot authorize a send.
@@ -913,14 +1358,7 @@ fn apply_managed_base_env(cmd: &mut Command, home: &Path, tmp: &Path) {
     copy_env_pairs(cmd, &[("LANG", "LANG"), ("LC_ALL", "LC_ALL"), ("SSL_CERT_FILE", "SSL_CERT_FILE"), ("SSL_CERT_DIR", "SSL_CERT_DIR"), ("TZ", "TZ")]);
 }
 
-/// Documented allowlist for local single-owner `kageha-loop` & `kageha-browser` child processes.
-/// Prevents Yori signing secrets (`YORI_*`), channel tokens (`TELEGRAM_*`, `LINQ_*`, `TWILIO_*`),
-/// tunnel tokens, and unrelated host credentials from leaking into agent shell tools.
-fn apply_local_child_env(cmd: &mut Command) {
-    cmd.env_clear();
-    let extra_allow: Vec<String> = crate::config::non_empty_env("YORI_KAGEHA_ENV_ALLOW")
-        .map(|s| s.split(',').map(str::trim).filter(|k| !k.is_empty()).map(str::to_string).collect())
-        .unwrap_or_default();
+fn local_child_env_allowed(k: &str, extra_allow: &[String]) -> bool {
     const EXACT: &[&str] = &[
         "PATH", "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "TMP", "TEMP",
         "LANG", "LANGUAGE", "TZ", "TERM", "COLORTERM", "NO_COLOR", "DISPLAY", "WAYLAND_DISPLAY",
@@ -931,13 +1369,23 @@ fn apply_local_child_env(cmd: &mut Command) {
         "GEMINI_API_KEY", "GOOGLE_API_KEY", "OPENROUTER_API_KEY", "OLLAMA_HOST",
         "BRAVE_API_KEY", "TAVILY_API_KEY", "EXA_API_KEY",
     ];
+    EXACT.contains(&k)
+        || k.starts_with("LC_")
+        || k.starts_with("XDG_")
+        || (k.starts_with("KAGEHA_") && !matches!(k, "KAGEHA_TOKEN" | "KAGEHA_URL"))
+        || extra_allow.iter().any(|a| a == k)
+}
+
+/// Documented allowlist for local single-owner `kageha-loop` & `kageha-browser` child processes.
+/// Prevents Yori signing secrets (`YORI_*`), channel tokens (`TELEGRAM_*`, `LINQ_*`, `TWILIO_*`),
+/// tunnel tokens, and unrelated host credentials from leaking into agent shell tools.
+fn apply_local_child_env(cmd: &mut Command) {
+    cmd.env_clear();
+    let extra_allow: Vec<String> = crate::config::non_empty_env("YORI_KAGEHA_ENV_ALLOW")
+        .map(|s| s.split(',').map(str::trim).filter(|k| !k.is_empty()).map(str::to_string).collect())
+        .unwrap_or_default();
     for (k, v) in std::env::vars() {
-        let allowed = EXACT.contains(&k.as_str())
-            || k.starts_with("LC_")
-            || k.starts_with("XDG_")
-            || (k.starts_with("KAGEHA_") && !matches!(k.as_str(), "KAGEHA_TOKEN" | "KAGEHA_URL"))
-            || extra_allow.iter().any(|a| a == &k);
-        if allowed {
+        if local_child_env_allowed(&k, &extra_allow) {
             cmd.env(&k, &v);
         }
     }
@@ -1073,13 +1521,7 @@ fn resolve_or_create_vault_key_inner(data_dir: &Path, state_dir: &Path, managed_
     }
     let mut raw = [0u8; 32];
     rand::RngCore::fill_bytes(&mut rand::rng(), &mut raw);
-    let mut opts = std::fs::OpenOptions::new();
-    opts.create_new(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
+    let opts = crate::config::private_file_open_options();
     use std::io::Write;
     let mut f = opts.open(&key_path).map_err(|e| format!("Failed to create {}: {e}", key_path.display()))?;
     f.write_all(&raw).map_err(|e| format!("Failed to write {}: {e}", key_path.display()))?;
@@ -1183,7 +1625,9 @@ impl KagehaSupervisor {
         let mut cmd = Command::new(&bin);
         if managed_isolated {
             apply_managed_base_env(&mut cmd, &home_dir, &tmp_dir);
-            cmd.env("KAGEHA_HOME", &state_dir).env("KAGEHA_WORKSPACE", &workspace).env("KAGEHA_MANAGED_MODE", "1");
+            cmd.env("KAGEHA_HOME", &state_dir)
+                .env("KAGEHA_WORKSPACE", &workspace)
+                .env("KAGEHA_MANAGED_MODE", "1");
             copy_env_pairs(&mut cmd, &[
                 ("YORI_MANAGED_GEMINI_API_KEY", "GEMINI_API_KEY"),
                 ("YORI_MANAGED_OPENAI_API_KEY", "OPENAI_API_KEY"),
@@ -1273,20 +1717,27 @@ impl WorkerPool {
         map.lock().await.entry(id.to_string()).or_insert_with(|| Arc::new(Mutex::new(()))).clone()
     }
     pub async fn lifecycle_lock(&self, tenant_id: &str) -> Arc<Mutex<()>> { Self::lock_from(&self.lifecycle_locks, tenant_id).await }
-    pub async fn ensure_worker(&self, tenant_id: &str, worker_data_dir: &Path, cfg: &crate::config::Config, gateway_token: Option<&str>) -> Result<(String, String), String> {
+    pub async fn ensure_worker(
+        &self,
+        tenant_id: &str,
+        worker_data_dir: &Path,
+        cfg: &crate::config::Config,
+        mint_gateway_token: impl FnOnce() -> Result<Option<String>, String>,
+    ) -> Result<(String, String, bool), String> {
         let tlock = Self::lock_from(&self.start_locks, tenant_id).await;
         let _serial = tlock.lock().await;
         let dead = {
             let mut guard = self.inner.lock().await;
             if let Some(sup) = guard.get_mut(tenant_id) {
-                if sup.is_running() { return Ok((sup.url.clone(), sup.token.clone())); }
+                if sup.is_running() { return Ok((sup.url.clone(), sup.token.clone(), false)); }
                 guard.remove(tenant_id)
             } else { None }
         };
         if let Some(sup) = dead { sup.shutdown().await; }
         let bin = cfg.kageha_bin.clone().ok_or_else(|| "KAGEHA_BIN is not configured for managed worker spawning".to_string())?;
-        let sup = KagehaSupervisor::spawn_managed(bin, worker_data_dir.join("workspace"), worker_data_dir.to_path_buf(), cfg.kageha_resource_dir.clone(), Some(cfg.public_url.clone()), gateway_token.map(str::to_string)).await?;
-        let pair = (sup.url.clone(), sup.token.clone());
+        let gateway_token = mint_gateway_token()?;
+        let sup = KagehaSupervisor::spawn_managed(bin, worker_data_dir.join("workspace"), worker_data_dir.to_path_buf(), cfg.kageha_resource_dir.clone(), Some(cfg.public_url.clone()), gateway_token).await?;
+        let pair = (sup.url.clone(), sup.token.clone(), true);
         if let Some(prev) = self.inner.lock().await.insert(tenant_id.to_string(), sup) { prev.shutdown().await; }
         Ok(pair)
     }
@@ -1419,6 +1870,45 @@ mod tests {
         }
     }
 
+    #[test]
+    fn local_child_env_forwards_allowlist_and_blocks_yori_secrets() {
+        assert!(local_child_env_allowed("PATH", &[]));
+        assert!(local_child_env_allowed("XDG_CONFIG_HOME", &[]));
+        assert!(local_child_env_allowed("KAGEHA_MODELS_FILE", &[]));
+        assert!(local_child_env_allowed("CUSTOM_VAR", &["CUSTOM_VAR".into()]));
+        assert!(!local_child_env_allowed("YORI_AUTH_SECRET", &[]));
+        assert!(!local_child_env_allowed("TELEGRAM_BOT_TOKEN", &[]));
+        assert!(!local_child_env_allowed("KAGEHA_TOKEN", &[]));
+    }
+
+    #[tokio::test]
+    async fn evaluate_readiness_supports_custom_provider_vision_and_efforts() {
+        use axum::{routing::get, Json, Router};
+        let app = Router::new().route(
+            "/api/provider-setup",
+            get(|| async {
+                Json(json!({
+                    "ok": true,
+                    "credentials": { "locked": false },
+                    "default_model": "custom/reasoning-pro",
+                    "models": [{
+                        "id": "custom/reasoning-pro",
+                        "provider": "custom",
+                        "ready": true,
+                        "capabilities": ["tool_calling", "vision", "reasoning"],
+                        "reasoning_efforts": ["low", "medium", "high", "xhigh"]
+                    }]
+                }))
+            }),
+        );
+        let addr = crate::integration_tests::spawn_router(app).await;
+        let pr = KagehaClient::new(format!("http://{addr}"), "tok").evaluate_readiness(3, "stopped", None).await;
+        assert_eq!(pr.chat_state, "ready");
+        assert_eq!(pr.default_model.as_deref(), Some("custom/reasoning-pro"));
+        assert!(pr.vision_ready);
+        assert_eq!(pr.supported_reasoning_efforts, vec!["low", "medium", "high", "xhigh"]);
+    }
+
     #[tokio::test]
     async fn send_chat_payload_preserves_non_json_502_error_body() {
         use axum::{http::StatusCode, routing::post, Router};
@@ -1446,5 +1936,221 @@ mod tests {
             }
             other => panic!("expected HttpError, got: {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn p1_post_ok_empty_chat_and_warming_up_readiness() {
+        use axum::{http::StatusCode, routing::{get, post}, Json, Router};
+
+        let app = Router::new()
+            .route("/api/permissions", post(|| async { Json(json!({"ok": false, "error": "full_disabled"})) }))
+            .route("/api/chat/stream", post(|| async { Json(json!({})) }))
+            .route("/api/provider-setup", get(|| async {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                (StatusCode::OK, Json(json!({})))
+            }))
+            .route("/api/meta", get(|| async { Json(json!({"brand": "Kageha"})) }));
+        let addr = crate::integration_tests::spawn_router(app).await;
+        let client = KagehaClient::new(format!("http://{addr}"), "tok");
+
+        // P1 #6: HTTP 200 {"ok": false} must fail post_ok / set_session_permissions
+        let perm_err = client.set_session_permissions("s1", "full").await.unwrap_err();
+        assert!(perm_err.contains("full_disabled"), "got: {perm_err}");
+
+        // HTTP 200 {} or whitespace-only turn_id with no answer must NOT become Accepted!
+        assert!(matches!(client.send_chat_payload(&json!({"session_id": "s1"})).await, SendChatOutcome::TransportError(_)));
+        let ws_app = Router::new().route("/api/chat/stream", post(|| async { Json(json!({"turn_id": "   "})) }));
+        let ws_addr = crate::integration_tests::spawn_router(ws_app).await;
+        let ws_client = KagehaClient::new(format!("http://{ws_addr}"), "tok");
+        assert!(matches!(ws_client.send_chat_payload(&json!({"session_id": "s1"})).await, SendChatOutcome::TransportError(_)));
+
+        // Readiness: slow /api/provider-setup + fast 200 /api/meta -> reachable (not "unreachable")
+        let pr = client.evaluate_readiness(1, "stopped", None).await;
+        assert!(pr.reachable && pr.runtime_state == "reachable", "got: {pr:?}");
+        assert_eq!(pr.chat_state, "unknown");
+    }
+
+    #[tokio::test]
+    async fn cycle3_strict_permission_and_schedule_delete_receipts() {
+        use axum::{routing::post, Json, Router};
+        use std::sync::{Arc, Mutex};
+        let perm_resp: Arc<Mutex<String>> = Arc::new(Mutex::new("{}".into()));
+        let sched_resp: Arc<Mutex<String>> = Arc::new(Mutex::new("{}".into()));
+        let (pr_c, sr_c) = (perm_resp.clone(), sched_resp.clone());
+        let app = Router::new()
+            .route("/api/permissions", post(move || { let p = pr_c.clone(); async move { p.lock().unwrap().clone() } }))
+            .route("/api/schedules", post(move || { let s = sr_c.clone(); async move { s.lock().unwrap().clone() } }));
+        let addr = crate::integration_tests::spawn_router(app).await;
+        let client = KagehaClient::new(format!("http://{addr}"), "tok");
+
+        for bad in [
+            "{}", "", "not-json", r#"{"error":"permission denied"}"#, r#"{"ok":true}"#,
+            r#"{"ok":true,"effective_profile":null,"session_id":"s1"}"#,
+            r#"{"ok":true,"effective_profile":42,"session_id":"s1"}"#,
+            r#"{"ok":true,"effective_profile":"full","session_id":"s1"}"#,
+            r#"{"ok":true,"effective_profile":"auto_review","session_id":"other"}"#,
+        ] {
+            *perm_resp.lock().unwrap() = bad.into();
+            assert!(client.set_session_permissions("s1", "auto_review").await.is_err(), "must reject perm body: {bad}");
+        }
+        *perm_resp.lock().unwrap() = r#"{"ok":true,"effective_profile":"auto_review","session_id":"s1"}"#.into();
+        assert!(client.set_session_permissions("s1", "auto_review").await.is_ok());
+
+        for bad in [
+            r#"{"ok":true}"#, r#"{"ok":true,"scope":"full"}"#,
+            r#"{"ok":true,"scope":"ask","effective_profile":"full"}"#,
+            r#"{"ok":true,"scope":"ask","effective_profile":42}"#,
+        ] {
+            *perm_resp.lock().unwrap() = bad.into();
+            assert!(client.set_global_permissions("ask").await.is_err(), "must reject global perm body: {bad}");
+        }
+        *perm_resp.lock().unwrap() = r#"{"ok":true,"scope":"ask","effective_profile":"ask"}"#.into();
+        assert!(client.set_global_permissions("ask").await.is_ok());
+
+        for bad in [
+            "{}", "", "not-json", r#"{"ok":true}"#, r#"{"ok":true,"deleted":false}"#,
+            r#"{"deleted":"wrong_id"}"#, r#"{"deleted":null}"#, r#"{"deleted":0}"#,
+            r#"{"deleted":{}}"#, r#"{"error":"boom"}"#,
+        ] {
+            *sched_resp.lock().unwrap() = bad.into();
+            assert!(client.delete_schedule_checked("rem_1", Some(1)).await.is_err(), "must reject delete body: {bad}");
+        }
+        for good in [r#"{"deleted":"rem_1"}"#, r#"{"ok":true,"deleted":true}"#, r#"{"deleted":true,"id":"rem_1"}"#] {
+            *sched_resp.lock().unwrap() = good.into();
+            assert!(client.delete_schedule_checked("rem_1", Some(1)).await.is_ok(), "must accept delete body: {good}");
+        }
+
+        // Profile GET/PUT envelope strictness + cancel_chat idle-session compatibility
+        assert!(KagehaClient::validate_profile_get_envelope(&json!({"ok": false, "error": "unavailable"})).is_err());
+        assert!(KagehaClient::validate_profile_get_envelope(&json!({"success": false})).is_err());
+        assert!(KagehaClient::validate_profile_get_envelope(&json!({"profile": "bad"})).is_err());
+        assert!(KagehaClient::validate_profile_get_envelope(&json!({"profile": {}})).is_err());
+        assert!(KagehaClient::validate_profile_get_envelope(&json!({"profile": {"status": "ok"}})).is_err());
+        assert!(KagehaClient::validate_profile_get_envelope(&json!({"profile": {"revision": null}})).is_err());
+        assert!(KagehaClient::validate_profile_get_envelope(&json!({"profile": {"error": "unavailable"}})).is_err());
+        assert!(KagehaClient::validate_profile_get_envelope(&json!({"profile": {"status": "failed"}})).is_err());
+        assert!(KagehaClient::validate_profile_get_envelope(&json!({"profile": {"name": {}}})).is_err());
+        assert!(KagehaClient::validate_profile_get_envelope(&json!({"profile": {"message": "unavailable"}})).is_err());
+        assert!(KagehaClient::validate_profile_get_envelope(&json!({})).is_err());
+        assert!(KagehaClient::validate_profile_get_envelope(&json!({"profile": null})).is_ok());
+        assert!(KagehaClient::validate_profile_get_envelope(&json!({"profile": {"revision": 2}})).is_ok());
+
+        assert!(KagehaClient::validate_profile_put_receipt(&json!({"status": "failed", "revision": 4}), Some(4)).is_err());
+        assert!(KagehaClient::validate_profile_put_receipt(&json!({"success": false, "profile": {"revision": 4}}), Some(4)).is_err());
+        assert!(KagehaClient::validate_profile_put_receipt(&json!({"profile": {"saved": false, "error": "Profile write failed"}}), Some(4)).is_err());
+        assert!(KagehaClient::validate_profile_put_receipt(&json!({"profile": {"status": "failed"}}), Some(4)).is_err());
+        assert!(KagehaClient::validate_profile_put_receipt(&json!({"profile": {"name": {}}}), Some(4)).is_err());
+        assert!(KagehaClient::validate_profile_put_receipt(&json!({"profile": {"message": "unavailable"}}), Some(4)).is_err());
+        assert!(KagehaClient::validate_profile_put_receipt(&json!({"profile": {}}), Some(4)).is_err());
+        assert!(KagehaClient::validate_profile_put_receipt(&json!({"ok": true, "profile": {}}), Some(4)).is_err());
+        assert!(KagehaClient::validate_profile_put_receipt(&json!({"ok": true, "profile": null}), Some(4)).is_err());
+        assert!(KagehaClient::validate_profile_put_receipt(&json!({"profile": {"revision": null}}), Some(4)).is_err());
+        assert!(KagehaClient::validate_profile_put_receipt(&json!({"ok": true, "revision": 3, "profile": {"revision": null}}), Some(4)).is_err());
+        assert!(KagehaClient::validate_profile_put_receipt(&json!({"revision": 4}), Some(4)).is_err());
+        assert!(KagehaClient::validate_profile_put_receipt(&json!({"ok": true, "revision": 3}), Some(4)).is_err());
+        assert!(KagehaClient::validate_profile_put_receipt(&json!({"ok": true, "revision": 4}), Some(4)).is_ok());
+        assert!(KagehaClient::validate_profile_put_receipt(&json!({"ok": true, "profile": {"revision": 4}}), Some(4)).is_ok());
+
+        let cancel_resp = Arc::new(std::sync::Mutex::new(String::new()));
+        let cr = cancel_resp.clone();
+        let cancel_app = Router::new().route("/api/chat/cancel", post(move || {
+            let cr = cr.clone();
+            async move { (StatusCode::OK, cr.lock().unwrap().clone()) }
+        }));
+        let caddr = crate::integration_tests::spawn_router(cancel_app).await;
+        let cclient = KagehaClient::new(format!("http://{caddr}"), "tok");
+        for good in [
+            r#"{"ok":true,"cancelled":true,"cancelled_workers":0,"superseded":false}"#,
+            r#"{"ok":true,"cancelled":false,"cancelled_workers":0,"superseded":true}"#,
+            r#"{"cancelled":true}"#,
+        ] {
+            *cancel_resp.lock().unwrap() = good.into();
+            assert!(cclient.cancel_chat("s1").await.is_ok(), "cancel_chat must accept: {good}");
+        }
+        for bad in [
+            r#"{}"#,
+            r#"{"cancelled":false}"#,
+            r#"{"ok":true,"cancelled":false,"superseded":false,"cancelled_workers":0}"#,
+            r#"{"ok":true,"cancelled":false}"#,
+            r#"{"ok":false,"cancelled":true}"#,
+            r#"{"ok":true,"error":"busy"}"#,
+        ] {
+            *cancel_resp.lock().unwrap() = bad.into();
+            assert!(cclient.cancel_chat("s1").await.is_err(), "cancel_chat must reject: {bad}");
+        }
+
+        // get_request_receipt malformed/empty 200 -> Unavailable; delete_owner_profile strict!
+        let p14_resp = Arc::new(std::sync::Mutex::new(String::new()));
+        let p14r1 = p14_resp.clone();
+        let p14r2 = p14_resp.clone();
+        let p14_app = Router::new()
+            .route("/api/sessions/{sid}/requests/{cid}", axum::routing::get(move || {
+                let r = p14r1.clone();
+                async move { (StatusCode::OK, r.lock().unwrap().clone()) }
+            }))
+            .route("/api/owner-profile", axum::routing::delete(move || {
+                let r = p14r2.clone();
+                async move { (StatusCode::OK, r.lock().unwrap().clone()) }
+            }));
+        let p14_addr = crate::integration_tests::spawn_router(p14_app).await;
+        let p14_client = KagehaClient::new(format!("http://{p14_addr}"), "tok");
+        for bad in ["", "not-json", "{}", r#"{"ok":true}"#, r#"{"receipt":{}}"#, r#"{"receipt":{"state":""}}"#] {
+            *p14_resp.lock().unwrap() = bad.into();
+            assert!(matches!(p14_client.get_request_receipt("s1", "c1").await, RequestLookupOutcome::Unavailable), "must treat malformed 200 receipt as Unavailable: {bad}");
+        }
+        *p14_resp.lock().unwrap() = r#"{"ok":true,"receipt":{"state":"accepted"}}"#.into();
+        assert!(matches!(p14_client.get_request_receipt("s1", "c1").await, RequestLookupOutcome::Found(_)));
+
+        for bad in ["", "not-json", "{}", r#"{"ok":true}"#, r#"{"deleted":false}"#, r#"{"deleted":true,"error":"fail"}"#] {
+            *p14_resp.lock().unwrap() = bad.into();
+            assert!(p14_client.delete_owner_profile().await.is_err(), "delete_owner_profile must reject: {bad}");
+        }
+        *p14_resp.lock().unwrap() = r#"{"deleted":true}"#.into();
+        assert!(p14_client.delete_owner_profile().await.is_ok());
+
+        // send_chat_payload preserves negative `status` and malformed `result_status`.
+        let sc_resp = Arc::new(std::sync::Mutex::new(String::new()));
+        let scr = sc_resp.clone();
+        let sc_app = Router::new().route("/api/chat/stream", axum::routing::post(move || {
+            let r = scr.clone();
+            async move { (StatusCode::OK, r.lock().unwrap().clone()) }
+        }));
+        let sc_addr = crate::integration_tests::spawn_router(sc_app).await;
+        let sc_client = KagehaClient::new(format!("http://{sc_addr}"), "tok");
+        *sc_resp.lock().unwrap() = r#"{"answer":"Done","status":"failed"}"#.into();
+        let SendChatOutcome::Accepted { result_status: rs_fail, .. } = sc_client.send_chat_payload(&json!({})).await else { panic!() };
+        assert_eq!(rs_fail.as_deref(), Some("failed"));
+        *sc_resp.lock().unwrap() = r#"{"answer":"Done","result_status":false}"#.into();
+        let SendChatOutcome::Accepted { result_status: rs_bad, .. } = sc_client.send_chat_payload(&json!({})).await else { panic!() };
+        assert_eq!(rs_bad.as_deref(), Some("unconfirmed"));
+        *sc_resp.lock().unwrap() = r#"{"answer":"Done","status":"accepted"}"#.into();
+        let SendChatOutcome::Accepted { result_status: rs_acc, .. } = sc_client.send_chat_payload(&json!({})).await else { panic!() };
+        assert_eq!(rs_acc, None);
+        *sc_resp.lock().unwrap() = r#"{"answer":"Done","result_status":"ok","status":"failed"}"#.into();
+        let SendChatOutcome::Accepted { result_status: rs_contra, .. } = sc_client.send_chat_payload(&json!({})).await else { panic!() };
+        assert_eq!(rs_contra.as_deref(), Some("failed"), "negative status must override positive result_status");
+        *sc_resp.lock().unwrap() = r#"{"answer":"x","result_status":"custom_unknown","status":"failed"}"#.into();
+        let SendChatOutcome::Accepted { result_status: rs_unk_neg, .. } = sc_client.send_chat_payload(&json!({})).await else { panic!() };
+        assert_eq!(rs_unk_neg.as_deref(), Some("failed"), "negative status must override unknown non-negative result_status");
+        *sc_resp.lock().unwrap() = r#"{"answer":"x","result_status":"waiting_for_unlock","status":"failed"}"#.into();
+        let SendChatOutcome::Accepted { result_status: rs_wfu, .. } = sc_client.send_chat_payload(&json!({})).await else { panic!() };
+        assert_eq!(rs_wfu.as_deref(), Some("failed"), "transient waiting_for_unlock must NOT erase status=failed");
+        // Malformed or explicit null `effective_scope` returns typed `MalformedScope`.
+        let ap_resp = Arc::new(std::sync::Mutex::new(json!({"ok": true, "approval_id": "a1", "approved": true, "effective_scope": false, "scope": "once"})));
+        let apr = ap_resp.clone();
+        let ap_app = Router::new().route("/api/approvals", axum::routing::post(move || {
+            let v = apr.lock().unwrap().clone();
+            async move { (StatusCode::OK, Json(v)) }
+        }));
+        let ap_addr = crate::integration_tests::spawn_router(ap_app).await;
+        let ap_client = KagehaClient::new(format!("http://{ap_addr}"), "tok");
+        assert!(matches!(ap_client.submit_approval(&ApprovalSubmission {
+            approval_id: "a1", session_id: "s1", approved: true, expected_revision: 1, scope: "once", expected_input_digest: None,
+        }).await, Ok(ApprovalOutcome::MalformedScope)));
+        *ap_resp.lock().unwrap() = json!({"ok": true, "approval_id": "a1", "approved": true, "effective_scope": null, "scope": "once"});
+        assert!(matches!(ap_client.submit_approval(&ApprovalSubmission {
+            approval_id: "a1", session_id: "s1", approved: true, expected_revision: 1, scope: "once", expected_input_digest: None,
+        }).await, Ok(ApprovalOutcome::MalformedScope)), "explicit effective_scope: null must return MalformedScope");
+        let _ = Json(json!({}));
     }
 }

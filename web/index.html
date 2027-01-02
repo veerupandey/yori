@@ -15,6 +15,7 @@
     <link rel="apple-touch-icon" href="/desk/apple-touch-icon.png" />
     <link rel="manifest" href="/desk/manifest.webmanifest" />
     <title>Yori — Personal Desk</title>
+    <script>(()=>{try{const t=localStorage.getItem("yori_theme")||"system",r=document.documentElement;r.dataset.theme=t;r.dataset.resolvedTheme=t==="dark"||(t==="system"&&window.matchMedia("(prefers-color-scheme: dark)").matches)?"dark":"light";}catch{}})();</script>
   </head>
   <body>
     <div id="root"></div>

@@ -1,7 +1,7 @@
 import React, { useState } from "react";
 import { Check, Copy } from "lucide-react";
 
-const INLINE_RE = /(\[[^\]]+\]\(https?:\/\/[^)\s]+\)|`[^`]+`|~~[^~]+~~|\*\*[^*]+\*\*|\*(?=\S)[^*\n]*?\S\*|https?:\/\/[^\s<>()]+)/g;
+const INLINE_RE_SRC = "(\\[[^\\]]+\\]\\(https?:\\/\\/[^)\\s]+\\)|`[^`]+`|~~[^~]+~~|\\*\\*[^*]+\\*\\*|\\*(?=\\S)[^*\\n]*?\\S\\*|https?:\\/\\/[^\\s<>()]+)";
 const HR_RE = /^\s*(?:-{3,}|\*{3,}|_{3,})\s*$/;
 const TABLE_SEP_RE = /^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?\s*$/;
 const CHECK_RE = /^\s*[-*]\s+\[([ xX])\]\s+(.*)$/;
@@ -14,20 +14,21 @@ const splitRow = (l: string) => l.trim().replace(/^\|/, "").replace(/\|$/, "").s
 const parseAlign = (sep: string): Array<"left" | "center" | "right" | undefined> =>
   splitRow(sep).map((c) => (c.startsWith(":") && c.endsWith(":") ? "center" : c.endsWith(":") ? "right" : c.startsWith(":") ? "left" : undefined));
 
-function renderInline(text: string): React.ReactNode[] {
+export function renderInline(text: string, depth = 0): React.ReactNode[] {
   const parts: React.ReactNode[] = [];
+  if (depth > 4) return [text];
   let last = 0, key = 0, m: RegExpExecArray | null;
-  INLINE_RE.lastIndex = 0;
-  while ((m = INLINE_RE.exec(text)) !== null) {
+  const re = new RegExp(INLINE_RE_SRC, "g");
+  while ((m = re.exec(text)) !== null) {
     if (m.index > last) parts.push(text.slice(last, m.index));
     const tok = m[0];
     if (tok.startsWith("[")) {
       const lm = tok.match(/^\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)$/);
       parts.push(lm ? <a key={key++} href={lm[2]} target="_blank" rel="noreferrer">{lm[1]}</a> : tok);
     } else if (tok.startsWith("`")) parts.push(<code key={key++}>{tok.slice(1, -1)}</code>);
-    else if (tok.startsWith("~~")) parts.push(<del key={key++}>{renderInline(tok.slice(2, -2))}</del>);
-    else if (tok.startsWith("**")) parts.push(<strong key={key++}>{tok.slice(2, -2)}</strong>);
-    else if (tok.startsWith("*")) parts.push(<em key={key++}>{tok.slice(1, -1)}</em>);
+    else if (tok.startsWith("~~")) parts.push(<del key={key++}>{renderInline(tok.slice(2, -2), depth + 1)}</del>);
+    else if (tok.startsWith("**")) parts.push(<strong key={key++}>{renderInline(tok.slice(2, -2), depth + 1)}</strong>);
+    else if (tok.startsWith("*")) parts.push(<em key={key++}>{renderInline(tok.slice(1, -1), depth + 1)}</em>);
     else {
       const trimmed = tok.replace(/[.,;)]+$/, "");
       parts.push(<a key={key++} href={trimmed} target="_blank" rel="noreferrer">{trimmed}</a>);
@@ -63,7 +64,7 @@ const isBlockStart = (lines: string[], i: number) =>
   !lines[i].trim() || HEAD_RE.test(lines[i]) || HR_RE.test(lines[i]) || QUOTE_RE.test(lines[i]) ||
   CHECK_RE.test(lines[i]) || BULLET_RE.test(lines[i]) || NUM_RE.test(lines[i]) || isTableStart(lines, i);
 
-export function MarkdownText({ text }: { text: string }) {
+export const MarkdownText = React.memo(function MarkdownText({ text }: { text: string }) {
   const blocks: React.ReactNode[] = [];
   let key = 0;
 
@@ -137,4 +138,4 @@ export function MarkdownText({ text }: { text: string }) {
   if (inCode) blocks.push(<CodeBlock key={key++} lang={lang} code={code.join("\n")} />);
   else if (prose.length) pushProse(prose);
   return <div className="md-prose">{blocks}</div>;
-}
+});
