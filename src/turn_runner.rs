@@ -2335,15 +2335,15 @@ async fn poll_with_budget(
                         }
                     }
                 }
-                "tool_card" => {
-                    if matches!(payload["name"].as_str(), Some("agent_spawn" | "agent_wait" | "agent_message")) {
-                        saw_staff_activity = true;
-                    }
+                "tool_card"
+                    if matches!(payload["name"].as_str(), Some("agent_spawn" | "agent_wait" | "agent_message")) =>
+                {
+                    saw_staff_activity = true;
                 }
-                "status" => {
-                    if payload["label"].as_str().is_some_and(|l| l.starts_with("Waiting for staff") || l.starts_with("Synthesizing staff")) {
-                        saw_staff_activity = true;
-                    }
+                "status"
+                    if payload["label"].as_str().is_some_and(|l| l.starts_with("Waiting for staff") || l.starts_with("Synthesizing staff")) =>
+                {
+                    saw_staff_activity = true;
                 }
                 _ => {}
             }
