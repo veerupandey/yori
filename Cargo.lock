@@ -1787,13 +1787,14 @@ dependencies = [
 
 [[package]]
 name = "yori"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
- "futures-core",
+ "form_urlencoded",
  "futures-util",
  "hex",
+ "httpdate",
  "jiff",
  "rand 0.9.5",
  "reqwest",

@@ -1,6 +1,6 @@
 {
   "manifest_version": 1,
-  "yori_version": "0.5.2",
+  "yori_version": "0.6.0",
   "kageha_min_capabilities": {
     "required_for_safe_recovery": [
       "request_lookup",
@@ -20,7 +20,6 @@
       "provider_boundary_allowance": "Upgrade Kageha to enable per-attempt provider-boundary usage metering and observed-cost settlement.",
       "allowance_resume": "Upgrade Kageha to enable durable blocked-work tracking and ready-to-resume continuation signaling after capacity is restored.",
       "voice_delegation": "Upgrade Kageha to enable delegated voice calls, live approvals, and verified owner takeover.",
-      "voice_media_streams": "Upgrade Kageha to enable live bidirectional Twilio Media Streams and instant barge-in clearing.",
       "carrier_verified_takeover": "Upgrade Kageha to enable transfer-pending silencing and carrier-verified owner leg takeover.",
       "task_plan_live": "Upgrade Kageha to stream live task plan progress snapshots in Owner Desk.",
       "continuity_etag": "Upgrade Kageha to enable revision-safe memory.md editing with conflict detection.",

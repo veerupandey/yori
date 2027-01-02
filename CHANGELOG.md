@@ -2,6 +2,18 @@
 
 All notable changes to **Yori** are documented in this file.
 
+## [0.6.0] - 2027-01-02
+
+Reliability, safety, usability, and verifiability release introducing Watch Live + Take Control in Personal Desk, a tamper-evident receipt ledger with Morning Brief external anchoring, unified durable multi-channel intake, proactive OAuth reconnect links, ChatGPT/Claude history import, schema v10–v16 covering-index optimizations, and Personal Desk UX upgrades.
+
+### Highlights
+- **Watch Live + Take Control in Personal Desk:** Adds a collapsible live browser viewport inside active conversation headers backed by cookie-authenticated, origin-checked Desk browser routes (`/api/desk/threads/{id}/browser/*`), isolated from single-use `/handoff/{token}` links. Enforces read-only frame streaming while watching, zero-allocation RFC 8259 control-frame filtering (stripping `autoTake` and dropping `resize`/`layout` including unicode escapes), disconnect-to-pause safety, `404`/`409` reconnect halt, live frame freshness pills, and strict Kageha lease-return receipts.
+- **Tamper-Evident Receipt Ledger, Morning Brief Anchoring & Open-Loops Clarity:** Adds a hash-chained `receipt_ledger` with detached HMAC checkpoints (`yori ledger [verify|checkpoint]`), appends the verified ledger sequence and 12-hex SHA-256 head hash to outbound Morning Briefs and Daily Digests, surfaces `ledger_anchor` badges in `MorningBriefDeck` via $O(\log N)$ primary-key head lookups in `desk::overview`, and displays honest status pills and evidence lines on active Open Loops.
+- **Durable Multi-Channel Intake & Email Hydration:** Unifies transactional `inbound_requests` intake across channels, enforces occurrence-bound parked-question lifecycles and quote isolation, hardens AgentMail hydration and backfill cursors against head-of-line starvation, and guarantees strict cross-tenant isolation.
+- **Autonomous Execution, Proactive Alert Fencing & OAuth Reconnect Links:** Hardens full-mode auto-approval with monotone worst-severity receipt floors and honest phone-channel caveats, binds proactive-alert replies to fenced threads while omitting external loopback URLs, and sends proactive OAuth reconnect alerts backed by two-phase HMAC `/connect/{token}` handoffs with hysteresis and self-healing health recovery.
+- **ChatGPT & Claude History Importer (`yori import chatgpt|claude <path>`):** Parses official `custom_instructions.json`, `user.json`, `memories.json`, `projects.json`, and `conversations.json` exports in a single bounded pass with $O(k)$ earliest-prompt selection, secret redaction, `--dry-run` preview, CAS HTTP updates, and explicit untrusted-data framing (never staging executable skills).
+- **Schema v10–v16 Performance & Personal Desk UX:** Adds an exhaustive finite-state safety model checker for `src/outbound_gate.rs` (360 states / 1,727 transitions / 0 violations), adaptive per-account circuit breaking, partial covering SQLite indexes for zero-sort bounded outbox scans, zero-allocation secret-detection fast paths, ephemeral media isolation, and upgraded Personal Desk onboarding and mobile UX.
+
 ## [0.5.2] - 2026-12-29
 
 Core runtime hardening release: provenance-safe cross-board corroboration, workspace file-manifest awareness, monotonic outbox fencing, and multi-user Hub authentication & isolation improvements.
